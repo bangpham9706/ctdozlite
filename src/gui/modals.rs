@@ -3293,17 +3293,24 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(target) = delete_target {
-                                                match crate::account_manager::delete_saved_account(&target) {
-                                                    Ok(()) => {
-                                                        self.show_toast("✅ Đã xóa tài khoản đã lưu khỏi thiết bị.");
+                                                // Remote gate (fix wave r2): the daemon
+                                                // owns the account in remote mode, so
+                                                // never delete saved files under it.
+                                                if self.remote {
+                                                    self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                                                } else {
+                                                    match crate::account_manager::delete_saved_account(&target) {
+                                                        Ok(()) => {
+                                                            self.show_toast("✅ Đã xóa tài khoản đã lưu khỏi thiết bị.");
+                                                        }
+                                                        Err(e) => {
+                                                            self.show_toast(format!(
+                                                                "⚠️ Không thể xóa hết dữ liệu tài khoản: {e}"
+                                                            ));
+                                                        }
                                                     }
-                                                    Err(e) => {
-                                                        self.show_toast(format!(
-                                                            "⚠️ Không thể xóa hết dữ liệu tài khoản: {e}"
-                                                        ));
-                                                    }
+                                                    self.refresh_saved_credentials_cache();
                                                 }
-                                                self.refresh_saved_credentials_cache();
                                             }
 
                                             ui.add_space(14.0);
@@ -6040,8 +6047,14 @@ impl ZaloGuiApp {
             }
         }
         if add_new_account {
-            self.settings_modal_open = false;
-            self.begin_add_account();
+            // Remote gate (fix wave r2): refused BEFORE closing the modal
+            // or starting add-account, like logout/switch above.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                self.settings_modal_open = false;
+                self.begin_add_account();
+            }
         }
         if theme_switched {
             self.theme_dirty = true;
@@ -10927,11 +10940,17 @@ impl ZaloGuiApp {
             }
         }
         if let Some(uin) = delete_uin {
-            match crate::account_manager::delete_saved_account(&uin) {
-                Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
-                Err(e) => self.show_toast(format!("⚠️ {e}")),
+            // Remote gate (fix wave r2): the daemon owns the account in
+            // remote mode, so never delete saved files under it.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                match crate::account_manager::delete_saved_account(&uin) {
+                    Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
+                    Err(e) => self.show_toast(format!("⚠️ {e}")),
+                }
+                self.refresh_saved_credentials_cache();
             }
-            self.refresh_saved_credentials_cache();
         }
     }
 
