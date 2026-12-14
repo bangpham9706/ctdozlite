@@ -36,11 +36,25 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let settings = super::AppSettings::load();
     let mut notifier = Notifier {
         enabled: settings.enable_notifications,
+        sound: settings.play_notification_sound,
         muted: settings.muted_threads,
         seen: HashMap::new(),
         primed: false,
     };
     let show_requested = Arc::new(AtomicBool::new(false));
+    {
+        // Activating a notification: open the GUI, or decline a call here.
+        let show = show_requested.clone();
+        crate::os_notify::set_open_callback(move |action| {
+            if action == "decline" {
+                if let Some(tx) = super::WORKER_TX.get() {
+                    let _ = tx.send(super::WorkerCmd::EndCall);
+                }
+            } else {
+                show.store(true, Ordering::Release);
+            }
+        });
+    }
     // A second launch writes its "show" request to the socket; without this
     // listener the request would go nowhere and the GUI would never open.
     let mut instance_guard = instance_guard;
@@ -121,6 +135,8 @@ fn launch_gui() -> bool {
 /// Turns worker events into desktop notifications.
 struct Notifier {
     enabled: bool,
+    /// Whether a notification may play a sound.
+    sound: bool,
     /// Thread mutes saved in the settings, by thread id, as an expiry time.
     muted: HashMap<String, i64>,
     /// Last message id seen per thread, to notify once per new message.
@@ -143,6 +159,10 @@ impl Notifier {
                 ..
             } => {
                 if self.enabled {
+                    // Ring like an incoming call, not like a chat message.
+                    if self.sound {
+                        crate::media::play_notification_chime();
+                    }
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
                     crate::os_notify::notify(
                         &format!("Cuộc {kind} đến từ {caller_name}"),

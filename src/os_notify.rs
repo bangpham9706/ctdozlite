@@ -30,6 +30,107 @@ pub fn desktop_entry() -> &'static str {
 #[cfg(target_os = "linux")]
 const FALLBACK_ID: &str = "ctdozlite";
 
+/// What activating a notification does, once the app registered it: the
+/// action key ("default", "decline", ...) is passed through.
+#[cfg(target_os = "linux")]
+static OPEN_REQUESTED:
+    std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+/// Notification ids carrying the default "open" action, oldest first.
+///
+/// Bounded: an id that is never clicked must not accumulate for the life of
+/// the process.
+#[cfg(target_os = "linux")]
+static CLICKABLE_IDS: std::sync::Mutex<std::collections::VecDeque<u32>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Most notification ids remembered at once.
+#[cfg(target_os = "linux")]
+const MAX_CLICKABLE_IDS: usize = 32;
+
+/// The match-rule listener runs once.
+#[cfg(target_os = "linux")]
+static ACTION_LISTENER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Register what activating a notification does (opening the app, declining
+/// a call). The action key reaches the callback.
+///
+/// On GNOME a notification has no action buttons, only a default click, so
+/// "default" is the one action that always works there. The D-Bus listener
+/// starts on the first call.
+pub fn set_open_callback(callback: impl Fn(&str) + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    {
+        *OPEN_REQUESTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::new(callback));
+        ensure_action_listener();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = callback;
+}
+
+/// Listen for `org.freedesktop.Notifications.ActionInvoked` on the session bus.
+#[cfg(target_os = "linux")]
+fn ensure_action_listener() {
+    ACTION_LISTENER.get_or_init(|| {
+        let spawned = std::thread::Builder::new()
+            .name("os-notify-actions".into())
+            .spawn(|| {
+                let Some(conn) = connect() else {
+                    return;
+                };
+                let Ok(rule) = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.freedesktop.Notifications")
+                    .and_then(|builder| builder.member("ActionInvoked"))
+                    .map(|builder| builder.build())
+                else {
+                    return;
+                };
+                let Ok(messages) =
+                    zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(16))
+                else {
+                    return;
+                };
+                for message in messages {
+                    let Ok(message) = message else {
+                        continue;
+                    };
+                    let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
+                        continue;
+                    };
+                    let ours = {
+                        let mut ids = CLICKABLE_IDS
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match ids.iter().position(|known| *known == id) {
+                            Some(index) => {
+                                ids.remove(index);
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    if !ours {
+                        continue;
+                    }
+                    let callback = OPEN_REQUESTED
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    if let Some(callback) = callback {
+                        callback(&action);
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            crate::logger::log_error("os_notify::action_listener", &err.to_string());
+        }
+    });
+}
+
 /// Resolve [`desktop_entry`] before the first notification can be sent.
 ///
 /// Runs on the startup thread ahead of the event loop, so neither a frame nor a
@@ -371,7 +472,9 @@ fn send_banner(
     let entry = Value::Str(Str::from(desktop_entry()));
     let mut hints: HashMap<&str, &Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", &entry);
-    conn.call_method(
+    // A default action makes the banner clickable (GNOME shows no buttons,
+    // only the click). Its id is remembered so ActionInvoked can be matched.
+    let reply = conn.call_method(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
         Some("org.freedesktop.Notifications"),
@@ -382,11 +485,19 @@ fn send_banner(
             banner.icon.as_str(),
             banner.title.as_str(),
             banner.body.as_str(),
-            Vec::<&str>::new(),
+            vec!["default", "Mở ctdozlite", "decline", "Từ chối"],
             hints,
             -1i32,
         ),
     )?;
+    let id: u32 = reply.body().deserialize()?;
+    let mut ids = CLICKABLE_IDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ids.push_back(id);
+    while ids.len() > MAX_CLICKABLE_IDS {
+        ids.pop_front();
+    }
     Ok(())
 }
 
