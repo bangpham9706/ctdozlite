@@ -516,6 +516,7 @@ impl SnapshotCache {
     /// Like [`Self::ensure_account`], but takes the authoritative Startup
     /// identity fields: they populate a fresh `AccountInfo` wholesale and
     /// overwrite the profile fields of the same account.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_account_with_identity(
         &mut self,
         uin: &str,

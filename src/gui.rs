@@ -5494,7 +5494,7 @@ impl ZaloGuiApp {
                             self.settings.switch_account_preferences(
                                 Some(&prev_uin),
                                 &account,
-                                crate::login::unix_now() as i64,
+                                crate::login::unix_now(),
                             );
                             set_backup_media_scope(&account);
                             self.reset_archived_chat_state(Some(&account));
