@@ -16,6 +16,11 @@ use crate::crypto;
 
 pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
+/// `_constructUrlParams(se)`: the constant query every API URL carries.
+///
+/// Kept in sync with [`ZPW_VER`] / [`ZPW_TYPE`] by a unit test; it is a literal because
+/// `concat!` cannot take other constants.
+pub const COMMON_PARAMS: &str = "zpw_ver=697&zpw_type=30";
 pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 
 // ---------------------------------------------------------------------------
@@ -1088,12 +1093,12 @@ impl Session {
             Ok(enc) => format!(
                 "{}/api/social/profile/me-v2?{}&params={enc}&os=8",
                 self.domains.profile,
-                self.common_params()
+                COMMON_PARAMS
             ),
             Err(_) => format!(
                 "{}/api/social/profile/me-v2?{}",
                 self.domains.profile,
-                self.common_params()
+                COMMON_PARAMS
             ),
         };
         let resp = match self.get(&url).await {
@@ -1126,7 +1131,7 @@ impl Session {
         let url = format!(
             "{}/api/social/profile/me-v2?{}&params={enc}&os=8",
             self.domains.profile,
-            self.common_params()
+            COMMON_PARAMS
         );
         let mut own = OwnProfile::default();
         if let Ok(resp) = self.get(&url).await {
@@ -1361,8 +1366,11 @@ impl Session {
     }
 
     /// `_constructUrlParams(se)` → `zpw_ver=693&zpw_type=30`. That is the whole object.
+    ///
+    /// Prefer [`COMMON_PARAMS`] where a `&str` is enough: this returns an owned copy only
+    /// for call sites that need a `String`.
     pub fn common_params(&self) -> String {
-        format!("zpw_ver={ZPW_VER}&zpw_type={ZPW_TYPE}")
+        COMMON_PARAMS.to_string()
     }
 
     /// The raw session AES key as bytes, for response decryption.
@@ -1738,11 +1746,15 @@ impl Session {
             // on keepalive timeout (`if ("" === e.data) return void this.processEmptyData()`).
             return Ok(serde_json::json!({ "error_code": 0, "data": null }));
         }
-        let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
-            // Encrypted responses arrive as a bare base64 blob, not JSON. Hand the raw
-            // text back so callers can decrypt it instead of failing here.
-            Value::String(text.clone())
-        });
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                // Encrypted responses arrive as a bare base64 blob, not JSON. Hand the raw
+                // text back so callers can decrypt it instead of failing here. A string
+                // value has no `error_code`, so the checks below cannot apply to it.
+                return Ok(Value::String(text));
+            }
+        };
         let code = v.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
         if code != 0 {
             let msg = v
@@ -1852,7 +1864,7 @@ impl Session {
         self.ensure_logged_in()?;
         let params = self.encoded_params(body)?;
         let sep = if base_url.contains('?') { '&' } else { '?' };
-        let url = format!("{base_url}{sep}{}&params={params}", self.common_params());
+        let url = format!("{base_url}{sep}{}&params={params}", COMMON_PARAMS);
         let resp = self.get(&url).await?;
         Ok(self.decrypt_session(resp).await)
     }
@@ -1985,4 +1997,17 @@ pub fn format_transport_error(err: &anyhow::Error) -> String {
 /// Client-generated device id. Persisted only in memory for now — regenerate per run.
 fn random_imei() -> String {
     crate::call::official_imei()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_params_const_matches_version_and_type() {
+        assert_eq!(
+            COMMON_PARAMS,
+            format!("zpw_ver={ZPW_VER}&zpw_type={ZPW_TYPE}")
+        );
+    }
 }

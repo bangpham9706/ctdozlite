@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::http::header::{COOKIE, ORIGIN, USER_AGENT};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::session::Session;
+use crate::session::{Session, COMMON_PARAMS};
 
 // -- command codes (`A={AUTHEN:1,PING:2,...,CTRL_*}` in the bundle) -------------
 
@@ -755,7 +755,7 @@ fn build_url(sess: &Session, endpoint_idx: usize) -> String {
     let after_scheme = host.split_once("://").map(|(_, rest)| rest).unwrap_or(host);
     let has_path = after_scheme.contains('/');
     let mut url = format!("{host}{}", if has_path { "" } else { "/" });
-    let extra = format!("{}&t={}", sess.common_params(), now_ms());
+    let extra = format!("{}&t={}", COMMON_PARAMS, now_ms());
     url.push('?');
     if let Some(q) = query {
         url.push_str(q);
@@ -1025,7 +1025,9 @@ async fn run_once(
                 let buf = match incoming {
                     Message::Binary(b) => b,
                     Message::Text(t) => {
-                        trace(format!("<- text {}", truncate(t.as_str(), 200)));
+                        if trace_on() {
+                            trace(format!("<- text {}", truncate(t.as_str(), 200)));
+                        }
                         continue;
                     }
                     Message::Ping(p) => {
@@ -1065,7 +1067,9 @@ async fn run_once(
                     let raw = envelope.get("data").and_then(|v| v.as_str()).unwrap_or_default();
                     let plain = decrypt_payload(cipher_key.as_deref(), encrypt, raw)?;
                     let text = String::from_utf8_lossy(&plain).into_owned();
-                    trace(format!("auth body {}", truncate(&text, 1200)));
+                    if trace_on() {
+                        trace(format!("auth body {}", truncate(&text, 1200)));
+                    }
                     let auth: Value = serde_json::from_str(&text)?;
                     if auth.get("error_code").and_then(|v| v.as_i64()) != Some(0) {
                         return Err(anyhow!("auth rejected: {text}"));
@@ -1094,7 +1098,8 @@ async fn run_once(
                 }
 
                 let payload = if encrypt == 0 {
-                    envelope.clone()
+                    // `envelope` is not used after this point, so hand it over instead of cloning.
+                    envelope
                 } else {
                     match envelope.get("data").and_then(|v| v.as_str()) {
                         Some(d) => decrypt_payload(cipher_key.as_deref(), encrypt, d)

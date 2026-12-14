@@ -5,7 +5,7 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::session::{obj, Session};
+use crate::session::{obj, Session, COMMON_PARAMS};
 
 /// Single sub-article or list item inside an OA or MiniApp rich card.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1036,6 +1036,44 @@ pub enum SidebarFontStyle {
     Semibold,
 }
 
+/// Apply `newest` to `presentation` exactly as [`Thread::refresh_sidebar_presentation`] does.
+///
+/// Kept free-standing so summary-only thread copies (which hold no messages) can still
+/// refresh their presentation from the newest message of the source thread by reference.
+fn refresh_sidebar_presentation_from(
+    presentation: &mut SidebarPresentation,
+    newest: Option<&ChatMessage>,
+) {
+    if let Some(message) = newest {
+        let ts = crate::clock::normalize_ts_ms(message.ts);
+        if ts >= crate::clock::normalize_ts_ms(presentation.last_message_ts) {
+            let sender_id = sidebar_sender_id(message)
+                .or_else(|| {
+                    (message.id == presentation.last_message_id
+                        && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts))
+                    .then(|| presentation.last_sender_id.clone())
+                })
+                .unwrap_or_default();
+            let keep_resolved = message.id == presentation.last_message_id
+                && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts)
+                && sender_id == presentation.last_sender_id
+                && !presentation.last_sender.is_empty()
+                && !presentation
+                    .last_sender
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && message.sender.bytes().all(|b| b.is_ascii_digit());
+            presentation.last_message_ts = message.ts;
+            presentation.last_message_id = message.id.clone();
+            if !keep_resolved {
+                presentation.last_sender = message.sender.clone();
+            }
+            presentation.last_sender_id = sender_id;
+            presentation.last_outgoing = message.is_outgoing;
+        }
+    }
+}
+
 impl Thread {
     pub fn sidebar_font_style(&self) -> SidebarFontStyle {
         if self.unread.has_badge() {
@@ -1046,40 +1084,11 @@ impl Thread {
     }
 
     pub fn refresh_sidebar_presentation(&mut self) {
-        if let Some(message) = self
+        let newest = self
             .messages
             .iter()
-            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-        {
-            let ts = crate::clock::normalize_ts_ms(message.ts);
-            if ts >= crate::clock::normalize_ts_ms(self.presentation.last_message_ts) {
-                let sender_id = sidebar_sender_id(message)
-                    .or_else(|| {
-                        (message.id == self.presentation.last_message_id
-                            && ts
-                                == crate::clock::normalize_ts_ms(self.presentation.last_message_ts))
-                        .then(|| self.presentation.last_sender_id.clone())
-                    })
-                    .unwrap_or_default();
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && !self.presentation.last_sender.is_empty()
-                    && !self
-                        .presentation
-                        .last_sender
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
-                    && message.sender.bytes().all(|b| b.is_ascii_digit());
-                self.presentation.last_message_ts = message.ts;
-                self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved {
-                    self.presentation.last_sender = message.sender.clone();
-                }
-                self.presentation.last_sender_id = sender_id;
-                self.presentation.last_outgoing = message.is_outgoing;
-            }
-        }
+            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts));
+        refresh_sidebar_presentation_from(&mut self.presentation, newest);
     }
 
     pub fn sidebar_preview(&self) -> String {
@@ -2254,13 +2263,26 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
         .iter()
         .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
         .map(|t| {
-            let mut summary = t.clone();
-            summary.refresh_sidebar_presentation();
-            if let Some(newest) = summary
+            let newest = t
                 .messages
                 .iter()
-                .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-            {
+                .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts));
+            // Copy only the summary metadata: cloning the whole thread would deep-clone
+            // every message just to clear them again below.
+            let mut summary = Thread {
+                presentation: t.presentation.clone(),
+                id: t.id.clone(),
+                name: t.name.clone(),
+                preview: t.preview.clone(),
+                time: t.time.clone(),
+                avatar: t.avatar.clone(),
+                is_group: t.is_group,
+                messages: Vec::new(),
+                unread: t.unread.clone(),
+                vanish: t.vanish.clone(),
+            };
+            refresh_sidebar_presentation_from(&mut summary.presentation, newest);
+            if let Some(newest) = newest {
                 if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
                     summary.preview =
                         resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
@@ -2269,7 +2291,6 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
                     summary.time = newest.time.clone();
                 }
             }
-            summary.messages.clear();
             summary
         })
         .collect();
@@ -2337,7 +2358,7 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
     };
     let path_and_query = format!(
         "/api/social/friend/getfriends?{}{}",
-        s.common_params(),
+        COMMON_PARAMS,
         if params.is_empty() {
             String::new()
         } else {
@@ -2705,7 +2726,7 @@ pub(crate) async fn send_message_with_client_id(
         &s.domains.chat
     };
 
-    let url = format!("{host}/api/message/sms?{}", s.common_params());
+    let url = format!("{host}/api/message/sms?{}", COMMON_PARAMS);
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -2755,7 +2776,7 @@ pub(crate) async fn send_group_message_with_client_id(
     let url = format!(
         "{}/api/group/sendmsg?{}",
         s.domains.group,
-        s.common_params()
+        COMMON_PARAMS
     );
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
@@ -3352,7 +3373,7 @@ async fn upload_video_thumbnail(
     let params = s.encoded_params(&Value::Object(m)).ok()?;
     let url = format!(
         "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let up_raw = s
         .post_multipart(&url, "chunkContent", "video_thumb.jpg", "image/jpeg", jpeg_bytes)
@@ -3522,7 +3543,7 @@ pub async fn send_attachment_in_layout(
             let params = s.encoded_params(&Value::Object(m))?;
             let url = format!(
                 "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-                s.common_params()
+                COMMON_PARAMS
             );
             let up_raw = s
                 .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
@@ -3595,7 +3616,7 @@ pub async fn send_attachment_in_layout(
                 send_obj.insert("toid".into(), json!(clean_target));
             }
             let params = s.encoded_params(&Value::Object(send_obj))?;
-            let url = format!("{file_host}{send_ep}?{}", s.common_params());
+            let url = format!("{file_host}{send_ep}?{}", COMMON_PARAMS);
             let r = s.post_form(&url, format!("params={params}")).await?;
             s.maybe_decrypt(r, s.session_key_bytes()).await
         } else {
@@ -3620,7 +3641,7 @@ pub async fn send_attachment_in_layout(
             let params = s.encoded_params(&Value::Object(body_obj))?;
             let url = format!(
                 "{file_host}{single_ep}?{}&params={params}&type={target_type}",
-                s.common_params()
+                COMMON_PARAMS
             );
             let fallback_bytes = std::fs::read(file_path)?;
             let r = s
@@ -3758,7 +3779,7 @@ pub async fn send_attachment_in_layout(
         let params = s.encoded_params(&Value::Object(m))?;
         let url = format!(
             "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-            s.common_params()
+            COMMON_PARAMS
         );
         let up_raw = s
             .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
@@ -3830,7 +3851,7 @@ pub async fn send_attachment_in_layout(
             caption,
         );
         if let Ok(enc) = s.encoded_params(&fwd_params) {
-            let fwd_url = format!("{file_host}{fwd_ep}?{}", s.common_params());
+            let fwd_url = format!("{file_host}{fwd_ep}?{}", COMMON_PARAMS);
             match s.post_form(&fwd_url, format!("params={enc}")).await {
                 Ok(raw) => {
                     let fwd_resp = s.maybe_decrypt(raw, s.session_key_bytes()).await;
@@ -3912,7 +3933,7 @@ pub async fn send_attachment_in_layout(
         msg_obj.insert("ttl".into(), json!(0));
 
         let params = s.encoded_params(&Value::Object(msg_obj))?;
-        let url = format!("{file_host}{msg_ep}?{}", s.common_params());
+        let url = format!("{file_host}{msg_ep}?{}", COMMON_PARAMS);
         let r = s.post_form(&url, format!("params={params}")).await?;
         s.maybe_decrypt(r, s.session_key_bytes()).await
     } else {
@@ -4069,7 +4090,7 @@ pub async fn send_voice_message(
     let params = s.encoded_params(&params_obj)?;
     let url = format!(
         "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let up_raw = s
         .post_multipart(&url, "chunkContent", &file_name, mime, &voice_bytes)
@@ -4557,7 +4578,7 @@ pub async fn parse_link_metadata(s: &Session, raw_url: &str) -> Result<LinkMetad
         if let Ok(params) = s.encoded_params(&body) {
             let parse_url = format!(
                 "{file_host}/api/message/parselink?{}&params={params}",
-                s.common_params()
+                COMMON_PARAMS
             );
             if let Ok(resp) = s.get(&parse_url).await {
                 let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -4683,7 +4704,7 @@ pub async fn send_link_message_with_client_id(
             let url = format!(
                 "{}/api/group/sendlink?{}",
                 s.domains.group,
-                s.common_params()
+                COMMON_PARAMS
             );
             let resp = s.post_form(&url, format!("params={params}")).await?;
             let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -4719,7 +4740,7 @@ pub async fn send_link_message_with_client_id(
                 ("imei", json!(s.imei)),
             ]);
             let params = s.encoded_params(&body)?;
-            let url = format!("{host}/api/message/link?{}", s.common_params());
+            let url = format!("{host}/api/message/link?{}", COMMON_PARAMS);
             let resp = s.post_form(&url, format!("params={params}")).await?;
             let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
             if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
@@ -4810,7 +4831,7 @@ pub(crate) async fn send_sticker_with_client_id(
         let url = format!(
             "{}/api/group/sticker?{}",
             s.domains.group,
-            s.common_params()
+            COMMON_PARAMS
         );
         let form = format!("params={params}");
         let resp = s.post_form(&url, form).await?;
@@ -4834,7 +4855,7 @@ pub(crate) async fn send_sticker_with_client_id(
         } else {
             &s.domains.chat
         };
-        format!("{host}/api/message/sticker?{}", s.common_params())
+        format!("{host}/api/message/sticker?{}", COMMON_PARAMS)
     };
 
     let body = obj(&[
@@ -4921,7 +4942,7 @@ pub async fn fetch_sticker_store_packs(s: &Session) -> Result<Vec<StickerPackInf
 
     let list_url = format!(
         "{sticker_host}/api/message/sticker/category/list/v2?{}&params={encoded_param}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&list_url).await?;
     let dec = s.maybe_decrypt(resp, key).await;
@@ -5030,7 +5051,7 @@ pub async fn fetch_sticker_pack_items(
     let params = s.encoded_params(&json!({ "cid": cate_id.to_string() }))?;
     let url = format!(
         "{sticker_host}/api/message/sticker/category/sticker_detail?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -5211,14 +5232,14 @@ pub async fn fetch_sticker_suggest_keywords(s: &Session) -> Result<Vec<String>> 
     let params = s.encoded_params(&json!({ "imei": s.imei }))?;
     let url = format!(
         "{sticker_host}/api/message/sticker/suggest/keywords?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = match s.get(&url).await {
         Ok(r) => r,
         Err(_) => {
             let fallback_url = format!(
                 "https://tt-sticker-wpa.zaloapp.com/api/message/sticker/suggest/keywords?{}&params={params}",
-                s.common_params()
+                COMMON_PARAMS
             );
             s.get(&fallback_url).await?
         }
@@ -5274,7 +5295,7 @@ async fn query_sticker_endpoints_once(
         if let Ok(params) = s.encoded_params(&sugg_body) {
             let url = format!(
                 "{sticker_host}/api/message/sticker/suggest/stickers?{}&params={params}",
-                s.common_params()
+                COMMON_PARAMS
             );
             let is_primary = q_idx == 0;
             futs.push(async move {
@@ -5323,7 +5344,7 @@ async fn query_sticker_endpoints_once(
         if let Ok(params) = s.encoded_params(&search_body) {
             let url = format!(
                 "{sticker_host}/api/message/sticker/search?{}&params={params}",
-                s.common_params()
+                COMMON_PARAMS
             );
             let is_primary = q_idx == 0;
             search_futs.push(async move {
@@ -6360,7 +6381,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 map.insert("textProperties".into(), json!(tp));
             }
             let params = s.encoded_params(&body)?;
-            let url = format!("{}/api/group/quote?{}", s.domains.group, s.common_params());
+            let url = format!("{}/api/group/quote?{}", s.domains.group, COMMON_PARAMS);
             let resp = s.post_form(&url, format!("params={params}")).await?;
             let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
             if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
@@ -6402,7 +6423,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 map.insert("textProperties".into(), json!(tp));
             }
             let params = s.encoded_params(&body)?;
-            let url = format!("{host}/api/message/quote?{}", s.common_params());
+            let url = format!("{host}/api/message/quote?{}", COMMON_PARAMS);
             let resp = s.post_form(&url, format!("params={params}")).await?;
             let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
             if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
@@ -6799,7 +6820,7 @@ pub async fn send_reaction(
         (
             format!(
                 "https://reaction.api.zaloapp.com/api/group/reaction?{}",
-                s.common_params()
+                COMMON_PARAMS
             ),
             obj(&[
                 ("react_list", react_list),
@@ -6811,7 +6832,7 @@ pub async fn send_reaction(
         (
             format!(
                 "https://reaction.api.zaloapp.com/api/message/reaction?{}",
-                s.common_params()
+                COMMON_PARAMS
             ),
             obj(&[("react_list", react_list), ("toid", json!(to_id))]),
         )
@@ -6884,7 +6905,7 @@ pub async fn delete_message_for_me(
         let url = format!(
             "{}/api/group/deletemsg?{}",
             s.domains.group,
-            s.common_params()
+            COMMON_PARAMS
         );
         let resp = s.post_form(&url, format!("params={params}")).await?;
         Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -6905,7 +6926,7 @@ pub async fn delete_message_for_me(
             ("imei", json!(s.imei)),
         ]);
         let params = s.encoded_params(&body)?;
-        let url = format!("{host}/api/message/delete?{}", s.common_params());
+        let url = format!("{host}/api/message/delete?{}", COMMON_PARAMS);
         let resp = s.post_form(&url, format!("params={params}")).await?;
         Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
     }
@@ -7028,7 +7049,7 @@ pub async fn recall_message(
         } else {
             s.domains.group.trim_end_matches('/')
         };
-        format!("{group_host}/api/group/undomsg?{}", s.common_params())
+        format!("{group_host}/api/group/undomsg?{}", COMMON_PARAMS)
     } else {
         let host = if s.domains.chat.contains("-msg-chat.")
             || s.domains.chat.contains("tt-chat2-wpa")
@@ -7038,7 +7059,7 @@ pub async fn recall_message(
         } else {
             s.domains.chat.trim_end_matches('/')
         };
-        format!("{host}/api/message/undo?{}", s.common_params())
+        format!("{host}/api/message/undo?{}", COMMON_PARAMS)
     };
     let resp = s.post_form(&url, format!("params={params}")).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -7114,7 +7135,7 @@ pub async fn get_last_msgs(s: &Session, thread_ids: &[String]) -> Result<Value> 
     let url = format!(
         "{}/api/preloadconvers/get-last-msgs?{}&{params}",
         s.domains.convers_api,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -7139,14 +7160,14 @@ pub async fn get_pinned(s: &Session) -> Result<Value> {
     } else {
         format!("&{params}")
     };
-    let path = format!("/api/pinconvers/list?{}{suffix}", s.common_params());
+    let path = format!("/api/pinconvers/list?{}{suffix}", COMMON_PARAMS);
     let resp = match s.get_endpoint("conversation", &path).await {
         Ok(v) => v,
         Err(_) => {
             let url = format!(
                 "{}/api/pinconvers/list?{}{suffix}",
                 s.domains.conversation,
-                s.common_params()
+                COMMON_PARAMS
             );
             s.get(&url).await?
         }
@@ -7395,7 +7416,7 @@ pub async fn get_group_history(s: &Session, group_id: &str, count: u32) -> Resul
     let url = format!(
         "{}/api/group/history?{}&{params}",
         s.domains.group,
-        s.common_params()
+        COMMON_PARAMS
     );
     match s.get(&url).await {
         Ok(resp) => Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await),
@@ -7436,7 +7457,7 @@ pub async fn get_group_history_raw(s: &Session, grid: &str, count: u32) -> Resul
     let url = format!(
         "{}/api/group/history?{}&{params}",
         s.domains.group,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -7473,7 +7494,7 @@ pub async fn fetch_group_profiles(
     let mg_url = format!(
         "{}/api/group/getmg-v2?{}",
         s.domains.group,
-        s.common_params()
+        COMMON_PARAMS
     );
     let mg_resp = s.post_form(&mg_url, format!("params={params}")).await?;
     let mut mg_dec = s.maybe_decrypt(mg_resp, s.session_key_bytes()).await;
@@ -7636,7 +7657,7 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
     let url = format!(
         "{}/api/group/getlg/v4?{}",
         s.domains.group,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let mut resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -7758,7 +7779,7 @@ pub async fn get_mini_profiles(
     let url = format!(
         "{}/api/social/group/members?{}",
         s.domains.profile,
-        s.common_params()
+        COMMON_PARAMS
     );
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
@@ -8152,7 +8173,7 @@ pub async fn get_cloud_messages(
     let url = format!(
         "{}{ep}?{}&params={params}&nretry=0",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -8221,7 +8242,7 @@ pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result
     let url = format!(
         "{}/?{}&params={}&ts={ts}",
         host.trim_end_matches('/'),
-        s.common_params(),
+        COMMON_PARAMS,
         state.encode_params()
     );
     let fut = s.get(&url);
@@ -11195,7 +11216,7 @@ pub async fn get_friend_request_status(s: &Session, fid: &str) -> Result<Value> 
     let url = format!(
         "{}/api/friend/reqstatus?{}&params={enc}",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -11221,7 +11242,7 @@ pub async fn get_user_online_status(s: &Session, uid: &str) -> Result<(bool, Str
     let url = format!(
         "{}/api/social/profile/lastOnline?{}&params={enc}",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -11294,7 +11315,7 @@ pub async fn send_friend_request(s: &Session, to_id: &str, msg: &str) -> Result<
     let url = format!(
         "{}/api/friend/sendreq?{}",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={enc}")).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -11325,7 +11346,7 @@ pub async fn accept_friend_request(s: &Session, fid: &str) -> Result<Value> {
     let url = format!(
         "{}/api/friend/accept?{}",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={enc}")).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -11356,7 +11377,7 @@ pub async fn undo_friend_request(s: &Session, fid: &str) -> Result<Value> {
     let url = format!(
         "{}/api/friend/undo?{}",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={enc}")).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -11377,7 +11398,7 @@ pub async fn reject_friend_request(s: &Session, fid: &str) -> Result<Value> {
     let url = format!(
         "{}/api/friend/reject?{}",
         host.trim_end_matches('/'),
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={enc}")).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -11433,7 +11454,7 @@ pub async fn find_user_by_phone(s: &Session, raw_phone: &str) -> Result<PhoneLoo
     };
     let url = format!(
         "{host}/api/friend/profile/get?{}&params={enc}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get(&url).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -11493,7 +11514,7 @@ pub async fn get_poll_detail(s: &Session, poll_id: &str) -> Result<crate::poll::
         anyhow::bail!("chưa đăng nhập");
     }
     let params = s.encoded_params(&crate::poll::detail_params(poll_id, &s.imei))?;
-    let path = format!("/api/poll/detail?{}&params={params}", s.common_params());
+    let path = format!("/api/poll/detail?{}&params={params}", COMMON_PARAMS);
     let resp = s.get_endpoint("group_poll", &path).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     crate::poll::parse_poll_detail(&resp)
@@ -11514,7 +11535,7 @@ pub async fn vote_poll(
         anyhow::bail!("chưa đăng nhập");
     }
     let params = s.encoded_params(&crate::poll::vote_params(poll_id, option_ids, &s.imei))?;
-    let path = format!("/api/poll/vote?{}&params={params}", s.common_params());
+    let path = format!("/api/poll/vote?{}&params={params}", COMMON_PARAMS);
     let resp = s.get_endpoint("group_poll", &path).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     let data = crate::poll::poll_response_data(&resp)?;
@@ -11630,7 +11651,7 @@ pub async fn pin_message(
         let url = format!(
             "{}/api/board/topic/createv2?{}",
             crate::endpoints::GROUP_BOARD,
-            s.common_params()
+            COMMON_PARAMS
         );
         let resp = s.post_form(&url, format!("params={params}")).await?;
         board_reject_nonzero(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -11638,7 +11659,7 @@ pub async fn pin_message(
         let url = format!(
             "{}/api/friendboard/create?{}&params={params}",
             crate::endpoints::FRIEND_BOARD,
-            s.common_params()
+            COMMON_PARAMS
         );
         let resp = s.get(&url).await?;
         board_reject_nonzero(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -11675,13 +11696,13 @@ pub async fn unpin_message(
         format!(
             "{}/api/board/multi_unpin?{}&params={params}",
             crate::endpoints::GROUP_BOARD,
-            s.common_params()
+            COMMON_PARAMS
         )
     } else {
         format!(
             "{}/api/friendboard/multi_unpin?{}&params={params}",
             crate::endpoints::FRIEND_BOARD,
-            s.common_params()
+            COMMON_PARAMS
         )
     };
     let resp = s.get(&url).await?;
@@ -11814,7 +11835,7 @@ pub async fn list_board_topics(
             let url = format!(
                 "{}/api/board/pin/list?{}&params={params}",
                 crate::endpoints::GROUP_BOARD,
-                s.common_params()
+                COMMON_PARAMS
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
@@ -11836,7 +11857,7 @@ pub async fn list_board_topics(
             let url = format!(
                 "{}/api/board/list?{}&params={params}",
                 crate::endpoints::GROUP_BOARD,
-                s.common_params()
+                COMMON_PARAMS
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
@@ -11858,7 +11879,7 @@ pub async fn list_board_topics(
             let url = format!(
                 "{}/api/friendboard/list?{}&params={params}",
                 crate::endpoints::FRIEND_BOARD,
-                s.common_params()
+                COMMON_PARAMS
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
@@ -11883,7 +11904,7 @@ pub async fn list_board_topics(
             let url = format!(
                 "{}/api/board/oneone/list?{}&params={params}",
                 crate::endpoints::GROUP_BOARD,
-                s.common_params()
+                COMMON_PARAMS
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
@@ -11932,7 +11953,7 @@ pub async fn update_pinned_conversation(
     let url = format!(
         "{}/api/pinconvers/updatev2?{}",
         s.domains.conversation,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={params}")).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -11980,7 +12001,7 @@ pub async fn set_unread_mark(
     };
     let outer = json!({ "param": inner.to_string() });
     let params = s.encoded_params(&outer)?;
-    let url = format!("{}{path}?{}", s.domains.conversation, s.common_params());
+    let url = format!("{}{path}?{}", s.domains.conversation, COMMON_PARAMS);
     let resp = s.post_form(&url, format!("params={params}")).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
@@ -12036,7 +12057,7 @@ pub async fn set_mute_conversation(
         &s.imei,
     );
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/social/profile/setmute?{}", s.common_params());
+    let path = format!("/api/social/profile/setmute?{}", COMMON_PARAMS);
     let resp = s
         .post_endpoint_form("profile", &path, format!("params={params}"))
         .await?;
@@ -12055,7 +12076,7 @@ pub async fn get_mute_conversations(s: &Session) -> Result<Value> {
     let params = s.encoded_params(&body)?;
     let path = format!(
         "/api/social/profile/getmute?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get_endpoint("profile", &path).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -12416,7 +12437,7 @@ pub async fn send_typing(s: &Session, to_id: &str, is_group: bool) -> Result<Val
         m.insert("toid".into(), json!(clean_target));
     }
     let params = s.encoded_params(&Value::Object(m))?;
-    let url = format!("{host}{ep}?{}", s.common_params());
+    let url = format!("{host}{ep}?{}", COMMON_PARAMS);
     let r = s.post_form(&url, format!("params={params}")).await?;
     Ok(s.maybe_decrypt(r, s.session_key_bytes()).await)
 }
@@ -12442,7 +12463,7 @@ pub async fn send_typing_indicator(s: &Session, thread_id: &str, is_group: bool)
     let (endpoint, path_and_q, body) = if is_group {
         (
             "group",
-            format!("/api/group/typing?{}", s.common_params()),
+            format!("/api/group/typing?{}", COMMON_PARAMS),
             json!({
                 "grid": clean,
                 "imei": s.imei,
@@ -12451,7 +12472,7 @@ pub async fn send_typing_indicator(s: &Session, thread_id: &str, is_group: bool)
     } else {
         (
             "chat",
-            format!("/api/message/typing?{}", s.common_params()),
+            format!("/api/message/typing?{}", COMMON_PARAMS),
             json!({
                 "toid": clean,
                 "destType": 0,
@@ -12492,7 +12513,7 @@ pub async fn send_seen_v2(
     let (endpoint, path_and_q, body) = if is_group {
         (
             "group",
-            format!("/api/group/seenv2?{}", s.common_params()),
+            format!("/api/group/seenv2?{}", COMMON_PARAMS),
             json!({
                 "msgInfos": json!({
                     "data": [{ "gmi": last_msg_id, "cmi": last_msg_id }],
@@ -12504,7 +12525,7 @@ pub async fn send_seen_v2(
     } else {
         (
             "chat",
-            format!("/api/message/seenv2?{}", s.common_params()),
+            format!("/api/message/seenv2?{}", COMMON_PARAMS),
             json!({
                 "msgInfos": json!({
                     "data": [{ "gmi": last_msg_id, "cmi": last_msg_id }],
@@ -12550,7 +12571,7 @@ pub async fn request_phone_sync_with_temp_key(
     let params = s.encoded_params(&body)?;
     let path = format!(
         "/api/message/pull_mobile_msg?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     if let Ok(resp) = s.get_endpoint("file", &path).await {
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -12561,7 +12582,7 @@ pub async fn request_phone_sync_with_temp_key(
     let post_url = format!(
         "{}/api/message/pull_mobile_msg?{}",
         s.domains.file,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&post_url, format!("params={params}")).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -12795,7 +12816,7 @@ pub async fn request_phone_sync_v2_http(
     let params = s.encoded_params(&body)?;
     let get_path = format!(
         "/api/transfer-sync-v2/request-sync?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
     match tokio::time::timeout(timeout, s.get_endpoint("file", &get_path)).await {
@@ -12818,7 +12839,7 @@ pub async fn request_phone_sync_v2_http(
         }
         Err(_) => {}
     }
-    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
+    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", COMMON_PARAMS);
     let resp = tokio::time::timeout(
         timeout,
         s.post_endpoint_form("file", &post_path, format!("params={params}")),
@@ -12845,7 +12866,7 @@ pub async fn confirm_sync_msg(s: &Session, sync_id: &str, confirmed: bool) -> Re
     }
     let body = build_confirm_sync_msg_body(sync_id, confirmed, &s.imei);
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/syncmsg/confirm?{}", s.common_params());
+    let path = format!("/api/syncmsg/confirm?{}", COMMON_PARAMS);
     let resp = tokio::time::timeout(
         std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS),
         s.post_endpoint_form("auth", &path, format!("params={params}")),
@@ -12871,7 +12892,7 @@ pub async fn submit_sync_media_actions(s: &Session, sync_list: &Value) -> Result
     }
     let body = build_sync_media_actions_body(sync_list, &s.imei);
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/sync_action/media?{}", s.common_params());
+    let path = format!("/api/sync_action/media?{}", COMMON_PARAMS);
     let resp = tokio::time::timeout(
         std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS),
         s.post_endpoint_form("sync_action", &path, format!("params={params}")),
@@ -12931,7 +12952,7 @@ pub async fn decrypt_global_noise_ids_partial(
             Ok(p) => p,
             Err(err) => return (combined, Some(err)),
         };
-        let path = format!("/api/gid/decrypt?{}&params={params}", s.common_params());
+        let path = format!("/api/gid/decrypt?{}&params={params}", COMMON_PARAMS);
         let resp = match tokio::time::timeout(timeout, s.get_endpoint("profile", &path)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return (combined, Some(err)),
@@ -13013,7 +13034,7 @@ pub async fn encrypt_global_noise_ids(
     for chunk in noise_uids.chunks(SYNC_GID_CHUNK_SIZE) {
         let body = build_encrypt_global_noise_ids_body(chunk);
         let params = s.encoded_params(&body)?;
-        let path = format!("/api/gid/encrypt?{}&params={params}", s.common_params());
+        let path = format!("/api/gid/encrypt?{}&params={params}", COMMON_PARAMS);
         let resp = tokio::time::timeout(timeout, s.get_endpoint("profile", &path))
             .await
             .map_err(|_| anyhow::anyhow!("timeout /api/gid/encrypt"))??;
@@ -13212,7 +13233,7 @@ pub async fn resolve_znoise_ids(
         let g_slice = gid_chunks.get(i).copied().unwrap_or(&[]);
         let body = build_znoise_ids_body(f_slice, g_slice);
         let params = s.encoded_params(&body)?;
-        let path = format!("/api/znoise?{}&params={params}", s.common_params());
+        let path = format!("/api/znoise?{}&params={params}", COMMON_PARAMS);
         let resp = tokio::time::timeout(timeout, s.get_endpoint("zwid", &path))
             .await
             .map_err(|_| anyhow::anyhow!("timeout /api/znoise"))??;
@@ -13308,7 +13329,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         let url = format!(
             "{}/api/social/friend/getprofiles/v2?{}",
             s.domains.profile,
-            s.common_params()
+            COMMON_PARAMS
         );
         let Ok(resp) = s.post_form(&url, format!("params={enc}")).await else {
             continue;
@@ -13350,7 +13371,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         let url = format!(
             "{}/api/social/friend/getprofiles?{}&params={enc}&os=8",
             s.domains.profile,
-            s.common_params()
+            COMMON_PARAMS
         );
         if let Ok(resp) = s.get(&url).await {
             let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -13444,7 +13465,7 @@ pub async fn cancel_phone_sync(s: &Session, public_key: &str) -> Result<Value> {
     let params = s.encoded_params(&body)?;
     let path = format!(
         "/api/message/cancel_pull_mobile_msg?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get_endpoint("file", &path).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -13463,7 +13484,7 @@ pub async fn clean_sync(s: &Session, public_key: &str) -> Result<Value> {
     let params = s.encoded_params(&body)?;
     let path = format!(
         "/api/message/delete_snapshot_mobile_msg?{}&params={params}",
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.get_endpoint("file", &path).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -14068,7 +14089,7 @@ pub async fn set_hidden_conversation(
     let url = format!(
         "{}/api/hiddenconvers/add-remove?{}",
         s.domains.conversation,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={params}")).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -14106,7 +14127,7 @@ pub async fn delete_conversation(
         let url = format!(
             "{}/api/group/deleteconver?{}",
             s.domains.group,
-            s.common_params()
+            COMMON_PARAMS
         );
         let resp = s.post_form(&url, format!("params={params}")).await?;
         Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -14122,7 +14143,7 @@ pub async fn delete_conversation(
         let url = format!(
             "{}/api/message/deleteconver?{}",
             s.domains.chat,
-            s.common_params()
+            COMMON_PARAMS
         );
         let resp = s.post_form(&url, format!("params={params}")).await?;
         Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
@@ -14153,7 +14174,7 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
     let url = format!(
         "{}/api/group/leave?{}",
         s.domains.group,
-        s.common_params()
+        COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={params}")).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -14782,7 +14803,7 @@ pub async fn get_archived_chat_list(
     }
     let body = build_archived_chat_list_params(version, &s.imei);
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/archivedchat/list?{}&params={params}", s.common_params());
+    let path = format!("/api/archivedchat/list?{}&params={params}", COMMON_PARAMS);
     let resp = s.get_endpoint("label", &path).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     parse_archived_chat_list(&dec)
@@ -14805,7 +14826,7 @@ pub async fn update_archived_chat_list(
     }
     let body = build_archived_chat_update_params(thread_id, is_group, archive, version, &s.imei)?;
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/archivedchat/update?{}", s.common_params());
+    let path = format!("/api/archivedchat/update?{}", COMMON_PARAMS);
     let resp = s
         .post_endpoint_form("label", &path, format!("params={params}"))
         .await?;
@@ -14821,7 +14842,7 @@ pub async fn get_user_settings(s: &Session) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let path = format!("/api/setting/me?{}", s.common_params());
+    let path = format!("/api/setting/me?{}", COMMON_PARAMS);
     let resp = s.get_endpoint("wpa_chat", &path).await?;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
@@ -14854,7 +14875,7 @@ pub async fn update_archived_chat_status(s: &Session, enabled: bool) -> Result<(
     }
     let body = build_archived_chat_status_update_params(enabled);
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/setting/update?{}&params={params}", s.common_params());
+    let path = format!("/api/setting/update?{}&params={params}", COMMON_PARAMS);
     let resp = s.get_endpoint("wpa_chat", &path).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     parse_archived_chat_status_update(&dec)
