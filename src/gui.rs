@@ -2954,6 +2954,9 @@ pub struct ZaloGuiApp {
     tray: Option<tray::TrayHandle>,
     /// Whether the first frame opens the window maximized.
     maximize_on_start: bool,
+    /// Whether the user launched the app in background mode (`--hidden`):
+    /// the window goes back to the background after a login.
+    wants_background: bool,
     /// Frames still to keep a `--hidden` start's window hidden; 0 otherwise.
     hidden_start_frames: u8,
     event_rx: Receiver<GuiEvent>,
@@ -3122,7 +3125,10 @@ impl ZaloGuiApp {
         initial_threads: Vec<Thread>,
         start_hidden: bool,
     ) -> Self {
-        let hidden_start_frames = if start_hidden {
+        // A hidden launch without a session shows the window: QR login is the
+        // only way in. With a session it starts hidden, as asked.
+        let hide_start = start_hidden && session.login.is_some();
+        let hidden_start_frames = if hide_start {
             enter_background_mode(&cc.egui_ctx);
             HIDDEN_START_FRAMES
         } else {
@@ -3130,7 +3136,7 @@ impl ZaloGuiApp {
         };
         // A visible start opens maximized. On Windows the app maximizes through
         // its own frameless path, which also keeps its titlebar button in step.
-        let maximize_on_start = !start_hidden && !cfg!(target_os = "windows");
+        let maximize_on_start = !hide_start && !cfg!(target_os = "windows");
         let mut loaded_settings = AppSettings::load();
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
@@ -3505,6 +3511,7 @@ impl ZaloGuiApp {
             #[cfg(target_os = "linux")]
             tray: tray::spawn(cc.egui_ctx.clone()),
             maximize_on_start,
+            wants_background: start_hidden,
             hidden_start_frames,
             event_rx: rx,
             event_tx: tx.clone(),
@@ -5607,6 +5614,20 @@ impl ZaloGuiApp {
                     self.status_msg = "Trực tuyến · Đồng bộ thời gian thực".into();
                     if !self.app_locked {
                         self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
+                    }
+                    // The window is a login surface: a `--hidden` launch goes back
+                    // to the background once signed in, and the tray (or a second
+                    // launch) brings it back. Only when a tray can bring it back.
+                    #[cfg(target_os = "linux")]
+                    if self.wants_background
+                        && !is_refresh
+                        && self.tray.is_some()
+                        && tray::host_online()
+                        && !crate::background::on_wayland()
+                    {
+                        enter_background_mode(ctx);
+                        self.compact_session_memory();
+                        self.trim_for_background();
                     }
                 }
                 GuiEvent::LoginFailed(err) => {

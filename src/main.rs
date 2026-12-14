@@ -262,6 +262,11 @@ fn main() -> Result<()> {
                     }
                 }
                 if instance_guard.is_none() {
+                    // A background launch never forces the window open: at login a
+                    // second autostart entry must not pop up the hidden GUI.
+                    if hidden {
+                        return Ok(());
+                    }
                     // This process exits right away, so the in-memory log would lose it.
                     match single_instance::notify_running(here) {
                         Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
@@ -456,10 +461,11 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
-        if hidden {
+        if hidden && s.login.is_some() {
             // The window is mapped for the one frame eframe paints before the app
             // hides it (see `ZaloGuiApp::update`), so it starts 1x1: that frame is
-            // not noticeable, and the window stays small while hidden.
+            // not noticeable, and the window stays small while hidden. Without a
+            // session the window must stay visible for QR login.
             viewport = viewport
                 .with_inner_size(background::HIDDEN_WINDOW_SIZE)
                 .with_min_inner_size(background::HIDDEN_WINDOW_SIZE);
