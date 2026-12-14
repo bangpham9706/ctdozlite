@@ -59,7 +59,10 @@ enum Disc {
 /// `FetchBackupImage`, `FetchZInstantCard`, `FetchStickerStore`,
 /// `FetchStickerPack`, `SearchStickers`, `SuggestComposerStickers`,
 /// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
-/// and `CheckForUpdates { silent: true }`.
+/// `CheckForUpdates { silent: true }`, and (fix wave r2) `FetchPoll`
+/// (auto-fetched per poll-card render), `CheckFriendStatus` (auto-sent once
+/// per thread header render) and `FetchGroupMembers` (auto-sent per group
+/// header render when the members map misses).
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -81,6 +84,9 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchVideoThumbnail { .. }
             | WorkerCmd::RefreshBoardPins { .. }
             | WorkerCmd::ReadNotificationAuthorization { .. }
+            | WorkerCmd::FetchPoll { .. }
+            | WorkerCmd::CheckFriendStatus { .. }
+            | WorkerCmd::FetchGroupMembers { .. }
     )
 }
 
