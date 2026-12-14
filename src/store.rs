@@ -327,6 +327,178 @@ fn can_hydrate_match_by_content(existing: &ChatMessage, cm: &ChatMessage) -> boo
     true
 }
 
+/// The fields the hydration match predicate can key on, captured per in-memory message.
+#[derive(Clone, PartialEq, Eq)]
+struct HydrationKeys {
+    storage_id: String,
+    raw_id: String,
+    client_id: String,
+    content: (String, bool),
+}
+
+impl HydrationKeys {
+    fn of(message: &ChatMessage) -> Self {
+        Self {
+            storage_id: message.storage_message_id().to_string(),
+            raw_id: message.id.clone(),
+            client_id: message.client_message_id.clone(),
+            content: (message.text.trim().to_string(), message.is_outgoing),
+        }
+    }
+}
+
+fn insert_sorted(slot: &mut Vec<usize>, row: usize) {
+    let at = slot.partition_point(|&existing| existing < row);
+    slot.insert(at, row);
+}
+
+fn remove_sorted(slot: &mut Vec<usize>, row: usize) {
+    if let Ok(at) = slot.binary_search(&row) {
+        slot.remove(at);
+    }
+}
+
+/// Index of in-memory messages by every identity hydration can match on.
+///
+/// Replaces the per-loaded-message linear scan over the whole thread. Rows are
+/// kept sorted so the first candidate is the earliest match, mirroring the scan
+/// order; a merged message is re-indexed because the merge may rewrite its id,
+/// client id, storage id or text.
+#[derive(Default)]
+struct HydrationIndex {
+    by_storage_id: std::collections::HashMap<String, Vec<usize>>,
+    by_raw_id: std::collections::HashMap<String, Vec<usize>>,
+    by_client_id: std::collections::HashMap<String, Vec<usize>>,
+    by_content: std::collections::HashMap<(String, bool), Vec<usize>>,
+}
+
+impl HydrationIndex {
+    fn build(messages: &[ChatMessage]) -> Self {
+        let mut index = Self::default();
+        for (row, message) in messages.iter().enumerate() {
+            index.insert(&HydrationKeys::of(message), row);
+        }
+        index
+    }
+
+    fn insert(&mut self, keys: &HydrationKeys, row: usize) {
+        insert_sorted(
+            self.by_storage_id
+                .entry(keys.storage_id.clone())
+                .or_default(),
+            row,
+        );
+        insert_sorted(self.by_raw_id.entry(keys.raw_id.clone()).or_default(), row);
+        if !keys.client_id.is_empty() {
+            insert_sorted(
+                self.by_client_id
+                    .entry(keys.client_id.clone())
+                    .or_default(),
+                row,
+            );
+        }
+        insert_sorted(
+            self.by_content.entry(keys.content.clone()).or_default(),
+            row,
+        );
+    }
+
+    fn remove(&mut self, keys: &HydrationKeys, row: usize) {
+        if let Some(slot) = self.by_storage_id.get_mut(&keys.storage_id) {
+            remove_sorted(slot, row);
+        }
+        if let Some(slot) = self.by_raw_id.get_mut(&keys.raw_id) {
+            remove_sorted(slot, row);
+        }
+        if !keys.client_id.is_empty() {
+            if let Some(slot) = self.by_client_id.get_mut(&keys.client_id) {
+                remove_sorted(slot, row);
+            }
+        }
+        if let Some(slot) = self.by_content.get_mut(&keys.content) {
+            remove_sorted(slot, row);
+        }
+    }
+
+    fn relocate(&mut self, before: &HydrationKeys, after: &HydrationKeys, row: usize) {
+        if before != after {
+            self.remove(before, row);
+            self.insert(after, row);
+        }
+    }
+
+    fn first(slot: Option<&Vec<usize>>) -> Option<usize> {
+        slot?.first().copied()
+    }
+
+    fn find(&self, messages: &[ChatMessage], incoming: &ChatMessage) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut consider = |row: Option<usize>| {
+            if let Some(row) = row {
+                best = Some(best.map_or(row, |current: usize| current.min(row)));
+            }
+        };
+        if !incoming.id.is_empty() {
+            consider(Self::first(self.by_storage_id.get(&incoming.id)));
+            consider(Self::first(self.by_client_id.get(&incoming.id)));
+        }
+        if !incoming.client_message_id.is_empty() {
+            consider(Self::first(
+                self.by_client_id.get(&incoming.client_message_id),
+            ));
+            consider(Self::first(self.by_raw_id.get(&incoming.client_message_id)));
+            consider(Self::first(
+                self.by_raw_id.get(&format!("out_{}", incoming.client_message_id)),
+            ));
+        }
+        if let Some(rows) = self
+            .by_content
+            .get(&(incoming.text.trim().to_string(), incoming.is_outgoing))
+        {
+            for &row in rows {
+                if best.is_some_and(|current| row >= current) {
+                    break;
+                }
+                let Some(existing) = messages.get(row) else {
+                    continue;
+                };
+                if can_hydrate_match_by_content(existing, incoming)
+                    && existing.text.trim() == incoming.text.trim()
+                    && existing.is_outgoing == incoming.is_outgoing
+                    && (existing.ts == incoming.ts
+                        || (existing.ts != 0
+                            && incoming.ts != 0
+                            && (existing.ts - incoming.ts).abs() < 5000))
+                {
+                    best = Some(row);
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Optional message columns hydration can read in its main query.
+///
+/// Old databases may predate either migration, so each column falls back to
+/// the empty-string behaviour the separate per-message lookups had.
+#[derive(Clone, Copy, Default)]
+struct HydrationColumns {
+    cli_msg_id: bool,
+    startup_snapshot_json: bool,
+}
+
+impl HydrationColumns {
+    fn probe(conn: &Connection) -> Self {
+        let has = |sql: &str| conn.prepare(sql).is_ok();
+        Self {
+            cli_msg_id: has("SELECT cli_msg_id FROM messages LIMIT 0"),
+            startup_snapshot_json: has("SELECT startup_snapshot_json FROM messages LIMIT 0"),
+        }
+    }
+}
+
 fn is_placeholder_sender_label(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.is_empty()
@@ -364,6 +536,12 @@ fn should_upgrade_sender_name(existing: &str, incoming: &str, is_outgoing: bool)
         return false;
     }
     sender_name_rank(inc) > sender_name_rank(existing)
+}
+
+/// Text the recall CASEs rewrite instead of replace, so an equal incoming text still changes it.
+fn is_recall_marker_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == "[Tin nhắn đã thu hồi]" || trimmed.starts_with("[Đã thu hồi]")
 }
 
 fn should_upgrade_oa_card(
@@ -2401,6 +2579,7 @@ impl MessageStore {
             ],
         )?;
         if rows == 0 {
+            let mut sender_name_seen: Option<String> = None;
             if !incoming_cli.is_empty() {
                 conn.execute(
                     "UPDATE messages SET cli_msg_id = ?1
@@ -2443,53 +2622,78 @@ impl MessageStore {
                     params![&target_msg_id, msg.thread_id],
                 )?;
             } else if !msg.raw_json.is_empty() {
-                let existing_raw = conn
+                let existing = conn
                     .query_row(
-                        "SELECT COALESCE(raw_json, '') FROM messages
+                        "SELECT raw_json, text, msg_type, sender_name
+                         FROM messages
                          WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
                         params![&target_msg_id, msg.thread_id],
-                        |r| r.get::<_, String>(0),
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                            ))
+                        },
                     )
-                    .optional()?
+                    .optional()?;
+                let (existing_raw, existing_text, existing_msg_type, existing_sname) = existing
+                    .map(|(raw, text, msg_type, sender_name)| {
+                        (raw.unwrap_or_default(), text, msg_type, sender_name)
+                    })
                     .unwrap_or_default();
+                sender_name_seen = Some(existing_sname.unwrap_or_default());
                 let merged_raw = merge_raw_json_preserving_oa_card(&existing_raw, &msg.raw_json);
-                conn.execute(
-                    "UPDATE messages
-                     SET raw_json = CASE
-                             WHEN json_valid(raw_json) AND json_valid(?1) THEN
-                                 CASE WHEN json_type(raw_json, '$.backup_wire') = 'object'
-                                            AND json_type(?1) = 'object'
-                                      THEN json_set(?1, '$.backup_wire', json_extract(raw_json, '$.backup_wire'))
-                                      ELSE ?1 END
-                             ELSE ?1
-                         END,
-                         msg_type = CASE
-                             WHEN ?2 = 'chat.text' AND json_valid(raw_json) THEN
-                                 CASE WHEN json_type(raw_json, '$.backup_wire') = 'object'
-                                      THEN msg_type ELSE ?2 END
-                             ELSE ?2
-                         END,
-                         text = CASE
-                             WHEN TRIM(?4) LIKE '[Đã thu hồi]%' THEN
-                                 CASE
-                                     WHEN LENGTH(TRIM(?4)) > 14 THEN ?4
-                                     WHEN TRIM(text) != '' AND TRIM(text) != '[Tin nhắn đã thu hồi]' AND TRIM(text) NOT LIKE '[Đã thu hồi]%'
-                                         THEN '[Đã thu hồi] ' || text
-                                     ELSE text
-                                 END
-                             WHEN TRIM(text) = '[Tin nhắn đã thu hồi]' AND TRIM(?4) != ''
-                                 THEN '[Đã thu hồi] ' || ?4
-                             WHEN TRIM(text) LIKE '[Đã thu hồi]%' AND LENGTH(TRIM(text)) > 14
-                                 THEN text
-                             WHEN TRIM(text) LIKE '[Đã thu hồi]%' AND TRIM(?4) != ''
-                                 THEN '[Đã thu hồi] ' || ?4
-                             WHEN TRIM(?4) != '' THEN ?4
-                             ELSE text
-                         END
-                     WHERE msg_id = ?3 AND thread_id = ?5
-                       AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![merged_raw, msg.msg_type, &target_msg_id, msg.text, msg.thread_id],
-                )?;
+                // Each CASE is a no-op under these equalities unless the stored text is a
+                // recall marker, which the text CASE rewrites even when the input matches.
+                // Recall msg types stay on the UPDATE path so the backup_media cleanup
+                // trigger still sees them.
+                let unchanged = merged_raw == existing_raw
+                    && existing_text.as_deref() == Some(msg.text.as_str())
+                    && existing_msg_type.as_deref() == Some(msg.msg_type.as_str())
+                    && existing_msg_type.as_deref() != Some("chat.undo")
+                    && existing_msg_type.as_deref() != Some("undo")
+                    && !existing_text.as_deref().is_some_and(is_recall_marker_text);
+                if !unchanged {
+                    conn.execute(
+                        "UPDATE messages
+                         SET raw_json = CASE
+                                 WHEN json_valid(raw_json) AND json_valid(?1) THEN
+                                     CASE WHEN json_type(raw_json, '$.backup_wire') = 'object'
+                                                AND json_type(?1) = 'object'
+                                          THEN json_set(?1, '$.backup_wire', json_extract(raw_json, '$.backup_wire'))
+                                          ELSE ?1 END
+                                 ELSE ?1
+                             END,
+                             msg_type = CASE
+                                 WHEN ?2 = 'chat.text' AND json_valid(raw_json) THEN
+                                     CASE WHEN json_type(raw_json, '$.backup_wire') = 'object'
+                                          THEN msg_type ELSE ?2 END
+                                 ELSE ?2
+                             END,
+                             text = CASE
+                                 WHEN TRIM(?4) LIKE '[Đã thu hồi]%' THEN
+                                     CASE
+                                         WHEN LENGTH(TRIM(?4)) > 14 THEN ?4
+                                         WHEN TRIM(text) != '' AND TRIM(text) != '[Tin nhắn đã thu hồi]' AND TRIM(text) NOT LIKE '[Đã thu hồi]%'
+                                             THEN '[Đã thu hồi] ' || text
+                                         ELSE text
+                                     END
+                                 WHEN TRIM(text) = '[Tin nhắn đã thu hồi]' AND TRIM(?4) != ''
+                                     THEN '[Đã thu hồi] ' || ?4
+                                 WHEN TRIM(text) LIKE '[Đã thu hồi]%' AND LENGTH(TRIM(text)) > 14
+                                     THEN text
+                                 WHEN TRIM(text) LIKE '[Đã thu hồi]%' AND TRIM(?4) != ''
+                                     THEN '[Đã thu hồi] ' || ?4
+                                 WHEN TRIM(?4) != '' THEN ?4
+                                 ELSE text
+                             END
+                         WHERE msg_id = ?3 AND thread_id = ?5
+                           AND raw_json NOT LIKE '%\"vanished\":true%'",
+                        params![merged_raw, msg.msg_type, &target_msg_id, msg.text, msg.thread_id],
+                    )?;
+                }
             } else if trimmed.starts_with("[Đã thu hồi]") {
                 conn.execute(
                     "UPDATE messages
@@ -2505,15 +2709,18 @@ impl MessageStore {
                 )?;
             }
             if !is_tombstone && !msg.sender_name.trim().is_empty() {
-                let existing_sname: String = conn
-                    .query_row(
-                        "SELECT COALESCE(sender_name, '') FROM messages
-                         WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
-                        params![&target_msg_id, &msg.thread_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or_default();
+                let existing_sname = match sender_name_seen {
+                    Some(name) => name,
+                    None => conn
+                        .query_row(
+                            "SELECT COALESCE(sender_name, '') FROM messages
+                             WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
+                            params![&target_msg_id, &msg.thread_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or_default(),
+                };
                 if should_upgrade_sender_name(&existing_sname, &msg.sender_name, msg.is_outgoing) {
                     conn.execute(
                         "UPDATE messages SET sender_name = ?1 WHERE msg_id = ?2 AND thread_id = ?3",
@@ -3416,22 +3623,14 @@ impl MessageStore {
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
-        let mut snapshot_query = self
-            .conn
-            .prepare("SELECT startup_snapshot_json FROM messages WHERE msg_id = ?1")
-            .ok();
+        let columns = HydrationColumns::probe(&self.conn);
 
         let mut loaded_count = 0;
         for t in threads.iter_mut() {
-            let (_, added) = self.hydrate_thread_messages(
-                t,
-                limit_per_thread,
-                &mut owner_of,
-                snapshot_query.as_mut(),
-            )?;
+            let (_, added) =
+                self.hydrate_thread_messages(t, limit_per_thread, &mut owner_of, columns)?;
             loaded_count += added;
         }
-        drop(snapshot_query);
         drop(owner_of);
         if let Some(tx) = tx {
             tx.commit()?;
@@ -3481,17 +3680,8 @@ impl MessageStore {
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
-        let mut snapshot_query = self
-            .conn
-            .prepare("SELECT startup_snapshot_json FROM messages WHERE msg_id = ?1")
-            .ok();
-        let (raw_rows, _) = self.hydrate_thread_messages(
-            thread,
-            limit,
-            &mut owner_of,
-            snapshot_query.as_mut(),
-        )?;
-        drop(snapshot_query);
+        let columns = HydrationColumns::probe(&self.conn);
+        let (raw_rows, _) = self.hydrate_thread_messages(thread, limit, &mut owner_of, columns)?;
         drop(owner_of);
         if let Some(tx) = tx {
             tx.commit()?;
@@ -3499,12 +3689,80 @@ impl MessageStore {
         Ok(raw_rows)
     }
 
+    /// One persisted message plus the hydration-only columns read from the same row.
+    ///
+    /// Folded into one query so hydration does not pay a separate SELECT per loaded message
+    /// for `cli_msg_id`, `startup_snapshot_json` or the `backup_media` reference.
+    fn messages_for_hydration(
+        &self,
+        thread_id: &str,
+        limit: usize,
+        columns: HydrationColumns,
+    ) -> Result<Vec<(StoredMessage, String, String, bool)>> {
+        let mut inner_extra = String::new();
+        if columns.cli_msg_id {
+            inner_extra.push_str(", cli_msg_id");
+        }
+        if columns.startup_snapshot_json {
+            inner_extra.push_str(", startup_snapshot_json");
+        }
+        let outer_cli = if columns.cli_msg_id {
+            "COALESCE(m.cli_msg_id, '')"
+        } else {
+            "''"
+        };
+        let outer_snapshot = if columns.startup_snapshot_json {
+            "COALESCE(m.startup_snapshot_json, '')"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                    m.is_outgoing, m.raw_json, {outer_cli}, {outer_snapshot},
+                    EXISTS(SELECT 1 FROM backup_media bm WHERE bm.msg_id = m.msg_id)
+             FROM (
+                 SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
+                        raw_json{inner_extra}
+                 FROM messages
+                 WHERE thread_id = ?1
+                 ORDER BY ts DESC
+                 LIMIT ?2
+             ) m
+             ORDER BY m.ts ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
+            let is_outgoing_num: i64 = row.get(7)?;
+            Ok((
+                StoredMessage {
+                    msg_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    sender_id: row.get(2).unwrap_or_default(),
+                    sender_name: row.get(3).unwrap_or_default(),
+                    text: row.get(4).unwrap_or_default(),
+                    msg_type: row.get(5).unwrap_or_default(),
+                    ts: row.get(6)?,
+                    is_outgoing: is_outgoing_num != 0,
+                    raw_json: row.get(8).unwrap_or_default(),
+                },
+                row.get(9).unwrap_or_default(),
+                row.get(10).unwrap_or_default(),
+                row.get(11).unwrap_or_default(),
+            ))
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
     fn hydrate_thread_messages(
         &self,
         t: &mut Thread,
         limit_per_thread: usize,
         owner_of: &mut rusqlite::Statement<'_>,
-        mut snapshot_query: Option<&mut rusqlite::Statement<'_>>,
+        columns: HydrationColumns,
     ) -> Result<(usize, usize)> {
         let mut loaded_count = 0;
         let before = t.messages.len();
@@ -3522,9 +3780,10 @@ impl MessageStore {
                 params![t.id],
             );
         }
-        let saved_msgs = self.messages_for(&t.id, limit_per_thread)?;
+        let mut hydration_index = HydrationIndex::build(&t.messages);
+        let saved_msgs = self.messages_for_hydration(&t.id, limit_per_thread, columns)?;
         let raw_rows = saved_msgs.len();
-        for sm in saved_msgs {
+        for (sm, cli_msg_id, startup_snapshot_json, has_backup_media) in saved_msgs {
                 let time = if sm.ts > 0 {
                     crate::clock::message_time(sm.ts)
                 } else {
@@ -3539,11 +3798,7 @@ impl MessageStore {
                     if !from_json.is_empty() {
                         from_json
                     } else if !sm.msg_id.is_empty() {
-                        self.conn
-                            .prepare_cached("SELECT COALESCE(cli_msg_id, '') FROM messages WHERE msg_id = ?1")
-                            .ok()
-                            .and_then(|mut q| q.query_row([&sm.msg_id], |r| r.get::<_, String>(0)).ok())
-                            .unwrap_or_default()
+                        cli_msg_id
                     } else {
                         String::new()
                     }
@@ -3594,7 +3849,7 @@ impl MessageStore {
                             ts: sm.ts,
                             ..Default::default()
                         };
-                        if let Some(existing) = t.messages.iter_mut().find(|existing| {
+                        let tombstone_match = t.messages.iter().position(|existing| {
                             (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
                                 || (can_hydrate_match_by_content(existing, &cm)
                                     && existing.text == cm.text
@@ -3603,7 +3858,10 @@ impl MessageStore {
                                         || (existing.ts != 0
                                             && cm.ts != 0
                                             && (existing.ts - cm.ts).abs() < 5000)))
-                        }) {
+                        });
+                        if let Some(row) = tombstone_match {
+                            let keys_before = HydrationKeys::of(&t.messages[row]);
+                            let existing = &mut t.messages[row];
                             existing.text = cm.text.clone();
                             existing.translation = None;
                             existing.link_url = None;
@@ -3620,7 +3878,13 @@ impl MessageStore {
                             existing.sticker_id = None;
                             existing.sticker_cate_id = None;
                             existing.sticker_type = None;
+                            hydration_index.relocate(
+                                &keys_before,
+                                &HydrationKeys::of(existing),
+                                row,
+                            );
                         } else {
+                            hydration_index.insert(&HydrationKeys::of(&cm), t.messages.len());
                             t.messages.push(cm);
                             loaded_count += 1;
                         }
@@ -3800,14 +4064,13 @@ impl MessageStore {
                         final_text = "[Video]".to_string();
                     }
                 }
-                let snapshot = snapshot_query.as_deref_mut().and_then(|query| {
-                    let json = query
-                        .query_row([&sm.msg_id], |row| row.get::<_, String>(0))
-                        .ok()?;
-                    serde_json::from_str::<ImportedSnapshotMessage>(&json)
+                let snapshot = if startup_snapshot_json.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<ImportedSnapshotMessage>(&startup_snapshot_json)
                         .ok()
                         .map(|entry| entry.message)
-                });
+                };
                 let sender_resolved = if !sm.sender_name.is_empty() && !is_placeholder_sender_label(&sm.sender_name) {
                     sm.sender_name
                 } else if !t.is_group && !sm.is_outgoing && !t.name.trim().is_empty() && !crate::chat::is_placeholder_thread_name(&t.name, &t.id) {
@@ -3865,31 +4128,12 @@ impl MessageStore {
                         || cm.text.trim() == "[Tin nhắn đã thu hồi]");
                 if outgoing_recalled {
                     crate::chat::apply_recall_merge(&mut cm, "[Tin nhắn đã thu hồi]");
-                } else if self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = ?1)",
-                    [&cm.id],
-                    |r| r.get::<_, bool>(0),
-                )? {
+                } else if has_backup_media {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
-                if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                    let can_match_by_content = can_hydrate_match_by_content(existing, &cm);
-                    let match_cli = (!cm.client_message_id.is_empty()
-                        && (existing.client_message_id == cm.client_message_id
-                            || existing.id == cm.client_message_id
-                            || existing.id == format!("out_{}", cm.client_message_id)))
-                        || (!existing.client_message_id.is_empty()
-                            && existing.client_message_id == cm.id);
-                    (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                        || match_cli
-                        || (can_match_by_content
-                            && existing.text.trim() == cm.text.trim()
-                            && existing.is_outgoing == cm.is_outgoing
-                            && (existing.ts == cm.ts
-                                || (existing.ts != 0
-                                    && cm.ts != 0
-                                    && (existing.ts - cm.ts).abs() < 5000)))
-                }) {
+                if let Some(row) = hydration_index.find(&t.messages, &cm) {
+                    let keys_before = HydrationKeys::of(&t.messages[row]);
+                    let existing = &mut t.messages[row];
                     if !cm.client_message_id.is_empty() && existing.client_message_id.is_empty() {
                         existing.client_message_id = cm.client_message_id.clone();
                     }
@@ -4013,7 +4257,9 @@ impl MessageStore {
                     if existing.media_group.is_none() {
                         existing.media_group = cm.media_group;
                     }
+                    hydration_index.relocate(&keys_before, &HydrationKeys::of(existing), row);
                 } else {
+                    hydration_index.insert(&HydrationKeys::of(&cm), t.messages.len());
                     t.messages.push(cm);
                     loaded_count += 1;
                 }
@@ -5238,4 +5484,166 @@ fn import_official_zalo_pc_db(
         cipher_key,
         report,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(id: &str, text: &str, ts: i64, is_outgoing: bool, cli: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            text: text.to_string(),
+            ts,
+            is_outgoing,
+            client_message_id: cli.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn linear_match(messages: &[ChatMessage], cm: &ChatMessage) -> Option<usize> {
+        messages.iter().position(|existing| {
+            let can_match_by_content = can_hydrate_match_by_content(existing, cm);
+            let match_cli = (!cm.client_message_id.is_empty()
+                && (existing.client_message_id == cm.client_message_id
+                    || existing.id == cm.client_message_id
+                    || existing.id == format!("out_{}", cm.client_message_id)))
+                || (!existing.client_message_id.is_empty()
+                    && existing.client_message_id == cm.id);
+            (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
+                || match_cli
+                || (can_match_by_content
+                    && existing.text.trim() == cm.text.trim()
+                    && existing.is_outgoing == cm.is_outgoing
+                    && (existing.ts == cm.ts
+                        || (existing.ts != 0
+                            && cm.ts != 0
+                            && (existing.ts - cm.ts).abs() < 5000)))
+        })
+    }
+
+    fn assert_same(index: &HydrationIndex, messages: &[ChatMessage], probes: &[ChatMessage]) {
+        for probe in probes {
+            assert_eq!(
+                index.find(messages, probe),
+                linear_match(messages, probe),
+                "probe id={} text={} ts={} cli={}",
+                probe.id,
+                probe.text,
+                probe.ts,
+                probe.client_message_id
+            );
+        }
+    }
+
+    #[test]
+    fn hydration_index_matches_the_linear_scan() {
+        let mut messages = vec![
+            chat("100", "xin chào", 1000, false, "c1"),
+            chat("out_9", "xin chào", 900, true, "c2"),
+            chat("200", "", 5000, false, ""),
+            chat("backup:1", "ảnh", 2000, false, ""),
+            chat("300", "xin chào", 3000, false, "c1"),
+        ];
+        messages[3].backup_local_id = Some("400".to_string());
+        let probes = [
+            chat("100", "khác", 1000, false, ""),
+            chat("", "xin chào", 950, true, ""),
+            chat("", "xin chào", 2500, false, "c1"),
+            chat("400", "", 0, false, ""),
+            chat("999", "", 5000, false, ""),
+            chat("out_c2", "xin chào", 900, true, ""),
+            chat("", "", 0, false, ""),
+            chat("c1", "", 0, false, ""),
+        ];
+        let index = HydrationIndex::build(&messages);
+        assert_same(&index, &messages, &probes);
+    }
+
+    #[test]
+    fn hydration_index_tracks_merged_messages() {
+        let mut messages = vec![
+            chat("100", "a", 1000, false, ""),
+            chat("out_1", "b", 2000, true, "c9"),
+        ];
+        let mut index = HydrationIndex::build(&messages);
+        for row in [0usize, 1] {
+            let before = HydrationKeys::of(&messages[row]);
+            messages[row].id = format!("srv{row}");
+            messages[row].client_message_id = format!("cli{row}");
+            messages[row].text = "đã gộp".to_string();
+            messages[row].backup_local_id = Some(format!("local{row}"));
+            let after = HydrationKeys::of(&messages[row]);
+            index.relocate(&before, &after, row);
+        }
+        let probes = [
+            chat("srv0", "", 0, false, ""),
+            chat("", "", 0, false, "cli1"),
+            chat("local0", "", 0, false, ""),
+            chat("100", "", 0, false, ""),
+            chat("", "đã gộp", 1000, false, ""),
+            chat("", "đã gộp", 2000, true, ""),
+        ];
+        assert_same(&index, &messages, &probes);
+    }
+
+    #[test]
+    fn hydration_rows_fold_cli_snapshot_and_backup_media() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: "m1".into(),
+                thread_id: "t1".into(),
+                sender_id: "s1".into(),
+                sender_name: "Sender".into(),
+                text: "hello".into(),
+                msg_type: "chat.text".into(),
+                ts: 1000,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET cli_msg_id = 'cli-1',
+                        startup_snapshot_json = '{\"message\":{\"text\":\"snap\"}}'
+                 WHERE msg_id = 'm1'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO backup_media (msg_id, data, extension) VALUES ('m1', x'00', 'jpg')",
+                [],
+            )
+            .unwrap();
+
+        let folded = store
+            .messages_for_hydration(
+                "t1",
+                10,
+                HydrationColumns {
+                    cli_msg_id: true,
+                    startup_snapshot_json: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].0.msg_id, "m1");
+        assert_eq!(folded[0].0.text, "hello");
+        assert_eq!(folded[0].1, "cli-1");
+        assert!(folded[0].2.contains("snap"));
+        assert!(folded[0].3);
+
+        let plain = store
+            .messages_for_hydration("t1", 10, HydrationColumns::default())
+            .unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].0.msg_id, "m1");
+        assert_eq!(plain[0].1, "");
+        assert_eq!(plain[0].2, "");
+        assert!(plain[0].3);
+    }
 }

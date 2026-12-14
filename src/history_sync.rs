@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::Result;
 use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
-use crate::chat::{self, Sync2QuerySpec, Sync2RequestType, Thread};
+use crate::chat::{self, ChatMessage, Sync2QuerySpec, Sync2RequestType, Thread};
 use crate::session::Session;
 use crate::store::{self, MessageStore, StoredMessage, StoredThread};
 pub use crate::sync_proto::{
@@ -137,16 +137,24 @@ impl Drop for PhoneSyncV1Request {
     }
 }
 
-async fn persist_thread_snapshot(db_path: &str, snapshot: Thread) -> Result<usize> {
+/// Persist one thread snapshot on the blocking pool and hand the messages back.
+///
+/// The caller lends its messages instead of cloning them: the snapshot is consumed
+/// here, and the message list is returned even when the write fails.
+async fn persist_thread_snapshot(
+    db_path: &str,
+    snapshot: Thread,
+) -> Result<(Result<usize>, Vec<ChatMessage>)> {
     let acc_db = db_path.to_string();
-    tokio::task::spawn_blocking(move || {
-        let n = store::persist_threads(
-            &mut MessageStore::open(&acc_db)?,
-            std::slice::from_ref(&snapshot),
-        )?;
-        Ok(n)
+    let (result, messages) = tokio::task::spawn_blocking(move || {
+        let result = (|| -> Result<usize> {
+            let mut store = MessageStore::open(&acc_db)?;
+            store::persist_threads(&mut store, std::slice::from_ref(&snapshot))
+        })();
+        (result, snapshot.messages)
     })
-    .await?
+    .await?;
+    Ok((result, messages))
 }
 
 /// Fetch older pages for `t` until the server has nothing older, `MAX_PAGES` is hit, or the user
@@ -165,7 +173,7 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
 
     let db_for_load = db_path.clone();
     let id_for_load = id.clone();
-    let mut loaded_thread = t.clone();
+    let mut loaded_thread = std::mem::take(t);
     let (loaded_thread, oldest_db) = tokio::task::spawn_blocking(move || {
         let oldest = MessageStore::open(&db_for_load).ok().and_then(|st| {
             let _ = st.hydrate_single_thread(&mut loaded_thread, 1000);
@@ -189,7 +197,14 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
         let before = t.messages.len();
         chat::merge_group_history(t, &resp);
         if t.messages.len() > before {
-            added += persist_thread_snapshot(&db_path, t.clone()).await?;
+            let messages = std::mem::take(&mut t.messages);
+            let snapshot = Thread {
+                messages,
+                ..t.clone()
+            };
+            let (persisted, messages) = persist_thread_snapshot(&db_path, snapshot).await?;
+            t.messages = messages;
+            added += persisted?;
         }
         let (has_more, next_is_old, resp_cursor) = chat::parse_cloud_page_meta(&resp);
         if !has_more {
@@ -215,7 +230,14 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
         let before = t.messages.len();
         chat::merge_group_history(t, &resp);
         if t.messages.len() > before {
-            added += persist_thread_snapshot(&db_path, t.clone()).await?;
+            let messages = std::mem::take(&mut t.messages);
+            let snapshot = Thread {
+                messages,
+                ..t.clone()
+            };
+            let (persisted, messages) = persist_thread_snapshot(&db_path, snapshot).await?;
+            t.messages = messages;
+            added += persisted?;
         }
         if t.messages.len() == before && !is_old && next_is_old && has_more {
             // Server signaled cold-storage pagination (`isOld = 1`) for this cursor; retry page once via getoldv2.
@@ -3719,7 +3741,9 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
     let mut stored_threads: Vec<StoredThread> = Vec::new();
     let mut all_messages: Vec<StoredMessage> = Vec::new();
 
-    for part in &msg_chunk.partitions {
+    // Consume the decoded chunk so each partition's wire records are freed right
+    // after its normalized copies are built, instead of holding the whole chunk.
+    for part in msg_chunk.partitions {
         let (thread_id, is_group) = match parse_partition_conv_id(&part.id, noise_map) {
             Some(resolved) => resolved,
             None => {
@@ -3801,14 +3825,13 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
             part.messages.len()
         ));
     }
-    drop(msg_chunk);
 
     let imported = if all_messages.is_empty() && stored_threads.is_empty() {
         0
     } else {
         store.upsert_sync_batch(&stored_threads, &all_messages)?
     };
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
+    let _ = store.hydrate_thread_summaries(&mut cached_threads);
     chat::save_threads_cache_for(uin, &cached_threads);
     Ok((imported, Vec::new()))
     })
