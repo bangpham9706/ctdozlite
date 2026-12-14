@@ -7629,22 +7629,36 @@ impl ZaloGuiApp {
                     }
                     let render_limit = self.chat_render_window.1;
                     let mut widen_window = false;
-                    // Group sender -> avatar and display name map, rebuilt only when its
-                    // cheap input version changes (thread count, group id, member count).
+                    // Group sender -> avatar and display name map, rebuilt only when
+                    // its inputs change.
                     let (member_avatar_by_key, member_name_by_uid) = if is_group {
-                        let member_source_len = self
-                            .group_members_map
-                            .get(&thread_id)
-                            .map(|m| m.len())
-                            .unwrap_or_else(|| {
-                                self.threads
-                                    .get(self.selected_thread_index)
-                                    .map(|t| t.presentation.members.len())
-                                    .unwrap_or(0)
-                            });
-                        let map_version =
-                            (self.threads.len(), thread_id.clone(), member_source_len);
-                        if self.group_sender_maps.version.as_ref() != Some(&map_version) {
+                        let empty_vec = Vec::new();
+                        let members = self.group_members_map.get(&thread_id).unwrap_or_else(|| {
+                            self.threads
+                                .get(self.selected_thread_index)
+                                .map(|t| &t.presentation.members)
+                                .unwrap_or(&empty_vec)
+                        });
+                        // The version hashes the inputs themselves, not their sizes: a
+                        // member whose name or avatar arrives later (same count) must
+                        // rebuild the maps, or bubbles lose their sender name.
+                        let map_version = {
+                            use std::hash::{Hash, Hasher};
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            thread_id.hash(&mut hasher);
+                            for th in self.threads.iter().filter(|th| !th.is_group) {
+                                th.id.hash(&mut hasher);
+                                th.name.hash(&mut hasher);
+                                th.avatar.hash(&mut hasher);
+                            }
+                            for m in members {
+                                m.id.hash(&mut hasher);
+                                m.name.hash(&mut hasher);
+                                m.avatar.hash(&mut hasher);
+                            }
+                            hasher.finish()
+                        };
+                        if self.group_sender_maps.version != Some(map_version) {
                             let mut avas = HashMap::new();
                             let mut names = HashMap::new();
                             for th in self.threads.iter().filter(|th| !th.is_group) {
@@ -7656,14 +7670,6 @@ impl ZaloGuiApp {
                                 }
                                 names.insert(th.id.clone(), th.name.clone());
                             }
-                            let empty_vec = Vec::new();
-                            let members =
-                                self.group_members_map.get(&thread_id).unwrap_or_else(|| {
-                                    self.threads
-                                        .get(self.selected_thread_index)
-                                        .map(|t| &t.presentation.members)
-                                        .unwrap_or(&empty_vec)
-                                });
                             for m in members {
                                 if let Some(ref ava) = m.avatar {
                                     if !ava.is_empty() {

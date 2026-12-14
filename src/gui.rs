@@ -2635,7 +2635,7 @@ pub(super) struct MentionProfileSheet {
 /// until the cheap input version `(threads len, group id, member count)` changes.
 #[derive(Default)]
 pub(super) struct GroupSenderMaps {
-    version: Option<(usize, String, usize)>,
+    version: Option<u64>,
     avatars: std::sync::Arc<HashMap<String, String>>,
     names: std::sync::Arc<HashMap<String, String>>,
 }
