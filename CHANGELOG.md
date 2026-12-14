@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Sửa lỗi
+
+- **Thông báo trên Linux gom đúng một nhóm theo ứng dụng** (`src/os_notify.rs`, `src/updater.rs`, `src/main.rs`): trước đây mỗi thông báo mở một tiến trình `notify-send` riêng nên GNOME coi mỗi thông báo là một nhóm và không hiển thị biểu tượng ứng dụng. Ứng dụng nay tự gửi `org.freedesktop.Notifications.Notify` qua D-Bus, nên thông báo chat lẫn thông báo cập nhật đều nằm chung một thẻ `ctdozlite` kèm biểu tượng. Khi không kết nối được phiên D-Bus, `notify-send` vẫn được dùng làm phương án dự phòng.
+
 ## [0.1.8-beta] - 2026-12-12
 
 > **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta hoặc muốn trải nghiệm sớm đợt nâng cấp lớn phần gọi thoại/gọi video. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.7`).

@@ -8356,6 +8356,9 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stop the notifier too: it owns a D-Bus connection and a thread, and the
+        // GUI exit is its owner's termination point.
+        crate::os_notify::shutdown();
         self.reset_backup_ui();
         if !self.allow_quit {
             use std::io::Write;
