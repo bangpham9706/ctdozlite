@@ -163,7 +163,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
             },
         };
         seq += 1;
-        if ipc::write_frame(&mut write_half, &hello).is_err() {
+        if ipc::write_envelope(&mut write_half, &hello).is_err() {
             let _ = write_half.shutdown(std::net::Shutdown::Both);
             drain_for(&rx, &gui_tx, backoffs[backoff_idx]);
             backoff_idx = (backoff_idx + 1).min(backoffs.len() - 1);
@@ -217,7 +217,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                                 body: ClientMsg::Cmd(wire),
                             };
                             seq += 1;
-                            ipc::write_frame(&mut write_half, &frame).is_err()
+                            ipc::write_envelope(&mut write_half, &frame).is_err()
                         }
                         None => {
                             drop_cmd(&gui_tx, &cmd);
@@ -241,7 +241,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                         };
                         nonce += 1;
                         seq += 1;
-                        if ipc::write_frame(&mut write_half, &frame).is_err() {
+                        if ipc::write_envelope(&mut write_half, &frame).is_err() {
                             let _ =
                                 gui_tx.send(GuiEvent::StatusUpdate(DISCONNECTED_MSG.to_string()));
                             let _ = write_half.shutdown(std::net::Shutdown::Both);
@@ -281,8 +281,8 @@ fn reader_loop(
     let mut pending_threads: Vec<crate::chat::Thread> = Vec::new();
 
     loop {
-        match ipc::read_frame::<ServerMsg>(&mut stream) {
-            Ok(Some(frame)) => match frame.body {
+        match ipc::read_envelope::<ServerMsg>(&mut stream) {
+            Ok(frame) => match frame.body {
                 ServerMsg::HelloAck { .. } => {}
                 ServerMsg::SnapshotBegin { account, .. } => {
                     pending_threads.clear();
@@ -324,16 +324,16 @@ fn reader_loop(
                     }
                 }
             },
-            Ok(None) => {
-                let _ = disc_tx.send(Disc::Lost);
-                return;
-            }
             Err(err) => {
+                // Clean EOF at a frame boundary surfaces as UnexpectedEof
+                // from `read_exact`; that is a normal detach, not an error.
                 // Never log frame payloads (D12); the error kind is enough.
-                crate::logger::log_error(
-                    "gui::ipc_client::reader",
-                    &format!("đọc IPC lỗi: {:?}", err.kind()),
-                );
+                if err.kind() != std::io::ErrorKind::UnexpectedEof {
+                    crate::logger::log_error(
+                        "gui::ipc_client::reader",
+                        &format!("đọc IPC lỗi: {:?}", err.kind()),
+                    );
+                }
                 let _ = disc_tx.send(Disc::Lost);
                 return;
             }

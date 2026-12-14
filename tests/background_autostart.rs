@@ -62,7 +62,8 @@ fn autostart_entry_is_written_then_removed_when_the_setting_toggles() {
     sync_autostart_in(&dir, true).expect("enable");
     assert!(path.is_file());
     let text = std::fs::read_to_string(&path).expect("read");
-    assert!(text.contains("--hidden"), "the entry must start hidden: {text}");
+    assert!(text.contains("--daemon"), "the Linux entry must start as daemon (ADR 0005 D3): {text}");
+    assert!(!text.contains("--hidden"), "the Linux entry must not use --hidden: {text}");
     assert!(text.contains("--data-dir"), "the entry must pin the data folder: {text}");
     assert!(text.contains("Exec=\""), "the entry must quote the program: {text}");
 

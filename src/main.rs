@@ -252,15 +252,11 @@ fn main() -> Result<()> {
         && !headless_api
         && (launches_gui || force_logout);
     if probe_eligible {
-        // Withhold the open-thread hint when probing only to refuse a
-        // `--logout`, or for a `--daemon --hidden` launch, which must be a
-        // pure no-op towards any attached client (D3).
-        let probe_open_thread = if force_logout || (daemon_role && hidden) {
-            None
-        } else {
-            open_thread.clone()
-        };
-        let probe = ipc::probe_daemon(std::time::Duration::from_millis(500), probe_open_thread);
+        // The transport probe is a bare hello (`wants_snapshot: false`,
+        // no open thread): it never attaches and, per the bridge's probe
+        // gate, never pops the attached window — so `--logout` and
+        // `--daemon --hidden` probes stay silent no-ops (D3/D10).
+        let probe = ipc::probe_daemon(std::time::Duration::from_millis(500));
         match probe {
             ipc::ProbeResult::Absent => {}
             ipc::ProbeResult::Incompatible => {
@@ -286,17 +282,18 @@ fn main() -> Result<()> {
                     std::process::exit(1);
                 }
                 if daemon_role {
-                    // The probe already asked the daemon to show its window
-                    // (except `--hidden`, a pure no-op); never open one here (D3).
+                    // Never open a window here (D3); a bare probe does not
+                    // pop the attached one either (bridge gate).
                     if busy && !hidden {
                         println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     }
                     return Ok(());
                 }
                 if busy {
-                    // The probe hello already forwarded Show/OpenThread from
-                    // the `--open-thread` argv to the attached client (D2). A
-                    // hidden launch stays silent, as in the lock path below.
+                    // A probe never pops the attached window (bridge
+                    // gate); a hidden launch stays silent, as in the lock
+                    // path below. A genuine second attach
+                    // (`wants_snapshot: true`) is what forwards Show.
                     if !hidden {
                         println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     }

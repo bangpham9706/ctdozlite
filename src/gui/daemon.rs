@@ -37,7 +37,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let _runtime = runtime.enter();
 
     let settings = super::AppSettings::load();
-    let mut notifier = Notifier {
+    let notifier = Notifier {
         enabled: settings.enable_notifications,
         sound: settings.play_notification_sound,
         muted: settings.muted_threads,

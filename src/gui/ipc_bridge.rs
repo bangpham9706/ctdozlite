@@ -523,7 +523,7 @@ struct ClientHandle {
     id: u64,
     queue: Arc<WriterQueue>,
     gate: Mutex<()>,
-    stream: ipc::Stream,
+    stream: ipc::IpcStream,
 }
 
 impl ClientHandle {
@@ -652,7 +652,7 @@ fn writer_loop(
     shared: Arc<BridgeShared>,
     id: u64,
     queue: Arc<WriterQueue>,
-    mut stream: ipc::Stream,
+    mut stream: ipc::IpcStream,
 ) {
     while let Some((envelope, _bytes)) = queue.pop_blocking() {
         if ipc::write_envelope(&mut stream, &envelope).is_err() {
@@ -707,7 +707,7 @@ fn spawn_accept(shared: Arc<BridgeShared>) {
 
 /// One connection: handshake (≤5 s) then probe or attach handling.
 #[cfg(unix)]
-fn handle_connection(stream: ipc::Stream, shared: Arc<BridgeShared>) {
+fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
     let Ok(mut reader) = stream.try_clone() else {
         return;
     };
@@ -715,7 +715,7 @@ fn handle_connection(stream: ipc::Stream, shared: Arc<BridgeShared>) {
         return;
     };
     let _ = reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let first = match ipc::read_envelope::<_, ClientMsg>(&mut reader) {
+    let first = match ipc::read_envelope::<ClientMsg>(&mut reader) {
         Ok(envelope) => envelope,
         Err(_) => return,
     };
@@ -780,8 +780,8 @@ fn direct_envelope(shared: &BridgeShared, body: ServerMsg) -> Envelope<ServerMsg
 /// expect `Bye`/EOF; `Cmd` frames are dropped.
 #[cfg(unix)]
 fn probe_connection(
-    mut reader: ipc::Stream,
-    mut writer: ipc::Stream,
+    mut reader: ipc::IpcStream,
+    mut writer: ipc::IpcStream,
     shared: &BridgeShared,
     open_thread: Option<String>,
 ) {
@@ -799,11 +799,20 @@ fn probe_connection(
     if ipc::write_envelope(&mut writer, &ack).is_err() {
         return;
     }
-    if attached {
+    // A bare probe (no conversation named) must not pop the attached
+    // window: `--daemon --hidden` and `--logout` probes reach this same
+    // path and have to stay silent no-ops. Only a probe naming a thread
+    // forwards (as OpenThread); a genuine wants_snapshot attach while
+    // busy still forwards Show in `handle_connection` above.
+    if attached
+        && open_thread
+            .as_deref()
+            .is_some_and(|thread_id| !thread_id.is_empty())
+    {
         forward_show(shared, open_thread);
     }
     loop {
-        match ipc::read_envelope::<_, ClientMsg>(&mut reader) {
+        match ipc::read_envelope::<ClientMsg>(&mut reader) {
             Ok(envelope) => match envelope.body {
                 ClientMsg::Bye => break,
                 ClientMsg::Ping { nonce } => {
@@ -826,9 +835,9 @@ fn probe_connection(
 /// friends/mute/incoming-call), then serve `Cmd`/`Ping` until `Bye`/EOF.
 #[cfg(unix)]
 fn attach_connection(
-    mut reader: ipc::Stream,
-    mut writer: ipc::Stream,
-    shutdown_stream: ipc::Stream,
+    mut reader: ipc::IpcStream,
+    mut writer: ipc::IpcStream,
+    shutdown_stream: ipc::IpcStream,
     shared: Arc<BridgeShared>,
 ) {
     let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::SeqCst);
@@ -941,7 +950,7 @@ fn attach_connection(
 
     let _ = reader.set_read_timeout(None);
     loop {
-        match ipc::read_envelope::<_, ClientMsg>(&mut reader) {
+        match ipc::read_envelope::<ClientMsg>(&mut reader) {
             Ok(envelope) => match envelope.body {
                 ClientMsg::Cmd(wire) => {
                     let cmd = ipc::wire_cmd_to_worker(wire);

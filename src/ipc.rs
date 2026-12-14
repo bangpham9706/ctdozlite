@@ -51,6 +51,9 @@ pub enum ClientMsg {
 /// Messages sent from the daemon to the GUI viewer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
+// ADR 0005 freezes `Event(WireEvent)` unboxed; the large variants carry
+// heap payloads on a socket, so boxing them would only churn call sites.
+#[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     HelloAck {
         protocol: u32,
@@ -156,9 +159,14 @@ pub enum SnapshotKind {
 
 /// The M1 subset of [`GuiEvent`] that crosses the IPC boundary.
 ///
-/// Tagged with `"type"` (not `"t"`) for the same nesting reason as [`WireCmd`].
+/// Adjacently tagged (`"type"` + `"c"` payload), unlike [`WireCmd`]:
+/// serde cannot serialize a tuple variant (e.g. `StatusUpdate(String)`)
+/// nested as a newtype inside the internally tagged [`ServerMsg`], so
+/// the payload sits under its own content key instead of merging into
+/// the outer map. The Rust API shape is the ADR 0005 sketch unchanged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "c", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum WireEvent {
     Threads {
         kind: SnapshotKind,
@@ -1027,7 +1035,7 @@ mod tests {
             let decoded: Envelope<ServerMsg> =
                 read_envelope(&mut b).expect("read queued frame should decode");
             assert_eq!(decoded.seq, seq);
-            assert!(matches!(decoded.body, ServerMsg::Pong { nonce }));
+            assert!(matches!(decoded.body, ServerMsg::Pong { nonce: n } if n == nonce));
         }
     }
 
@@ -1049,7 +1057,7 @@ mod tests {
 
     #[test]
     fn partial_read_split_across_writes() {
-        let (mut a, mut b) = UnixStream::pair().expect("socket pair");
+        let (a, mut b) = UnixStream::pair().expect("socket pair");
         let expected: Envelope<ServerMsg> = pong_envelope(3, 99);
         let payload = serde_json::to_vec(&expected).expect("envelope serializes to JSON payload");
 
@@ -1104,8 +1112,10 @@ mod tests {
     fn nested_envelope_and_event_roundtrip() {
         // Exercises the nested internally-tagged ClientMsg/ServerMsg plus
         // WireEvent/WireCmd layers over serde_json.
-        let mut thread = Thread::default();
-        thread.id = "t1".to_string();
+        let thread = Thread {
+            id: "t1".to_string(),
+            ..Default::default()
+        };
         let server_env: Envelope<ServerMsg> = Envelope {
             v: PROTOCOL_V,
             seq: 5,
@@ -1191,6 +1201,43 @@ mod tests {
     }
 
     #[test]
+    fn nested_tuple_variants_roundtrip() {
+        // Tuple variants nested inside the internally-tagged `ServerMsg`:
+        // `StatusUpdate` is the common toast path and the typing/seen
+        // variants carry a `Vec`. The struct/unit cases above do not
+        // cover this shape, so roundtrip each one explicitly.
+        for wire in [
+            WireEvent::StatusUpdate("xin chào".to_string()),
+            WireEvent::LoginFailed("sai mật khẩu".to_string()),
+            WireEvent::TypingEventsReceived(vec![TypingEvent {
+                thread_id: "t1".to_string(),
+                uid: "u1".to_string(),
+                is_typing: true,
+            }]),
+            WireEvent::SeenEventsReceived(vec![SeenEvent {
+                thread_id: "t1".to_string(),
+                uid: "u1".to_string(),
+                seen_ts: 7,
+            }]),
+        ] {
+            let expected: Envelope<ServerMsg> = Envelope {
+                v: PROTOCOL_V,
+                seq: 11,
+                body: ServerMsg::Event(wire),
+            };
+            let bytes =
+                serde_json::to_vec(&expected).expect("tuple-variant envelope serializes");
+            let decoded: Envelope<ServerMsg> =
+                serde_json::from_slice(&bytes).expect("tuple-variant envelope decodes");
+            assert_eq!(
+                format!("{:?}", decoded.body),
+                format!("{:?}", expected.body),
+                "tuple variant must survive the nested roundtrip"
+            );
+        }
+    }
+
+    #[test]
     fn gui_event_and_worker_cmd_conversion_roundtrip() {
         let gui_event = GuiEvent::ThreadsUpdated {
             account: "123".to_string(),
@@ -1221,7 +1268,7 @@ mod tests {
         let back = wire_cmd_to_worker(wire_cmd);
         assert!(
             matches!(back, WorkerCmd::SendMessage { ref to_id, ref text, is_group: true } if to_id == "t1" && text == "hi"),
-            "SendMessage survives the worker/wire roundtrip, got {back:?}"
+            "SendMessage survives the worker/wire roundtrip"
         );
         assert!(
             worker_cmd_to_wire(&WorkerCmd::RequestQr).is_none(),
