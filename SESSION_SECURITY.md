@@ -6,6 +6,11 @@
 - Local session files are encrypted on disk by `session_vault` (Windows DPAPI scoped to the current user; machine/user-bound AEAD key on macOS and Linux) so copying `session.json` to another machine cannot replay your account session.
 - Local history databases under `accounts/` (`accounts/<uin>_history.db`, SQLite schema v8) bind `owner_uin` via `storage_meta` and store summary-only thread metadata in `accounts/<uin>_threads.json`; never commit or share `accounts/` or `*.db*`.
 
+**Local IPC socket (`ctdozlite-ipc.sock`):**
+- The daemon/GUI IPC socket is a Unix socket in the `0700` data directory with `0600` permissions — the same trust boundary as `session.json`: same-user processes only, never a network/TCP listener.
+- IPC frame payloads are never logged; on decode errors only the message tag and length are logged.
+- In M1 the only secret crossing this socket is message text. Credential-bearing flows (e.g. login over IPC) are deferred to a later milestone and, when added, must stay within the same boundary.
+
 **Security Requirements:**
 - **Never commit** `session.json` to version control (ensure it remains in `.gitignore`).
 - **Never share** the file or its contents with anyone or paste it into issue trackers or public chats.
