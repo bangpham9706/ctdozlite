@@ -2954,6 +2954,8 @@ pub struct ZaloGuiApp {
     tray: Option<tray::TrayHandle>,
     /// Whether the first frame opens the window maximized.
     maximize_on_start: bool,
+    /// Frames still to keep a `--hidden` start's window hidden; 0 otherwise.
+    hidden_start_frames: u8,
     event_rx: Receiver<GuiEvent>,
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
@@ -3061,6 +3063,13 @@ static BACKGROUND_MODE: std::sync::atomic::AtomicBool =
 /// there is nothing to scroll, and the rest reloads from SQLite on demand.
 const HIDDEN_THREAD_MESSAGE_CAP: usize = 24;
 
+/// How many frames a `--hidden` start keeps hiding the window for.
+///
+/// eframe shows the window itself once the first frame is painted, and it
+/// draws before it applies that frame's viewport commands, so one hide is
+/// overridden; it is re-sent for a few frames to win.
+const HIDDEN_START_FRAMES: u8 = 3;
+
 /// Whether the window is hidden right now.
 pub(crate) fn in_background_mode() -> bool {
     BACKGROUND_MODE.load(std::sync::atomic::Ordering::Acquire)
@@ -3111,10 +3120,17 @@ impl ZaloGuiApp {
         mut session: Session,
         dev_mode: bool,
         initial_threads: Vec<Thread>,
+        start_hidden: bool,
     ) -> Self {
+        let hidden_start_frames = if start_hidden {
+            enter_background_mode(&cc.egui_ctx);
+            HIDDEN_START_FRAMES
+        } else {
+            0
+        };
         // A visible start opens maximized. On Windows the app maximizes through
         // its own frameless path, which also keeps its titlebar button in step.
-        let maximize_on_start = !cfg!(target_os = "windows");
+        let maximize_on_start = !start_hidden && !cfg!(target_os = "windows");
         let mut loaded_settings = AppSettings::load();
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
@@ -3489,6 +3505,7 @@ impl ZaloGuiApp {
             #[cfg(target_os = "linux")]
             tray: tray::spawn(cc.egui_ctx.clone()),
             maximize_on_start,
+            hidden_start_frames,
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
@@ -8401,6 +8418,12 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Keep a `--hidden` launch invisible: eframe maps the window once after
+        // the first painted frame, so the hide is re-sent for a few frames.
+        if self.hidden_start_frames > 0 {
+            self.hidden_start_frames -= 1;
+            enter_background_mode(ctx);
+        }
         // Open maximized. eframe draws the frame before it applies this frame's
         // viewport commands and before it shows the window, and X11 drops a
         // maximize request for an unmapped window, so the request goes out from
@@ -8487,25 +8510,15 @@ impl ZaloGuiApp {
                 self.try_trigger_lock(ctx);
                 // Hand the background work to the daemon, which is far smaller
                 // than a hidden GUI, and end this process. If it cannot start,
-                // hide the window as before.
-                #[cfg(target_os = "linux")]
-                let handed_over = crate::background::spawn_background_instance();
-                #[cfg(not(target_os = "linux"))]
-                let handed_over = false;
-                if handed_over {
-                    self.allow_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    #[cfg(target_os = "macos")]
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        enter_background_mode(ctx);
-                        // The window is gone from the screen: give its memory back.
-                        self.compact_session_memory();
-                        self.trim_for_background();
-                    }
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                #[cfg(target_os = "macos")]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                #[cfg(not(target_os = "macos"))]
+                {
+                    enter_background_mode(ctx);
+                    // The window is gone from the screen: give its memory back.
+                    self.compact_session_memory();
+                    self.trim_for_background();
                 }
             } else if quit_now || close_requested {
                 self.allow_quit = true;

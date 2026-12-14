@@ -41,6 +41,8 @@ fn main() -> Result<()> {
         .iter()
         .any(|a| a == background::HIDDEN_FLAG || a == "--background")
         && !cfg!(target_os = "macos");
+    // `--daemon`: background mode without a window at all (see the GUI branch).
+    let daemon = args.iter().any(|a| a == "--daemon");
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -409,11 +411,11 @@ fn main() -> Result<()> {
         // Keep the OS autostart entry in step with the saved setting. The write
         // happens on its own thread; startup must not wait for the disk.
         background::apply_setting(gui::autostart_on_boot_setting());
-        // `--hidden` has no window to draw: run the headless background mode,
-        // which holds the lock and hands over to the GUI when asked. Without a
-        // saved login it falls through, because the GUI is needed for QR login.
+        // `--daemon` runs the headless background mode (no window, no GL),
+        // which holds the lock and hands over to the GUI when asked. It is kept
+        // separate from `--hidden` so the hidden GUI stays the default.
         #[cfg(not(target_os = "macos"))]
-        if hidden && !force_gui && s.login.is_some() && !s.is_expired_marked() {
+        if daemon && !force_gui && s.login.is_some() && !s.is_expired_marked() {
             if let Some(guard) = instance_guard.take() {
                 return gui::run_daemon(s, guard);
             }
@@ -454,6 +456,14 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
+        if hidden {
+            // The window is mapped for the one frame eframe paints before the app
+            // hides it (see `ZaloGuiApp::update`), so it starts 1x1: that frame is
+            // not noticeable, and the window stays small while hidden.
+            viewport = viewport
+                .with_inner_size(background::HIDDEN_WINDOW_SIZE)
+                .with_min_inner_size(background::HIDDEN_WINDOW_SIZE);
+        }
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
         }
@@ -484,6 +494,7 @@ fn main() -> Result<()> {
                     app_session,
                     dev_mode,
                     Vec::new(),
+                    hidden,
                 )))
             }),
         )

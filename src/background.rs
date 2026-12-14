@@ -86,25 +86,6 @@ pub fn launch_program() -> String {
         .unwrap_or_else(|| "ctdozlite".to_owned())
 }
 
-/// Start the background daemon on this data folder.
-///
-/// Returns whether the process could be started. The daemon retries the
-/// instance lock for a moment, because the caller still holds it until it
-/// exits.
-pub fn spawn_background_instance() -> bool {
-    let mut command = std::process::Command::new(launch_program());
-    command.arg(HIDDEN_FLAG);
-    if let Ok(dir) = std::env::current_dir() {
-        command.arg("--data-dir").arg(dir);
-    }
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
 /// Whether this process is on a Wayland session.
 ///
 /// winit cannot hide or show a window there, so both the hidden launch and
