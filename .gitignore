@@ -1,6 +1,8 @@
 # Rust build artifacts
 target/
 dist/
+# Native helper build output (macOS)
+native/macos/build/
 
 # Active session credentials and tokens (CRITICAL: NEVER COMMIT)
 session.json

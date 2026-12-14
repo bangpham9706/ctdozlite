@@ -44,7 +44,8 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
 
   cp packaging/macos/Info.plist "$STAGE_DIR/ctdozlite.app/Contents/Info.plist"
   plutil -replace CFBundleShortVersionString -string "$VER" "$STAGE_DIR/ctdozlite.app/Contents/Info.plist"
-  plutil -replace CFBundleVersion -string "$VER" "$STAGE_DIR/ctdozlite.app/Contents/Info.plist"
+  # CFBundleVersion is period-separated integers only: "0.1.8-beta" is invalid.
+  plutil -replace CFBundleVersion -string "${VER%%-*}" "$STAGE_DIR/ctdozlite.app/Contents/Info.plist"
   printf 'APPL????' > "$STAGE_DIR/ctdozlite.app/Contents/PkgInfo"
 
   ICONSET_DIR="$STAGE_DIR/AppIcon.iconset"

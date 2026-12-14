@@ -409,6 +409,8 @@ jobs:
             python3 packaging/macos/validate-native-bundle.py "$stage_dir/ctdozlite.app" --arches "$helper_arches"
             cp packaging/macos/Info.plist "$stage_dir/ctdozlite.app/Contents/Info.plist"
             plutil -replace CFBundleShortVersionString -string "$VER" "$stage_dir/ctdozlite.app/Contents/Info.plist"
+            # CFBundleVersion is period-separated integers only: "0.1.8-beta" is invalid.
+            plutil -replace CFBundleVersion -string "${VER%%-*}" "$stage_dir/ctdozlite.app/Contents/Info.plist"
             printf 'APPL????' > "$stage_dir/ctdozlite.app/Contents/PkgInfo"
             if [ -f build_icon/AppIcon.icns ]; then
               cp build_icon/AppIcon.icns "$stage_dir/ctdozlite.app/Contents/Resources/AppIcon.icns"

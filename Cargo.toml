@@ -89,7 +89,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
-    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_JobObjects",
@@ -147,7 +146,6 @@ section = "net"
 priority = "optional"
 assets = [
     ["target/release/ctdozlite", "usr/bin/", "755"],
-    ["packaging/linux/ctdozlite", "usr/bin/", "755"],
     ["packaging/linux/ctdozlite.desktop", "usr/share/applications/", "644"],
     ["src/assets/app_icon.png", "usr/share/icons/hicolor/256x256/apps/ctdozlite.png", "644"],
     ["README.md", "usr/share/doc/ctdozlite/README.md", "644"],
