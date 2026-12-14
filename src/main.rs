@@ -50,10 +50,12 @@ fn main() -> Result<()> {
     // released, so wait for it instead of concluding another instance is up.
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
     // `--open-thread <id>`: a notification asked for that conversation.
+    // A following flag (`--open-thread --gui`) is not an id: treat as missing.
     let open_thread = args
         .iter()
         .position(|a| a == "--open-thread")
         .and_then(|index| args.get(index + 1))
+        .filter(|value| !value.starts_with('-'))
         .cloned();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
@@ -290,13 +292,23 @@ fn main() -> Result<()> {
                     );
                     std::process::exit(1);
                 }
-                if daemon_role && !force_gui {
-                    // A second `--daemon` never opens a window itself (D3);
-                    // its probe intent already asked the running daemon to
-                    // show the attached one (`want_show`, unless hidden).
-                    if busy && !hidden {
-                        println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
-                    }
+                if hidden {
+                    // A daemon ACK (free or busy) already is the background
+                    // instance this launch wanted: exit silently before any
+                    // GUI exists. Falling through as a remote viewer would
+                    // pop a visible window (no local login to hide behind)
+                    // when the daemon has no viewer attached. The
+                    // `--logout`/`--standalone` refusals above still fire
+                    // first; the probe already carried `want_show: false`.
+                    return Ok(());
+                }
+                if daemon_role && !force_gui && busy {
+                    // A second `--daemon` never opens a window itself (D3):
+                    // the probe asked the running daemon to show the
+                    // attached one. With no viewer attached (`Available`)
+                    // that intent was never delivered, so fall through as a
+                    // lock-free remote viewer instead of returning here.
+                    println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     return Ok(());
                 }
                 if busy {

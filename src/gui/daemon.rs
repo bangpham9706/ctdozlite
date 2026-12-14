@@ -71,19 +71,23 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             show.store(true, Ordering::Release);
         });
     }
-    // A second launch writes its "show" request to the socket; without this
-    // listener the request would go nowhere and the GUI would never open.
     let mut instance_guard = instance_guard;
-    {
-        let show_requested = show_requested.clone();
-        instance_guard.spawn_show_listener(move || show_requested.store(true, Ordering::Release));
-    }
     // The bridge takes over the event channel (sole consumer): it runs the
     // notifier, maintains the snapshot cache and watch-lists, and serves GUI
     // viewers over IPC. Binding happens here, after the caller has taken the
     // instance lock, so a stale socket file can only be a dead daemon's.
     let initial_account = initial_account_info(&session);
     let bridge = super::ipc_bridge::start(rx, notifier, initial_account);
+    // A second launch writes its "show" request to the legacy socket; without
+    // this listener the request would go nowhere and the GUI would never open.
+    // Register it only when the IPC listener bound: without IPC a GUI spawned
+    // from this latch cannot attach as a viewer and falls back to
+    // `notify_running`, re-latching the show request about once a second
+    // forever. With IPC bound the spawned GUI attaches lock-free instead.
+    if bridge.listener_bound() {
+        let show_requested = show_requested.clone();
+        instance_guard.spawn_show_listener(move || show_requested.store(true, Ordering::Release));
+    }
     // The tray is the Linux tray (ksni). On Windows the GUI's own tray is the
     // place to open or quit, reached by launching the app again.
     #[cfg(target_os = "linux")]
@@ -216,8 +220,10 @@ fn launch_gui(thread: Option<String>) -> bool {
 static RING_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Ring for an incoming call until the call state changes.
-fn start_ringing() {
+/// Ring for an incoming call until the call state changes. Also called by
+/// the IPC bridge when the last viewer detaches mid-call (the viewer rung
+/// in-app, so the daemon ring resumes on detach).
+pub(super) fn start_ringing() {
     let generation = RING_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let spawned = std::thread::Builder::new()
         .name("os-call-ring".into())
@@ -280,6 +286,13 @@ pub(super) struct Notifier {
 }
 
 impl Notifier {
+    /// Whether incoming calls should ring audibly (notifications and sound
+    /// both on). The IPC bridge snapshots this at startup to resume a daemon
+    /// ring when the last viewer detaches mid-call.
+    pub(super) fn ring_enabled(&self) -> bool {
+        self.enabled && self.sound
+    }
+
     pub(super) fn handle(&mut self, event: &GuiEvent) {
         match event {
             GuiEvent::ThreadsUpdated { threads, .. }
