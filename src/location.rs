@@ -1008,6 +1008,11 @@ fn extract_url_host_and_path(url: &str) -> Option<(String, &str)> {
 }
 
 fn parse_map_url_in_text(text: &str) -> Option<LocationData> {
+    // Every accepted token must start with http:// or https://, so a text
+    // without "://" cannot contain a map URL.
+    if !text.contains("://") {
+        return None;
+    }
     for raw_token in text.split_whitespace() {
         let token = raw_token.trim_matches(|c: char| {
             matches!(
@@ -1163,6 +1168,11 @@ fn fold_vietnamese_with_byte_map(s: &str) -> (String, Vec<usize>) {
     let mut byte_map = Vec::with_capacity(s.len() + 1);
     for (byte_idx, ch) in s.char_indices() {
         if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+            byte_map.push(byte_idx);
             continue;
         }
         let ascii = fold_vn_char(ch);
