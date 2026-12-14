@@ -280,8 +280,10 @@ version stays `1`; no wire value changes beyond the shapes below.
   (`wants_snapshot: false`, `want_show: false`, no `open_thread`) stays a
   silent no-op (e.g. `--daemon --hidden`, `--logout` checks) and never pops
   the attached window. `want_show: true` asks the daemon to forward
-  `ShowWindow` to the attached client; a non-empty `open_thread` forwards
-  `OpenThread`. The probe helper mirrors the fields —
+  `ShowWindow` to the attached client; on a probe, a valid `open_thread`
+  (non-empty and not `"0"`) forwards `OpenThread` only together with
+  `want_show: true` (a busy-attach hello forwards on a valid
+  `open_thread` alone). The probe helper mirrors the fields —
   `probe_daemon(timeout, open_thread, want_show)` with
   `timeout: Duration`, `open_thread` the optional thread id, and
   `want_show: bool` — sending a `wants_snapshot: false` hello carrying
