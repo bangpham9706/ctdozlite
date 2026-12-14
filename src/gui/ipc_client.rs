@@ -63,9 +63,22 @@ enum Disc {
 /// (auto-fetched per poll-card render), `CheckFriendStatus` (auto-sent once
 /// per thread header render) and `FetchGroupMembers` (auto-sent per group
 /// header render when the members map misses).
+///
+/// Flag-carrying ambient commands are decided by their own flag rather than
+/// listed wholesale: `LoadGroupHistory { user_initiated: false }` is the
+/// background auto-hydration fired when a thread opens (the variant documents
+/// `false` as exactly that), while an explicit "Tải thêm"/"Đồng bộ" click
+/// carries `user_initiated: true` and stays loud. `SendSeen` (automatic read
+/// receipt on thread open, invisible by design) and `LoadLocalHistory`
+/// (automatic deep hydration on thread open) are ambient too: toasting on
+/// every thread open while detached would be noise, and the disconnect toast
+/// already explains the state.
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
+    }
+    if let WorkerCmd::LoadGroupHistory { user_initiated, .. } = cmd {
+        return !*user_initiated;
     }
     matches!(
         cmd,
@@ -87,6 +100,8 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchPoll { .. }
             | WorkerCmd::CheckFriendStatus { .. }
             | WorkerCmd::FetchGroupMembers { .. }
+            | WorkerCmd::SendSeen { .. }
+            | WorkerCmd::LoadLocalHistory(..)
     )
 }
 
