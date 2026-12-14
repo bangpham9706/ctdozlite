@@ -22,7 +22,7 @@ use crate::ipc::{
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Live-event queue bound: at most this many frames waiting for the writer.
 const MAX_QUEUED_FRAMES: usize = 256;
@@ -30,6 +30,10 @@ const MAX_QUEUED_FRAMES: usize = 256;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 /// The first frame on a connection must arrive within this window.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Soft per-frame budget when a thread-list event is chunked at enqueue:
+/// a single `Threads`/`HistoryThreadsLoaded` frame must never approach the
+/// 32 MiB wire cap, so lists split into same-kind frames under this size.
+const MAX_THREAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Whether a GUI viewer currently has the snapshot attached. The daemon's
 /// call ringtone checks this: while attached, the viewer rings in-app and
@@ -230,6 +234,35 @@ impl SnapshotCache {
                     false
                 }
             }
+            GuiEvent::StartupThreadsLoaded {
+                account,
+                epoch,
+                threads,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
+            } => {
+                if !self.accept_threads(account, *epoch) {
+                    return false;
+                }
+                // The Startup event carries the daemon worker's full
+                // identity; populate the cache account from it so the
+                // attach snapshot announces name/avatar/send2me too.
+                self.ensure_account_with_identity(
+                    account,
+                    *epoch,
+                    name,
+                    avatar.as_deref(),
+                    send2me_id,
+                    *is_logged_in,
+                    *expired,
+                );
+                self.merge_threads(threads);
+                self.recompute_unread();
+                true
+            }
             GuiEvent::ThreadsUpdated {
                 account,
                 epoch,
@@ -244,12 +277,6 @@ impl SnapshotCache {
                 account,
                 epoch,
                 threads,
-            }
-            | GuiEvent::StartupThreadsLoaded {
-                account,
-                epoch,
-                threads,
-                ..
             } => {
                 if !self.accept_threads(account, *epoch) {
                     return false;
@@ -419,7 +446,37 @@ impl SnapshotCache {
 
     /// Make sure `account` describes `uin` at `epoch`, preserving profile
     /// fields (name/avatar/send2me) already learned for the same account.
+    /// Used by thread events that carry no identity beyond account/epoch.
     fn ensure_account(&mut self, uin: &str, epoch: u64) {
+        self.ensure_account_inner(uin, epoch, None);
+    }
+
+    /// Like [`Self::ensure_account`], but takes the authoritative Startup
+    /// identity fields: they populate a fresh `AccountInfo` wholesale and
+    /// overwrite the profile fields of the same account.
+    fn ensure_account_with_identity(
+        &mut self,
+        uin: &str,
+        epoch: u64,
+        name: &str,
+        avatar: Option<&str>,
+        send2me_id: &str,
+        is_logged_in: bool,
+        expired: bool,
+    ) {
+        self.ensure_account_inner(
+            uin,
+            epoch,
+            Some((name, avatar, send2me_id, is_logged_in, expired)),
+        );
+    }
+
+    fn ensure_account_inner(
+        &mut self,
+        uin: &str,
+        epoch: u64,
+        identity: Option<(&str, Option<&str>, &str, bool, bool)>,
+    ) {
         if uin.is_empty() {
             return;
         }
@@ -427,16 +484,38 @@ impl SnapshotCache {
         match &mut self.account {
             Some(account) if account.uin == uin => {
                 account.epoch = account.epoch.max(epoch);
-                account.is_logged_in = true;
+                match identity {
+                    Some((name, avatar, send2me_id, is_logged_in, expired)) => {
+                        account.name = name.to_string();
+                        account.avatar = avatar.map(str::to_string);
+                        account.send2me_id = send2me_id.to_string();
+                        account.is_logged_in = is_logged_in;
+                        account.expired = expired;
+                    }
+                    None => {
+                        account.is_logged_in = true;
+                    }
+                }
             }
             slot => {
+                let (name, avatar, send2me_id, is_logged_in, expired) = identity
+                    .map(|(n, a, s, logged, exp)| {
+                        (
+                            n.to_string(),
+                            a.map(str::to_string),
+                            s.to_string(),
+                            logged,
+                            exp,
+                        )
+                    })
+                    .unwrap_or_default();
                 *slot = Some(AccountInfo {
                     uin: uin.to_string(),
-                    name: String::new(),
-                    avatar: None,
-                    send2me_id: String::new(),
-                    is_logged_in: true,
-                    expired: false,
+                    name,
+                    avatar,
+                    send2me_id,
+                    is_logged_in: is_logged_in || identity.is_none(),
+                    expired,
                     epoch,
                 });
             }
@@ -522,7 +601,16 @@ fn consumer_loop(
         let Some(slot) = current_client(&shared) else {
             continue;
         };
-        if slot.enqueue(ServerMsg::Event(wire)) == QueueOutcome::Overflow {
+        // Chunk oversize thread lists into multiple same-kind frames at
+        // enqueue (the attach snapshot is already per-thread), so no
+        // single frame can exceed the wire cap and force a detach loop.
+        // Chunks stream through the queue one at a time and the writer
+        // drains between them.
+        let msgs: Vec<ServerMsg> = chunk_wire_event(wire)
+            .into_iter()
+            .map(ServerMsg::Event)
+            .collect();
+        if slot.enqueue_many(msgs) == QueueOutcome::Overflow {
             // Slow viewer: disconnect rather than block the bridge thread.
             detach_client(&shared, slot.id);
         }
@@ -613,6 +701,81 @@ fn forward_show(shared: &BridgeShared, open_thread: Option<String>) -> bool {
     }
 }
 
+/// Split one wire event into same-kind frames whose threaded payloads stay
+/// under [`MAX_THREAD_CHUNK_BYTES`] (estimated by each thread's serialized
+/// JSON length). Only the thread-list variants split; everything else is a
+/// single frame. A thread larger than the budget travels alone in its own
+/// frame (a thread is atomic on the wire).
+fn chunk_wire_event(wire: WireEvent) -> Vec<WireEvent> {
+    chunk_wire_event_with_budget(wire, MAX_THREAD_CHUNK_BYTES)
+}
+
+fn chunk_wire_event_with_budget(wire: WireEvent, budget: usize) -> Vec<WireEvent> {
+    match wire {
+        WireEvent::Threads {
+            kind,
+            account,
+            epoch,
+            threads,
+            name,
+            avatar,
+            send2me_id,
+            is_logged_in,
+            expired,
+        } => split_threads(threads, budget)
+            .into_iter()
+            .map(|threads| WireEvent::Threads {
+                kind,
+                account: account.clone(),
+                epoch,
+                threads,
+                name: name.clone(),
+                avatar: avatar.clone(),
+                send2me_id: send2me_id.clone(),
+                is_logged_in,
+                expired,
+            })
+            .collect(),
+        WireEvent::HistoryThreadsLoaded {
+            threads,
+            account_uin,
+            epoch,
+        } => split_threads(threads, budget)
+            .into_iter()
+            .map(|threads| WireEvent::HistoryThreadsLoaded {
+                threads,
+                account_uin: account_uin.clone(),
+                epoch,
+            })
+            .collect(),
+        other => vec![other],
+    }
+}
+
+/// Greedily pack threads into chunks under `budget` estimated bytes
+/// (serialized thread JSON plus a small per-frame overhead allowance).
+/// An empty input still yields one empty chunk, preserving the original
+/// single-frame behavior for empty lists.
+fn split_threads(threads: Vec<Thread>, budget: usize) -> Vec<Vec<Thread>> {
+    const FRAME_OVERHEAD: usize = 1024;
+    let mut chunks: Vec<Vec<Thread>> = Vec::new();
+    let mut cur: Vec<Thread> = Vec::new();
+    let mut cur_bytes = FRAME_OVERHEAD;
+    for thread in threads {
+        let size = serde_json::to_vec(&thread).map_or(budget, |v| v.len());
+        if !cur.is_empty() && cur_bytes.saturating_add(size) > budget {
+            chunks.push(std::mem::take(&mut cur));
+            cur_bytes = FRAME_OVERHEAD;
+        }
+        cur_bytes = cur_bytes.saturating_add(size);
+        cur.push(thread);
+    }
+    if !cur.is_empty() || chunks.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 /// One attached viewer's outbound side: bounded queue, snapshot gate (keeps
 /// the attach snapshot contiguous against live events), and a shutdown-only
 /// socket clone so detach can force the reader/writer threads out.
@@ -629,6 +792,15 @@ impl ClientHandle {
     fn enqueue(&self, msg: ServerMsg) -> QueueOutcome {
         let _gate = lock(&self.gate);
         self.queue.push(msg, true)
+    }
+
+    /// Enqueue the chunks of one logical event. Multi-chunk batches stream
+    /// through without coalescing (coalescing would re-merge the chunks
+    /// into the oversize frame chunking exists to avoid); a single frame
+    /// keeps the normal superseding-coalesce behavior.
+    fn enqueue_many(&self, msgs: Vec<ServerMsg>) -> QueueOutcome {
+        let _gate = lock(&self.gate);
+        self.queue.push_many(msgs, true)
     }
 
     /// Enqueue a snapshot frame. The caller holds the gate and the attach
@@ -680,8 +852,40 @@ impl WriterQueue {
     /// into the new payload, so coalescing never silently drops a thread
     /// (the newest copy of each id wins). Entries from another account's
     /// frames are a stale generation and are not merged across.
-    fn push(&self, mut body: ServerMsg, bounded: bool) -> QueueOutcome {
-        let coalesce = matches!(&body, ServerMsg::Event(WireEvent::Threads { .. }));
+    fn push(&self, body: ServerMsg, bounded: bool) -> QueueOutcome {
+        self.push_inner(body, bounded, true)
+    }
+
+    /// Enqueue every frame of one logical (chunked) event in order,
+    /// returning the first non-`Queued` outcome. Multi-frame batches skip
+    /// coalescing so chunk frames stay separate; the queue lock is taken
+    /// and released per frame, so the writer drains between chunks and a
+    /// list larger than the queue byte bound can still stream through.
+    fn push_many(&self, bodies: Vec<ServerMsg>, bounded: bool) -> QueueOutcome {
+        if bodies.len() <= 1 {
+            return match bodies.into_iter().next() {
+                Some(body) => self.push_inner(body, bounded, true),
+                None => QueueOutcome::Closed,
+            };
+        }
+        let mut last = QueueOutcome::Closed;
+        for body in bodies {
+            last = self.push_inner(body, bounded, false);
+            if !matches!(last, QueueOutcome::Queued(_)) {
+                return last;
+            }
+        }
+        last
+    }
+
+    fn push_inner(
+        &self,
+        mut body: ServerMsg,
+        bounded: bool,
+        allow_coalesce: bool,
+    ) -> QueueOutcome {
+        let coalesce =
+            allow_coalesce && matches!(&body, ServerMsg::Event(WireEvent::Threads { .. }));
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut state = lock(&self.state);
         if state.closed {
@@ -858,10 +1062,25 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         return;
     };
     let _ = reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    // Absolute handshake deadline + frame cap: a peer drip-feeding garbage
+    // frames resets nothing — every read/write below gets only the time
+    // remaining, and at most 3 frames (good or bad) are tolerated.
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut handshake_frames = 0usize;
     // A decode failure is recoverable (`InvalidData`): reply and keep
     // reading for the Hello. A fatal oversize frame (`InvalidInput`) or
     // EOF/timeout closes the connection.
     let first = loop {
+        handshake_frames += 1;
+        if handshake_frames > 3 {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        let _ = reader.set_read_timeout(Some(remaining));
+        let _ = writer.set_write_timeout(Some(remaining));
         match ipc::read_envelope::<ClientMsg>(&mut reader) {
             Ok(envelope) => break envelope.body,
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
@@ -1068,6 +1287,8 @@ fn attach_connection(
     super::daemon::stop_ringing();
 
     let writer_shared = shared.clone();
+    // The writer thread must never wedge forever on a dead socket.
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
     let spawned = std::thread::Builder::new()
         .name("ipc-bridge-writer".into())
         .spawn(move || writer_loop(writer_shared, id, queue, writer));
@@ -1185,4 +1406,110 @@ fn attach_connection(
         }
     }
     detach_client(&shared, id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::SnapshotKind;
+
+    fn thread_with_preview(id: &str, preview_len: usize) -> Thread {
+        Thread {
+            id: id.to_string(),
+            preview: "x".repeat(preview_len),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn startup_event_populates_cache_account_identity() {
+        let mut cache = SnapshotCache::default();
+        let changed = cache.apply(&GuiEvent::StartupThreadsLoaded {
+            account: "123".to_string(),
+            epoch: 7,
+            threads: vec![thread_with_preview("t1", 0)],
+            name: "An".to_string(),
+            avatar: Some("a.png".to_string()),
+            send2me_id: "s2m".to_string(),
+            is_logged_in: true,
+            expired: false,
+        });
+        assert!(changed);
+        let account = cache.account.expect("cache account populated");
+        assert_eq!(account.uin, "123");
+        assert_eq!(account.name, "An");
+        assert_eq!(account.avatar.as_deref(), Some("a.png"));
+        assert_eq!(account.send2me_id, "s2m");
+        assert!(account.is_logged_in);
+        assert!(!account.expired);
+        assert_eq!(account.epoch, 7);
+    }
+
+    #[test]
+    fn chunk_wire_event_splits_oversize_thread_lists() {
+        // ~600 bytes of serialized thread each, budget fits about two.
+        let threads: Vec<Thread> = (0..5)
+            .map(|i| thread_with_preview(&format!("t{i}"), 400))
+            .collect();
+        let wire = WireEvent::Threads {
+            kind: SnapshotKind::Normal,
+            account: "123".to_string(),
+            epoch: 4,
+            threads,
+            name: String::new(),
+            avatar: None,
+            send2me_id: String::new(),
+            is_logged_in: false,
+            expired: false,
+        };
+        let chunks = chunk_wire_event_with_budget(wire, 2048);
+        assert!(chunks.len() > 1, "oversize list must split: {}", chunks.len());
+        let total: usize = chunks
+            .iter()
+            .map(|c| match c {
+                WireEvent::Threads { threads, .. } => threads.len(),
+                other => panic!("expected Threads chunk, got {other:?}"),
+            })
+            .sum();
+        assert_eq!(total, 5, "no thread may be lost across chunks");
+
+        let hist = WireEvent::HistoryThreadsLoaded {
+            threads: (0..5)
+                .map(|i| thread_with_preview(&format!("t{i}"), 400))
+                .collect(),
+            account_uin: "123".to_string(),
+            epoch: 4,
+        };
+        let chunks = chunk_wire_event_with_budget(hist, 2048);
+        assert!(chunks.len() > 1);
+    }
+
+    #[test]
+    fn chunk_wire_event_keeps_small_and_empty_lists_single() {
+        let small = WireEvent::Threads {
+            kind: SnapshotKind::Live,
+            account: "123".to_string(),
+            epoch: 4,
+            threads: vec![thread_with_preview("t1", 0)],
+            name: String::new(),
+            avatar: None,
+            send2me_id: String::new(),
+            is_logged_in: false,
+            expired: false,
+        };
+        assert_eq!(chunk_wire_event(small).len(), 1);
+
+        let empty = WireEvent::Threads {
+            kind: SnapshotKind::Normal,
+            account: "123".to_string(),
+            epoch: 4,
+            threads: vec![],
+            name: String::new(),
+            avatar: None,
+            send2me_id: String::new(),
+            is_logged_in: false,
+            expired: false,
+        };
+        assert_eq!(chunk_wire_event(empty).len(), 1);
+    }
 }
