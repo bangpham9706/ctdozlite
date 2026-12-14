@@ -171,12 +171,18 @@ pub fn set_active_uin(uin: &str) {
 /// is stored exactly as given (including `0`), even when the uin is unchanged.
 /// An empty or unsafe uin clears the active account, matching
 /// [`set_active_uin`]. No file IO or other side effects.
+///
+/// Callers must skip adoption entirely when signed out: never adopt epoch
+/// `0` for a signed-out account (for example when a snapshot carries no
+/// account). Stamping `0` would make later epoch-scoped events look stale
+/// against a freshly signed-in session, so production code goes through the
+/// signed-in branches only.
 pub fn adopt_active_account(uin: &str, epoch: u64) {
     let next = if is_safe_uin(uin) { uin } else { "" };
     if let Ok(mut guard) = ACTIVE_UIN.write() {
         *guard = next.to_string();
+        ACCOUNT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
     }
-    ACCOUNT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Monotonic generation counter incremented every time [`set_active_uin`] switches account.
@@ -686,11 +692,41 @@ pub fn delete_saved_account(uin: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    // The active account statics are process-global, so tests that mutate
+    // them serialize on this lock and restore the previous values on drop,
+    // even when a test panics.
+    static ADOPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Restores the previous active uin/epoch when dropped.
+    struct ActiveAccountGuard {
+        uin: String,
+        epoch: u64,
+    }
+
+    impl Drop for ActiveAccountGuard {
+        fn drop(&mut self) {
+            adopt_active_account(&self.uin, self.epoch);
+        }
+    }
+
+    fn lock_adopt_tests() -> std::sync::MutexGuard<'static, ()> {
+        ADOPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Snapshot the current statics; call only while holding the test lock.
+    fn snapshot_active_account() -> ActiveAccountGuard {
+        ActiveAccountGuard {
+            uin: active_uin(),
+            epoch: account_epoch(),
+        }
+    }
+
     #[test]
     fn adopt_active_account_sets_exact_values_without_bumping() {
-        // Statics are process-global: save and restore the previous values.
-        let prev_uin = active_uin();
-        let prev_epoch = account_epoch();
+        let _lock = lock_adopt_tests();
+        let _restore = snapshot_active_account();
 
         adopt_active_account("123456789", 42);
         assert_eq!(active_uin(), "123456789");
@@ -703,10 +739,35 @@ mod tests {
 
         // The epoch is stored exactly as given, even when it goes down / is 0,
         // and an empty uin clears the active account (as in set_active_uin("")).
+        // Callers skip adoption entirely when signed out; production code must
+        // never rely on this signed-out form (see the fn docs).
         adopt_active_account("", 0);
         assert_eq!(active_uin(), "");
         assert_eq!(account_epoch(), 0);
+    }
 
-        adopt_active_account(&prev_uin, prev_epoch);
+    #[test]
+    fn adopt_active_account_with_unsafe_uin_clears_account_and_stores_epoch() {
+        let _lock = lock_adopt_tests();
+        let _restore = snapshot_active_account();
+        let too_long = "a".repeat(65);
+
+        // Unsafe uins (path separators, whitespace, non-ASCII, over the
+        // 64-byte cap) clear the active account like an empty uin, while
+        // the adopted epoch is still stored exactly as given.
+        for unsafe_uin in ["bad/path", "../123", "has space", "xin chào", too_long.as_str()] {
+            adopt_active_account(unsafe_uin, 77);
+            assert_eq!(
+                active_uin(),
+                "",
+                "unsafe uin {unsafe_uin:?} must clear the active account"
+            );
+            assert_eq!(account_epoch(), 77);
+        }
+
+        // Safe uins with `-`/`_` are stored verbatim.
+        adopt_active_account("abc-123_XYZ", 5);
+        assert_eq!(active_uin(), "abc-123_XYZ");
+        assert_eq!(account_epoch(), 5);
     }
 }
