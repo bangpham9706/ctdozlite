@@ -7,7 +7,7 @@
 
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use egui::epaint::{Galley, Shape, TextShape};
 use egui::{Color32, LayerId, Pos2, Rect, TextureHandle, TextureId, TextureOptions};
@@ -19,6 +19,9 @@ const VS16: char = '\u{fe0f}';
 /// Image side relative to the font row height; about 1.15 em for the bundled fonts.
 const IMAGE_SCALE: f32 = 0.92;
 const MAX_EMOJI_TEXTURES: usize = 192;
+/// Stack buffer for the longest emoji sequence key (the bundled pack's longest is
+/// 32 UTF-8 bytes); sequences that do not fit simply stop matching.
+const KEY_BUF_BYTES: usize = 64;
 
 struct EmojiIndex {
     images: HashMap<&'static str, &'static [u8]>,
@@ -85,37 +88,52 @@ fn text_by_default(c: char) -> bool {
     (c as u32) < 0x2000 || (0x2000..=0x25FF).contains(&(c as u32))
 }
 
-/// Find emoji sequences in `chars`, longest match first. U+FE0F is ignored when matching and
-/// consumed as part of the sequence it follows.
-fn find_emoji(index: &EmojiIndex, chars: &[char]) -> Vec<EmojiSpan> {
+/// Find emoji sequences in the characters at `0..len` (read through `char_at`), longest match
+/// first. U+FE0F is ignored when matching and consumed as part of the sequence it follows.
+fn find_emoji(
+    index: &EmojiIndex,
+    len: usize,
+    char_at: impl Fn(usize) -> char,
+) -> Vec<EmojiSpan> {
     let mut spans = Vec::new();
+    let mut key_buf = [0u8; KEY_BUF_BYTES];
     let mut i = 0;
-    while i < chars.len() {
-        if !index.starts.contains(&chars[i]) {
+    while i < len {
+        let first = char_at(i);
+        if !index.starts.contains(&first) {
             i += 1;
             continue;
         }
-        let mut key = String::new();
+        let mut key_len = 0;
         let mut key_chars = 0;
         let mut best: Option<EmojiSpan> = None;
-        for (j, &c) in chars.iter().enumerate().skip(i) {
+        for j in i..len {
+            let c = char_at(j);
             if c != VS16 {
                 key_chars += 1;
                 if key_chars > index.max_chars {
                     break;
                 }
-                key.push(c);
+                let mut utf8 = [0u8; 4];
+                let encoded = c.encode_utf8(&mut utf8);
+                if key_len + encoded.len() > key_buf.len() {
+                    break;
+                }
+                key_buf[key_len..key_len + encoded.len()].copy_from_slice(encoded.as_bytes());
+                key_len += encoded.len();
             }
-            if let Some((&k, _)) = index.images.get_key_value(key.as_str()) {
-                best = Some(EmojiSpan {
-                    start: i,
-                    len: j + 1 - i,
-                    key: k,
-                });
+            if let Ok(key) = std::str::from_utf8(&key_buf[..key_len]) {
+                if let Some((&k, _)) = index.images.get_key_value(key) {
+                    best = Some(EmojiSpan {
+                        start: i,
+                        len: j + 1 - i,
+                        key: k,
+                    });
+                }
             }
         }
         match best {
-            Some(span) if span.len == 1 && text_by_default(chars[i]) => i += 1,
+            Some(span) if span.len == 1 && text_by_default(first) => i += 1,
             Some(span) => {
                 spans.push(span);
                 i += span.len;
@@ -147,8 +165,7 @@ fn galley_placements(index: &EmojiIndex, galley: &Galley) -> Vec<Placement> {
     }
     let mut out = Vec::new();
     for (row_idx, row) in galley.rows.iter().enumerate() {
-        let chars: Vec<char> = row.glyphs.iter().map(|g| g.chr).collect();
-        for span in find_emoji(index, &chars) {
+        for span in find_emoji(index, row.glyphs.len(), |i| row.glyphs[i].chr) {
             out.push(Placement {
                 row: row_idx,
                 glyphs: span.start..span.start + span.len,
@@ -323,15 +340,24 @@ fn paint_hit(
     images: &mut Vec<Shape>,
 ) {
     let tint = Color32::WHITE.gamma_multiply(text.opacity_factor);
-    let mut galley: Galley = (*text.galley).clone();
+    // Resolve what can actually be painted first: a failed texture must not force a
+    // full galley clone.
+    let mut painted = Vec::new();
     for placement in placements {
         let (Some(&id), Some(rect)) = (
             ids.get(placement.key),
-            image_rect(&galley, text.pos, placement),
+            image_rect(&text.galley, text.pos, placement),
         ) else {
             continue;
         };
-        hide_glyphs(&mut galley, placement.row, placement.glyphs.clone());
+        painted.push((id, rect, placement.row, placement.glyphs.clone()));
+    }
+    if painted.is_empty() {
+        return;
+    }
+    let galley = std::sync::Arc::make_mut(&mut text.galley);
+    for (id, rect, row, glyphs) in painted {
+        hide_glyphs(galley, row, glyphs);
         images.push(Shape::image(
             id,
             rect,
@@ -339,5 +365,4 @@ fn paint_hit(
             tint,
         ));
     }
-    text.galley = Arc::new(galley);
 }

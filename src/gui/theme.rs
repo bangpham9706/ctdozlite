@@ -949,7 +949,6 @@ pub mod lucide {
     pub const IMAGE: &str = "\u{e0f6}";
     pub const PAPERCLIP: &str = "\u{e12d}";
     pub const CHECK: &str = "\u{e06c}";
-    pub const CHECK_CHECK: &str = "\u{e38e}";
     pub const MESSAGE_SQUARE: &str = "\u{e117}";
     pub const USERS: &str = "\u{e1a4}";
     pub const USER_PLUS: &str = "\u{e1a2}";
@@ -960,7 +959,6 @@ pub mod lucide {
     pub const COPY: &str = "\u{e09e}";
     pub const STAR: &str = "\u{e176}";
     pub const GLOBE: &str = "\u{e0e8}";
-    pub const LINK: &str = "\u{e102}";
     pub const EXTERNAL_LINK: &str = "\u{e0b9}";
     pub const X: &str = "\u{e1b2}";
     pub const PLUS: &str = "\u{e13d}";
@@ -988,7 +986,6 @@ pub mod lucide {
     pub const NEWSPAPER: &str = "\u{e124}";
     pub const QUOTE: &str = "\u{e239}";
     pub const FORWARD: &str = "\u{e229}";
-    pub const SHARE_2: &str = "\u{e156}";
     pub const TRASH_2: &str = "\u{e18e}";
     pub const INFO: &str = "\u{e0f9}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
@@ -1166,22 +1163,6 @@ pub(super) fn draw_icon_play(
         Pos2::new(center.x - r * 0.55, center.y + r * 0.85),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
-/// Draw a crisp vector pause icon (two vertical bars).
-pub(super) fn draw_icon_pause(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
-    let bar_w = (size * 0.18).clamp(2.0, 4.0);
-    let bar_h = (size * 0.65).max(6.0);
-    let gap = (size * 0.22).max(3.0);
-    let b1 = Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bar_w, bar_h));
-    let b2 = Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bar_w, bar_h));
-    painter.rect_filled(b1, Rounding::same(1.0), color);
-    painter.rect_filled(b2, Rounding::same(1.0), color);
 }
 
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).
@@ -1515,11 +1496,6 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
-}
-
-#[allow(dead_code)]
-pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
-    setup_custom_fonts_with_choice(ctx, "default");
 }
 
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {

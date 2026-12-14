@@ -68,6 +68,26 @@ fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
     crate::chat::merge_sent_message(thread, message);
 }
 
+/// Merge the incoming thread's mute state into an existing thread after a thread merge.
+fn merge_thread_muted_state(
+    existing: &mut Thread,
+    settings_muted_until: Option<i64>,
+    incoming_settings_fresh: bool,
+    now_ts: i64,
+) {
+    if let Some(until) = settings_muted_until {
+        existing.presentation.muted = true;
+        existing.unread.muted = true;
+        existing.unread.muted_until = (until > 0).then_some(until);
+    } else if incoming_settings_fresh {
+        existing.presentation.muted = existing.unread.is_muted_at(now_ts);
+    } else if existing.unread.muted_until.is_some_and(|u| u <= now_ts) {
+        existing.presentation.muted = false;
+        existing.unread.muted = false;
+        existing.unread.muted_until = None;
+    }
+}
+
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2609,6 +2629,17 @@ pub(super) struct MentionProfileSheet {
     pub is_group_context: bool,
 }
 
+/// Sender avatar/name lookups for the open group chat.
+///
+/// Rebuilding them from every direct thread each frame is wasteful, so they are kept
+/// until the cheap input version `(threads len, group id, member count)` changes.
+#[derive(Default)]
+pub(super) struct GroupSenderMaps {
+    version: Option<(usize, String, usize)>,
+    avatars: std::sync::Arc<HashMap<String, String>>,
+    names: std::sync::Arc<HashMap<String, String>>,
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -2687,7 +2718,6 @@ pub struct ZaloGuiApp {
     thread_list_cache: crate::gui::workspace::ThreadListCache,
     /// LLM connection test result (transient, not persisted).
     llm_test_result: Option<String>,
-    llm_test_pending: bool,
     profile_menu_open: bool,
     sync_popover_open: bool,
     sync_btn_rect: Option<Rect>,
@@ -2768,6 +2798,9 @@ pub struct ZaloGuiApp {
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
+    /// Sender avatar/name maps for the open group chat, rebuilt only when their cheap
+    /// input version (thread count, group id, member count) changes.
+    group_sender_maps: GroupSenderMaps,
     fetching_group_members: HashSet<String>,
     group_member_search: String,
     /// Group Workspace: ghi chú đang sửa theo thread (thread_id → text).
@@ -2922,7 +2955,6 @@ pub struct ZaloGuiApp {
     /// Whether the first frame opens the window maximized.
     maximize_on_start: bool,
     event_rx: Receiver<GuiEvent>,
-    #[allow(dead_code)]
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
@@ -3266,7 +3298,6 @@ impl ZaloGuiApp {
             last_sidebar_rail: false,
             thread_list_cache: None,
             llm_test_result: None,
-            llm_test_pending: false,
             profile_menu_open: false,
             sync_popover_open: false,
             sync_btn_rect: None,
@@ -3339,6 +3370,7 @@ impl ZaloGuiApp {
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
             group_members_map: HashMap::new(),
+            group_sender_maps: GroupSenderMaps::default(),
             fetching_group_members: HashSet::new(),
             group_member_search: String::new(),
             group_note_drafts: HashMap::new(),
@@ -3698,22 +3730,6 @@ pub(crate) fn handle_sticker_fetch_failure_ex(
     if permanent {
         failures.insert(key.to_string(), (MAX_STICKER_FETCH_ATTEMPTS, now));
         return false;
-    }
-    record_sticker_fetch_failure(failures, key, now);
-    false
-}
-
-/// Handles a failed download while keeping failed non-call keys inside `loading` until cooldown/cap.
-/// Returns `true` when `key` is a remote call video texture whose cached handle should be removed.
-pub(crate) fn handle_sticker_fetch_failure(
-    loading: &mut HashSet<String>,
-    failures: &mut HashMap<String, (u8, std::time::Instant)>,
-    key: &str,
-    now: std::time::Instant,
-) -> bool {
-    if is_call_texture_key(key) {
-        loading.remove(key);
-        return key.starts_with("call_remote_video");
     }
     record_sticker_fetch_failure(failures, key, now);
     false
@@ -4324,19 +4340,6 @@ impl ZaloGuiApp {
             .unwrap_or_default();
     }
 
-    /// Bật/tắt lưu tin + đồng bộ star 2 chiều (WaveA2).
-    pub(super) fn toggle_saved_for(&mut self, thread_id: &str, msg_id: &str, starred: bool) {
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-            if starred {
-                let _ = st.save_message_item(msg_id, thread_id, now);
-            } else {
-                let _ = st.unsave_message_item(msg_id);
-            }
-        }
-        self.refresh_saved_items();
-    }
     /// Toast các tin đã lưu tới hạn (WaveA2). Gọi mỗi lần mở hộp Đã lưu / tick 2s.
     /// `due_at` nối scheduler: dùng format_schedule_time + toast, không gửi tin.
     pub(super) fn toast_due_saved(&mut self) {
@@ -5068,6 +5071,31 @@ impl ZaloGuiApp {
         self.backup_status.clear();
     }
 
+    /// Drop per-account workspace caches: group notes/watch/stats, doc previews and scripts.
+    /// Called when the account changes or its thread list is reloaded.
+    fn clear_workspace_caches(&mut self) {
+        self.group_note_drafts.clear();
+        self.group_note_loaded.clear();
+        self.group_note_edited_at.clear();
+        self.group_note_save_retry_at.clear();
+        self.group_note_saved_label.clear();
+        self.group_watch_inputs.clear();
+        self.group_watch_cache.clear();
+        self.group_stats_cache.clear();
+        self.doc_previews.clear();
+        self.doc_preview_blobs.clear();
+        self.doc_preview_thumbs.clear();
+        self.doc_viewer_textures = None;
+        self.script_list_cache.clear();
+        self.script_editing_id = None;
+        self.script_output.clear();
+        self.group_note_loading.clear();
+        self.group_note_load_error.clear();
+        self.group_stats_loading.clear();
+        self.group_summary_pending = None;
+        self.group_jump_pending = None;
+    }
+
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
         let prev_uin = self.user_uin.clone();
@@ -5112,26 +5140,7 @@ impl ZaloGuiApp {
         self.reset_qr_loading("Đang xin mã QR mới…");
         self.status_msg = "Đã đăng xuất".into();
         // Đăng xuất → cache nhóm không còn giá trị.
-        self.group_note_drafts.clear();
-        self.group_note_loaded.clear();
-        self.group_note_edited_at.clear();
-        self.group_note_save_retry_at.clear();
-        self.group_note_saved_label.clear();
-        self.group_watch_inputs.clear();
-        self.group_watch_cache.clear();
-        self.group_stats_cache.clear();
-        self.doc_previews.clear();
-        self.doc_preview_blobs.clear();
-        self.doc_preview_thumbs.clear();
-        self.doc_viewer_textures = None;
-        self.script_list_cache.clear();
-        self.script_editing_id = None;
-        self.script_output.clear();
-        self.group_note_loading.clear();
-        self.group_note_load_error.clear();
-        self.group_stats_loading.clear();
-        self.group_summary_pending = None;
-        self.group_jump_pending = None;
+        self.clear_workspace_caches();
         self.saved_items.clear();
         self.scheduled_items.clear();
         self.clear_pending_texture_uploads();
@@ -5514,26 +5523,7 @@ impl ZaloGuiApp {
                         self.image_viewer = None;
                         self.image_print_modal = None;
                         self.flush_group_note_pending();
-                        self.group_note_drafts.clear();
-                        self.group_note_loaded.clear();
-                        self.group_note_edited_at.clear();
-                        self.group_note_save_retry_at.clear();
-                        self.group_note_saved_label.clear();
-                        self.group_watch_inputs.clear();
-                        self.group_watch_cache.clear();
-                        self.group_stats_cache.clear();
-                        self.doc_previews.clear();
-                        self.doc_preview_blobs.clear();
-                        self.doc_preview_thumbs.clear();
-                        self.doc_viewer_textures = None;
-                        self.script_list_cache.clear();
-                        self.script_editing_id = None;
-                        self.script_output.clear();
-                        self.group_note_loading.clear();
-                        self.group_note_load_error.clear();
-                        self.group_stats_loading.clear();
-                        self.group_summary_pending = None;
-                        self.group_jump_pending = None;
+                        self.clear_workspace_caches();
                         self.clear_map_cache_and_viewer();
                         self.clear_pending_texture_uploads();
                         self.reset_archived_chat_state(Some(&uin));
@@ -5756,17 +5746,12 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 crate::chat::merge_thread_into(existing, nt, true);
-                                if let Some(until) = settings_muted_until {
-                                    existing.presentation.muted = true;
-                                    existing.unread.muted = true;
-                                    existing.unread.muted_until = (until > 0).then_some(until);
-                                } else if incoming_settings_fresh {
-                                    existing.presentation.muted = existing.unread.is_muted_at(now_ts);
-                                } else if existing.unread.muted_until.is_some_and(|u| u <= now_ts) {
-                                    existing.presentation.muted = false;
-                                    existing.unread.muted = false;
-                                    existing.unread.muted_until = None;
-                                }
+                                merge_thread_muted_state(
+                                    existing,
+                                    settings_muted_until,
+                                    incoming_settings_fresh,
+                                    now_ts,
+                                );
                                 if was_empty
                                     && existing.unread.last_seen_id.is_none()
                                     && !parked_live
@@ -5935,17 +5920,12 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 crate::chat::merge_thread_into(existing, nt, true);
-                                if let Some(until) = settings_muted_until {
-                                    existing.presentation.muted = true;
-                                    existing.unread.muted = true;
-                                    existing.unread.muted_until = (until > 0).then_some(until);
-                                } else if incoming_settings_fresh {
-                                    existing.presentation.muted = existing.unread.is_muted_at(now_ts);
-                                } else if existing.unread.muted_until.is_some_and(|u| u <= now_ts) {
-                                    existing.presentation.muted = false;
-                                    existing.unread.muted = false;
-                                    existing.unread.muted_until = None;
-                                }
+                                merge_thread_muted_state(
+                                    existing,
+                                    settings_muted_until,
+                                    incoming_settings_fresh,
+                                    now_ts,
+                                );
                             } else if !nt.id.is_empty() && nt.id != "0" {
                                 // Brand-new thread chưa có read-point (#1445): đây là lần
                                 // đầu thấy thread (history load hoặc poll đầu), KHÔNG
@@ -6181,26 +6161,7 @@ impl ZaloGuiApp {
                         *watch = (String::new(), 0, Vec::new());
                     }
                     // Group Workspace cache theo DB cũ → xoá cùng.
-                    self.group_note_drafts.clear();
-                    self.group_note_loaded.clear();
-                    self.group_note_edited_at.clear();
-                    self.group_note_save_retry_at.clear();
-                    self.group_note_saved_label.clear();
-                    self.group_watch_inputs.clear();
-                    self.group_watch_cache.clear();
-                    self.group_stats_cache.clear();
-                    self.doc_previews.clear();
-                    self.doc_preview_blobs.clear();
-                    self.doc_preview_thumbs.clear();
-                    self.doc_viewer_textures = None;
-                    self.script_list_cache.clear();
-                    self.script_editing_id = None;
-                    self.script_output.clear();
-                    self.group_note_loading.clear();
-                    self.group_note_load_error.clear();
-                    self.group_stats_loading.clear();
-                    self.group_summary_pending = None;
-                    self.group_jump_pending = None;
+                    self.clear_workspace_caches();
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
@@ -6280,26 +6241,7 @@ impl ZaloGuiApp {
                     self.hydrated_threads.clear();
                     self.hydrating_threads.clear();
                     self.vanish_user_disabled.clear();
-                    self.group_note_drafts.clear();
-                    self.group_note_loaded.clear();
-                    self.group_note_edited_at.clear();
-                    self.group_note_save_retry_at.clear();
-                    self.group_note_saved_label.clear();
-                    self.group_watch_inputs.clear();
-                    self.group_watch_cache.clear();
-                    self.group_stats_cache.clear();
-                    self.doc_previews.clear();
-                    self.doc_preview_blobs.clear();
-                    self.doc_preview_thumbs.clear();
-                    self.doc_viewer_textures = None;
-                    self.script_list_cache.clear();
-                    self.script_editing_id = None;
-                    self.script_output.clear();
-                    self.group_note_loading.clear();
-                    self.group_note_load_error.clear();
-                    self.group_stats_loading.clear();
-                    self.group_summary_pending = None;
-                    self.group_jump_pending = None;
+                    self.clear_workspace_caches();
                     self.draft_map.clear();
                     self.draft_reply_map.clear();
                     self.draft_threads.clear();

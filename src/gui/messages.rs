@@ -1827,17 +1827,6 @@ fn is_all_mention(mention_with_at: &str) -> bool {
     )
 }
 
-#[allow(dead_code)]
-fn render_markdown_inline_rich(
-    ui: &mut egui::Ui,
-    text: &str,
-    base_size: f32,
-    base_color: Color32,
-    pal: &ThemePalette,
-) -> Option<String> {
-    render_markdown_inline_rich_opts(ui, text, base_size, base_color, pal, true)
-}
-
 fn render_markdown_inline_rich_opts(
     ui: &mut egui::Ui,
     text: &str,
@@ -6759,8 +6748,6 @@ pub(super) fn render_chat_bubble(
 #[derive(Clone, PartialEq)]
 pub(super) enum BubbleAction {
     Reply,
-    #[allow(dead_code)]
-    Mention(String),
     JumpToQuoted(String),
     Forward,
     /// Open the "who reacted" dialog for this message.

@@ -3045,9 +3045,15 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Âm lượng Micro:").color(pal.text_primary).size(12.8));
                                                     let mut gain_val = self.settings.mic_gain_percent;
-                                                    if ui.add(egui::Slider::new(&mut gain_val, 0..=200).suffix("%")).changed() {
+                                                    let gain_resp = ui.add(egui::Slider::new(&mut gain_val, 0..=200).suffix("%"));
+                                                    if gain_resp.changed() {
                                                         self.settings.mic_gain_percent = gain_val;
                                                         crate::media::set_mic_gain_percent(gain_val);
+                                                    }
+                                                    // Persist once per drag instead of writing the settings file every frame.
+                                                    if gain_resp.drag_stopped()
+                                                        || (gain_resp.changed() && !gain_resp.dragged())
+                                                    {
                                                         self.settings.save();
                                                     }
                                                 });
@@ -5524,7 +5530,6 @@ impl ZaloGuiApp {
                                                             &self.settings.llm_model.clone(),
                                                         ).ep;
                                                         self.llm_test_result = Some(format!("{} · {}", ep.source, ep.model));
-                                                        self.llm_test_pending = true;
                                                     }
                                                     if let Some(ref r) = self.llm_test_result {
                                                         ui.label(RichText::new(format!("→ {r}")).color(pal.text_secondary).size(11.8));

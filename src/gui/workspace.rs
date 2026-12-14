@@ -72,13 +72,6 @@ pub(crate) fn compute_compact_drawer_width(screen_w: f32) -> f32 {
     }
 }
 
-/// Computes total width reserved for the right-aligned action buttons in the Chat Header.
-pub(crate) fn compute_chat_header_actions_width(is_group: bool, is_narrow_w: bool) -> f32 {
-    // Buttons: search(34) + vanish(34) + audio(34) + video(96 or 34) + divider(8) + drawer(34) + gaps(20)
-    let vid_w = if is_group && !is_narrow_w { 96.0 } else { 34.0 };
-    34.0 * 4.0 + vid_w + 8.0 + 5.0 * 4.0 + 8.0
-}
-
 /// Computes exact width reserved for the Chat Header right action cluster accounting for
 /// narrow-mode compaction and whether voice/video call buttons are shown.
 pub(crate) fn compute_chat_header_actions_width_exact(
@@ -1987,7 +1980,11 @@ impl ZaloGuiApp {
                             && sidebar_stranger_box.count > 0;
                         let mut stranger_box_drawn = !show_stranger_box_row;
                         for &i in &filtered_indices {
-                            let (is_user_pinned, row_latest_ts) = {
+                            // Placing the stranger box row needs every row's pinned state and
+                            // newest timestamp, so those are computed until it is drawn.
+                            let stranger_anchor = if stranger_box_drawn {
+                                None
+                            } else {
                                 let t = &self.threads[i];
                                 let pinned = t.presentation.pinned
                                     || self.settings.pinned_threads.contains(&t.id)
@@ -1996,43 +1993,33 @@ impl ZaloGuiApp {
                                         t.is_group,
                                         &self.settings.pinned_threads,
                                     );
+                                // Messages stay sorted by timestamp, so the last one is newest.
                                 let latest = t
                                     .messages
-                                    .iter()
+                                    .last()
                                     .map(|m| normalize_ts_ms(m.ts))
-                                    .max()
                                     .unwrap_or(0)
                                     .max(normalize_ts_ms(t.presentation.last_message_ts));
-                                (pinned, latest)
+                                Some((pinned, latest))
                             };
-                            if !stranger_box_drawn
-                                && !is_user_pinned
-                                && (sidebar_stranger_box.latest_ts == 0
-                                    || normalize_ts_ms(sidebar_stranger_box.latest_ts)
-                                        >= row_latest_ts)
-                            {
-                                stranger_box_drawn = true;
-                                self.render_stranger_box_row(
-                                    ui,
-                                    pal,
-                                    sidebar_is_rail,
-                                    row_target_w,
-                                    &sidebar_stranger_box,
-                                    now_unix,
-                                );
+                            if let Some((is_user_pinned, row_latest_ts)) = stranger_anchor {
+                                if !is_user_pinned
+                                    && (sidebar_stranger_box.latest_ts == 0
+                                        || normalize_ts_ms(sidebar_stranger_box.latest_ts)
+                                            >= row_latest_ts)
+                                {
+                                    stranger_box_drawn = true;
+                                    self.render_stranger_box_row(
+                                        ui,
+                                        pal,
+                                        sidebar_is_rail,
+                                        row_target_w,
+                                        &sidebar_stranger_box,
+                                        now_unix,
+                                    );
+                                }
                             }
                             let t = &self.threads[i];
-                            let is_selected = i == self.selected_thread_index;
-                            let is_pinned_cloud = is_user_pinned;
-                            let is_muted = crate::unread::is_thread_muted(
-                                &self.settings.muted_threads,
-                                t,
-                                now_unix,
-                            );
-                            let is_hidden = self.settings.hidden_threads.contains(&t.id)
-                                || t.presentation.hidden;
-                            let is_archived_now = self.is_thread_archived(&t.id, t.is_group);
-                            let cur_label = self.settings.thread_labels.get(&t.id).cloned();
                             let row_height = if sidebar_is_rail { 50.0 } else { 58.0 };
                             let (alloc_rect, row_resp) = ui.allocate_exact_size(
                                 Vec2::new(row_target_w, row_height),
@@ -2044,6 +2031,29 @@ impl ZaloGuiApp {
                             if !ui.is_rect_visible(row_rect) {
                                 continue;
                             }
+                            let is_selected = i == self.selected_thread_index;
+                            let is_user_pinned = match stranger_anchor {
+                                Some((pinned, _)) => pinned,
+                                None => {
+                                    t.presentation.pinned
+                                        || self.settings.pinned_threads.contains(&t.id)
+                                        || crate::chat::is_pinned_in_list(
+                                            &t.id,
+                                            t.is_group,
+                                            &self.settings.pinned_threads,
+                                        )
+                                }
+                            };
+                            let is_pinned_cloud = is_user_pinned;
+                            let is_muted = crate::unread::is_thread_muted(
+                                &self.settings.muted_threads,
+                                t,
+                                now_unix,
+                            );
+                            let is_hidden = self.settings.hidden_threads.contains(&t.id)
+                                || t.presentation.hidden;
+                            let is_archived_now = self.is_thread_archived(&t.id, t.is_group);
+                            let cur_label = self.settings.thread_labels.get(&t.id).cloned();
 
                             let bg = if is_selected {
                                 pal.bg_selected
@@ -7476,7 +7486,6 @@ impl ZaloGuiApp {
                                     || "nhom".contains(&q_fold)
                                 {
                                     mention_candidates.push(MentionCandidate {
-                                        id: "-1".to_string(),
                                         name: "All".to_string(),
                                         avatar: None,
                                         role: "Nhac ca nhom (@All)".to_string(),
@@ -7491,7 +7500,6 @@ impl ZaloGuiApp {
                                         }
                                         if q_trim.is_empty() {
                                             mention_candidates.push(MentionCandidate {
-                                                id: m.id.clone(),
                                                 name: m.name.clone(),
                                                 avatar: m.avatar.clone(),
                                                 role: m.role.clone(),
@@ -7503,7 +7511,6 @@ impl ZaloGuiApp {
                                                 || m_fold.contains(&q_fold)
                                             {
                                                 mention_candidates.push(MentionCandidate {
-                                                    id: m.id.clone(),
                                                     name: m.name.clone(),
                                                     avatar: m.avatar.clone(),
                                                     role: m.role.clone(),
@@ -7528,7 +7535,6 @@ impl ZaloGuiApp {
                                         || p_fold.contains(&q_fold)
                                     {
                                         mention_candidates.push(MentionCandidate {
-                                            id: thread_id.clone(),
                                             name: p_name,
                                             avatar: thread_avatar.clone(),
                                             role: "Ban be".to_string(),
@@ -7623,37 +7629,62 @@ impl ZaloGuiApp {
                     }
                     let render_limit = self.chat_render_window.1;
                     let mut widen_window = false;
-                    // Group sender -> avatar and display name map, built once per frame
-                    let (member_avatar_by_key, member_name_by_uid): (HashMap<String, String>, HashMap<String, String>) = if is_group {
-                        let mut avas = HashMap::new();
-                        let mut names = HashMap::new();
-                        for th in self.threads.iter().filter(|th| !th.is_group) {
-                            if let Some(ref ava) = th.avatar {
-                                if !ava.is_empty() {
-                                    avas.insert(th.id.clone(), ava.clone());
-                                    avas.insert(th.name.clone(), ava.clone());
+                    // Group sender -> avatar and display name map, rebuilt only when its
+                    // cheap input version changes (thread count, group id, member count).
+                    let (member_avatar_by_key, member_name_by_uid) = if is_group {
+                        let member_source_len = self
+                            .group_members_map
+                            .get(&thread_id)
+                            .map(|m| m.len())
+                            .unwrap_or_else(|| {
+                                self.threads
+                                    .get(self.selected_thread_index)
+                                    .map(|t| t.presentation.members.len())
+                                    .unwrap_or(0)
+                            });
+                        let map_version =
+                            (self.threads.len(), thread_id.clone(), member_source_len);
+                        if self.group_sender_maps.version.as_ref() != Some(&map_version) {
+                            let mut avas = HashMap::new();
+                            let mut names = HashMap::new();
+                            for th in self.threads.iter().filter(|th| !th.is_group) {
+                                if let Some(ref ava) = th.avatar {
+                                    if !ava.is_empty() {
+                                        avas.insert(th.id.clone(), ava.clone());
+                                        avas.insert(th.name.clone(), ava.clone());
+                                    }
+                                }
+                                names.insert(th.id.clone(), th.name.clone());
+                            }
+                            let empty_vec = Vec::new();
+                            let members =
+                                self.group_members_map.get(&thread_id).unwrap_or_else(|| {
+                                    self.threads
+                                        .get(self.selected_thread_index)
+                                        .map(|t| &t.presentation.members)
+                                        .unwrap_or(&empty_vec)
+                                });
+                            for m in members {
+                                if let Some(ref ava) = m.avatar {
+                                    if !ava.is_empty() {
+                                        avas.insert(m.id.clone(), ava.clone());
+                                        avas.insert(m.name.clone(), ava.clone());
+                                    }
+                                }
+                                if !m.name.is_empty() {
+                                    names.insert(m.id.clone(), m.name.clone());
                                 }
                             }
-                            names.insert(th.id.clone(), th.name.clone());
+                            self.group_sender_maps.avatars = std::sync::Arc::new(avas);
+                            self.group_sender_maps.names = std::sync::Arc::new(names);
+                            self.group_sender_maps.version = Some(map_version);
                         }
-                        let empty_vec = Vec::new();
-                        let members = self.group_members_map.get(&thread_id).unwrap_or_else(|| {
-                            self.threads.get(self.selected_thread_index).map(|t| &t.presentation.members).unwrap_or(&empty_vec)
-                        });
-                        for m in members {
-                            if let Some(ref ava) = m.avatar {
-                                if !ava.is_empty() {
-                                    avas.insert(m.id.clone(), ava.clone());
-                                    avas.insert(m.name.clone(), ava.clone());
-                                }
-                            }
-                            if !m.name.is_empty() {
-                                names.insert(m.id.clone(), m.name.clone());
-                            }
-                        }
-                        (avas, names)
+                        (
+                            std::sync::Arc::clone(&self.group_sender_maps.avatars),
+                            std::sync::Arc::clone(&self.group_sender_maps.names),
+                        )
                     } else {
-                        (HashMap::new(), HashMap::new())
+                        (Default::default(), Default::default())
                     };
                     let approx_chars_per_line = ((ui.available_width() - 120.0).max(80.0) / 7.5).max(12.0) as usize;
                     let composer_lines = self
@@ -8200,18 +8231,6 @@ impl ZaloGuiApp {
                                         }
                                     }
                                     self.replying_to = Some(m);
-                                    self.composer_focus_pending = true;
-                                }
-                                BubbleAction::Mention(name) => {
-                                    let tag = format!("@{} ", name);
-                                    if !self.input_message.contains(&tag) {
-                                        if !self.input_message.is_empty()
-                                            && !self.input_message.ends_with(' ')
-                                        {
-                                            self.input_message.push(' ');
-                                        }
-                                        self.input_message.push_str(&tag);
-                                    }
                                     self.composer_focus_pending = true;
                                 }
                                 BubbleAction::JumpToQuoted(reference) => {
@@ -11218,8 +11237,6 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
 
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {
-    #[allow(dead_code)]
-    pub id: String,
     pub name: String,
     pub avatar: Option<String>,
     pub role: String,
