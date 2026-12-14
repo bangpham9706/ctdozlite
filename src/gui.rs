@@ -3060,6 +3060,16 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
 static BACKGROUND_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Conversation a notification asked this launch to open, if any.
+static PENDING_OPEN_THREAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Ask the GUI to open `thread_id` once its thread list contains it.
+pub fn request_open_thread(thread_id: String) {
+    *PENDING_OPEN_THREAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread_id);
+}
+
 /// Messages kept per thread while the window is hidden.
 ///
 /// The normal cap keeps a lot of history ready for scrolling; with no window
@@ -3118,6 +3128,30 @@ pub(crate) fn leave_background_mode(ctx: &egui::Context) {
 }
 
 impl ZaloGuiApp {
+    /// Open the conversation a notification asked for, once it is loaded.
+    ///
+    /// The request can arrive before the thread list does (a launch from a
+    /// notification starts with an empty list), so it is kept until the thread
+    /// exists instead of being dropped.
+    fn open_pending_thread(&mut self, ctx: &egui::Context) {
+        let pending = PENDING_OPEN_THREAD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(thread_id) = pending else {
+            return;
+        };
+        let Some(index) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return;
+        };
+        *PENDING_OPEN_THREAD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.selected_thread_index = index;
+        self.force_scroll_to_bottom = true;
+        leave_background_mode(ctx);
+    }
+
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         mut session: Session,
@@ -3127,7 +3161,7 @@ impl ZaloGuiApp {
     ) -> Self {
         // A hidden launch without a session shows the window: QR login is the
         // only way in. With a session it starts hidden, as asked.
-        let hide_start = start_hidden && session.login.is_some();
+        let hide_start = start_hidden && session.login.is_some() && !session.is_expired_marked();
         let hidden_start_frames = if hide_start {
             enter_background_mode(&cc.egui_ctx);
             HIDDEN_START_FRAMES
@@ -3558,9 +3592,15 @@ impl ZaloGuiApp {
         let mut app = app;
         #[cfg(target_os = "linux")]
         {
-            // Clicking a notification brings the window back, if it is hidden.
+            // Clicking a notification brings the window back, if it is hidden,
+            // and opens the conversation the banner was about.
             let ctx = cc.egui_ctx.clone();
-            crate::os_notify::set_open_callback(move || leave_background_mode(&ctx));
+            crate::os_notify::set_open_callback(move |tag| {
+                if let Some(tag) = tag {
+                    request_open_thread(tag);
+                }
+                leave_background_mode(&ctx);
+            });
         }
         let _ = app.reload_custom_sticker_packs();
 
@@ -8615,6 +8655,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
         // While hidden, uploads would create GPU textures that
         // `trim_for_background` evicts again: keep the queue for the next show.

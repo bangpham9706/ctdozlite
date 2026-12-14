@@ -42,10 +42,17 @@ fn main() -> Result<()> {
         .any(|a| a == background::HIDDEN_FLAG || a == "--background")
         && !cfg!(target_os = "macos");
     // `--daemon`: background mode without a window at all (see the GUI branch).
-    let daemon = args.iter().any(|a| a == "--daemon");
+    // Underscored: the daemon branch is compiled out on macOS.
+    let _daemon = args.iter().any(|a| a == "--daemon");
     // `--takeover`: started by a handing-over process; the lock is being
     // released, so wait for it instead of concluding another instance is up.
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
+    // `--open-thread <id>`: a notification asked for that conversation.
+    let open_thread = args
+        .iter()
+        .position(|a| a == "--open-thread")
+        .and_then(|index| args.get(index + 1))
+        .cloned();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -428,11 +435,11 @@ fn main() -> Result<()> {
         // window, so there is no window to hide - the only way to run in the
         // background there is to have none. On X11 `--hidden` keeps the GUI.
         #[cfg(target_os = "linux")]
-        let hidden_wants_daemon = hidden && background::on_wayland();
+        let _hidden_wants_daemon = hidden && background::on_wayland();
         #[cfg(not(target_os = "linux"))]
-        let hidden_wants_daemon = false;
+        let _hidden_wants_daemon = false;
         #[cfg(not(target_os = "macos"))]
-        if (daemon || hidden_wants_daemon)
+        if (_daemon || _hidden_wants_daemon)
             && !force_gui
             && s.login.is_some()
             && !s.is_expired_marked()
@@ -462,7 +469,7 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
-        if hidden && s.login.is_some() {
+        if hidden && s.login.is_some() && !s.is_expired_marked() {
             // The window is mapped for the one frame eframe paints before the app
             // hides it (see `ZaloGuiApp::update`), so it starts 1x1: that frame is
             // not noticeable, and the window stays small while hidden. Without a
@@ -486,6 +493,9 @@ fn main() -> Result<()> {
         }
 
         let app_session = s;
+        if let Some(thread_id) = open_thread {
+            gui::request_open_thread(thread_id);
+        }
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
         let show_target = instance_guard.as_mut();
         let res = eframe::run_native(

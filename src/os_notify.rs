@@ -32,7 +32,8 @@ const FALLBACK_ID: &str = "ctdozlite";
 
 /// What activating a notification does, once the app registered it.
 #[cfg(target_os = "linux")]
-static OPEN_REQUESTED: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+static OPEN_REQUESTED:
+    std::sync::Mutex<Option<std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
 /// Notification ids carrying the default "open" action, oldest first.
@@ -40,7 +41,7 @@ static OPEN_REQUESTED: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + 
 /// Bounded: an id that is never clicked must not accumulate for the life of
 /// the process.
 #[cfg(target_os = "linux")]
-static CLICKABLE_IDS: std::sync::Mutex<std::collections::VecDeque<u32>> =
+static CLICKABLE_IDS: std::sync::Mutex<std::collections::VecDeque<(u32, Option<String>)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 /// Most notification ids remembered at once.
@@ -55,11 +56,12 @@ const MAX_CLICKABLE_IDS: usize = 32;
 #[cfg(target_os = "linux")]
 static ARMED_CONNECTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Register what activating a notification does (opening the app).
+/// Register what activating a notification does (opening the app, optionally on
+/// the conversation the banner was about).
 ///
 /// On GNOME a notification has no action buttons, only a default click, so
 /// that is the one action.
-pub fn set_open_callback(callback: impl Fn() + Send + Sync + 'static) {
+pub fn set_open_callback(callback: impl Fn(Option<String>) + Send + Sync + 'static) {
     #[cfg(target_os = "linux")]
     {
         *OPEN_REQUESTED
@@ -105,13 +107,23 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
                         .msg_type(zbus::message::Type::Signal)
                         .interface("org.freedesktop.Notifications")
                         .and_then(|builder| builder.member("ActionInvoked"))
+                        // Only the notification server may trigger the action.
+                        .and_then(|builder| builder.sender("org.freedesktop.Notifications"))
                         .map(|builder| builder.build())
                     else {
+                        crate::logger::log_error(
+                            "os_notify::action_listener",
+                            "không tạo được match rule",
+                        );
                         return;
                     };
                     let Ok(mut messages) =
                         zbus::MessageStream::for_match_rule(rule, &connection, Some(16)).await
                     else {
+                        crate::logger::log_error(
+                            "os_notify::action_listener",
+                            "không đăng ký được match rule",
+                        );
                         return;
                     };
                     use futures_util::StreamExt;
@@ -126,27 +138,21 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
                         if action != "default" {
                             continue;
                         }
-                        let ours = {
+                        let tag = {
                             let mut ids = CLICKABLE_IDS
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            match ids.iter().position(|known| *known == id) {
-                                Some(index) => {
-                                    ids.remove(index);
-                                    true
-                                }
-                                None => false,
+                            match ids.iter().position(|(known, _)| *known == id) {
+                                Some(index) => ids.remove(index).and_then(|(_, tag)| tag),
+                                None => continue,
                             }
                         };
-                        if !ours {
-                            continue;
-                        }
                         let callback = OPEN_REQUESTED
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .clone();
                         if let Some(callback) = callback {
-                            callback();
+                            callback(tag);
                         }
                     }
                 });
@@ -334,6 +340,8 @@ struct Banner {
     title: String,
     body: String,
     icon: String,
+    /// Conversation this banner is about, handed back when it is activated.
+    tag: Option<String>,
 }
 
 /// Banners are sent from this process over D-Bus, not through `notify-send`.
@@ -527,12 +535,24 @@ fn send_banner(
     while ids.len() >= MAX_CLICKABLE_IDS {
         ids.pop_front();
     }
-    ids.push_back(id);
+    ids.push_back((id, banner.tag.clone()));
     Ok(())
 }
 
 #[allow(unused_variables)]
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) {
+    dispatch_tagged(title, body, linux_icon, mac_sound, None);
+}
+
+/// [`dispatch`], remembering `tag` (a conversation id) for the click handler.
+#[allow(unused_variables)]
+fn dispatch_tagged(
+    title: &str,
+    body: &str,
+    linux_icon: &str,
+    mac_sound: Option<&str>,
+    tag: Option<String>,
+) {
     let title = compact_text(title, 80);
     let body = compact_text(body, 240);
     if title.is_empty() && body.is_empty() {
@@ -567,6 +587,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
             title: title.clone(),
             body: body.clone(),
             icon: linux_icon.to_owned(),
+            tag,
         });
     }
 
@@ -664,6 +685,22 @@ pub fn notify_chat_batch(banners: &[(String, String)]) {
     }
     for (title, body) in banners.iter().take(3) {
         notify(title, body);
+    }
+    if banners.len() > 3 {
+        notify(
+            "ctdozlite",
+            &format!("… và {} hội thoại khác có tin nhắn mới", banners.len() - 3),
+        );
+    }
+}
+
+/// [`notify_chat_batch`] where each banner opens its conversation on click.
+pub fn notify_chat_batch_tagged(banners: &[(String, String, Option<String>)]) {
+    if banners.is_empty() {
+        return;
+    }
+    for (title, body, tag) in banners.iter().take(3) {
+        dispatch_tagged(title, body, "dialog-information", None, tag.clone());
     }
     if banners.len() > 3 {
         notify(

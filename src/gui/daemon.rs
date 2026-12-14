@@ -38,17 +38,32 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         enabled: settings.enable_notifications,
         sound: settings.play_notification_sound,
         muted: settings.muted_threads,
+        hidden: settings.hidden_threads,
         seen: HashMap::new(),
         primed: false,
         baseline_ts: 0,
+        baselined: false,
+        since_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
     };
     let show_requested = Arc::new(AtomicBool::new(false));
+    // Conversation the clicked banner was about, opened by the new GUI.
+    let open_thread: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
     {
         // Activating a notification hands over to the GUI, like the tray does,
         // and ends the ring: the user has seen the call.
         let show = show_requested.clone();
-        crate::os_notify::set_open_callback(move || {
+        let open_thread = open_thread.clone();
+        crate::os_notify::set_open_callback(move |tag| {
             stop_ringing();
+            if let Some(tag) = tag {
+                *open_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tag);
+            }
             show.store(true, Ordering::Release);
         });
     }
@@ -71,9 +86,14 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let mut guard = Some(instance_guard);
     loop {
         if show_requested.swap(false, Ordering::AcqRel) {
-            // Hand the folder over: release it first, then start the GUI.
+            // Hand the folder over: release it first, then start the GUI,
+            // on the conversation the clicked banner was about.
+            let thread = open_thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             drop(guard.take());
-            if launch_gui() {
+            if launch_gui(thread) {
                 std::process::exit(0);
             }
             // The GUI could not start. Exiting here would leave nothing running
@@ -108,16 +128,21 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     Ok(())
 }
 
-/// Start the normal (visible) GUI on this data folder.
+/// Start the normal (visible) GUI on this data folder, optionally opening
+/// `thread` first.
 ///
 /// Returns whether the process could be started.
-fn launch_gui() -> bool {
+fn launch_gui(thread: Option<String>) -> bool {
     let mut command = std::process::Command::new(crate::background::launch_program());
-    // The daemon still holds the instance lock for a moment: the GUI waits for
-    // it to be released instead of deciding another instance is running.
+    // The daemon released the instance lock before this spawn, but another
+    // instance may take it in between (a second autostart entry, for example):
+    // wait briefly for it instead of concluding another instance is running.
     command.arg(crate::background::TAKEOVER_FLAG);
     if let Ok(dir) = std::env::current_dir() {
         command.arg("--data-dir").arg(dir);
+    }
+    if let Some(thread) = thread {
+        command.arg("--open-thread").arg(thread);
     }
     command
         .stdin(std::process::Stdio::null())
@@ -170,6 +195,8 @@ struct Notifier {
     sound: bool,
     /// Thread mutes saved in the settings, by thread id, as an expiry time.
     muted: HashMap<String, i64>,
+    /// Hidden conversations: their banners never show name or content.
+    hidden: std::collections::HashSet<String>,
     /// Last message timestamp seen per thread, to notify once per new message.
     ///
     /// A timestamp, not a message id: the same message can appear under a local
@@ -182,6 +209,17 @@ struct Notifier {
     /// Newest message timestamp seen at priming (server time, so no clock
     /// skew): anything at or below it is startup catch-up.
     baseline_ts: i64,
+    /// Whether a message was actually seen at priming. A summary-only snapshot
+    /// has none, and must not prime the notifier with an empty baseline.
+    baselined: bool,
+    /// Local clock at daemon start, in Unix ms.
+    ///
+    /// A second filter on top of the baseline, because startup snapshots are
+    /// partial: a thread hydrated later can carry a message newer than the
+    /// baseline yet long past. The five-minute margin absorbs ordinary clock
+    /// skew; a badly wrong local clock would suppress notifications, which is
+    /// why the baseline is checked too.
+    since_ms: i64,
 }
 
 impl Notifier {
@@ -220,24 +258,45 @@ impl Notifier {
 
     fn on_snapshot(&mut self, threads: &[crate::chat::Thread]) {
         let now = crate::login::unix_now() as i64;
-        let mut banners: Vec<(String, String)> = Vec::new();
+        let mut banners: Vec<(String, String, Option<String>)> = Vec::new();
         for thread in threads {
             let Some(last) = thread.messages.last() else {
                 continue;
             };
+            // Stored timestamps are raw wire values: normalize before comparing
+            // them with each other (some payloads use seconds).
+            let last_ts = crate::clock::normalize_ts_ms(last.ts);
+            if !self.primed {
+                // Startup replays the history: everything here is baseline.
+                // Outgoing local echoes carry the local clock, so they are not
+                // part of it. A summary-only snapshot has no messages at all and
+                // must not prime anything (baseline would stay 0).
+                if !last.is_outgoing {
+                    self.baseline_ts = self.baseline_ts.max(last_ts);
+                    self.seen.insert(thread.id.clone(), last_ts);
+                    self.baselined = true;
+                }
+                continue;
+            }
+            // Outgoing local echoes carry the local clock, not server time: they
+            // must not raise the floor or a reply stamped behind it is dropped.
+            if last.is_outgoing {
+                continue;
+            }
             // Newest message timestamp known for this thread, kept monotone:
             // snapshots are partial, so an older one must not lower it.
             let previous = self.seen.get(&thread.id).copied();
             let floor = previous.unwrap_or(self.baseline_ts);
-            self.seen.insert(thread.id.clone(), floor.max(last.ts));
-            if !self.primed {
-                // Startup replays the history: everything here is baseline.
-                self.baseline_ts = self.baseline_ts.max(last.ts);
+            self.seen.insert(thread.id.clone(), floor.max(last_ts));
+            // A first-seen thread is judged against the baseline too, so the
+            // first message of a brand-new conversation still notifies. A
+            // message without a timestamp is treated as fresh.
+            if last_ts > 0 && last_ts <= floor {
                 continue;
             }
-            // A first-seen thread is judged against the baseline too, so the
-            // first message of a brand-new conversation still notifies.
-            if last.is_outgoing || last.ts <= floor {
+            // Startup snapshots are partial, so the baseline alone is not
+            // enough: anything well before this daemon started is catch-up.
+            if last_ts > 0 && self.since_ms > 0 && last_ts < self.since_ms - 300_000 {
                 continue;
             }
             if last.kind == crate::message_model::MessageKind::System
@@ -248,14 +307,23 @@ impl Notifier {
             if crate::unread::is_thread_muted(&self.muted, thread, now) {
                 continue;
             }
+            // A hidden conversation stays hidden even in a banner.
+            if self.hidden.contains(&thread.id) {
+                banners.push((
+                    "ctdozlite".to_owned(),
+                    "Bạn có thông báo mới".to_owned(),
+                    None,
+                ));
+                continue;
+            }
             let body = if last.text.trim().is_empty() {
                 "Tin nhắn mới".to_owned()
             } else {
                 crate::os_notify::compact_text(&last.text, 120)
             };
-            banners.push((thread.name.clone(), body));
+            banners.push((thread.name.clone(), body, Some(thread.id.clone())));
         }
-        if !threads.is_empty() {
+        if self.baselined {
             self.primed = true;
         }
         if self.enabled && !banners.is_empty() {
@@ -263,7 +331,7 @@ impl Notifier {
             if self.sound {
                 crate::media::play_notification_chime();
             }
-            crate::os_notify::notify_chat_batch(&banners);
+            crate::os_notify::notify_chat_batch_tagged(&banners);
         }
     }
 }
