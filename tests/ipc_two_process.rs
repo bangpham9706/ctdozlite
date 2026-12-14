@@ -12,7 +12,9 @@
 //! No daemon is bound, no network is touched, and nothing here reads or
 //! writes the real user data dir: `probe_daemon` only looks for
 //! `ctdozlite-ipc.sock` relative to the test process cwd (the repo root
-//! under `cargo test`); the probe test skips when that socket exists.
+//! under `cargo test`); the probe test skips when that socket exists at
+//! either check (before or after probing), so a daemon starting
+//! mid-test cannot cause a spurious failure.
 #![cfg(unix)]
 
 use std::io::Write;
@@ -94,6 +96,11 @@ fn frame_split_across_timed_writes_completes_only_after_second_half() {
     writer.write_all(&frame[..split]).unwrap();
     writer.flush().unwrap();
     std::thread::sleep(Duration::from_millis(150));
+    // Known limitation: this timing check can false-negative — if the
+    // reader thread is not scheduled within the 150 ms window, a buggy
+    // reader that would return a truncated frame late slips past the
+    // Empty check below. The whole-frame equality assertion after the
+    // second half is the substantive check.
     assert!(
         matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
         "reader must not complete before the frame is whole"
@@ -181,7 +188,15 @@ fn probe_without_daemon_socket_is_absent_and_prompt() {
     // immediately when the socket file does not exist.
     let started = Instant::now();
     let result = probe_daemon(Duration::from_millis(250), None, false);
-    assert!(matches!(result, ProbeResult::Absent), "got {result:?}");
+    // TOCTOU: a daemon may bind the endpoint between the exists-check
+    // above and this probe (or during it), making the probe legitimately
+    // return Available/Busy instead of Absent. Treat that as a skip
+    // (pass) rather than a spurious failure. A stale socket file likewise
+    // yields a false skip, which is acceptable.
+    assert!(
+        matches!(result, ProbeResult::Absent) || endpoint.exists(),
+        "got {result:?} with no daemon socket at {endpoint:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "probe_daemon must return promptly, took {:?}",

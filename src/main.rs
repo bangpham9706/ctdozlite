@@ -300,11 +300,14 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 if busy {
-                    // Reaching here means `--daemon --gui` (gated out of the
-                    // branch above by `!force_gui`): the probe already asked
-                    // the daemon to show the attached window, so just say so
-                    // and exit. A hidden launch stays silent, as in the
-                    // lock path below.
+                    // Reaching here means this was not a bare `--daemon`
+                    // launch (gated out above by `daemon_role && !force_gui`
+                    // returning earlier): a plain second GUI launch,
+                    // `--daemon --gui`, or a hidden GUI launch all land
+                    // here with `Busy`. The probe already asked the daemon
+                    // to show the attached window, so just say so and exit.
+                    // A hidden launch stays silent, as in the lock path
+                    // below.
                     if !hidden {
                         println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     }
