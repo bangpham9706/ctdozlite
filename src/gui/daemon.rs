@@ -62,8 +62,24 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         if show_requested.swap(false, Ordering::AcqRel) {
             // Hand the folder over: release it first, then start the GUI.
             drop(guard.take());
-            launch_gui();
-            std::process::exit(0);
+            if launch_gui() {
+                std::process::exit(0);
+            }
+            // The GUI could not start. Exiting here would leave nothing running
+            // at all, so take the folder back and stay in the background.
+            match crate::single_instance::acquire(std::path::Path::new(".")) {
+                Ok(crate::single_instance::Acquired::Primary(mut reacquired)) => {
+                    let flag = show_requested.clone();
+                    reacquired.spawn_show_listener(move || flag.store(true, Ordering::Release));
+                    guard = Some(reacquired);
+                    crate::os_notify::notify(
+                        "ctdozlite",
+                        "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
+                    );
+                }
+                // Another instance owns the folder now; it is the visible one.
+                _ => std::process::exit(0),
+            }
         }
         #[cfg(target_os = "linux")]
         if super::tray::take_quit_request() {
@@ -82,7 +98,9 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
 }
 
 /// Start the normal (visible) GUI on this data folder.
-fn launch_gui() {
+///
+/// Returns whether the process could be started.
+fn launch_gui() -> bool {
     let program = std::env::var("APPIMAGE")
         .ok()
         .map(|p| p.trim().to_owned())
@@ -101,8 +119,12 @@ fn launch_gui() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    if let Err(err) = command.spawn() {
-        crate::logger::log_error("gui::daemon::launch_gui", &err.to_string());
+    match command.spawn() {
+        Ok(_) => true,
+        Err(err) => {
+            crate::logger::log_error("gui::daemon::launch_gui", &err.to_string());
+            false
+        }
     }
 }
 
