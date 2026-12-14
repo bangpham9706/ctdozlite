@@ -7,6 +7,7 @@
 use eframe::egui;
 use ksni::TrayMethods;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// Pixel sizes offered to the tray host; it picks the closest one to its panel height.
@@ -28,27 +29,71 @@ pub fn host_online() -> bool {
     HOST_ONLINE.load(Ordering::Acquire)
 }
 
+/// What the tray icon shows: how many messages are unread, and whether the
+/// app currently has no window on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayState {
+    pub unread: usize,
+    pub hidden: bool,
+}
+
+/// What "show the app" means for this process.
+enum ShowTarget {
+    /// GUI mode: bring this process's window back.
+    Window(egui::Context),
+    /// Background mode: ask the main loop to hand over to the GUI.
+    Handover(Arc<AtomicBool>),
+}
+
+impl ShowTarget {
+    fn request(&self) {
+        match self {
+            Self::Window(ctx) => crate::gui::leave_background_mode(ctx),
+            Self::Handover(flag) => {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn wake(&self) {
+        if let Self::Window(ctx) = self {
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// UI-side handle; dropping it shuts the tray thread down.
 pub struct TrayHandle {
-    tx: mpsc::UnboundedSender<usize>,
-    last_sent: Option<usize>,
+    tx: mpsc::UnboundedSender<TrayState>,
+    last_sent: Option<TrayState>,
 }
 
 impl TrayHandle {
-    /// Forward the unread total to the tray when it changed since the last call. Never blocks.
-    pub fn set_unread(&mut self, unread: usize) {
-        if self.last_sent == Some(unread) {
+    /// Forward the state to the tray when it changed since the last call. Never blocks.
+    pub fn set_state(&mut self, unread: usize, hidden: bool) {
+        let state = TrayState { unread, hidden };
+        if self.last_sent == Some(state) {
             return;
         }
-        self.last_sent = Some(unread);
-        let _ = self.tx.send(unread);
+        self.last_sent = Some(state);
+        let _ = self.tx.send(state);
     }
 }
 
 /// Start the tray thread. Returns `None` when the thread cannot be spawned; a desktop without
 /// a tray host is not an error, the icon simply never shows.
 pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+    spawn_with(ShowTarget::Window(ctx))
+}
+
+/// Start the tray for the headless background mode: "show" sets `request` instead
+/// of touching a window, because there is none in this process.
+pub fn spawn_background(request: Arc<AtomicBool>) -> Option<TrayHandle> {
+    spawn_with(ShowTarget::Handover(request))
+}
+
+fn spawn_with(target: ShowTarget) -> Option<TrayHandle> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<TrayState>();
     std::thread::Builder::new()
         .name("ctdozlite-tray".into())
         .spawn(move || {
@@ -59,10 +104,16 @@ pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
                 return;
             };
             rt.block_on(async move {
+                // In background mode there is no window at all, so the icon
+                // reports "running in background" from the start.
+                let hidden = matches!(target, ShowTarget::Handover(_));
                 let tray = AppTray {
-                    unread: 0,
+                    state: TrayState {
+                        unread: 0,
+                        hidden,
+                    },
                     icons: render_icons(),
-                    ctx,
+                    target,
                 };
                 // `assume_sni_available` keeps the service alive when the tray host (e.g. the
                 // GNOME AppIndicator extension) starts after us or is restarted.
@@ -77,8 +128,8 @@ pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
                         return;
                     }
                 };
-                while let Some(unread) = rx.recv().await {
-                    if handle.update(|t| t.unread = unread).await.is_none() {
+                while let Some(state) = rx.recv().await {
+                    if handle.update(|t| t.state = state).await.is_none() {
                         break;
                     }
                 }
@@ -99,17 +150,38 @@ struct TrayIcons {
 }
 
 struct AppTray {
-    unread: usize,
+    state: TrayState,
     icons: TrayIcons,
-    ctx: egui::Context,
+    target: ShowTarget,
+}
+
+/// Tray title: the window is either on screen or hidden while the app runs on.
+fn title(state: TrayState) -> String {
+    if state.hidden {
+        "ctdozlite — đang chạy nền".into()
+    } else {
+        "ctdozlite".into()
+    }
+}
+
+/// Tray status line: unread count and whether a window is up.
+fn status_line(state: TrayState) -> String {
+    let running = if state.hidden {
+        "Đang chạy nền"
+    } else {
+        "Đang mở"
+    };
+    if state.unread > 0 {
+        format!("{running} · {} tin nhắn chưa đọc", state.unread)
+    } else {
+        format!("{running} · không có tin nhắn mới")
+    }
 }
 
 impl AppTray {
+    /// Put the window back on screen at its normal size.
     fn show_window(&self) {
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        self.ctx.request_repaint();
+        self.target.request();
     }
 }
 
@@ -119,7 +191,7 @@ impl ksni::Tray for AppTray {
     }
 
     fn title(&self) -> String {
-        "ctdozlite".into()
+        title(self.state)
     }
 
     fn category(&self) -> ksni::Category {
@@ -127,7 +199,7 @@ impl ksni::Tray for AppTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        if self.unread > 0 {
+        if self.state.unread > 0 {
             self.icons.unread.clone()
         } else {
             self.icons.normal.clone()
@@ -135,14 +207,9 @@ impl ksni::Tray for AppTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let description = if self.unread > 0 {
-            format!("{} tin nhắn chưa đọc", self.unread)
-        } else {
-            "Không có tin nhắn mới".into()
-        };
         ksni::ToolTip {
-            title: "ctdozlite".into(),
-            description,
+            title: title(self.state),
+            description: status_line(self.state),
             ..Default::default()
         }
     }
@@ -153,11 +220,7 @@ impl ksni::Tray for AppTray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
-        let status = if self.unread > 0 {
-            format!("{} tin nhắn chưa đọc", self.unread)
-        } else {
-            "Không có tin nhắn mới".into()
-        };
+        let status = status_line(self.state);
         vec![
             StandardItem {
                 label: status,
@@ -177,8 +240,10 @@ impl ksni::Tray for AppTray {
                 icon_name: "application-exit".into(),
                 activate: Box::new(|t: &mut Self| {
                     QUIT_REQUESTED.store(true, Ordering::Release);
-                    t.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    t.ctx.request_repaint();
+                    if let ShowTarget::Window(ctx) = &t.target {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    t.target.wake();
                 }),
                 ..Default::default()
             }
@@ -192,9 +257,12 @@ impl ksni::Tray for AppTray {
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
         // No host shows the icon: closing the window must quit again, or the user could
-        // not bring it back. If the window is hidden right now, show it.
+        // not bring it back. A window that is hidden right now has to come back, since
+        // the tray was the only way to show it.
         HOST_ONLINE.store(false, Ordering::Release);
-        self.show_window();
+        if self.state.hidden {
+            self.show_window();
+        }
         // Keep running: the host may come back (extension reload, shell restart).
         true
     }

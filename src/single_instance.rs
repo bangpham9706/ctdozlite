@@ -369,10 +369,8 @@ pub fn show_window(ctx: &eframe::egui::Context) {
     }
     #[cfg(not(windows))]
     {
-        use eframe::egui::ViewportCommand;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        // Restores the window size kept while it was hidden, then shows it.
+        crate::gui::leave_background_mode(ctx);
     }
     ctx.request_repaint();
 }

@@ -46,6 +46,7 @@ Operating guide for AI agents and humans working in this repository.
 | `src/logger.rs`, `src/voip_log.rs` | Diagnostic logging and call tracing |
 | `src/os_theme.rs` | OS light/dark preference for the "system" GUI theme |
 | `src/os_notify.rs` | Native desktop notifications and their D-Bus delivery |
+| `src/background.rs` | OS autostart entries and the hidden (background) launch |
 
 ## Non-Negotiables
 

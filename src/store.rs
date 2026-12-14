@@ -197,7 +197,12 @@ pub fn db_path_for_account(uin: &str) -> String {
     if !crate::account_manager::is_safe_uin(uin) {
         "zalo_history.db".to_string()
     } else {
-        let _ = std::fs::create_dir_all("accounts");
+        // Called for nearly every store operation; the directory only has to
+        // be created once per process, not on each call.
+        static ACCOUNTS_DIR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ACCOUNTS_DIR.get_or_init(|| {
+            let _ = std::fs::create_dir_all("accounts");
+        });
         format!("accounts/{uin}_history.db")
     }
 }
@@ -1766,7 +1771,39 @@ impl MessageStore {
 
     /// Tin đã lưu tới hạn (`due_at > 0 && due_at <= now`).
     pub fn due_saved_items(&self, now_sec: i64) -> Vec<SavedItem> {
-        self.list_saved_items().into_iter().filter(|s| s.due_at > 0 && s.due_at <= now_sec).collect()
+        // Filter in SQL through `idx_saved_due` instead of loading every saved
+        // item and dropping most of them in Rust.
+        let mut stmt = match self.conn.prepare(
+            "SELECT s.msg_id, s.thread_id, s.note, s.due_at, s.created_at,
+                    COALESCE(m.text, ''), COALESCE(m.sender_name, ''), COALESCE(m.ts, 0),
+                    COALESCE(t.name, ''), COALESCE(t.is_group, 0)
+             FROM saved_items s
+             LEFT JOIN messages m ON m.msg_id = s.msg_id
+             LEFT JOIN threads t ON t.thread_id = s.thread_id
+             WHERE s.due_at > 0 AND s.due_at <= ?1
+             ORDER BY s.due_at ASC, s.msg_id DESC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([now_sec], |r| {
+            let is_group: i64 = r.get(9).unwrap_or(0);
+            Ok(SavedItem {
+                msg_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                note: r.get(2)?,
+                due_at: r.get(3)?,
+                created_at: r.get(4)?,
+                text: r.get(5)?,
+                sender_name: r.get(6)?,
+                ts: r.get(7)?,
+                thread_name: r.get(8)?,
+                is_group: is_group != 0,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
     // ── Drafts + message reminders (WaveA1) ─────────────────────────
     /// Lấy nháp composer của 1 thread. DB thiếu bảng → `None` (không crash tick nền).
@@ -2247,14 +2284,23 @@ impl MessageStore {
                 )
                 .optional()?
             } else {
-                conn.query_row(
+                // `cli_msg_id != ''` is redundant after `= ?2` when ?2 is non
+                // empty, but it is what lets SQLite use the partial cli index
+                // instead of scanning the whole thread.
+                let sql = if target_msg_id.is_empty() {
                     "SELECT msg_id, COALESCE(text, ''), COALESCE(ts, 0), COALESCE(raw_json, '')
                      FROM messages
                      WHERE thread_id = ?1 AND cli_msg_id = ?2
-                     LIMIT 1",
-                    params![&msg.thread_id, &target_msg_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+                     LIMIT 1"
+                } else {
+                    "SELECT msg_id, COALESCE(text, ''), COALESCE(ts, 0), COALESCE(raw_json, '')
+                     FROM messages
+                     WHERE thread_id = ?1 AND cli_msg_id = ?2 AND cli_msg_id != ''
+                     LIMIT 1"
+                };
+                conn.query_row(sql, params![&msg.thread_id, &target_msg_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()?
             };
             let alias_id = match alias_id {
@@ -2272,6 +2318,7 @@ impl MessageStore {
                                AND (msg_id LIKE 'local_%' OR msg_id LIKE 'out_%')
                                AND TRIM(COALESCE(text, '')) = ?2
                                AND ABS(COALESCE(ts, 0) - ?3) <= 15000
+                               AND COALESCE(ts, 0) BETWEEN ?3 - 15000 AND ?3 + 15000
                              ORDER BY ABS(COALESCE(ts, 0) - ?3) ASC
                              LIMIT 1",
                             params![&msg.thread_id, trimmed, msg.ts],
@@ -3258,11 +3305,19 @@ impl MessageStore {
         let _ = self.prune_invalid_empty_threads();
 
         let stored_threads = self.all_threads_with_contact_flag().unwrap_or_default();
+        // Index by id once: the per-thread lookups below used to rescan the
+        // whole list, which is quadratic on accounts with thousands of threads.
+        let mut by_id: std::collections::HashMap<String, usize> = threads
+            .iter()
+            .enumerate()
+            .map(|(index, thread)| (thread.id.clone(), index))
+            .collect();
         for (st, st_contact_name) in stored_threads {
             if st.thread_id.is_empty() || st.thread_id == "0" {
                 continue;
             }
-            if let Some(existing) = threads.iter_mut().find(|t| t.id == st.thread_id) {
+            if let Some(&index) = by_id.get(&st.thread_id) {
+                let existing = &mut threads[index];
                 if !st.name.trim().is_empty() {
                     if st_contact_name {
                         crate::chat::adopt_thread_name(existing, st.name.clone(), true);
@@ -3333,6 +3388,7 @@ impl MessageStore {
                     messages: Vec::new(),
                     vanish: vanish_from_stored(&st, self),
                 });
+                by_id.insert(st.thread_id.clone(), threads.len() - 1);
             }
         }
 
@@ -4714,8 +4770,15 @@ fn import_message_table(
     dst.conn.execute_batch("BEGIN")?;
     let mut added = 0;
     for m in &msgs {
-        if dst.upsert_message(m)? {
-            added += 1;
+        match dst.upsert_message(m) {
+            Ok(true) => added += 1,
+            Ok(false) => {}
+            Err(err) => {
+                // Leave no open transaction behind: later writes on this
+                // connection would silently roll back with it.
+                let _ = dst.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
         }
     }
     dst.conn.execute_batch("COMMIT")?;

@@ -2878,12 +2878,21 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
+                                                let previous_autostart = self.settings.autostart_on_boot;
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Khởi động Zalo khi mở máy").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         render_toggle_switch(ui, &mut self.settings.autostart_on_boot, pal);
                                                     });
                                                 });
+                                                if self.settings.autostart_on_boot != previous_autostart {
+                                                    // Apply immediately, off the UI thread: the entry is
+                                                    // what starts a hidden instance at the next login.
+                                                    crate::background::apply_setting(
+                                                        self.settings.autostart_on_boot,
+                                                    );
+                                                    self.settings.save();
+                                                }
                                                 ui.add_space(8.0);
                                                 let previous_close_to_tray = self.settings.close_to_tray;
                                                 ui.horizontal(|ui| {
@@ -2895,7 +2904,7 @@ impl ZaloGuiApp {
                                                 let close_to_tray_desc = if cfg!(target_os = "macos") {
                                                     "Nhấn nút đóng (X) sẽ thu nhỏ ứng dụng xuống Dock thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
                                                 } else if cfg!(target_os = "linux") {
-                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống khi phiên làm việc hỗ trợ khay (X11); trên Wayland hoặc khi không có khay ứng dụng sẽ thoát (Ctrl+Q để thoát hẳn)"
+                                                    "Nút đóng (X) chỉ ẩn cửa sổ xuống khay, ứng dụng vẫn nhận thông báo. Thoát hẳn bằng “Thoát” trong menu khay hoặc Ctrl+Q. Cần có khay ứng dụng (GNOME cần tiện ích AppIndicator); nếu không có khay, nút đóng sẽ thoát như trước"
                                                 } else {
                                                     "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
                                                 };

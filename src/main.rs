@@ -11,9 +11,10 @@
 use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
-    account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_notify,
-    os_theme, param_cipher, qr, reactions, scheduler, session, single_instance, socket,
+    account_manager, agent, api_mcp, audio, auth, background, call, chat, clock, crypto, data_dir,
+    endpoints,
+    feed, gui, history_sync, llm, logger, login, media, media_resources, mem_compact, message_model,
+    os_notify, os_theme, param_cipher, qr, reactions, scheduler, session, single_instance, socket,
     storage_manager, store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
 
@@ -28,7 +29,18 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 }
 
 fn main() -> Result<()> {
+    // Before any thread allocates: a small arena cap keeps a process with dozens
+    // of threads from holding on to freed memory (see `tune_allocator`).
+    mem_compact::tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--hidden` starts with no window on screen, so chat notifications keep
+    // arriving while the user works; the OS autostart entry launches this way.
+    // macOS has no tray and its Dock only activates the running process, so a
+    // hidden window there could not be brought back: it starts visible.
+    let hidden = args
+        .iter()
+        .any(|a| a == background::HIDDEN_FLAG || a == "--background")
+        && !cfg!(target_os = "macos");
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -199,6 +211,7 @@ fn main() -> Result<()> {
     // Checked before `--logout` so a second launch cannot delete the running GUI's session.
     let launches_gui = LaunchFlags {
         gui: force_gui,
+        hidden,
         tui: force_tui,
         qr: force_qr,
         logout: force_logout,
@@ -344,6 +357,7 @@ fn main() -> Result<()> {
     }
 
     let launch_gui = force_gui
+        || hidden
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
     // If `--api-port <PORT>` is set without `--gui`/`--tui`, run headless REST + MCP server if `--api-only` is passed;
@@ -371,6 +385,36 @@ fn main() -> Result<()> {
     // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
+        // Keep the OS autostart entry in step with the saved setting. The write
+        // happens on its own thread; startup must not wait for the disk.
+        background::apply_setting(gui::autostart_on_boot_setting());
+        // `--hidden` has no window to draw: run the headless background mode,
+        // which holds the lock and hands over to the GUI when asked. Without a
+        // saved login it falls through, because the GUI is needed for QR login.
+        #[cfg(not(target_os = "macos"))]
+        if hidden && !force_gui && s.login.is_some() && !s.is_expired_marked() {
+            if let Some(guard) = instance_guard.take() {
+                return gui::run_daemon(s, guard);
+            }
+        }
+        // winit can neither hide nor show a Wayland window, and both behaviours
+        // the GUI relies on need it: a `--hidden` start, and closing the window
+        // to the tray instead of quitting. So run through XWayland, where
+        // `set_visible` works, whenever X11 is actually reachable. If it is not
+        // (no XWayland, or a stale XAUTHORITY), stay on Wayland: closing then
+        // quits, and `--hidden` shows the window instead of hiding it. This runs
+        // only for the GUI, so headless modes keep the session as they found it.
+        #[cfg(target_os = "linux")]
+        if background::on_wayland() && std::env::var_os("DISPLAY").is_some() {
+            if background::x11_reachable() {
+                std::env::remove_var("WAYLAND_DISPLAY");
+                std::env::remove_var("WAYLAND_SOCKET");
+            } else if hidden {
+                eprintln!(
+                    "⚠️ Không kết nối được X11 (XAUTHORITY/XWayland), nên cửa sổ sẽ hiện thay vì chạy nền."
+                );
+            }
+        }
         // Warm the OS-theme watcher while the window is created, off the UI thread.
         os_theme::prewarm();
         #[cfg(target_os = "windows")]
@@ -386,8 +430,8 @@ fn main() -> Result<()> {
         let mut viewport = eframe::egui::ViewportBuilder::default()
             .with_app_id("ctdozlite")
             .with_decorations(false)
-            .with_inner_size([1020.0, 700.0])
-            .with_min_inner_size([480.0, 360.0])
+            .with_inner_size(background::RESTORE_WINDOW_SIZE)
+            .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -609,6 +653,8 @@ fn main() -> Result<()> {
 #[derive(Debug, Default, Clone, Copy)]
 struct LaunchFlags {
     gui: bool,
+    /// `--hidden`: starts in the GUI without showing a window.
+    hidden: bool,
     tui: bool,
     qr: bool,
     logout: bool,
@@ -632,6 +678,6 @@ impl LaunchFlags {
         if self.logout && !self.gui && !self.tui && !self.qr {
             return false;
         }
-        self.gui || !(self.tui || self.qr || self.phone)
+        self.gui || self.hidden || !(self.tui || self.qr || self.phone)
     }
 }

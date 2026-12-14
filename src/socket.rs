@@ -539,7 +539,9 @@ fn now_ms() -> u64 {
 }
 
 fn trace_on() -> bool {
-    std::env::var("ZCALL_WS_TRACE").ok().as_deref() == Some("1")
+    // The environment does not change while running; one lookup is enough.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZCALL_WS_TRACE").ok().as_deref() == Some("1"))
 }
 
 fn trace(msg: impl std::fmt::Display) {
@@ -1041,10 +1043,14 @@ async fn run_once(
 
                 let encrypt = envelope.get("encrypt").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 let err = envelope.get("error_code").and_then(|v| v.as_i64());
-                trace(format!(
-                    "<- v{version} cmd={cmd} sub={sub_cmd} enc={encrypt} err={err:?} {}",
-                    truncate(&envelope.to_string(), 300)
-                ));
+                // Formatting and serializing the envelope is only worth it when
+                // tracing is on: sync frames can be hundreds of KB.
+                if trace_on() {
+                    trace(format!(
+                        "<- v{version} cmd={cmd} sub={sub_cmd} enc={encrypt} err={err:?} {}",
+                        truncate(&envelope.to_string(), 300)
+                    ));
+                }
 
                 if cmd == CMD_AUTHEN {
                     if let Some(key) = envelope.get("key").and_then(|v| v.as_str()) {

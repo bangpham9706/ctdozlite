@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Tính năng mới
+
+- **Chạy nền không cửa sổ và tự khởi động cùng máy** (`src/background.rs`, `src/gui/daemon.rs`, `src/main.rs`, `src/gui/tray.rs`): thêm cờ `--hidden` để chạy mà không hiện cửa sổ nhưng vẫn nhận thông báo, mở lại bằng cách chạy ứng dụng lần nữa hoặc từ icon khay. Trên Linux/Windows, `--hidden` không tạo cửa sổ hay ngữ cảnh đồ hoạ: tiến trình chỉ giữ phiên, nhận thông báo và icon khay (bản release khoảng 40 MB thay vì khoảng 190 MB của bản giao diện ẩn). Công tắc "Khởi động Zalo khi mở máy" trước đây chỉ lưu giá trị, nay ghi thật mục tự khởi động (`~/.config/autostart/ctdozlite.desktop`, registry `Run` trên Windows, `LaunchAgent` trên macOS) trỏ tới `--hidden` kèm `--data-dir`; với bản AppImage, mục này trỏ tới chính tệp `.AppImage` chứ không phải bản đã giải nén trong thư mục tạm. Cửa sổ mở tối đa hoá thay vì kích thước 1020×700.
+
 ### Sửa lỗi
 
 - **Chế độ giao diện "Hệ thống" không còn luôn mặc định Tối trên Linux** (`src/os_theme.rs`, `src/gui.rs`): khi winit không báo theme cho cửa sổ (X11 trả `None`, Wayland chỉ phản chiếu theme do ứng dụng yêu cầu và không phát sự kiện `ThemeChanged`), "Hệ thống" giờ đọc tuỳ chọn màu của GNOME (`org.gnome.desktop.interface color-scheme`, dự phòng `gtk-theme`, rồi biến `GTK_THEME`). Trên GNOME, giao diện theo đúng cài đặt Sáng/Tối và tự cập nhật khi đổi; "Sáng" / "Tối" vẫn ép buộc như trước. Các desktop khác hiện dùng giá trị dự phòng cũ.

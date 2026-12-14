@@ -1,0 +1,186 @@
+//! Headless background mode.
+//!
+//! Keeps the session polling and shows desktop notifications without creating a
+//! window or a GL context, so the process that runs at login stays small. It
+//! holds the single-instance lock like the GUI does; showing the GUI is a
+//! handover: this process releases the lock, starts the normal GUI and exits.
+
+use super::{GuiEvent, GuiTx};
+use crate::session::Session;
+use crate::single_instance::InstanceGuard;
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+/// How long the loop waits for a worker event before checking its flags again.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// Run the app without a window until the tray (or a second launch) asks for it.
+pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()> {
+    // A plain egui context: the worker only uses it to request repaints and to
+    // reach the UI channel, which needs no window and no renderer.
+    let ctx = egui::Context::default();
+    let (tx, rx) = mpsc::channel::<GuiEvent>();
+    let gui_tx = GuiTx::new(tx, ctx.clone());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        // Nothing on screen to keep fluid: one worker is enough for polling.
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    // Keeps the runtime alive for the worker; the loop below stays synchronous.
+    let _runtime = runtime.enter();
+
+    let settings = super::AppSettings::load();
+    let mut notifier = Notifier {
+        enabled: settings.enable_notifications,
+        muted: settings.muted_threads,
+        seen: HashMap::new(),
+        primed: false,
+    };
+    let show_requested = Arc::new(AtomicBool::new(false));
+    // A second launch writes its "show" request to the socket; without this
+    // listener the request would go nowhere and the GUI would never open.
+    let mut instance_guard = instance_guard;
+    {
+        let show_requested = show_requested.clone();
+        instance_guard.spawn_show_listener(move || show_requested.store(true, Ordering::Release));
+    }
+    // The tray is the Linux tray (ksni). On Windows the GUI's own tray is the
+    // place to open or quit, reached by launching the app again (handover).
+    #[cfg(target_os = "linux")]
+    let _tray = super::tray::spawn_background(show_requested.clone());
+    super::worker::spawn_session_worker(session, gui_tx, ctx);
+    if let Some(tx) = super::WORKER_TX.get() {
+        let _ = tx.send(super::WorkerCmd::RefreshThreads);
+    }
+
+    let mut guard = Some(instance_guard);
+    loop {
+        if show_requested.swap(false, Ordering::AcqRel) {
+            // Hand the folder over: release it first, then start the GUI.
+            drop(guard.take());
+            launch_gui();
+            std::process::exit(0);
+        }
+        #[cfg(target_os = "linux")]
+        if super::tray::take_quit_request() {
+            break;
+        }
+        match rx.recv_timeout(IDLE_WAIT) {
+            Ok(event) => notifier.handle(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        // Nothing is drawn here, so anything that became free goes back to the OS.
+        crate::mem_compact::trim_process_memory(false);
+    }
+    drop(guard);
+    Ok(())
+}
+
+/// Start the normal (visible) GUI on this data folder.
+fn launch_gui() {
+    let program = std::env::var("APPIMAGE")
+        .ok()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "ctdozlite".to_owned());
+    let mut command = std::process::Command::new(program);
+    if let Ok(dir) = std::env::current_dir() {
+        command.arg("--data-dir").arg(dir);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Err(err) = command.spawn() {
+        crate::logger::log_error("gui::daemon::launch_gui", &err.to_string());
+    }
+}
+
+/// Turns worker events into desktop notifications.
+struct Notifier {
+    enabled: bool,
+    /// Thread mutes saved in the settings, by thread id, as an expiry time.
+    muted: HashMap<String, i64>,
+    /// Last message id seen per thread, to notify once per new message.
+    seen: HashMap<String, String>,
+    /// Whether the first snapshot has been recorded. Startup unread history is
+    /// not news, so it only fills `seen`.
+    primed: bool,
+}
+
+impl Notifier {
+    fn handle(&mut self, event: GuiEvent) {
+        match event {
+            GuiEvent::ThreadsUpdated { threads, .. }
+            | GuiEvent::LiveThreadsUpdated { threads, .. }
+            | GuiEvent::SyncThreadsUpdated { threads, .. }
+            | GuiEvent::StartupThreadsLoaded { threads, .. } => self.on_snapshot(&threads),
+            GuiEvent::IncomingCall {
+                caller_name,
+                is_video,
+                ..
+            } => {
+                if self.enabled {
+                    let kind = if is_video { "gọi video" } else { "gọi thoại" };
+                    crate::os_notify::notify(
+                        &format!("Cuộc {kind} đến từ {caller_name}"),
+                        &format!("Mở ctdozlite để trả lời cuộc {kind}."),
+                    );
+                }
+            }
+            GuiEvent::SessionExpired(_) => crate::os_notify::notify(
+                "ctdozlite",
+                "Phiên đăng nhập đã hết hạn. Mở ctdozlite để đăng nhập lại.",
+            ),
+            _ => {}
+        }
+    }
+
+    fn on_snapshot(&mut self, threads: &[crate::chat::Thread]) {
+        let now = crate::login::unix_now() as i64;
+        let mut banners: Vec<(String, String)> = Vec::new();
+        for thread in threads {
+            let Some(last) = thread.messages.last() else {
+                continue;
+            };
+            let previous = self.seen.insert(thread.id.clone(), last.id.clone());
+            if !self.primed || previous.as_deref() == Some(last.id.as_str()) || last.is_outgoing {
+                continue;
+            }
+            let muted_until = crate::unread::active_mute_until(
+                &self.muted,
+                &thread.id,
+                thread.is_group,
+                now,
+            );
+            let muted = thread.unread.muted
+                || muted_until.is_some_and(|until| until > now)
+                || thread.unread.muted_until.is_some_and(|until| until > now);
+            if muted {
+                continue;
+            }
+            let body = if last.text.trim().is_empty() {
+                "Tin nhắn mới".to_owned()
+            } else {
+                crate::os_notify::compact_text(&last.text, 120)
+            };
+            banners.push((thread.name.clone(), body));
+        }
+        if !threads.is_empty() {
+            self.primed = true;
+        }
+        if self.enabled && !banners.is_empty() {
+            crate::os_notify::notify_chat_batch(&banners);
+        }
+    }
+}

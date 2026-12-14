@@ -24,6 +24,7 @@ use crate::session::Session;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
+mod daemon;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -1606,6 +1607,19 @@ pub async fn check_github_release_cli() -> Result<UpdateCheckResult, String> {
     worker::fetch_github_latest_release(AppSettings::read_receive_beta_from_disk()).await
 }
 
+/// Whether the saved settings ask for the app to start at login.
+pub fn autostart_on_boot_setting() -> bool {
+    AppSettings::load().autostart_on_boot
+}
+
+/// Run the headless background mode (no window, no GL) until it hands over to the GUI.
+pub fn run_daemon(
+    session: crate::session::Session,
+    instance_guard: crate::single_instance::InstanceGuard,
+) -> anyhow::Result<()> {
+    daemon::run(session, instance_guard)
+}
+
 #[derive(Debug, Clone)]
 struct ActiveCallOverlay {
     partner_id: String,
@@ -1875,7 +1889,7 @@ pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
 pub(crate) struct AppSettings {
     show_all_contacts: bool,
     language: String,
-    autostart_on_boot: bool,
+    pub(crate) autostart_on_boot: bool,
     close_to_tray: bool,
     remember_login: bool,
     download_dir: String,
@@ -2114,7 +2128,7 @@ impl AppSettings {
         crate::unread::normalize_muted_threads(&mut self.muted_threads, now_unix);
     }
 
-    fn load() -> Self {
+    pub(crate) fn load() -> Self {
         let mut settings = std::fs::read_to_string("app_settings.json")
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
@@ -2905,6 +2919,8 @@ pub struct ZaloGuiApp {
     /// System-tray icon with an unread dot; `None` when the tray thread could not start.
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
+    /// Whether the first frame opens the window maximized.
+    maximize_on_start: bool,
     event_rx: Receiver<GuiEvent>,
     #[allow(dead_code)]
     event_tx: Sender<GuiEvent>,
@@ -3000,6 +3016,63 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether the window is hidden and the app is running in the background.
+///
+/// A module static rather than an app field because the show paths (the tray
+/// menu, and a second launch waking this one) only hold an `egui::Context`.
+static BACKGROUND_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Messages kept per thread while the window is hidden.
+///
+/// The normal cap keeps a lot of history ready for scrolling; with no window
+/// there is nothing to scroll, and the rest reloads from SQLite on demand.
+const HIDDEN_THREAD_MESSAGE_CAP: usize = 24;
+
+/// Whether the window is hidden right now.
+pub(crate) fn in_background_mode() -> bool {
+    BACKGROUND_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Hide the window and keep running in the background.
+///
+/// The hide goes first so the window is already unmapped when it is resized;
+/// then the window shrinks to [`crate::background::HIDDEN_WINDOW_SIZE`], because
+/// everything sized after the window shrinks with it, which is most of what a
+/// background instance can give back. It is un-maximized too, or the window
+/// manager keeps the maximized size.
+pub(crate) fn enter_background_mode(ctx: &egui::Context) {
+    BACKGROUND_MODE.store(true, std::sync::atomic::Ordering::Release);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+        crate::background::HIDDEN_WINDOW_SIZE.into(),
+    ));
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+        crate::background::HIDDEN_WINDOW_SIZE.into(),
+    ));
+    ctx.request_repaint();
+}
+
+/// Bring the window back on screen at its normal size.
+pub(crate) fn leave_background_mode(ctx: &egui::Context) {
+    BACKGROUND_MODE.store(false, std::sync::atomic::Ordering::Release);
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+        crate::background::RESTORE_MIN_WINDOW_SIZE.into(),
+    ));
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+        crate::background::RESTORE_WINDOW_SIZE.into(),
+    ));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    // The app shows its window maximized, and X11 drops a maximize request for
+    // an unmapped window, so this has to be sent while showing it.
+    #[cfg(not(windows))]
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
 impl ZaloGuiApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -3007,6 +3080,9 @@ impl ZaloGuiApp {
         dev_mode: bool,
         initial_threads: Vec<Thread>,
     ) -> Self {
+        // A visible start opens maximized. On Windows the app maximizes through
+        // its own frameless path, which also keeps its titlebar button in step.
+        let maximize_on_start = !cfg!(target_os = "windows");
         let mut loaded_settings = AppSettings::load();
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
@@ -3380,6 +3456,7 @@ impl ZaloGuiApp {
             last_synced_icon_unread: None,
             #[cfg(target_os = "linux")]
             tray: tray::spawn(cc.egui_ctx.clone()),
+            maximize_on_start,
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
@@ -4382,10 +4459,15 @@ impl ZaloGuiApp {
             .threads
             .get(self.selected_thread_index)
             .map(|thread| thread.id.clone());
+        let thread_cap = if in_background_mode() {
+            HIDDEN_THREAD_MESSAGE_CAP
+        } else {
+            80
+        };
         for thread_id in crate::mem_compact::trim_inactive_threads(
             &mut self.threads,
             active_tid.as_deref(),
-            80,
+            thread_cap,
         ) {
             self.history_reached_start.remove(&thread_id);
         }
@@ -4407,6 +4489,26 @@ impl ZaloGuiApp {
         crate::mem_compact::cap_hash_set(&mut self.notified_msg_ids, 2048);
         crate::zproto_host::release_compiled_cache();
         crate::mem_compact::trim_process_memory(false);
+    }
+
+    /// Give back the memory that only a visible window needs.
+    ///
+    /// Everything cached for drawing goes: no window is on screen, and it is
+    /// all rebuilt from the local store and the network when the window comes
+    /// back. The heap is then handed back to the OS.
+    fn trim_for_background(&mut self) {
+        // An empty protected set: even what the last frame drew is evicted.
+        let evicted = self
+            .texture_lru
+            .shrink_to_budget(0, &std::collections::HashSet::new());
+        for key in evicted {
+            self.sticker_textures.remove(&key);
+        }
+        self.sticker_textures.shrink_to_fit();
+        self.last_frame_textures.clear();
+        self.last_frame_textures.shrink_to_fit();
+        self.color_emoji.clear();
+        crate::mem_compact::trim_process_memory(true);
     }
 
     /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked.
@@ -8351,8 +8453,25 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Open maximized. eframe draws the frame before it applies this frame's
+        // viewport commands and before it shows the window, and X11 drops a
+        // maximize request for an unmapped window, so the request goes out from
+        // the first frame and lands as the window becomes visible.
+        if self.maximize_on_start {
+            self.maximize_on_start = false;
+            #[cfg(not(windows))]
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                ctx.request_repaint();
+            }
+        }
         self.update_frame(ctx, frame);
-        if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
+        // Nothing is on screen while running in the background: painting emoji
+        // would only clone galleys into a frame that is never shown.
+        if !ctx.will_discard()
+            && !self.is_parked_in_windows_tray()
+            && !in_background_mode()
+        {
             self.color_emoji.paint(ctx);
         }
     }
@@ -8398,7 +8517,9 @@ impl ZaloGuiApp {
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
             self.compact_session_memory();
-            if self.is_parked_in_windows_tray() {
+            if crate::gui::in_background_mode() {
+                self.trim_for_background();
+            } else if self.is_parked_in_windows_tray() {
                 self.shrink_idle_textures(4 * 1024 * 1024);
                 crate::mem_compact::trim_process_memory(true);
             } else if !ctx.input(|i| i.focused) {
@@ -8420,7 +8541,12 @@ impl ZaloGuiApp {
                 #[cfg(target_os = "macos")]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 #[cfg(not(target_os = "macos"))]
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                {
+                    enter_background_mode(ctx);
+                    // The window is gone from the screen: give its memory back.
+                    self.compact_session_memory();
+                    self.trim_for_background();
+                }
             } else if quit_now || close_requested {
                 self.allow_quit = true;
                 if let Some(tx) = WORKER_TX.get() {
@@ -8431,7 +8557,7 @@ impl ZaloGuiApp {
         }
         #[cfg(target_os = "linux")]
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_unread(self.unread_counts.values().sum());
+            tray.set_state(self.unread_counts.values().sum(), in_background_mode());
         }
         if !self.app_locked
             && self.app_lock_config.enabled
@@ -8496,7 +8622,9 @@ impl ZaloGuiApp {
 
         self.check_events(ctx);
         let parked = self.is_parked_in_windows_tray();
-        if !parked {
+        // While hidden, uploads would create GPU textures that
+        // `trim_for_background` evicts again: keep the queue for the next show.
+        if !parked && !in_background_mode() {
             self.drain_pending_texture_uploads(ctx);
         }
 
@@ -11275,9 +11403,7 @@ impl ZaloGuiApp {
                 if self.app_locked {
                     self.app_lock_ui.focus_requested = true;
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                leave_background_mode(ctx);
             }
         }
 
@@ -11363,7 +11489,7 @@ impl ZaloGuiApp {
             self.settings.close_to_tray
                 && self.tray.is_some()
                 && tray::host_online()
-                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+                && !crate::background::on_wayland()
         }
         #[cfg(windows)]
         {

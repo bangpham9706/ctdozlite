@@ -348,6 +348,32 @@ pub fn cap_hash_set<K: Eq + Hash + Clone>(set: &mut HashSet<K>, max_entries: usi
     removed
 }
 
+/// Tune the system allocator for a long-running, many-threaded process.
+///
+/// Called once at startup. glibc gives each allocating thread its own arena
+/// (up to 8 per core by default) and keeps freed memory mapped inside each one,
+/// which is why a process with dozens of threads holds tens of MB it no longer
+/// uses. A small arena cap and a low trim threshold give that memory back
+/// instead. It is a no-op off glibc.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // From <malloc.h>.
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        // SAFETY: mallopt only reads its two integer arguments.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 2);
+            let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+            let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        }
+    }
+}
+
 /// Ask the OS allocator / virtual memory manager to reclaim cold working-set pages
 /// (e.g. idle GPU shader compiler DLLs and freed heap arenas) without losing data.
 /// Rate-limited to at most once every 15 seconds unless `force` is `true`.

@@ -203,6 +203,12 @@ pub(super) struct ColorEmoji {
 }
 
 impl ColorEmoji {
+    /// Drop every cached emoji texture; they are decoded again when shown.
+    pub(super) fn clear(&mut self) {
+        self.textures.clear();
+        self.texture_order.clear();
+    }
+
     /// Replace monochrome emoji glyphs painted so far this frame with colour images.
     /// Call once, after all UI for the frame has been added.
     pub(super) fn paint(&mut self, ctx: &egui::Context) {
