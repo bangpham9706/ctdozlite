@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -31,6 +31,11 @@ pub const ERR_UNKNOWN_MESSAGE: &str = "UnknownMessage";
 const SOCKET_FILE: &str = "ctdozlite-ipc.sock";
 
 /// One framed message: protocol version, monotonic sequence, body.
+///
+/// Warning: the derived `Debug` prints the body. Never log an envelope's
+/// `Debug` output for payloads that carry message text (only
+/// [`WireCmd::SendMessage`] is redacted, by its manual `Debug` impl); log
+/// only the message tag and the frame length instead (ADR 0005 D12).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope<T> {
     pub v: u32,
@@ -112,7 +117,10 @@ pub struct AccountInfo {
 ///
 /// Tagged with `"type"` rather than `"t"` because it nests inside the
 /// internally-tagged [`ClientMsg`], whose tag key would otherwise collide.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// `Debug` is implemented manually (below) so `SendMessage.text` — message
+/// content — never appears in logs (ADR 0005 D12).
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireCmd {
     RefreshThreads {
@@ -160,6 +168,83 @@ pub enum WireCmd {
     },
 }
 
+impl std::fmt::Debug for WireCmd {
+    /// Redacted `Debug`: `SendMessage` prints no fields, so message text
+    /// can never leak through a `{:?}` of a command (or of an enclosing
+    /// `ClientMsg`/`Envelope<ClientMsg>`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WireCmd::RefreshThreads { manual } => f
+                .debug_struct("RefreshThreads")
+                .field("manual", manual)
+                .finish(),
+            WireCmd::LoadLocalHistory { request } => f
+                .debug_struct("LoadLocalHistory")
+                .field("request", request)
+                .finish(),
+            WireCmd::LoadGroupHistory {
+                group_id,
+                is_group,
+                have,
+                user_initiated,
+            } => f
+                .debug_struct("LoadGroupHistory")
+                .field("group_id", group_id)
+                .field("is_group", is_group)
+                .field("have", have)
+                .field("user_initiated", user_initiated)
+                .finish(),
+            WireCmd::SendMessage { .. } => write!(f, "SendMessage{{..}}"),
+            WireCmd::SendSeen {
+                thread_id,
+                last_msg_id,
+                is_group,
+            } => f
+                .debug_struct("SendSeen")
+                .field("thread_id", thread_id)
+                .field("last_msg_id", last_msg_id)
+                .field("is_group", is_group)
+                .finish(),
+            WireCmd::Logout => write!(f, "Logout"),
+            WireCmd::StartCall {
+                partner_id,
+                partner_name,
+                partner_avatar,
+                is_video,
+                is_group,
+            } => f
+                .debug_struct("StartCall")
+                .field("partner_id", partner_id)
+                .field("partner_name", partner_name)
+                .field("partner_avatar", partner_avatar)
+                .field("is_video", is_video)
+                .field("is_group", is_group)
+                .finish(),
+            WireCmd::AnswerCall {
+                accept,
+                cam_start_off,
+            } => f
+                .debug_struct("AnswerCall")
+                .field("accept", accept)
+                .field("cam_start_off", cam_start_off)
+                .finish(),
+            WireCmd::EndCall => write!(f, "EndCall"),
+            WireCmd::InviteGroupCallMembers { user_ids } => f
+                .debug_struct("InviteGroupCallMembers")
+                .field("user_ids", user_ids)
+                .finish(),
+            WireCmd::SetCallMediaState {
+                is_on_mic,
+                is_on_cam,
+            } => f
+                .debug_struct("SetCallMediaState")
+                .field("is_on_mic", is_on_mic)
+                .field("is_on_cam", is_on_cam)
+                .finish(),
+        }
+    }
+}
+
 /// Which [`GuiEvent`] thread-snapshot variant a [`WireEvent::Threads`] carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +271,22 @@ pub enum WireEvent {
         account: String,
         epoch: u64,
         threads: Vec<Thread>,
+        // Startup identity fields (fix wave): only meaningful when
+        // `kind == SnapshotKind::Startup`, where they carry the full
+        // `GuiEvent::StartupThreadsLoaded` identity that the snapshot
+        // path supplies via `AccountInfo`. Serde-defaulted so frames
+        // written before they existed still decode (same-binary lockstep
+        // keeps protocol v1 viable).
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        avatar: Option<String>,
+        #[serde(default)]
+        send2me_id: String,
+        #[serde(default)]
+        is_logged_in: bool,
+        #[serde(default)]
+        expired: bool,
     },
     FriendsLoaded {
         account: String,
@@ -299,6 +400,11 @@ impl WireEvent {
                 account: account.clone(),
                 epoch: *epoch,
                 threads: threads.clone(),
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
             },
             GuiEvent::LiveThreadsUpdated {
                 account,
@@ -309,6 +415,11 @@ impl WireEvent {
                 account: account.clone(),
                 epoch: *epoch,
                 threads: threads.clone(),
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
             },
             GuiEvent::SyncThreadsUpdated {
                 account,
@@ -319,17 +430,31 @@ impl WireEvent {
                 account: account.clone(),
                 epoch: *epoch,
                 threads: threads.clone(),
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
             },
             GuiEvent::StartupThreadsLoaded {
                 account,
                 epoch,
                 threads,
-                ..
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
             } => WireEvent::Threads {
                 kind: SnapshotKind::Startup,
                 account: account.clone(),
                 epoch: *epoch,
                 threads: threads.clone(),
+                name: name.clone(),
+                avatar: avatar.clone(),
+                send2me_id: send2me_id.clone(),
+                is_logged_in: *is_logged_in,
+                expired: *expired,
             },
             GuiEvent::FriendsLoaded {
                 account,
@@ -482,7 +607,94 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
-            _ => return None,
+            // Everything below stays in-process (outside the M1 subset).
+            // Enumerated explicitly so adding a `GuiEvent` variant forces
+            // a protocol review instead of being silently swallowed.
+            GuiEvent::NotificationAuthorization { .. }
+            | GuiEvent::BackupFileSelected { .. }
+            | GuiEvent::BackupKeyRecovered { .. }
+            | GuiEvent::BackupProgress { .. }
+            | GuiEvent::BackupImportFinished { .. }
+            | GuiEvent::QrReady { .. }
+            | GuiEvent::QrScanned { .. }
+            | GuiEvent::QrFailed(_)
+            | GuiEvent::StickerSent { .. }
+            | GuiEvent::AttachmentsPrepared(_)
+            | GuiEvent::StickerImageReady { .. }
+            | GuiEvent::StickerImageFailed { .. }
+            | GuiEvent::BackupImageFetched { .. }
+            | GuiEvent::ZInstantCardLoaded { .. }
+            | GuiEvent::MapImageReady { .. }
+            | GuiEvent::MapImageFailed { .. }
+            | GuiEvent::StickerStoreLoaded(_)
+            | GuiEvent::StickerPackItemsLoaded { .. }
+            | GuiEvent::StickerSearchResults { .. }
+            | GuiEvent::StickerSuggestKeywordsLoaded(_)
+            | GuiEvent::ComposerStickerSuggestions { .. }
+            | GuiEvent::LinkPreviewReady(_)
+            | GuiEvent::MessageTranslated { .. }
+            | GuiEvent::GroupMembersLoaded { .. }
+            | GuiEvent::PhoneLookupSuccess(_)
+            | GuiEvent::PhoneLookupFailed(_)
+            | GuiEvent::FriendStatusChecked { .. }
+            | GuiEvent::QuoteSent { .. }
+            | GuiEvent::Reacted { .. }
+            | GuiEvent::ReactionEventsReceived(_)
+            | GuiEvent::VanishExpired { .. }
+            | GuiEvent::VanishSettingChanged { .. }
+            | GuiEvent::ForwardFinished { .. }
+            | GuiEvent::ScreenshotCaptured { .. }
+            | GuiEvent::LocalDataWiped
+            | GuiEvent::ScheduledListUpdated
+            | GuiEvent::SyncFinished { .. }
+            | GuiEvent::UpdateCheckFinished { .. }
+            | GuiEvent::UpdateDownloadStatus { .. }
+            | GuiEvent::UpdateDownloadProgress { .. }
+            | GuiEvent::UpdateAppliedAndRestarting(_)
+            | GuiEvent::SocialProfileLoaded(_)
+            | GuiEvent::SocialAvatarsLoaded(_)
+            | GuiEvent::SocialTimelineLoaded(_)
+            | GuiEvent::PinnedSnapshotSynced { .. }
+            | GuiEvent::MuteEventsReceived { .. }
+            | GuiEvent::ArchivedChatStatusSynced { .. }
+            | GuiEvent::ArchivedChatStatusUpdated { .. }
+            | GuiEvent::ArchivedChatListSynced { .. }
+            | GuiEvent::ArchivedThreadUpdated { .. }
+            | GuiEvent::PhoneSyncProgress { .. }
+            | GuiEvent::PhoneSyncFinished { .. }
+            | GuiEvent::MessagePinResult { .. }
+            | GuiEvent::PollDetailLoaded { .. }
+            | GuiEvent::PollVoted { .. }
+            | GuiEvent::BoardPinsUpdated { .. }
+            | GuiEvent::ProxyUpdated(_)
+            | GuiEvent::FileDownloaded(_)
+            | GuiEvent::MediaSaved { .. }
+            | GuiEvent::PrintImageReady { .. }
+            | GuiEvent::PrintImageFailed { .. }
+            | GuiEvent::ImagePrintFinished { .. }
+            | GuiEvent::PrintPageExported { .. }
+            | GuiEvent::DocPreviewReady { .. }
+            | GuiEvent::DocPreviewFailed { .. }
+            | GuiEvent::BackgroundAccountActivity(_)
+            | GuiEvent::AccountSwitched { .. }
+            | GuiEvent::AccountSwitchFailed(_)
+            | GuiEvent::GroupNoteLoaded { .. }
+            | GuiEvent::GroupNoteSaved { .. }
+            | GuiEvent::GroupStatsReady { .. }
+            | GuiEvent::ReminderDue(_)
+            | GuiEvent::ReminderListUpdated
+            | GuiEvent::ScriptToast { .. }
+            | GuiEvent::GroupLeft { .. }
+            | GuiEvent::ScriptLogsUpdated { .. }
+            | GuiEvent::GroupSummaryReady { .. }
+            | GuiEvent::ThreadScriptsLoaded { .. }
+            | GuiEvent::ThreadScriptSaved { .. }
+            | GuiEvent::ThreadScriptRunResult { .. }
+            | GuiEvent::SystemWakeDetected { .. }
+            | GuiEvent::LockWatchdogTick
+            | GuiEvent::ForgotLockSignedOut => return None,
+            #[cfg(windows)]
+            GuiEvent::SettingsSaveFailed | GuiEvent::SettingsFlushed => return None,
         })
     }
 
@@ -494,19 +706,30 @@ impl WireEvent {
                 account,
                 epoch,
                 mut threads,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
             } => {
                 // `fresh`/`settings_fresh` are serde-skipped, so they never
-                // cross the wire. Normal/Live/Sync payloads carry the
-                // daemon's authoritative read cursors and mute settings;
-                // stamp them fresh so the GUI merge applies them. Startup
-                // snapshot threads keep their defaults.
-                if matches!(
-                    kind,
-                    SnapshotKind::Normal | SnapshotKind::Live | SnapshotKind::Sync
-                ) {
+                // cross the wire. Normal/Live payloads carry the daemon's
+                // authoritative read cursors and mute settings; stamp them
+                // fresh so the GUI merge applies them. Sync payloads are
+                // deliberately excluded from the blanket stamp (their
+                // threads keep whatever flags they decoded with), and
+                // Startup snapshot threads keep their defaults. History
+                // kinds are never stamped.
+                if matches!(kind, SnapshotKind::Normal | SnapshotKind::Live) {
                     for thread in &mut threads {
                         thread.unread.fresh = true;
                         thread.unread.settings_fresh = true;
+                        // The daemon's snapshot is authoritative for
+                        // reactions: a message carrying a reaction
+                        // snapshot counts as freshly snapshotted here.
+                        for msg in &mut thread.messages {
+                            msg.reaction_snapshot_fresh = msg.reaction_snapshot;
+                        }
                     }
                 }
                 match kind {
@@ -525,19 +748,19 @@ impl WireEvent {
                         epoch,
                         threads,
                     },
-                    // The wire `Threads` variant carries no identity fields, so
-                    // a relayed Startup event reconstructs with empty identity;
-                    // the snapshot path in the IPC client injects the full
-                    // `AccountInfo` identity instead (fix wave).
+                    // Relayed Startup events carry the full identity the
+                    // daemon worker attached (fix wave); the snapshot path
+                    // in the IPC client injects the same fields from
+                    // `AccountInfo` instead.
                     SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
                         account,
                         epoch,
                         threads,
-                        name: String::new(),
-                        avatar: None,
-                        send2me_id: String::new(),
-                        is_logged_in: false,
-                        expired: false,
+                        name,
+                        avatar,
+                        send2me_id,
+                        is_logged_in,
+                        expired,
                     },
                 }
             }
@@ -697,7 +920,30 @@ impl WireEvent {
             WireEvent::HistoryThreadsLoaded {
                 account_uin, epoch, ..
             } => Some((account_uin.clone(), *epoch)),
-            _ => None,
+            // Explicitly epoch-less (enumerated so a new variant forces a
+            // protocol review of whether it should carry an account epoch).
+            WireEvent::LocalHistoryLoaded { .. }
+            | WireEvent::LoginSuccess { .. }
+            | WireEvent::LoginFailed(_)
+            | WireEvent::SessionExpired(_)
+            | WireEvent::SessionUnreachable(_)
+            | WireEvent::LoggedOut
+            | WireEvent::MessageSent { .. }
+            | WireEvent::AttachmentSent { .. }
+            | WireEvent::SendFailed { .. }
+            | WireEvent::MessageEdited { .. }
+            | WireEvent::MessageDeleted { .. }
+            | WireEvent::MessageRecalled { .. }
+            | WireEvent::TypingEventsReceived(_)
+            | WireEvent::SeenEventsReceived(_)
+            | WireEvent::StatusUpdate(_)
+            | WireEvent::RefreshFinished { .. }
+            | WireEvent::HistoryReachedStart { .. }
+            | WireEvent::HistoryLoadFinished { .. }
+            | WireEvent::HistoryStatusUpdate { .. }
+            | WireEvent::IncomingCall { .. }
+            | WireEvent::CallStateChanged(_)
+            | WireEvent::CallRejected { .. } => None,
         }
     }
 }
@@ -776,7 +1022,81 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
-        _ => return None,
+        // Everything below stays in-process (outside the M1 allowlist).
+        // Enumerated explicitly so adding a `WorkerCmd` variant forces a
+        // protocol review instead of being silently swallowed.
+        WorkerCmd::PickDesktopBackup { .. }
+        | WorkerCmd::RecoverDesktopBackupKey { .. }
+        | WorkerCmd::ImportDesktopBackup { .. }
+        | WorkerCmd::ReadNotificationAuthorization { .. }
+        | WorkerCmd::RequestNotificationAuthorization { .. }
+        | WorkerCmd::RequestQr
+        | WorkerCmd::LoginPassword { .. }
+        | WorkerCmd::PollMessages { .. }
+        | WorkerCmd::SyncHistory { .. }
+        | WorkerCmd::SendQuote { .. }
+        | WorkerCmd::Forward { .. }
+        | WorkerCmd::React { .. }
+        | WorkerCmd::DeleteForMe { .. }
+        | WorkerCmd::RecallMessage { .. }
+        | WorkerCmd::EditMessageCommit { .. }
+        | WorkerCmd::SendSticker { .. }
+        | WorkerCmd::PickAttachments { .. }
+        | WorkerCmd::PrepareAttachments { .. }
+        | WorkerCmd::SendAttachments { .. }
+        | WorkerCmd::TriggerScreenshot
+        | WorkerCmd::SendVoice { .. }
+        | WorkerCmd::SendTyping { .. }
+        | WorkerCmd::FetchStickerImage { .. }
+        | WorkerCmd::FetchBackupImage { .. }
+        | WorkerCmd::FetchZInstantCard { .. }
+        | WorkerCmd::FetchMapPreview { .. }
+        | WorkerCmd::FetchStickerStore
+        | WorkerCmd::FetchStickerPack { .. }
+        | WorkerCmd::SearchStickers { .. }
+        | WorkerCmd::SuggestComposerStickers { .. }
+        | WorkerCmd::ParseLinkPreview { .. }
+        | WorkerCmd::TranslateMessage { .. }
+        | WorkerCmd::LookupPhone { .. }
+        | WorkerCmd::AddFriend { .. }
+        | WorkerCmd::CheckFriendStatus { .. }
+        | WorkerCmd::AcceptFriend { .. }
+        | WorkerCmd::RejectFriend { .. }
+        | WorkerCmd::UndoFriend { .. }
+        | WorkerCmd::PersistThreads { .. }
+        | WorkerCmd::CheckForUpdates { .. }
+        | WorkerCmd::DownloadAndApplyUpdate { .. }
+        | WorkerCmd::ForgetLockAndSignOutAll
+        | WorkerCmd::WipeLocalData
+        | WorkerCmd::PinThread { .. }
+        | WorkerCmd::RefreshBoardPins { .. }
+        | WorkerCmd::FetchPoll { .. }
+        | WorkerCmd::VotePoll { .. }
+        | WorkerCmd::PinMessage { .. }
+        | WorkerCmd::MarkThreadUnread { .. }
+        | WorkerCmd::MuteThread { .. }
+        | WorkerCmd::HideThread { .. }
+        | WorkerCmd::SetSplitPriorityInbox { .. }
+        | WorkerCmd::UpdateArchivedThread { .. }
+        | WorkerCmd::SetThreadVanish { .. }
+        | WorkerCmd::DeleteThread { .. }
+        | WorkerCmd::LeaveGroup { .. }
+        | WorkerCmd::FetchSocialProfile { .. }
+        | WorkerCmd::FetchGroupMembers { .. }
+        | WorkerCmd::FetchMySocialAvatars { .. }
+        | WorkerCmd::FetchTimelineFeed { .. }
+        | WorkerCmd::SyncPhoneMessages { .. }
+        | WorkerCmd::ConfirmSyncMsg { .. }
+        | WorkerCmd::ResendPhoneSyncRequest { .. }
+        | WorkerCmd::SetProxy { .. }
+        | WorkerCmd::DownloadFile { .. }
+        | WorkerCmd::SaveMedia { .. }
+        | WorkerCmd::LoadPrintPreview { .. }
+        | WorkerCmd::ExecuteImagePrint { .. }
+        | WorkerCmd::ExportPrintPagePng { .. }
+        | WorkerCmd::FetchDocPreview { .. }
+        | WorkerCmd::FetchVideoThumbnail { .. }
+        | WorkerCmd::SwitchAccount { .. } => return None,
     })
 }
 
@@ -904,13 +1224,32 @@ pub fn write_envelope<T: Serialize>(
 ///
 /// Error kinds are the caller's recovery signal: an oversize length prefix
 /// is fatal (`InvalidInput`, close the connection), while a decode failure
-/// (malformed JSON, unknown message tags) is recoverable (`InvalidData`):
-/// the frame bytes have still been consumed exactly, so the next frame
-/// reads correctly and the caller may reply and continue.
+/// (malformed JSON, unknown message tags, or an envelope whose `v` is not
+/// [`PROTOCOL_V`]) is recoverable (`InvalidData`): the frame bytes have
+/// still been consumed exactly, so the next frame reads correctly and the
+/// caller may reply and continue. The version check lives here so every
+/// reader (probe, bridge handshake/attach/probe, GUI client) rejects a
+/// mismatched `Envelope.v` the same way; error messages carry only the
+/// frame length (a number), never payload bytes.
 pub fn read_envelope<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Envelope<T>> {
     let payload = read_frame(reader)?;
-    serde_json::from_slice(&payload)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    let envelope: Envelope<T> = serde_json::from_slice(&payload).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame of {} bytes: {e}", payload.len()),
+        )
+    })?;
+    if envelope.v != PROTOCOL_V {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "frame of {} bytes has unsupported protocol version {}",
+                payload.len(),
+                envelope.v
+            ),
+        ));
+    }
+    Ok(envelope)
 }
 
 /// Listening end of the IPC socket.
@@ -993,17 +1332,40 @@ pub enum ProbeResult {
 /// [`ProbeResult::Busy`] depending on `client_attached`; a `Busy` error maps
 /// to [`ProbeResult::Busy`] and an `UnsupportedProtocol` error (or any other
 /// undecodable reply, including an envelope whose `v` is not
-/// [`PROTOCOL_V`]) to [`ProbeResult::Incompatible`]. Connection failures
-/// and timeouts map to [`ProbeResult::Absent`].
+/// [`PROTOCOL_V`] — rejected centrally by [`read_envelope`] as
+/// `InvalidData`) to [`ProbeResult::Incompatible`]. A socket that exists
+/// but refuses access (`PermissionDenied`: wrong owner/mode) also maps to
+/// [`ProbeResult::Incompatible`] — something is listening, so falling back
+/// to a second in-process owner would double-poll. Connection failures,
+/// timeouts, and a post-connect EOF (a daemon that crashed between bind
+/// and answer; the trade-off that keeps crash recovery on the standalone
+/// path) map to [`ProbeResult::Absent`].
+///
+/// `timeout` is an absolute deadline over connect + hello write + reply
+/// read (each syscall only gets the time remaining), not a per-syscall
+/// budget. `Duration::ZERO` is clamped to 500 ms: a zero `SO_RCVTIMEO`
+/// would otherwise block forever.
 pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: bool) -> ProbeResult {
+    let timeout = if timeout.is_zero() {
+        Duration::from_millis(500)
+    } else {
+        timeout
+    };
+    let deadline = Instant::now() + timeout;
     let mut stream = match connect() {
         Ok(stream) => stream,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return ProbeResult::Incompatible
+        }
         Err(_) => return ProbeResult::Absent,
     };
     #[cfg(unix)]
     {
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return ProbeResult::Absent;
+        };
+        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_write_timeout(Some(remaining));
     }
     // Empty/"0" ids name no conversation; never forward them as an open.
     let open_thread = open_thread.filter(|id| !id.is_empty() && id != "0");
@@ -1021,23 +1383,38 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
     if write_envelope(&mut stream, &hello).is_err() {
         return ProbeResult::Absent;
     }
-    let reply: Envelope<ServerMsg> = match read_envelope(&mut stream) {
-        Ok(reply) => reply,
-        // Something answered but spoke gibberish (undecodable, or a fatal
-        // oversize frame): never fall back (ADR 0005 D2).
-        Err(e)
-            if e.kind() == io::ErrorKind::InvalidData
-                || e.kind() == io::ErrorKind::InvalidInput =>
+    // Refresh both timeouts from the same absolute deadline so the read
+    // cannot outlive it; an `Interrupted` read retries only while time
+    // remains.
+    let reply: Envelope<ServerMsg> = loop {
+        #[cfg(unix)]
         {
-            return ProbeResult::Incompatible
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return ProbeResult::Absent;
+            };
+            let _ = stream.set_read_timeout(Some(remaining));
+            let _ = stream.set_write_timeout(Some(remaining));
         }
-        Err(_) => return ProbeResult::Absent,
+        #[cfg(not(unix))]
+        if Instant::now() >= deadline {
+            return ProbeResult::Absent;
+        }
+        match read_envelope(&mut stream) {
+            Ok(reply) => break reply,
+            // Something answered but spoke gibberish (undecodable, a
+            // version-mismatched envelope, or a fatal oversize frame):
+            // never fall back (ADR 0005 D2).
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    || e.kind() == io::ErrorKind::InvalidInput =>
+            {
+                return ProbeResult::Incompatible
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return ProbeResult::Absent,
+        }
     };
-    let result = if reply.v != PROTOCOL_V {
-        // Envelope version mismatch: the peer is not speaking this protocol.
-        ProbeResult::Incompatible
-    } else {
-        match &reply.body {
+    let result = match &reply.body {
         ServerMsg::HelloAck {
             protocol,
             client_attached,
@@ -1051,16 +1428,29 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
                 ProbeResult::Available
             }
         }
-            ServerMsg::Error { code, .. } if code == ERR_BUSY => ProbeResult::Busy,
-            _ => ProbeResult::Incompatible,
-        }
+        ServerMsg::Error { code, .. } if code == ERR_BUSY => ProbeResult::Busy,
+        _ => ProbeResult::Incompatible,
     };
-    let bye = Envelope {
-        v: PROTOCOL_V,
-        seq: 1,
-        body: ClientMsg::Bye,
-    };
-    let _ = write_envelope(&mut stream, &bye);
+    // Best-effort `Bye`, still inside the probe deadline.
+    #[cfg(unix)]
+    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let _ = stream.set_write_timeout(Some(remaining));
+        let bye = Envelope {
+            v: PROTOCOL_V,
+            seq: 1,
+            body: ClientMsg::Bye,
+        };
+        let _ = write_envelope(&mut stream, &bye);
+    }
+    #[cfg(not(unix))]
+    {
+        let bye = Envelope {
+            v: PROTOCOL_V,
+            seq: 1,
+            body: ClientMsg::Bye,
+        };
+        let _ = write_envelope(&mut stream, &bye);
+    }
     result
 }
 
@@ -1188,6 +1578,11 @@ mod tests {
                 account: "123".to_string(),
                 epoch: 9,
                 threads: vec![thread],
+                name: "An".to_string(),
+                avatar: Some("a.png".to_string()),
+                send2me_id: "s2m".to_string(),
+                is_logged_in: true,
+                expired: false,
             }),
         };
         let bytes = serde_json::to_vec(&server_env).expect("server envelope serializes");
@@ -1199,12 +1594,22 @@ mod tests {
                 account,
                 epoch,
                 threads,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
             }) => {
                 assert_eq!(*kind, SnapshotKind::Startup);
                 assert_eq!(account, "123");
                 assert_eq!(*epoch, 9);
                 assert_eq!(threads.len(), 1);
                 assert_eq!(threads[0].id, "t1");
+                assert_eq!(name, "An");
+                assert_eq!(avatar.as_deref(), Some("a.png"));
+                assert_eq!(send2me_id, "s2m");
+                assert!(is_logged_in);
+                assert!(!expired);
             }
             other => panic!("expected Event(Threads), got {other:?}"),
         }
@@ -1360,12 +1765,13 @@ mod tests {
             WorkerCmd::RefreshThreadsManual
         ));
 
-        // into_gui_event stamps fresh/settings_fresh for Normal/Live/Sync
-        // threads only, never for Startup snapshot threads.
+        // into_gui_event stamps fresh/settings_fresh for Normal/Live
+        // threads only: never for Sync (excluded from the blanket stamp)
+        // or Startup snapshot threads.
         for (kind, stamped) in [
             (SnapshotKind::Normal, true),
             (SnapshotKind::Live, true),
-            (SnapshotKind::Sync, true),
+            (SnapshotKind::Sync, false),
             (SnapshotKind::Startup, false),
         ] {
             let wire = WireEvent::Threads {
@@ -1373,6 +1779,11 @@ mod tests {
                 account: "123".to_string(),
                 epoch: 4,
                 threads: vec![Thread::default()],
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
             };
             let gui = wire.into_gui_event();
             let threads = match &gui {
@@ -1388,5 +1799,557 @@ mod tests {
                 "settings_fresh for {kind:?}"
             );
         }
+    }
+
+    fn sample_thread(id: &str) -> Thread {
+        Thread {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_threads_wire(
+        kind: SnapshotKind,
+        threads: Vec<Thread>,
+    ) -> WireEvent {
+        WireEvent::Threads {
+            kind,
+            account: "123".to_string(),
+            epoch: 4,
+            threads,
+            name: String::new(),
+            avatar: None,
+            send2me_id: String::new(),
+            is_logged_in: false,
+            expired: false,
+        }
+    }
+
+    fn all_wire_events() -> Vec<WireEvent> {
+        vec![
+            WireEvent::Threads {
+                kind: SnapshotKind::Startup,
+                account: "123".to_string(),
+                epoch: 4,
+                threads: vec![sample_thread("t1")],
+                name: "An".to_string(),
+                avatar: Some("a.png".to_string()),
+                send2me_id: "s2m".to_string(),
+                is_logged_in: true,
+                expired: true,
+            },
+            WireEvent::FriendsLoaded {
+                account: "123".to_string(),
+                epoch: 4,
+                ids: vec!["u1".to_string(), "u2".to_string()],
+            },
+            WireEvent::MuteSnapshotSynced {
+                account: "123".to_string(),
+                epoch: 4,
+                mute_map: [("t1".to_string(), -1)].into_iter().collect(),
+            },
+            WireEvent::HistoryThreadsLoaded {
+                threads: vec![sample_thread("t2")],
+                account_uin: "123".to_string(),
+                epoch: 4,
+            },
+            WireEvent::LocalHistoryLoaded {
+                request: LocalHistoryRequest::new("123", "t1", 4, 1),
+                thread: Some(sample_thread("t1")),
+            },
+            WireEvent::LoginSuccess {
+                name: "An".to_string(),
+                uin: "123".to_string(),
+                avatar: Some("a.png".to_string()),
+            },
+            WireEvent::LoginFailed("sai".to_string()),
+            WireEvent::SessionExpired("hết hạn".to_string()),
+            WireEvent::SessionUnreachable("không tới được".to_string()),
+            WireEvent::LoggedOut,
+            WireEvent::MessageSent {
+                client_message_id: "c1".to_string(),
+                thread_id: "t1".to_string(),
+                text: "chào".to_string(),
+                msg_id: "m1".to_string(),
+            },
+            WireEvent::AttachmentSent {
+                thread_id: "t1".to_string(),
+                msg: ChatMessage {
+                    id: "m2".to_string(),
+                    text: "ảnh".to_string(),
+                    ..Default::default()
+                },
+            },
+            WireEvent::SendFailed {
+                thread_id: "t1".to_string(),
+                text: "chào".to_string(),
+                error: "lỗi mạng".to_string(),
+            },
+            WireEvent::MessageEdited {
+                thread_id: "t1".to_string(),
+                old_msg_id: "m1".to_string(),
+                old_text: "cũ".to_string(),
+                new_text: "mới".to_string(),
+                new_msg_id: "m3".to_string(),
+                new_ts: 99,
+            },
+            WireEvent::MessageDeleted {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                ts: 100,
+            },
+            WireEvent::MessageRecalled {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                ts: 101,
+            },
+            WireEvent::TypingEventsReceived(vec![TypingEvent {
+                thread_id: "t1".to_string(),
+                uid: "u1".to_string(),
+                is_typing: true,
+            }]),
+            WireEvent::SeenEventsReceived(vec![SeenEvent {
+                thread_id: "t1".to_string(),
+                uid: "u1".to_string(),
+                seen_ts: 7,
+            }]),
+            WireEvent::StatusUpdate("xin chào".to_string()),
+            WireEvent::RefreshFinished {
+                threads: 3,
+                messages: 42,
+                errors: vec!["e1".to_string()],
+                manual: true,
+            },
+            WireEvent::HistoryReachedStart {
+                thread_id: "t1".to_string(),
+                account_uin: "123".to_string(),
+            },
+            WireEvent::HistoryLoadFinished {
+                thread_id: "t1".to_string(),
+                account_uin: "123".to_string(),
+                completed: true,
+            },
+            WireEvent::HistoryStatusUpdate {
+                text: "đang tải".to_string(),
+                account_uin: "123".to_string(),
+            },
+            WireEvent::IncomingCall {
+                call_id: 5,
+                caller_id: "u1".to_string(),
+                caller_name: "Bình".to_string(),
+                is_video: true,
+                is_group: false,
+            },
+            WireEvent::CallStateChanged("đang đổ chuông".to_string()),
+            WireEvent::CallRejected {
+                code: 486,
+                reason: "bận".to_string(),
+            },
+        ]
+    }
+
+    fn all_wire_cmds() -> Vec<WireCmd> {
+        vec![
+            WireCmd::RefreshThreads { manual: true },
+            WireCmd::LoadLocalHistory {
+                request: LocalHistoryRequest::new("123", "t1", 4, 1),
+            },
+            WireCmd::LoadGroupHistory {
+                group_id: "g1".to_string(),
+                is_group: true,
+                have: 300,
+                user_initiated: true,
+            },
+            WireCmd::SendMessage {
+                to_id: "t1".to_string(),
+                text: "chào bí mật".to_string(),
+                is_group: false,
+            },
+            WireCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            WireCmd::Logout,
+            WireCmd::StartCall {
+                partner_id: "u1".to_string(),
+                partner_name: "Bình".to_string(),
+                partner_avatar: Some("b.png".to_string()),
+                is_video: true,
+                is_group: false,
+            },
+            WireCmd::AnswerCall {
+                accept: true,
+                cam_start_off: false,
+            },
+            WireCmd::EndCall,
+            WireCmd::InviteGroupCallMembers {
+                user_ids: vec!["u1".to_string()],
+            },
+            WireCmd::SetCallMediaState {
+                is_on_mic: true,
+                is_on_cam: false,
+            },
+        ]
+    }
+
+    fn assert_server_roundtrip(body: ServerMsg) {
+        let env: Envelope<ServerMsg> = Envelope {
+            v: PROTOCOL_V,
+            seq: 42,
+            body,
+        };
+        let bytes = serde_json::to_vec(&env).expect("envelope serializes");
+        let decoded: Envelope<ServerMsg> =
+            serde_json::from_slice(&bytes).expect("envelope decodes");
+        assert_eq!(decoded.v, PROTOCOL_V);
+        assert_eq!(decoded.seq, 42);
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("decoded to value"),
+            serde_json::to_value(&env).expect("original to value"),
+        );
+    }
+
+    fn assert_client_roundtrip(body: ClientMsg) {
+        let env: Envelope<ClientMsg> = Envelope {
+            v: PROTOCOL_V,
+            seq: 42,
+            body,
+        };
+        let bytes = serde_json::to_vec(&env).expect("envelope serializes");
+        let decoded: Envelope<ClientMsg> =
+            serde_json::from_slice(&bytes).expect("envelope decodes");
+        assert_eq!(decoded.v, PROTOCOL_V);
+        assert_eq!(decoded.seq, 42);
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("decoded to value"),
+            serde_json::to_value(&env).expect("original to value"),
+        );
+    }
+
+    #[test]
+    fn every_wire_event_variant_roundtrips() {
+        let events = all_wire_events();
+        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        for wire in events {
+            assert_server_roundtrip(ServerMsg::Event(wire));
+        }
+    }
+
+    #[test]
+    fn every_wire_cmd_variant_roundtrips() {
+        let cmds = all_wire_cmds();
+        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        for wire in cmds {
+            assert_client_roundtrip(ClientMsg::Cmd(wire));
+        }
+    }
+
+    #[test]
+    fn client_and_server_message_variants_roundtrip() {
+        for body in [
+            ClientMsg::Hello {
+                protocol: PROTOCOL_V,
+                client_version: "1.0".to_string(),
+                wants_snapshot: true,
+                want_show: false,
+                open_thread: Some("t1".to_string()),
+            },
+            ClientMsg::Ping { nonce: 9 },
+            ClientMsg::Bye,
+        ] {
+            assert_client_roundtrip(body);
+        }
+        for body in [
+            ServerMsg::HelloAck {
+                protocol: PROTOCOL_V,
+                server_version: "1.0".to_string(),
+                daemon_session: 7,
+                next_seq: 8,
+                client_attached: false,
+            },
+            ServerMsg::SnapshotBegin {
+                account: Some(AccountInfo {
+                    uin: "123".to_string(),
+                    name: "An".to_string(),
+                    avatar: None,
+                    send2me_id: "s2m".to_string(),
+                    is_logged_in: true,
+                    expired: false,
+                    epoch: 4,
+                }),
+                total_threads: 2,
+            },
+            ServerMsg::SnapshotThread {
+                thread: sample_thread("t1"),
+            },
+            ServerMsg::SnapshotEnd { seq: 41 },
+            ServerMsg::Event(WireEvent::LoggedOut),
+            ServerMsg::ShowWindow,
+            ServerMsg::OpenThread {
+                thread_id: "t1".to_string(),
+            },
+            ServerMsg::Pong { nonce: 9 },
+            ServerMsg::Error {
+                code: ERR_BUSY.to_string(),
+                message: "bận".to_string(),
+            },
+        ] {
+            assert_server_roundtrip(body);
+        }
+    }
+
+    #[test]
+    fn err_code_literals_are_pinned() {
+        assert_eq!(ERR_BUSY, "Busy");
+        assert_eq!(ERR_UNSUPPORTED_PROTOCOL, "UnsupportedProtocol");
+        assert_eq!(ERR_UNKNOWN_MESSAGE, "UnknownMessage");
+    }
+
+    #[test]
+    fn snapshot_kind_serde_names() {
+        for (kind, name) in [
+            (SnapshotKind::Normal, "normal"),
+            (SnapshotKind::Live, "live"),
+            (SnapshotKind::Sync, "sync"),
+            (SnapshotKind::Startup, "startup"),
+        ] {
+            let json = serde_json::to_value(kind).expect("kind serializes");
+            assert_eq!(json, serde_json::json!(name));
+            let back: SnapshotKind =
+                serde_json::from_value(json).expect("kind decodes");
+            assert_eq!(back, kind);
+        }
+    }
+
+    #[test]
+    fn account_epoch_arms_spot_check() {
+        assert_eq!(
+            sample_threads_wire(SnapshotKind::Normal, vec![]).account_epoch(),
+            Some(("123".to_string(), 4))
+        );
+        assert_eq!(
+            WireEvent::FriendsLoaded {
+                account: "123".to_string(),
+                epoch: 4,
+                ids: vec![],
+            }
+            .account_epoch(),
+            Some(("123".to_string(), 4))
+        );
+        assert_eq!(
+            WireEvent::MuteSnapshotSynced {
+                account: "123".to_string(),
+                epoch: 4,
+                mute_map: HashMap::new(),
+            }
+            .account_epoch(),
+            Some(("123".to_string(), 4))
+        );
+        assert_eq!(
+            WireEvent::HistoryThreadsLoaded {
+                threads: vec![],
+                account_uin: "123".to_string(),
+                epoch: 4,
+            }
+            .account_epoch(),
+            Some(("123".to_string(), 4))
+        );
+        for wire in [
+            WireEvent::LocalHistoryLoaded {
+                request: LocalHistoryRequest::new("123", "t1", 4, 1),
+                thread: None,
+            },
+            WireEvent::LoginSuccess {
+                name: "An".to_string(),
+                uin: "123".to_string(),
+                avatar: None,
+            },
+            WireEvent::StatusUpdate("x".to_string()),
+            WireEvent::LoggedOut,
+        ] {
+            assert_eq!(wire.account_epoch(), None, "epoch-less: {wire:?}");
+        }
+    }
+
+    #[test]
+    fn startup_identity_survives_gui_conversion() {
+        // First-adoption path: a relayed Startup event must reconstruct
+        // the full identity instead of empty defaults.
+        let gui_event = GuiEvent::StartupThreadsLoaded {
+            account: "123".to_string(),
+            epoch: 7,
+            threads: vec![sample_thread("t1")],
+            name: "An".to_string(),
+            avatar: Some("a.png".to_string()),
+            send2me_id: "s2m".to_string(),
+            is_logged_in: true,
+            expired: false,
+        };
+        let wire = WireEvent::from_gui_event(&gui_event).expect("Startup maps to wire");
+        match &wire {
+            WireEvent::Threads {
+                kind,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
+                ..
+            } => {
+                assert_eq!(*kind, SnapshotKind::Startup);
+                assert_eq!(name, "An");
+                assert_eq!(avatar.as_deref(), Some("a.png"));
+                assert_eq!(send2me_id, "s2m");
+                assert!(is_logged_in);
+                assert!(!expired);
+            }
+            other => panic!("expected Threads, got {other:?}"),
+        }
+        assert_eq!(wire.account_epoch(), Some(("123".to_string(), 7)));
+        match wire.into_gui_event() {
+            GuiEvent::StartupThreadsLoaded {
+                account,
+                epoch,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
+                ..
+            } => {
+                assert_eq!(account, "123");
+                assert_eq!(epoch, 7);
+                assert_eq!(name, "An");
+                assert_eq!(avatar.as_deref(), Some("a.png"));
+                assert_eq!(send2me_id, "s2m");
+                assert!(is_logged_in);
+                assert!(!expired);
+            }
+            _other => panic!("expected StartupThreadsLoaded, got a different GuiEvent"),
+        }
+    }
+
+    #[test]
+    fn threads_without_identity_fields_still_decode() {
+        // Frames written before the Startup identity fields existed.
+        let json = serde_json::json!({
+            "type": "threads",
+            "c": {
+                "kind": "startup",
+                "account": "123",
+                "epoch": 4,
+                "threads": []
+            }
+        });
+        let wire: WireEvent = serde_json::from_value(json).expect("old frame decodes");
+        match wire {
+            WireEvent::Threads {
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
+                ..
+            } => {
+                assert!(name.is_empty());
+                assert!(avatar.is_none());
+                assert!(send2me_id.is_empty());
+                assert!(!is_logged_in);
+                assert!(!expired);
+            }
+            other => panic!("expected Threads, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reaction_snapshot_fresh_stamping() {
+        let snap_msg = ChatMessage {
+            id: "m1".to_string(),
+            reaction_snapshot: true,
+            ..Default::default()
+        };
+        let plain_msg = ChatMessage {
+            id: "m2".to_string(),
+            ..Default::default()
+        };
+        let thread = Thread {
+            id: "t1".to_string(),
+            messages: vec![snap_msg, plain_msg],
+            ..Default::default()
+        };
+        for (kind, stamped) in [
+            (SnapshotKind::Normal, true),
+            (SnapshotKind::Live, true),
+            (SnapshotKind::Sync, false),
+            (SnapshotKind::Startup, false),
+        ] {
+            let wire = sample_threads_wire(kind, vec![thread.clone()]);
+            let gui = wire.into_gui_event();
+            let threads = match &gui {
+                GuiEvent::ThreadsUpdated { threads, .. }
+                | GuiEvent::LiveThreadsUpdated { threads, .. }
+                | GuiEvent::SyncThreadsUpdated { threads, .. }
+                | GuiEvent::StartupThreadsLoaded { threads, .. } => threads,
+                _ => panic!("expected a threads event"),
+            };
+            assert_eq!(
+                threads[0].messages[0].reaction_snapshot_fresh, stamped,
+                "snapshot msg fresh for {kind:?}"
+            );
+            assert!(
+                !threads[0].messages[1].reaction_snapshot_fresh,
+                "plain msg never fresh for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_version_mismatch_is_invalid_data_and_framing_survives() {
+        let (mut a, mut b) = UnixStream::pair().expect("socket pair");
+        let bad: Envelope<ServerMsg> = Envelope {
+            v: PROTOCOL_V + 1,
+            seq: 1,
+            body: ServerMsg::Pong { nonce: 1 },
+        };
+        write_envelope(&mut a, &bad).expect("write bad-version frame");
+        write_envelope(&mut a, &pong_envelope(2, 7)).expect("write good frame");
+
+        let err = read_envelope::<ServerMsg>(&mut b)
+            .expect_err("version mismatch must be rejected centrally");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // The error carries the frame length (number only), never payload.
+        assert!(err.to_string().contains("bytes"), "error: {err}");
+
+        let decoded: Envelope<ServerMsg> =
+            read_envelope(&mut b).expect("frame after bad-version one decodes");
+        assert!(matches!(decoded.body, ServerMsg::Pong { nonce: 7 }));
+    }
+
+    #[test]
+    fn wire_cmd_debug_redacts_message_text() {
+        let cmd = WireCmd::SendMessage {
+            to_id: "t1".to_string(),
+            text: "tin nhắn bí mật".to_string(),
+            is_group: false,
+        };
+        let rendered = format!("{cmd:?}");
+        assert_eq!(rendered, "SendMessage{..}");
+        assert!(!rendered.contains("bí mật"));
+        let client = ClientMsg::Cmd(cmd);
+        assert!(!format!("{client:?}").contains("bí mật"));
+    }
+
+    #[test]
+    fn probe_zero_timeout_does_not_hang_on_absent_socket() {
+        if crate::ipc::daemon_endpoint().exists() {
+            // A live socket in the test cwd would change the classification;
+            // the hang check is what matters here.
+            return;
+        }
+        let start = std::time::Instant::now();
+        let result = probe_daemon(Duration::ZERO, None, false);
+        assert!(start.elapsed() < Duration::from_secs(5), "probe hung");
+        assert_eq!(result, ProbeResult::Absent);
     }
 }
