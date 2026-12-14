@@ -429,19 +429,18 @@ fn main() -> Result<()> {
                 return gui::run_daemon(s, guard);
             }
         }
-        // winit can neither hide nor show a Wayland window, and both behaviours
-        // the GUI relies on need it: a `--hidden` start, and closing the window
-        // to the tray instead of quitting. So run through XWayland, where
-        // `set_visible` works, whenever X11 is actually reachable. If it is not
-        // (no XWayland, or a stale XAUTHORITY), stay on Wayland: closing then
-        // quits, and `--hidden` shows the window instead of hiding it. This runs
-        // only for the GUI, so headless modes keep the session as they found it.
+        // winit can neither hide nor show a Wayland window, and only a hidden
+        // launch needs that (the start itself, and closing to the tray). So a
+        // `--hidden` launch runs through XWayland when X11 is reachable, while a
+        // normal launch stays on native Wayland (where closing quits). If X11
+        // is not reachable, `--hidden` shows the window instead of hiding it.
+        // Only the GUI does this, so headless modes keep the session as found.
         #[cfg(target_os = "linux")]
-        if background::on_wayland() && std::env::var_os("DISPLAY").is_some() {
+        if hidden && background::on_wayland() && std::env::var_os("DISPLAY").is_some() {
             if background::x11_reachable() {
                 std::env::remove_var("WAYLAND_DISPLAY");
                 std::env::remove_var("WAYLAND_SOCKET");
-            } else if hidden {
+            } else {
                 eprintln!(
                     "⚠️ Không kết nối được X11 (XAUTHORITY/XWayland), nên cửa sổ sẽ hiện thay vì chạy nền."
                 );
