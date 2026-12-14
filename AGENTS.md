@@ -15,7 +15,7 @@ Operating guide for AI agents and humans working in this repository.
 | Task | Command |
 | :--- | :--- |
 | Build (debug) | `cargo build --locked` |
-| Build (release binary) | `cargo build --release --locked --bin zalo-rust` |
+| Build (release binary) | `cargo build --release --locked --bin ctdozlite` |
 | Test | `cargo test --locked` |
 | Format | `cargo fmt --all` |
 | Lint | `cargo clippy --all-targets -- -D warnings` |

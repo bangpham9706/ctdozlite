@@ -1,6 +1,6 @@
 # Kiến trúc hệ thống ctdozlite
 
-Tài liệu mô tả cách phân tách luồng xử lý, 13 module giao diện `src/gui/`, cơ chế lưu trữ 3 tầng và các cổng chất lượng tự động của `ctdozlite` (`v0.1.7`).
+Tài liệu mô tả cách phân tách luồng xử lý, 14 module giao diện `src/gui/`, cơ chế lưu trữ 3 tầng và các cổng chất lượng tự động của `ctdozlite` (`v0.1.8-beta`).
 
 ---
 
@@ -11,7 +11,7 @@ Tài liệu mô tả cách phân tách luồng xử lý, 13 module giao diện `
 │                              TẦNG GIAO DIỆN (UI)                             │
 │                                                                              │
 │  ┌────────────────────────────────────┐  ┌────────────────────────────────┐  │
-│  │ GUI (src/gui.rs + 13 src/gui/*)    │  │ TUI (src/tui.rs)               │  │
+│  │ GUI (src/gui.rs + 14 src/gui/*)    │  │ TUI (src/tui.rs)               │  │
 │  │ • eframe / egui + ResourceLru 64MB │  │ • ratatui / crossterm          │  │
 │  │ • App Lock PIN4 + Tray Win/Linux   │  │ • LLM Agent Loop (agent/llm)   │  │
 │  └──────────────────┬─────────────────┘  └───────────────┬────────────────┘  │
@@ -41,7 +41,7 @@ Tài liệu mô tả cách phân tách luồng xử lý, 13 module giao diện `
 
 ## 2. Tổ chức module GUI (`src/gui/`)
 
-Phần giao diện đồ họa gồm `src/gui.rs` và **13 module con** phân tách rõ trách nhiệm:
+Phần giao diện đồ họa gồm `src/gui.rs` và **14 module con** phân tách rõ trách nhiệm:
 
 - `src/gui.rs`: Khởi tạo `ZaloGuiApp`, vòng lặp sự kiện `GuiEvent`/`GuiTx`, thanh tiêu đề cửa sổ, đăng nhập và điều phối close-to-tray.
 - `src/gui/workspace.rs`: Bố cục 3 cột gồm thanh điều hướng, danh sách hội thoại, vùng khung chat chính và ngăn thông tin chi tiết bên phải.
@@ -57,6 +57,7 @@ Phần giao diện đồ họa gồm `src/gui.rs` và **13 module con** phân t�
 - `src/gui/color_emoji.rs`: Giải mã và render bộ emoji màu Twemoji (`twemoji72.pack`).
 - `src/gui/tray.rs`: Tích hợp khay hệ thống Linux qua giao thức D-Bus StatusNotifierItem (`ksni`).
 - `src/gui/reactions_dialog.rs`: Hộp thoại chi tiết danh sách người thả cảm xúc.
+- `src/gui/daemon.rs`: Chế độ nền không cửa sổ (headless) giữ phiên polling và hiển thị thông báo hệ thống; nhường khóa single-instance khi người dùng mở lại GUI.
 
 ---
 
@@ -80,4 +81,4 @@ Phần giao diện đồ họa gồm `src/gui.rs` và **13 module con** phân t�
 2. **SQLite WAL v8 (`accounts/<uin>_history.db`)**: Lược đồ `PRAGMA user_version = 8` gắn khóa chủ sở hữu `owner_uin` trong bảng `storage_meta`, khử trùng bằng `msg_id`/`cli_msg_id` cùng cơ chế tự phục hồi bản ghi trùng hoặc lệch sender.
 3. **Bảo mật & cô lập trạng thái**: `src/session_vault.rs` mã hoá tệp phiên khi lưu (Windows DPAPI; macOS/Linux AEAD gắn theo máy/user); luồng UI/worker lọc sự kiện theo cặp `(account, epoch)` và tách `AppSettings` (ghim, nhãn, thư mục tải) theo từng UIN.
 4. **Storage Manager (`src/storage_manager.rs`)**: Thống kê dung lượng root / media / cache / system, hỗ trợ dọn dẹp và di chuyển thư mục dữ liệu (`relocate_storage_root`).
-5. **Invariants & Testing (`scripts/check_invariants.py`, `tests/`)**: Toàn bộ 8 rule tự động (`R1`–`R8`: panic-free GUI, safe clamp, ranh giới GUI, no sleep/hack, hygiene, comment/timer ratchets, popup Windows) và **33 tệp integration tests** được đặt tập trung trong `tests/`.
+5. **Invariants & Testing (`scripts/check_invariants.py`, `tests/`)**: Toàn bộ 8 rule tự động (`R1`–`R8`: panic-free GUI, safe clamp, ranh giới GUI, no sleep/hack, hygiene, comment/timer ratchets, popup Windows) và **44 tệp integration tests** được đặt tập trung trong `tests/`.

@@ -102,3 +102,6 @@ Thumbs.db
 sync_v2_keys.json
 sync_rsa_identity.json
 sync_identity.json
+
+# Optional runtime WASM from Zalo PC (never commit; see src/zproto_host.rs)
+scripts/assets/

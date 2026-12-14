@@ -1,21 +1,10 @@
 name: Docs
 
-# Build trang tài liệu tĩnh (mdBook) từ docs/*.md.
+# Kiểm tra trang tài liệu tĩnh (mdBook) từ docs/*.md trước khi merge.
 #
-# CHỈ build, CHƯA deploy. Lý do: Hostinger không cấp quyền truy cập cho contributor.
-# Khi maintainer tạo được secret FTP/SFTP, thêm bước upload vào `public_html/docs/`
-# (phương án C trong issue #20) — không cần sửa gì khác trong workflow này.
-#
-# TODO(#20): deploy sang https://ctdozlite.ctdo.net/docs/ qua FTP/SFTP.
+# Việc deploy lên GitHub Pages do pages.yml đảm nhận khi push lên main.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "docs/**"
-      - "book.toml"
-      - "scripts/**"
-      - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "docs/**"
@@ -46,10 +35,3 @@ jobs:
 
       - name: Build
         run: mdbook build
-
-      - name: Upload site
-        uses: actions/upload-artifact@v4
-        with:
-          name: docs-site
-          path: book/
-          retention-days: 14
