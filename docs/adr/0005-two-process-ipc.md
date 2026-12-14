@@ -273,17 +273,25 @@ daemon runs → refused; (f) `--logout` while daemon runs → refused;
 
 The decisions above stand. Where the implementation refined the frozen
 sketch during the fix wave, this appendix is authoritative. The protocol
-version stays `1`; no wire value changes beyond the shapes below.
+version stays `1`; the `Busy`/`UnsupportedProtocol` wire values are
+unchanged, and `ERR_UNKNOWN_MESSAGE` is new in the fix wave (see the
+`ERR_*` bullet below).
 
 - **`Hello.want_show` and `probe_daemon(timeout, open_thread, want_show)`.**
   `ClientMsg::Hello` gains `want_show: bool`. A bare probe
   (`wants_snapshot: false`, `want_show: false`, no `open_thread`) stays a
   silent no-op (e.g. `--daemon --hidden`, `--logout` checks) and never pops
-  the attached window. `want_show: true` asks the daemon to forward
-  `ShowWindow` to the attached client; on a probe, a valid `open_thread`
-  (non-empty and not `"0"`) forwards `OpenThread` only together with
-  `want_show: true` (a busy-attach hello forwards on a valid
-  `open_thread` alone). The probe helper mirrors the fields —
+  the attached window. The two show paths differ. On a probe
+  (`wants_snapshot:false`), `probe_connection` in `src/gui/ipc_bridge.rs`
+  only records pending intent when `want_show` is set and a client is
+  attached (keeping a valid `open_thread` — non-empty and not `"0"` — as
+  the target); the daemon loop in `src/gui/daemon.rs` then routes that
+  intent through `request_show`: `OpenThread` if a valid thread is named,
+  else `ShowWindow`, else spawning a GUI process when nobody is
+  attached/reachable. A busy-attach hello (`wants_snapshot:true` while a
+  client is already attached) takes the direct path instead: it forwards
+  immediately via `forward_show` when `want_show` is set **or** a valid
+  `open_thread` is named alone, then replies `Busy`. The probe helper mirrors the fields —
   `probe_daemon(timeout, open_thread, want_show)` with
   `timeout: Duration`, `open_thread` the optional thread id, and
   `want_show: bool` — sending a `wants_snapshot: false` hello carrying
@@ -303,14 +311,22 @@ version stays `1`; no wire value changes beyond the shapes below.
   faithfully instead of always `false`.
 - **`ERR_*` error-code constants.** `ServerMsg::Error` codes are named
   constants in `src/ipc.rs` (`ERR_BUSY`, `ERR_UNSUPPORTED_PROTOCOL`,
-  `ERR_UNKNOWN_MESSAGE`) instead of scattered string literals; the wire
-  values (`"Busy"`, `"UnsupportedProtocol"`, `"UnknownMessage"`) are
-  unchanged. Bridge, client, and probe compare against the constants.
+  `ERR_UNKNOWN_MESSAGE`) instead of scattered string literals. The
+  `Busy`/`UnsupportedProtocol` wire values (`"Busy"`,
+  `"UnsupportedProtocol"`) are unchanged; `ERR_UNKNOWN_MESSAGE`
+  (`"UnknownMessage"`) is new in the fix wave — the bridge constructs/
+  sends it on a recoverable decode failure (reply-and-keep-connection)
+  at its new `ipc_bridge` sites. The bridge constructs/sends all three
+  constants; the client and the probe compare only `ERR_BUSY` —
+  `ERR_UNSUPPORTED_PROTOCOL` and `ERR_UNKNOWN_MESSAGE` are never
+  compared.
 - **`read_envelope` error contract.** Framing violations are fatal: an
   oversize length prefix yields `io::ErrorKind::InvalidInput` and the
   caller must close the connection. Payload decode failures are
   recoverable: malformed JSON or an unknown tag yields
   `io::ErrorKind::InvalidData`, the frame bytes have been consumed
   exactly, and the next frame still reads correctly (InvalidInput =
-  fatal, InvalidData = recoverable). Clean EOF at a frame boundary
-  (`UnexpectedEof`) is a normal detach in both directions.
+  fatal, InvalidData = recoverable). EOF (clean or truncated) surfaces
+  as `UnexpectedEof` and is treated as a normal detach in both
+  directions (`read_exact` cannot distinguish a clean frame-boundary
+  EOF from a truncated frame).

@@ -157,11 +157,14 @@ pub fn is_safe_uin(uin: &str) -> bool {
 /// from the previous account can be discarded cleanly.
 pub fn set_active_uin(uin: &str) {
     let next = if is_safe_uin(uin) { uin } else { "" };
-    if let Ok(mut guard) = ACTIVE_UIN.write() {
-        if guard.as_str() != next {
-            *guard = next.to_string();
-            ACCOUNT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+    // Recover a poisoned lock (like `lock_credential_wipe`) so the switch
+    // is not silently dropped.
+    let mut guard = ACTIVE_UIN
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_str() != next {
+        *guard = next.to_string();
+        ACCOUNT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -172,17 +175,37 @@ pub fn set_active_uin(uin: &str) {
 /// An empty or unsafe uin clears the active account, matching
 /// [`set_active_uin`]. No file IO or other side effects.
 ///
-/// Callers must skip adoption entirely when signed out: never adopt epoch
-/// `0` for a signed-out account (for example when a snapshot carries no
-/// account). Stamping `0` would make later epoch-scoped events look stale
-/// against a freshly signed-in session, so production code goes through the
-/// signed-in branches only.
+/// Poison recovery: if the `ACTIVE_UIN` lock is poisoned, the guard is
+/// recovered (`into_inner`, like [`lock_credential_wipe`]) so "stored
+/// exactly as given" still holds for both halves. The pair is stored
+/// together under the lock: a poisoned lock must not silently drop one
+/// half of the adoption.
+///
+/// Contract: callers must guard empty/unsafe uin themselves and skip
+/// adoption entirely when signed out. This function does not enforce
+/// that guard: `adopt_active_account("", 0)` stores both halves verbatim
+/// (clear + epoch 0), and the next [`set_active_uin`] change would then
+/// `fetch_add` from 0, reusing epoch 1 for the newly signed-in account —
+/// collisions with that epoch are exactly what the guard prevents.
+/// Epoch-0 adopt is therefore only safe because callers guard it (for
+/// example the IPC client adopts only a non-empty uin from a signed-in
+/// snapshot/event); production code goes through the signed-in branches
+/// only, never adopt epoch `0` for a signed-out account (for example
+/// when a snapshot carries no account).
+///
+/// Exact-store rewind is intentional: on daemon restart the viewer
+/// re-adopts the daemon's (uin, epoch) pair verbatim, even when the epoch
+/// goes backwards relative to its previous value, so fresh daemon events
+/// are not mistaken for stale local ones.
 pub fn adopt_active_account(uin: &str, epoch: u64) {
     let next = if is_safe_uin(uin) { uin } else { "" };
-    if let Ok(mut guard) = ACTIVE_UIN.write() {
-        *guard = next.to_string();
-        ACCOUNT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
-    }
+    // Recover a poisoned lock (like `lock_credential_wipe`) and store the
+    // pair together under it, rather than silently dropping both halves.
+    let mut guard = ACTIVE_UIN
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = next.to_string();
+    ACCOUNT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Monotonic generation counter incremented every time [`set_active_uin`] switches account.
@@ -692,9 +715,13 @@ pub fn delete_saved_account(uin: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    // The active account statics are process-global, so tests that mutate
-    // them serialize on this lock and restore the previous values on drop,
-    // even when a test panics.
+    // The active account statics are process-global, so the adopt tests
+    // serialize against each other on this lock and restore the previous
+    // values on drop, even when a test panics. Only the adopt tests take
+    // this lock: other tests/code that read the statics indirectly (via
+    // `active_uin()` / `account_epoch()` callers) are not serialized by
+    // it, so adopt tests must not assume a quiescent global beyond their
+    // fellow adopt tests.
     static ADOPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Restores the previous active uin/epoch when dropped.
