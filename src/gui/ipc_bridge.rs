@@ -59,6 +59,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Daemon handle kept by `daemon::run`: thread-safe queries plus show routing.
 pub(crate) struct BridgeHandle {
     shared: Arc<BridgeShared>,
+    /// Whether the IPC listener bound at `start` (always `true` where IPC
+    /// does not exist yet and the legacy show socket is the only channel).
+    listener_bound: bool,
 }
 
 impl BridgeHandle {
@@ -84,18 +87,28 @@ impl BridgeHandle {
         forward_show(&self.shared, open_thread.map(str::to_string))
     }
 
-    /// A show requested by a probe (`Hello.want_show`), peeked without
-    /// taking it: the daemon loop clears it only once the show succeeded.
-    /// Outer `None` = no pending probe show; inner is the thread to open.
-    pub(crate) fn pending_show(&self) -> Option<Option<String>> {
-        lock(&self.shared.pending_show).clone()
+    /// Whether the IPC listener bound at startup. The daemon loop registers
+    /// the legacy show-socket listener only then: without IPC, a GUI spawned
+    /// from that latch falls back to `notify_running` and would re-latch a
+    /// show request about once a second forever.
+    pub(crate) fn listener_bound(&self) -> bool {
+        self.listener_bound
     }
 
-    /// Clear the pending probe show only if it is still `expected`.
+    /// The oldest show requested by a probe (`Hello.want_show`), peeked
+    /// without taking it: the daemon loop clears it only once the show
+    /// succeeded, then peeks the next queued intent. Outer `None` = no
+    /// pending probe show; inner is the thread to open, if any.
+    pub(crate) fn pending_show(&self) -> Option<Option<String>> {
+        lock(&self.shared.pending_show).front().cloned()
+    }
+
+    /// Pop the front pending probe show only if it is still `expected`
+    /// (per-item compare-and-clear: intents queued behind it survive).
     pub(crate) fn clear_pending_show(&self, expected: &Option<Option<String>>) {
-        let mut slot = lock(&self.shared.pending_show);
-        if &*slot == expected {
-            *slot = None;
+        let mut queue = lock(&self.shared.pending_show);
+        if queue.front() == expected.as_ref() {
+            queue.pop_front();
         }
     }
 }
@@ -103,27 +116,34 @@ impl BridgeHandle {
 /// Start the bridge: consumer thread over `rx`, plus (Unix) the accept loop
 /// bound after the caller already holds the instance lock. Binding failure is
 /// logged and the bridge keeps running without a listener (fail-open, like
-/// the legacy show socket).
+/// the legacy show socket); the handle reports it via `listener_bound` so
+/// the caller can gate the legacy show listener on it.
 pub(crate) fn start(
     rx: mpsc::Receiver<GuiEvent>,
     notifier: Notifier,
     initial_account: Option<AccountInfo>,
 ) -> BridgeHandle {
     let epoch_floor = initial_account.as_ref().map_or(0, |a| a.epoch);
+    // Snapshot the ringtone gate before `notifier` moves to the consumer:
+    // detach needs it to resume a daemon ring mid-call (see `detach_client`).
+    let ring_enabled = notifier.ring_enabled();
     let shared = Arc::new(BridgeShared {
         cache: Mutex::new(SnapshotCache {
             account: initial_account,
             epoch_floor,
             ..SnapshotCache::default()
         }),
-        pending_show: Mutex::new(None),
+        pending_show: Mutex::new(VecDeque::new()),
+        ring_enabled,
         client: Mutex::new(None),
         next_seq: Arc::new(AtomicU64::new(0)),
         daemon_session: daemon_session_id(),
         consumer_alive: AtomicBool::new(true),
     });
     #[cfg(unix)]
-    spawn_accept(shared.clone());
+    let listener_bound = spawn_accept(shared.clone());
+    #[cfg(not(unix))]
+    let listener_bound = true;
     let consumer_shared = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("ipc-bridge-consumer".into())
@@ -132,7 +152,10 @@ pub(crate) fn start(
         crate::logger::log_error("gui::ipc_bridge::start", &err.to_string());
         shared.consumer_alive.store(false, Ordering::Release);
     }
-    BridgeHandle { shared }
+    BridgeHandle {
+        shared,
+        listener_bound,
+    }
 }
 
 /// Random-looking per-process id sent in `HelloAck` so a client can tell a
@@ -148,10 +171,16 @@ fn daemon_session_id() -> u64 {
 /// Everything the accept loop, consumer thread and per-client threads share.
 struct BridgeShared {
     cache: Mutex<SnapshotCache>,
-    /// Show requested by a probe connection, consumed by the daemon loop
-    /// (which routes it through `BridgeHandle::request_show`). Outer
-    /// `Some` = pending; inner is the thread to open, if any.
-    pending_show: Mutex<Option<Option<String>>>,
+    /// Shows requested by probe connections, consumed oldest-first by the
+    /// daemon loop (which routes each through
+    /// `BridgeHandle::request_show`). Each item is the thread to open, if
+    /// any. A FIFO, not a single slot: a second threaded probe must not
+    /// overwrite the first one's intent.
+    pending_show: Mutex<VecDeque<Option<String>>>,
+    /// Whether incoming calls ring audibly in the daemon (snapshotted from
+    /// the notifier at `start`): detach resumes the daemon ring mid-call
+    /// only when this is set.
+    ring_enabled: bool,
     /// The one attached viewer, if any (M1 is single-client).
     client: Mutex<Option<Arc<ClientHandle>>>,
     /// Daemon→GUI sequence source; the writer queue assigns from it.
@@ -185,6 +214,12 @@ struct SnapshotCache {
     /// Highest account epoch ever accepted. Monotonic for the cache's life
     /// (survives resets): events below it are stale generations.
     epoch_floor: u64,
+    /// Logged-out tombstone: set by `LoggedOut` (which also raises
+    /// `epoch_floor` to the live epoch the worker bumped on logout) and
+    /// cleared by the next login/switch. While set, epoch-bearing snapshot
+    /// events are ignored even at `epoch == epoch_floor`, so a stale
+    /// generation cannot resurrect a ghost account via `ensure_account`.
+    logged_out: bool,
     friends: Option<WireEvent>,
     mute: Option<WireEvent>,
     incoming_call: Option<WireEvent>,
@@ -201,11 +236,18 @@ impl SnapshotCache {
                 uin,
                 avatar,
             } => {
+                // The epoch below is the *live* one, so a delayed
+                // LoginSuccess for a previous account would otherwise be
+                // applied as that account at the new account's epoch.
+                if crate::account_manager::active_uin() != *uin {
+                    return false;
+                }
                 let epoch = crate::account_manager::account_epoch();
                 if epoch < self.epoch_floor {
                     return false;
                 }
                 self.epoch_floor = self.epoch_floor.max(epoch);
+                self.logged_out = false;
                 let same = self.account.as_ref().is_some_and(|a| a.uin == *uin);
                 if !same {
                     let had_threads = !self.threads.is_empty();
@@ -266,6 +308,9 @@ impl SnapshotCache {
             } => {
                 // Hydrated pages merge into the cached set; they never
                 // replace it, and a stale epoch must not roll the cache back.
+                if self.logged_out {
+                    return false;
+                }
                 if !self.threads_account.is_empty() && self.threads_account != *account_uin {
                     return false;
                 }
@@ -333,8 +378,15 @@ impl SnapshotCache {
                 false
             }
             GuiEvent::LoggedOut => {
+                // The worker bumps the live epoch (`set_active_uin("")`)
+                // before sending this: raise the floor to it so events from
+                // the signed-out generation are stale from here on, and
+                // tombstone the cache until the next login/switch.
+                self.epoch_floor =
+                    self.epoch_floor.max(crate::account_manager::account_epoch());
                 self.reset_threads();
                 self.account = None;
+                self.logged_out = true;
                 true
             }
             GuiEvent::AccountSwitched {
@@ -352,6 +404,7 @@ impl SnapshotCache {
                 self.threads_account = uin.clone();
                 self.threads_epoch = *epoch;
                 self.epoch_floor = (*epoch).max(self.epoch_floor);
+                self.logged_out = false;
                 self.account = Some(AccountInfo {
                     uin: uin.clone(),
                     name: name.clone(),
@@ -364,6 +417,14 @@ impl SnapshotCache {
                 self.merge_threads(threads);
                 self.recompute_unread();
                 true
+            }
+            GuiEvent::SessionExpired(_) => {
+                // Mark the cached account expired so a later attach replays
+                // it (a fresh login clears it in the LoginSuccess arm).
+                if let Some(account) = &mut self.account {
+                    account.expired = true;
+                }
+                false
             }
             _ => false,
         }
@@ -386,7 +447,7 @@ impl SnapshotCache {
     /// and account switches always may; same-account events need an epoch
     /// that is not older than the cached one.
     fn accept_threads(&mut self, account: &str, epoch: u64) -> bool {
-        if epoch < self.epoch_floor {
+        if self.logged_out || epoch < self.epoch_floor {
             return false;
         }
         if self.threads_account.is_empty() {
@@ -412,7 +473,8 @@ impl SnapshotCache {
     /// Events carrying an epoch below the cached thread epoch belong to a
     /// previous account generation and must not replay into a new attach.
     fn is_stale_for(&self, account: &str, epoch: u64) -> bool {
-        epoch < self.epoch_floor
+        self.logged_out
+            || epoch < self.epoch_floor
             || (!self.threads_account.is_empty()
                 && (account != self.threads_account || epoch < self.threads_epoch))
     }
@@ -516,6 +578,16 @@ fn consumer_loop(
                 publish_watch_lists(&cache);
             }
         }
+        // Stop the ring again after the cache clear above: a viewer detach
+        // racing this call-end may have resumed the daemon ring between the
+        // notifier's stop and the clear. This ordering (clear, then stop)
+        // plus detach's recheck leaves no window for a stuck ring.
+        if matches!(
+            event,
+            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
+        ) {
+            super::daemon::stop_ringing();
+        }
         let Some(wire) = WireEvent::from_gui_event(&event) else {
             continue;
         };
@@ -557,6 +629,17 @@ fn detach_client(shared: &BridgeShared, id: u64) {
     if let Some(slot) = detached {
         slot.queue.close();
         let _ = slot.stream.shutdown(std::net::Shutdown::Both);
+        // The viewer rung in-app and attach stopped the daemon ring: if a
+        // call is still incoming, resume ringing here (this branch runs only
+        // on an actual slot take, never for a stale id). The recheck covers
+        // a call that ended between the check and the resume; the consumer's
+        // post-clear stop (see `consumer_loop`) covers the other ordering.
+        if shared.ring_enabled && lock(&shared.cache).incoming_call.is_some() {
+            super::daemon::start_ringing();
+            if lock(&shared.cache).incoming_call.is_none() {
+                super::daemon::stop_ringing();
+            }
+        }
     }
 }
 
@@ -580,15 +663,18 @@ impl Drop for DetachGuard {
     }
 }
 
-/// Record a probe's show request for the daemon loop to consume. A threaded
-/// request is never downgraded by a later plain show.
+/// Record a probe's show request for the daemon loop to consume, oldest
+/// first. A plain show never overwrites or erases a queued intent: any
+/// queued intent (plain or threaded) already shows the window, so a plain
+/// show arriving behind one is redundant and dropped. Threaded intents
+/// always queue behind earlier ones, in arrival order.
 fn enqueue_pending_show(shared: &BridgeShared, open_thread: Option<String>) {
     let target = open_thread.filter(|id| valid_thread_id(id));
-    let mut slot = lock(&shared.pending_show);
-    if matches!(&*slot, Some(Some(_))) && target.is_none() {
+    let mut queue = lock(&shared.pending_show);
+    if target.is_none() && !queue.is_empty() {
         return;
     }
-    *slot = Some(target);
+    queue.push_back(target);
 }
 
 /// Send `ShowWindow` / `OpenThread` to the attached client, if any.
@@ -679,7 +765,9 @@ impl WriterQueue {
     /// thread entries carried only by a superseded frame are union-merged
     /// into the new payload, so coalescing never silently drops a thread
     /// (the newest copy of each id wins). Entries from another account's
-    /// frames are a stale generation and are not merged across.
+    /// frames are a stale generation and are not merged across. A frame
+    /// older than a queued same-account frame never coalesces (see
+    /// `stale_epoch` in `push`).
     fn push(&self, mut body: ServerMsg, bounded: bool) -> QueueOutcome {
         let coalesce = matches!(&body, ServerMsg::Event(WireEvent::Threads { .. }));
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -687,7 +775,29 @@ impl WriterQueue {
         if state.closed {
             return QueueOutcome::Closed;
         }
-        if coalesce {
+        // Stale-epoch guard: coalescing merges queued same-account frames
+        // into the incoming one and discards them, so an incoming frame
+        // older than a queued same-account frame would stamp the newer
+        // threads with the old epoch. Skip coalescing then and queue the
+        // stale frame normally; the client drops it by epoch.
+        let stale_epoch = if let ServerMsg::Event(WireEvent::Threads {
+            account, epoch, ..
+        }) = &body
+        {
+            state.frames.iter().any(|(queued, _)| {
+                matches!(
+                    &queued.body,
+                    ServerMsg::Event(WireEvent::Threads {
+                        account: queued_account,
+                        epoch: queued_epoch,
+                        ..
+                    }) if queued_account == account && queued_epoch > epoch
+                )
+            })
+        } else {
+            false
+        };
+        if coalesce && !stale_epoch {
             let new_account = match &body {
                 ServerMsg::Event(WireEvent::Threads { account, .. }) => account.clone(),
                 _ => String::new(),
@@ -808,13 +918,13 @@ fn writer_loop(
 /// Bind the IPC listener (stale socket unlinked first; we hold the instance
 /// lock, so the file can only be left over from a dead daemon) and serve.
 #[cfg(unix)]
-fn spawn_accept(shared: Arc<BridgeShared>) {
+fn spawn_accept(shared: Arc<BridgeShared>) -> bool {
     let _ = std::fs::remove_file(ipc::daemon_endpoint());
     let listener = match ipc::bind_listener() {
         Ok(listener) => listener,
         Err(err) => {
             crate::logger::log_error("gui::ipc_bridge::bind", &err.to_string());
-            return;
+            return false;
         }
     };
     let spawned = std::thread::Builder::new()
@@ -845,7 +955,9 @@ fn spawn_accept(shared: Arc<BridgeShared>) {
         });
     if let Err(err) = spawned {
         crate::logger::log_error("gui::ipc_bridge::accept", &err.to_string());
+        return false;
     }
+    true
 }
 
 /// One connection: handshake (≤5 s) then probe or attach handling.
@@ -972,8 +1084,11 @@ fn probe_connection(
     // stay no-ops. The show itself is NOT forwarded from here: it is
     // recorded as pending and the daemon loop routes it through
     // `request_show` (with its spawn fallback), so probe handling never
-    // detaches a healthy attached client directly.
-    if want_show && current_client(shared).is_some() {
+    // detaches a healthy attached client directly. The decision uses the
+    // same Ack-time `attached` snapshot: a detach in between still queues
+    // the intent (the daemon loop's spawn fallback then covers it), while
+    // a late attach is covered by that new viewer itself.
+    if want_show && attached {
         enqueue_pending_show(shared, open_thread);
     }
     loop {
@@ -1035,12 +1150,20 @@ fn attach_connection(
         gate: Mutex::new(()),
         stream: shutdown_stream,
     });
+    // Snapshot gate first (lock order: gate -> client/cache/queue; no other
+    // path takes the gate while holding the client or cache lock — live
+    // enqueue clones the handle, drops those locks, then takes the gate).
+    // Holding it across the slot claim, writer spawn, cache clone and
+    // snapshot enqueue means a live event can neither slip in ahead of the
+    // snapshot it postdates nor interleave with it.
+    let gate_guard = lock(&handle.gate);
     {
         let mut slot = lock(&shared.client);
         if slot.is_some() {
             // Lost a claim race: behave like the busy path above — forward
             // the show (when asked) before refusing the snapshot.
             drop(slot);
+            drop(gate_guard);
             if want_show
                 || open_thread.as_deref().is_some_and(valid_thread_id)
             {
@@ -1093,8 +1216,8 @@ fn attach_connection(
     };
     let total_threads = threads.len();
     let snapshot_ok = {
-        // Hold the gate so no live event interleaves into the snapshot.
-        let _gate = lock(&handle.gate);
+        // `gate_guard` (taken before the slot claim) is still held, so no
+        // live event interleaves into the snapshot.
         let mut ok = matches!(
             handle.enqueue_snapshot(ServerMsg::HelloAck {
                 protocol: PROTOCOL_V,
@@ -1145,6 +1268,8 @@ fn attach_connection(
         }
         ok
     };
+    // Snapshot is queued contiguously; live events may enqueue from here on.
+    drop(gate_guard);
     if !snapshot_ok {
         detach_client(&shared, id);
         return;
