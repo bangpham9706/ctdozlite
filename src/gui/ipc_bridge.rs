@@ -249,6 +249,7 @@ impl SnapshotCache {
                 account,
                 epoch,
                 threads,
+                ..
             } => {
                 if !self.accept_threads(account, *epoch) {
                     return false;

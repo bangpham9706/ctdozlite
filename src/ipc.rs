@@ -324,6 +324,7 @@ impl WireEvent {
                 account,
                 epoch,
                 threads,
+                ..
             } => WireEvent::Threads {
                 kind: SnapshotKind::Startup,
                 account: account.clone(),
@@ -524,10 +525,19 @@ impl WireEvent {
                         epoch,
                         threads,
                     },
+                    // The wire `Threads` variant carries no identity fields, so
+                    // a relayed Startup event reconstructs with empty identity;
+                    // the snapshot path in the IPC client injects the full
+                    // `AccountInfo` identity instead (fix wave).
                     SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
                         account,
                         epoch,
                         threads,
+                        name: String::new(),
+                        avatar: None,
+                        send2me_id: String::new(),
+                        is_logged_in: false,
+                        expired: false,
                     },
                 }
             }

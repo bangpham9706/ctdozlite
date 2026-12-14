@@ -2376,6 +2376,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     account: li.uin.clone(),
                                     epoch,
                                     threads,
+                                    name: li.display_name.clone(),
+                                    avatar: (!li.avatar.is_empty())
+                                        .then(|| li.avatar.clone()),
+                                    send2me_id: li.send2me_id.clone(),
+                                    is_logged_in: true,
+                                    expired: s.expired_at.is_some(),
                                 });
                                 egui_ctx.request_repaint();
                             }
