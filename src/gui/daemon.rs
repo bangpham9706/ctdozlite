@@ -101,17 +101,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
 ///
 /// Returns whether the process could be started.
 fn launch_gui() -> bool {
-    let program = std::env::var("APPIMAGE")
-        .ok()
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "ctdozlite".to_owned());
-    let mut command = std::process::Command::new(program);
+    let mut command = std::process::Command::new(crate::background::launch_program());
     if let Ok(dir) = std::env::current_dir() {
         command.arg("--data-dir").arg(dir);
     }

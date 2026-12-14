@@ -240,12 +240,33 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // This process exits right away, so the in-memory log would lose it.
-                match single_instance::notify_running(here) {
-                    Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
-                    Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
+                // A GUI handing over to the daemon releases the lock as it
+                // exits, so a background launch waits briefly for it. Any other
+                // launch just asks the running instance to show its window.
+                if hidden {
+                    for _ in 0..60 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        match single_instance::acquire(here) {
+                            Ok(single_instance::Acquired::Primary(guard)) => {
+                                instance_guard = Some(guard);
+                                break;
+                            }
+                            Ok(single_instance::Acquired::AlreadyRunning) => {}
+                            Err(err) => {
+                                logger::log_error("main::single_instance", &err.to_string());
+                                break;
+                            }
+                        }
+                    }
                 }
-                return Ok(());
+                if instance_guard.is_none() {
+                    // This process exits right away, so the in-memory log would lose it.
+                    match single_instance::notify_running(here) {
+                        Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
+                        Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
+                    }
+                    return Ok(());
+                }
             }
             // Fail open: a broken lock file must not keep the app from starting.
             Err(err) => logger::log_error("main::single_instance", &err.to_string()),

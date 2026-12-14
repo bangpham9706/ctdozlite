@@ -8479,15 +8479,27 @@ impl ZaloGuiApp {
             let close_requested = ctx.input(|i| i.viewport().close_requested());
             if close_requested && !self.allow_quit && self.hides_to_tray() {
                 self.try_trigger_lock(ctx);
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                #[cfg(target_os = "macos")]
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                #[cfg(not(target_os = "macos"))]
-                {
-                    enter_background_mode(ctx);
-                    // The window is gone from the screen: give its memory back.
-                    self.compact_session_memory();
-                    self.trim_for_background();
+                // Hand the background work to the daemon, which is far smaller
+                // than a hidden GUI, and end this process. If it cannot start,
+                // hide the window as before.
+                #[cfg(target_os = "linux")]
+                let handed_over = crate::background::spawn_background_instance();
+                #[cfg(not(target_os = "linux"))]
+                let handed_over = false;
+                if handed_over {
+                    self.allow_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    #[cfg(target_os = "macos")]
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        enter_background_mode(ctx);
+                        // The window is gone from the screen: give its memory back.
+                        self.compact_session_memory();
+                        self.trim_for_background();
+                    }
                 }
             } else if quit_now || close_requested {
                 self.allow_quit = true;

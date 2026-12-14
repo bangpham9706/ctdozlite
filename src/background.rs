@@ -71,6 +71,40 @@ pub fn x11_reachable() -> bool {
     x11rb::connect(None).is_ok()
 }
 
+/// The program that starts this app: the AppImage itself when running from
+/// one, else this executable.
+pub fn launch_program() -> String {
+    std::env::var("APPIMAGE")
+        .ok()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "ctdozlite".to_owned())
+}
+
+/// Start the background daemon on this data folder.
+///
+/// Returns whether the process could be started. The daemon retries the
+/// instance lock for a moment, because the caller still holds it until it
+/// exits.
+pub fn spawn_background_instance() -> bool {
+    let mut command = std::process::Command::new(launch_program());
+    command.arg(HIDDEN_FLAG);
+    if let Ok(dir) = std::env::current_dir() {
+        command.arg("--data-dir").arg(dir);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 /// Whether this process is on a Wayland session.
 ///
 /// winit cannot hide or show a window there, so both the hidden launch and
