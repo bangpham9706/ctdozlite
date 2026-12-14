@@ -1,83 +1,168 @@
 # Rules derived from external code review
 
-Every rule here comes from a real finding an automated reviewer (CodeRabbit) made
-on this project's pull requests, so it is a class of bug this codebase has
-already had. Follow them while writing code; check them before pushing.
+These rules come from every pull request of this repository - open, merged and
+closed - reviewed by an automated reviewer (CodeRabbit), so each one is a class
+of bug this codebase has already had. Follow them while writing code and check
+them before pushing.
 
-Each rule states the requirement, the finding that caused it, and where it is
-enforced or tested.
+## The evidence
 
-## Correctness of displayed state
+Measured over all 136 pull requests (17 open, 82 merged, 37 closed), from 1074
+review comments:
 
-1. **A cached value that the UI renders must wake the UI when it changes.**
-   Store the value where the UI reads it, and notify on every change - but stay
-   silent while the value is unchanged.
-   *Finding:* the OS-theme watcher updated its cache without a repaint, so an
-   idle screen kept the old palette. *Enforced by:* `os_theme::set_change_callback`.
+| Severity / category | Findings |
+| :--- | ---: |
+| Minor / Functional Correctness | 380 |
+| Major / Data Integrity | 166 |
+| Major / Functional Correctness | 94 |
+| Major / Security | 54 |
+| Major / Stability & Availability | 54 |
+| Minor / Data Integrity | 47 |
+| Minor / Maintainability & Code Quality | 46 |
+| Minor / Stability & Availability | 39 |
+| Minor / Security | 18 |
+| Critical / Security | 2 |
+| others | 8 |
 
-2. **Producers that can block run on their own thread, never on the caller's.**
-   The first query of a watcher happens on the watcher thread, not while the
-   caller awaits it.
-   *Finding:* the initial GNOME query ran on the caller's thread.
+Several titles recur across unrelated PRs ("Use the required test-name
+pattern" 4x, "Move these tests into `tests/`" 5x). The rules below generalise
+the recurring classes; each names the failure it prevents.
 
-3. **Read desktop-specific settings only on that desktop.**
-   A settings schema can exist off its desktop and hold a value that does not
-   reflect the active theme. Check `XDG_CURRENT_DESKTOP` (and the session
-   desktop) first; an explicit per-process override (`GTK_THEME`) may still win.
-   *Finding:* GNOME preferences were read on non-GNOME desktops.
+## State: preserve or clear, never leave stale
 
-## External formats and parsing
+1. **When an operation ends, an account changes, or a session is replaced,
+   every piece of state gets an explicit decision: preserved (with a reason) or
+   cleared.** A pending key, a poll cursor, a cached permission, a queued
+   attachment - decide. Half-kept state shows another account's data or drops
+   the user's.
+   *Seen as:* "Clear poll state on account switch and reject stale poll
+   results", "Invalidate the legacy key when the operation ends", "Preserve
+   queued attachments when closing search".
 
-4. **Enumerate the whole value space of an external format before classifying
-   it.** GTK theme names use both `Theme-dark` and `Theme:variant`; a parser
-   that only knows one form silently misclassifies the other.
-   *Finding:* `Adwaita:dark` was treated as light.
+2. **Async results carry a generation/epoch and stale results are rejected.**
+   A translation, a folder selection, a poll answer that arrives after the
+   thing it was computed for changed must be dropped, not applied.
+   *Seen as:* "Reject stale translation completions", "Discard validation
+   results from superseded folder selections".
 
-5. **Parse structured command lines instead of splitting on whitespace, and
-   compare complete arguments.** `Exec=` values are quoted: `sh -c "echo
-   /opt/app"` must not match `/opt/app`, while `"/opt/my app"` must still match.
-   *Finding:* the desktop-entry resolver matched a substring inside a quoted
-   argument and cached the wrong application id.
+3. **A cache derived from an entity is invalidated by every mutation of that
+   entity.** Search hits, sidebar rows and unread counts included.
+   *Seen as:* "Invalidate cached search hits after message mutations",
+   "Invalidate the sidebar cache when pin, hide, or thread data change".
 
-## Notification and process lifetime
+4. **After a background result that changes what the UI renders, request a
+   repaint.** An idle UI does not poll.
+   *Seen as:* "Wake the GUI after each picker completes", "Request a repaint
+   when the cached preference changes".
 
-6. **A notification must outlive the process that sends it.** A one-shot
-   command must not post through its own short-lived D-Bus connection: the
-   desktop removes the banner when the sender leaves. Keep the app-owned
-   connection for the long-lived GUI and use a detached strategy for one-shots.
-   *Finding:* the CLI update banner vanished right after the command exit.
+## Data integrity
 
-7. **Every wait on a possibly wedged service is bounded.** Give D-Bus calls a
-   method timeout, and bound the drain at shutdown; never join a thread that
-   may sit in an I/O call forever.
-   *Finding:* an unbounded drain deadline.
+5. **A checkpoint or cursor advances only after the data it covers is
+   committed.** Never write a gap checkpoint past uncommitted rows.
+   *Seen as:* "Do not advance the Cloud checkpoint past an uncommitted page",
+   "Commit fetched rows and their gap checkpoint atomically", "Failed
+   persistence can leave history gaps after a later checkpoint commit".
 
-8. **Publish a singleton only after the resource it wraps exists.** If the
-   thread (or connection) failed to start, leave the slot empty so the next
-   attempt can retry, instead of caching a handle nobody services.
-   *Finding:* a failed spawn left `Some(Notifier)` with no worker.
+6. **A failed write inside a transaction rolls it back and reports the
+   error.** Never return through `?` leaving a transaction open; never swallow an
+   upsert error inside a batch.
+   *Seen as:* "Propagate duplicate-row update errors from the batch
+   transaction", "Continue rollback if one move-back fails".
 
-## Tests as evidence
+7. **Published state is atomic.** Write a temporary file (or directory) and
+   rename; never expose a partially written default path.
+   *Seen as:* "The writable default path can expose a partially published
+   fallback directory", "Snapshot file copies can omit committed history after
+   WAL mode is enabled".
 
-9. **New behaviour gets a test that fails before the change.** A test that
-   passes on the old code proves nothing.
-   *Finding:* no regression test reached the Linux fallback path.
+8. **Destructive operations (wipe, import, restore) share one lock and honour
+   generations**, so a queued write cannot restore what was just wiped and an
+   import cannot land in another account.
+   *Seen as:* "Prevent queued writes from restoring wiped data",
+   "Coordinate history imports with local-data wipes", "Keep phone imports
+   bound to the initiating account", "Preserve read-points advanced during the
+   import".
 
-10. **Test the changed path itself.** If the fix is a fallback, the test must
-    drive the fallback (e.g. no egui theme signal plus a controlled detector),
-    not a neighbouring branch.
+9. **A move/import never deletes a source it did not revalidate, and never
+   deletes files absent from its plan.**
+   *Seen as:* "Revalidate an Identical entry before deleting its source", "Do
+   not recursively delete files absent from the plan", "Detect same-filesystem
+   moves on Linux and macOS", "Reserve planned destination names when choosing
+   KeepBoth names" (all PR #284).
 
-11. **Tests use deterministic inputs, never two live snapshots of the same
-    detector compared with each other.**
-    *Finding:* a test compared two live detector readings.
+## Security
 
-12. **Tests live in `tests/`, named `<area>_regressions.rs` (or
-    `<area>_integration.rs`), not in `src/` modules.** See
+10. **Secrets are zeroized when derived and never logged or persisted in
+    clear.** A key copied for later use is a key leaked.
+    *Seen as:* "Zeroize the derived backup AES key".
+
+11. **Every path from an external source is validated before use**:
+    canonicalize aliases, reject a destination that is the source, refuse to
+    follow or overwrite through a symlink, and keep the checked directory and
+    the used directory identical.
+    *Seen as:* "Reject destination subtrees that alias the source", "A custom
+    download folder can receive attachments in a directory other than the one
+    checked", "Create the temporary copy with an exclusively owned filename".
+
+12. **User-supplied content is never sent to private-network destinations**
+    (the classic SSRF through a forwarded photo or link).
+
+13. **A value interpolated into a script, shell or AppleScript string is
+    escaped for that language.**
+    *Seen as:* "Escape the temporary path in the AppleScript string".
+
+14. **Permission and restriction checks run on fresh data** - before the
+    action and again after an account switch.
+
+## Stability and resources
+
+15. **Every queue and buffer has a bound, and the cap is enforced before the
+    append, not after.** Overflow is reported, never silently dropped.
+    *Seen as:* "Bound the macOS frame queue before the pipe write", "Enforce
+    the diagnostic byte cap before appending a character", "A page-cap stop can
+    silently drop older cloud history".
+
+16. **Every wait on an external service is bounded** (timeout on D-Bus, HTTP,
+    thread joins) and retried with backoff; bookkeeping that can panic is made
+    panic-safe.
+
+17. **Blocking work (disk, network, validation, persistence) runs off the UI
+    thread.**
+    *Seen as:* "Move folder validation off the UI thread", "Persist the
+    validated download directory off the UI thread", "Move clipboard image
+    reading and PNG saving off the UI thread".
+
+## Errors and input
+
+18. **A fallible operation is either handled or reported - never silently
+    discarded.** `let _ =` is only acceptable for best-effort cleanup, with a
+    comment saying why.
+    *Seen as:* "Report folder-opening failures", "Log failed banner-mark
+    writes, because a silent failure leaves the saved mark stale", "Report
+    failures from the detached updater".
+
+19. **Empty or whitespace-only input is treated as absent** and takes the
+    fallback path.
+    *Seen as:* "Treat an empty or whitespace-only `link_url` as absent when
+    forwarding", "Skip empty phone values when selecting the fallback".
+
+## Tests and documentation
+
+20. **New behaviour gets a test that fails before the change**, and the test
+    drives the changed path itself (the fallback, the error branch), with
+    deterministic inputs - never two live snapshots compared with each other.
+
+21. **Tests live in `tests/` as `<area>_regressions.rs` (or
+    `_integration.rs`), not in `src/` modules** - see
     `docs/standards/testing-and-fixtures.md`.
+
+22. **Comments are English, user-facing strings Vietnamese; new public items
+    carry rustdoc** (with `# Errors` for `Result`) - see
+    `docs/standards/code-comment-taxonomy.md`.
 
 ## Answering a review
 
-13. **Every finding gets an answer with evidence.** Fix it if it is still
+23. **Every finding gets an answer with evidence.** Fix it if it is still
     valid; otherwise say which line shows why it no longer applies. Never
     silently ignore one, and never claim a fix without the test or command
     output that proves it.
