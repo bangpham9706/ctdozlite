@@ -26,6 +26,7 @@ pub(crate) mod attachments;
 mod color_emoji;
 mod daemon;
 mod ipc_bridge;
+mod ipc_client;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -2888,6 +2889,9 @@ pub struct ZaloGuiApp {
     update_banner_dismissed: bool,
     last_notified_update_version: Option<String>,
     dev_mode: bool,
+    /// Remote-client mode (ADR 0005): commands go to the daemon over IPC;
+    /// tray/OS banners/script runner are gated off (see `ZaloGuiApp::new`).
+    remote: bool,
     dev_panel_open: bool,
     dev_tab: DevTab,
     selected_log: Option<LogEntry>,
@@ -3159,6 +3163,7 @@ impl ZaloGuiApp {
         dev_mode: bool,
         initial_threads: Vec<Thread>,
         start_hidden: bool,
+        remote: bool,
     ) -> Self {
         // A hidden launch without a session shows the window: QR login is the
         // only way in. With a session it starts hidden, as asked.
@@ -3491,6 +3496,7 @@ impl ZaloGuiApp {
             update_banner_dismissed: false,
             last_notified_update_version: None,
             dev_mode,
+            remote,
             dev_panel_open: false,
             dev_tab: DevTab::Logs,
             selected_log: None,
@@ -3544,7 +3550,13 @@ impl ZaloGuiApp {
             last_typing_sent_at: None,
             last_synced_icon_unread: None,
             #[cfg(target_os = "linux")]
-            tray: tray::spawn(cc.egui_ctx.clone()),
+            // Remote: the daemon owns the tray; spawning a second one would
+            // double-notify and fight over the same icon (ADR 0005 D7/D11).
+            tray: if remote {
+                None
+            } else {
+                tray::spawn(cc.egui_ctx.clone())
+            },
             maximize_on_start,
             wants_background: start_hidden,
             hidden_start_frames,
@@ -3592,9 +3604,11 @@ impl ZaloGuiApp {
         };
         let mut app = app;
         #[cfg(target_os = "linux")]
-        {
+        if !remote {
             // Clicking a notification brings the window back, if it is hidden,
-            // and opens the conversation the banner was about.
+            // and opens the conversation the banner was about. Remote mode
+            // registers no callback: the daemon forwards clicks over IPC
+            // (ADR 0005 D7/D11).
             let ctx = cc.egui_ctx.clone();
             crate::os_notify::set_open_callback(move |tag| {
                 if let Some(tag) = tag {
@@ -3621,16 +3635,27 @@ impl ZaloGuiApp {
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
-        spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
+        if remote {
+            // ADR 0005 D5/D7: no banners from this process, and no in-process
+            // worker — commands go to the daemon over IPC via `ipc_client`.
+            // The Windows settings writer above stays: it is GUI-owned
+            // settings persistence (the daemon re-reads the file at start).
+            crate::os_notify::set_os_banners_suppressed(true);
+            ipc_client::install(gui_tx.clone(), cc.egui_ctx.clone());
+        } else {
+            spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
+        }
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
-        if let Some(wtx) = WORKER_TX.get() {
-            if is_logged_in {
-                let _ = wtx.send(WorkerCmd::RefreshThreads);
-            } else {
-                let _ = wtx.send(WorkerCmd::RequestQr);
+        if !remote {
+            if let Some(wtx) = WORKER_TX.get() {
+                if is_logged_in {
+                    let _ = wtx.send(WorkerCmd::RefreshThreads);
+                } else {
+                    let _ = wtx.send(WorkerCmd::RequestQr);
+                }
+                let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
             }
-            let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
         }
         app
     }
@@ -5353,7 +5378,34 @@ impl ZaloGuiApp {
                     epoch,
                     threads,
                 } => {
+                    // Remote snapshot identity (ADR 0005 D11): a remote GUI
+                    // starts from a no-IO session, so the snapshot is the
+                    // first place the account identity exists. Adopt it here;
+                    // the epoch was already adopted by the IPC reader, so the
+                    // checks below then pass unchanged.
+                    if self.remote && !self.account_switch_in_flight {
+                        if self.user_uin.is_empty() && !account.is_empty() {
+                            self.user_uin = account.clone();
+                            self.is_logged_in = true;
+                            if self.send2me_id.is_empty() {
+                                if let Some(cloud) = threads.iter().find(|t| {
+                                    !t.is_group && t.name.contains("Cloud của tôi")
+                                }) {
+                                    self.send2me_id = cloud.id.clone();
+                                }
+                            }
+                        }
+                        if self.user_uin == account && !account.is_empty() {
+                            self.active_account_epoch = epoch;
+                        }
+                    }
                     if !event_matches_active
+                        && !(self.remote
+                            && !self.account_switch_in_flight
+                            && !self.user_uin.is_empty()
+                            && self.user_uin == account
+                            && self.active_account_epoch == epoch
+                            && cur_epoch == epoch)
                         || self.user_uin != account
                         || self.active_account_epoch != epoch
                         || cur_epoch != epoch
@@ -6171,7 +6223,9 @@ impl ZaloGuiApp {
                             self.persist_threads_async();
                         }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
-                        if !script_msg_pending.is_empty() {
+                        // Remote: the daemon owns script execution; a GUI-local
+                        // runner would double-run (ADR 0005 D11).
+                        if !self.remote && !script_msg_pending.is_empty() {
                             let db = crate::store::db_path_for_account(&self.user_uin);
                             let gated: Vec<(String, Vec<ChatMessage>)> =
                                 crate::store::MessageStore::open(&db)
