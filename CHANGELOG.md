@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Sửa lỗi
+
+- **Chế độ giao diện "Hệ thống" không còn luôn mặc định Tối trên Linux** (`src/os_theme.rs`, `src/gui.rs`): khi winit không báo theme cho cửa sổ (X11 trả `None`, Wayland chỉ phản chiếu theme do ứng dụng yêu cầu và không phát sự kiện `ThemeChanged`), "Hệ thống" giờ đọc tuỳ chọn màu của GNOME (`org.gnome.desktop.interface color-scheme`, dự phòng `gtk-theme`, rồi biến `GTK_THEME`). Trên GNOME, giao diện theo đúng cài đặt Sáng/Tối và tự cập nhật khi đổi; "Sáng" / "Tối" vẫn ép buộc như trước. Các desktop khác hiện dùng giá trị dự phòng cũ.
+
 ## [0.1.8-beta] - 2026-12-12
 
 > **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta hoặc muốn trải nghiệm sớm đợt nâng cấp lớn phần gọi thoại/gọi video. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.7`).

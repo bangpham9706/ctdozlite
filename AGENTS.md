@@ -44,6 +44,7 @@ Operating guide for AI agents and humans working in this repository.
 | `src/store.rs` | SQLite persistence (`messages`, `threads`) |
 | `src/endpoints.rs` | Single source of truth for service hosts |
 | `src/logger.rs`, `src/voip_log.rs` | Diagnostic logging and call tracing |
+| `src/os_theme.rs` | OS light/dark preference for the "system" GUI theme |
 
 ## Non-Negotiables
 

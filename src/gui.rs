@@ -3026,6 +3026,8 @@ impl ZaloGuiApp {
             loaded_settings.block_delivered,
             loaded_settings.block_seen,
         );
+        let repaint_ctx = cc.egui_ctx.clone();
+        crate::os_theme::set_change_callback(Box::new(move || repaint_ctx.request_repaint()));
         let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &cc.egui_ctx);
         let mut initial_palette = ThemePalette::load_with_custom_override(dark_mode);
         initial_palette.apply_custom_colors(
@@ -8356,6 +8358,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::os_theme::shutdown();
         self.reset_backup_ui();
         if !self.allow_quit {
             use std::io::Write;
@@ -10966,24 +10969,47 @@ fn default_scroll_speed() -> f32 {
     2.2
 }
 
-pub(super) fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
+/// Decide whether the dark palette should be used for a settings `theme_mode`.
+///
+/// `"light"` and `"dark"` force the choice. `"system"` prefers the theme egui
+/// received from the windowing backend; when that backend reports no theme, the
+/// OS is queried instead (see `detect_system_dark_mode`).
+pub fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
+    resolve_dark_mode_with_os(theme_mode, ctx, detect_system_dark_mode)
+}
+
+/// [`resolve_dark_mode`] with the OS detector injected, so the "no egui theme"
+/// fallback can be asserted without reading the real desktop settings.
+pub fn resolve_dark_mode_with_os(
+    theme_mode: &str,
+    ctx: &egui::Context,
+    os_dark_mode: impl FnOnce() -> Option<bool>,
+) -> bool {
     match theme_mode {
         "light" => false,
-        "system" => {
-            if let Some(sys) = ctx.input(|i| i.raw.system_theme) {
-                sys == egui::Theme::Dark
-            } else {
-                #[cfg(target_os = "windows")]
-                {
-                    detect_windows_os_dark_mode().unwrap_or(true)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    true
-                }
-            }
-        }
+        "system" => match ctx.input(|i| i.raw.system_theme) {
+            Some(sys) => sys == egui::Theme::Dark,
+            None => os_dark_mode().unwrap_or(true),
+        },
         _ => true,
+    }
+}
+
+/// Resolve the OS dark-mode preference when egui/winit supplied no
+/// `system_theme`. winit never reports a theme on Linux, so the GNOME settings
+/// are consulted there; other platforms keep their existing behaviour.
+pub(super) fn detect_system_dark_mode() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_os_dark_mode()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::os_theme::system_dark_mode()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
     }
 }
 

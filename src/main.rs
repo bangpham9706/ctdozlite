@@ -12,7 +12,7 @@ use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
     account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
+    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_theme,
     param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
     store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
@@ -365,6 +365,8 @@ fn main() -> Result<()> {
     // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
+        // Warm the OS-theme watcher while the window is created, off the UI thread.
+        os_theme::prewarm();
         #[cfg(target_os = "windows")]
         if dev_mode {
             #[link(name = "kernel32")]
