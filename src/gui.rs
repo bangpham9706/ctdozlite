@@ -3534,18 +3534,9 @@ impl ZaloGuiApp {
         let mut app = app;
         #[cfg(target_os = "linux")]
         {
-            // Clicking a notification brings the window back, if it is hidden;
-            // a call can be declined straight from the banner.
+            // Clicking a notification brings the window back, if it is hidden.
             let ctx = cc.egui_ctx.clone();
-            crate::os_notify::set_open_callback(move |action| {
-                if action == "decline" {
-                    if let Some(tx) = WORKER_TX.get() {
-                        let _ = tx.send(WorkerCmd::EndCall);
-                    }
-                } else {
-                    leave_background_mode(&ctx);
-                }
-            });
+            crate::os_notify::set_open_callback(move || leave_background_mode(&ctx));
         }
         let _ = app.reload_custom_sticker_packs();
 

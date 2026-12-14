@@ -30,11 +30,9 @@ pub fn desktop_entry() -> &'static str {
 #[cfg(target_os = "linux")]
 const FALLBACK_ID: &str = "ctdozlite";
 
-/// What activating a notification does, once the app registered it: the
-/// action key ("default", "decline", ...) is passed through.
+/// What activating a notification does, once the app registered it.
 #[cfg(target_os = "linux")]
-static OPEN_REQUESTED:
-    std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>> =
+static OPEN_REQUESTED: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
 /// Notification ids carrying the default "open" action, oldest first.
@@ -53,13 +51,11 @@ const MAX_CLICKABLE_IDS: usize = 32;
 #[cfg(target_os = "linux")]
 static ACTION_LISTENER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-/// Register what activating a notification does (opening the app, declining
-/// a call). The action key reaches the callback.
+/// Register what activating a notification does (opening the app).
 ///
 /// On GNOME a notification has no action buttons, only a default click, so
-/// "default" is the one action that always works there. The D-Bus listener
-/// starts on the first call.
-pub fn set_open_callback(callback: impl Fn(&str) + Send + Sync + 'static) {
+/// that is the one action. The D-Bus listener starts on the first call.
+pub fn set_open_callback(callback: impl Fn() + Send + Sync + 'static) {
     #[cfg(target_os = "linux")]
     {
         *OPEN_REQUESTED
@@ -101,6 +97,9 @@ fn ensure_action_listener() {
                     let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
                         continue;
                     };
+                    if action != "default" {
+                        continue;
+                    }
                     let ours = {
                         let mut ids = CLICKABLE_IDS
                             .lock()
@@ -121,7 +120,7 @@ fn ensure_action_listener() {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone();
                     if let Some(callback) = callback {
-                        callback(&action);
+                        callback();
                     }
                 }
             });
@@ -485,7 +484,7 @@ fn send_banner(
             banner.icon.as_str(),
             banner.title.as_str(),
             banner.body.as_str(),
-            vec!["default", "Mở ctdozlite", "decline", "Từ chối"],
+            vec!["default", "Mở ctdozlite"],
             hints,
             -1i32,
         ),

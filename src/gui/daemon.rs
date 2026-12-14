@@ -43,16 +43,12 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     };
     let show_requested = Arc::new(AtomicBool::new(false));
     {
-        // Activating a notification: open the GUI, or decline a call here.
+        // Activating a notification hands over to the GUI, like the tray does,
+        // and ends the ring: the user has seen the call.
         let show = show_requested.clone();
-        crate::os_notify::set_open_callback(move |action| {
-            if action == "decline" {
-                if let Some(tx) = super::WORKER_TX.get() {
-                    let _ = tx.send(super::WorkerCmd::EndCall);
-                }
-            } else {
-                show.store(true, Ordering::Release);
-            }
+        crate::os_notify::set_open_callback(move || {
+            stop_ringing();
+            show.store(true, Ordering::Release);
         });
     }
     // A second launch writes its "show" request to the socket; without this
@@ -132,6 +128,33 @@ fn launch_gui() -> bool {
     }
 }
 
+/// Whether the incoming-call ring is still playing.
+static RINGING: AtomicBool = AtomicBool::new(false);
+
+/// Ring for an incoming call until the call state changes.
+fn start_ringing() {
+    if RINGING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        while RINGING.load(Ordering::Acquire) {
+            crate::media::play_notification_chime();
+            // Small steps, so a call that ends stops the ring at once.
+            for _ in 0..30 {
+                if !RINGING.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+/// Stop the ring once the call is no longer incoming.
+fn stop_ringing() {
+    RINGING.store(false, Ordering::Release);
+}
+
 /// Turns worker events into desktop notifications.
 struct Notifier {
     enabled: bool,
@@ -161,7 +184,7 @@ impl Notifier {
                 if self.enabled {
                     // Ring like an incoming call, not like a chat message.
                     if self.sound {
-                        crate::media::play_notification_chime();
+                        start_ringing();
                     }
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
                     crate::os_notify::notify(
@@ -174,6 +197,8 @@ impl Notifier {
                 "ctdozlite",
                 "Phiên đăng nhập đã hết hạn. Mở ctdozlite để đăng nhập lại.",
             ),
+            // The call is no longer ringing: answer, reject or hang-up all end it.
+            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => stop_ringing(),
             _ => {}
         }
     }
