@@ -764,7 +764,7 @@ pub enum BackupImageError {
 }
 
 /// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalHistoryRequest {
     account: String,
     thread_id: String,
