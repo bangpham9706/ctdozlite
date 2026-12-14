@@ -2163,7 +2163,13 @@ impl MessageStore {
         /// Mỗi điều kiện thêm 1 placeholder `?` để rusqlite bind đúng thứ tự.
         enum P { S(String), I(i64) }
         let mut args: Vec<P> = Vec::new();
-        let like = |s: &str| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_"));
+        // The backslash is the escape character itself, so it is escaped first.
+        let like = |s: &str| {
+            format!(
+                "%{}%",
+                s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+            )
+        };
         if let Some(f) = &query.from {
             sql.push_str(" AND (LOWER(sender_name) LIKE LOWER(?) ESCAPE '\\')");
             args.push(P::S(like(f)));
@@ -2803,7 +2809,11 @@ impl MessageStore {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        // The backslash is the escape character itself, so it is escaped first.
+        let pattern = format!(
+            "%{}%",
+            q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
         let mut stmt = self.conn.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
              FROM messages
