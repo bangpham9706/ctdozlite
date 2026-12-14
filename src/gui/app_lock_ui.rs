@@ -10,7 +10,7 @@ use super::theme::{
     ThemePalette,
 };
 use super::worker::{set_idle_lock_timeout_secs, WorkerCmd, WORKER_TX};
-use super::{AppLockSettingsAction, ZaloGuiApp};
+use super::{AppLockSettingsAction, REMOTE_ACCOUNT_GATE_MSG, ZaloGuiApp};
 use crate::app_lock::{
     validate_passcode, AppLockConfig, ChangePasscodeOutcome, PasscodeMode, VerifyOutcome,
     IDLE_PRESETS_SECS,
@@ -1982,16 +1982,28 @@ impl ZaloGuiApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            if let Some(tx) = WORKER_TX.get() {
-                                                                let _ = tx.send(
-                                                                    WorkerCmd::ForgetLockAndSignOutAll,
+                                                            // Remote gate: ForgetLockAndSignOutAll
+                                                            // signs out the daemon-owned
+                                                            // account; refuse BEFORE sending
+                                                            // or mutating lock/session state.
+                                                            if self.remote {
+                                                                self.show_toast(
+                                                                    REMOTE_ACCOUNT_GATE_MSG,
                                                                 );
+                                                            } else {
+                                                                if let Some(tx) =
+                                                                    WORKER_TX.get()
+                                                                {
+                                                                    let _ = tx.send(
+                                                                        WorkerCmd::ForgetLockAndSignOutAll,
+                                                                    );
+                                                                }
+                                                                self.app_lock_ui.confirm_forgot_open =
+                                                                    false;
+                                                                self.status_msg =
+                                                                    "Đang đăng xuất toàn bộ tài khoản…"
+                                                                        .into();
                                                             }
-                                                            self.app_lock_ui.confirm_forgot_open =
-                                                                false;
-                                                            self.status_msg =
-                                                                "Đang đăng xuất toàn bộ tài khoản…"
-                                                                    .into();
                                                         }
                                                         if ui
                                                             .button(
