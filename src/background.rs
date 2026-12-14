@@ -6,8 +6,13 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 
-/// Flag the autostart entry passes so the launched instance starts without a window.
+/// Flag the non-Linux autostart entry passes so the launched instance starts
+/// without a window.
 pub const HIDDEN_FLAG: &str = "--hidden";
+
+/// Flag the Linux autostart entry passes so the launched instance starts as
+/// the headless daemon (ADR 0005, D3).
+pub const DAEMON_FLAG: &str = "--daemon";
 
 /// Flag a handed-over GUI passes: the handing-over process is still releasing
 /// the instance lock, so the GUI waits for it instead of giving up.
@@ -51,9 +56,15 @@ fn autostart_command() -> Vec<String> {
         })
         .unwrap_or_else(|| "ctdozlite".to_owned());
     let mut command = vec![program];
+    // Linux autostarts as the daemon, the permanent owner in M1 (ADR 0005, D3):
+    // on Wayland `--hidden` already meant the daemon, and the role flag is
+    // correct on X11 too.
+    #[cfg(target_os = "linux")]
+    command.push(DAEMON_FLAG.to_owned());
     // macOS has no tray, and its Dock only activates the process that is already
     // running, so a hidden launch there could not be brought back by the user.
-    #[cfg(not(target_os = "macos"))]
+    // Windows keeps `--hidden`: the daemon role is Linux-only in M1.
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
     command.push(HIDDEN_FLAG.to_owned());
     let dir = data_dir();
     if !dir.is_empty() {
@@ -389,5 +400,33 @@ mod platform {
 mod platform {
     pub fn sync(_enabled: bool) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The Linux entry is built from `autostart_command`, so it must carry
+    /// `--daemon` and not `--hidden` (ADR 0005, D3).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_autostart_command_uses_daemon_not_hidden() {
+        let command = super::autostart_command();
+        assert!(
+            command.iter().any(|arg| arg == super::DAEMON_FLAG),
+            "the Linux autostart command must use --daemon: {command:?}"
+        );
+        assert!(
+            !command.iter().any(|arg| arg == super::HIDDEN_FLAG),
+            "the Linux autostart command must not use --hidden: {command:?}"
+        );
+        let text = super::desktop_entry_text(&command);
+        assert!(
+            text.contains(super::DAEMON_FLAG),
+            "the entry must use --daemon: {text}"
+        );
+        assert!(
+            !text.contains(super::HIDDEN_FLAG),
+            "the entry must not use --hidden: {text}"
+        );
     }
 }
