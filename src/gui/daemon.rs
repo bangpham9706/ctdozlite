@@ -93,21 +93,58 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         let _ = tx.send(super::WorkerCmd::RefreshThreads);
     }
 
+    // Target of the last failure toast, so a request that keeps failing is
+    // not re-notified every tick while it waits for a successful retry.
+    let mut show_failure_for: Option<Option<String>> = None;
     loop {
-        if show_requested.swap(false, Ordering::AcqRel) {
+        // Show requests arrive from two sources, both peeked (never taken)
+        // until one succeeds: the tray/banner/show-socket latch with its
+        // `open_thread`, and a probe's recorded `want_show` intent.
+        let probe_show = bridge.pending_show();
+        let latch_requested = show_requested.load(Ordering::Acquire);
+        if probe_show.is_some() || latch_requested {
             // Show: forward to the attached viewer when there is one; else
             // spawn a GUI process on the conversation the banner was about.
             // The daemon keeps running and keeps the instance lock either way.
-            let thread = open_thread
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if !bridge.request_show(thread.as_deref()) && !launch_gui(thread) {
+            let from_probe = probe_show.is_some();
+            let thread = if from_probe {
+                probe_show.clone().unwrap_or(None)
+            } else {
+                valid_open_thread(
+                    open_thread
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone(),
+                )
+            };
+            let shown = bridge.request_show(thread.as_deref()) || launch_gui(thread.clone());
+            if shown {
+                show_failure_for = None;
+                if from_probe {
+                    // Only the probe source was consumed; a latched tray
+                    // request is separate and is handled next tick.
+                    bridge.clear_pending_show(&probe_show);
+                } else {
+                    // Clear the latch and its thread only now that the show
+                    // succeeded, and only if no newer request replaced the
+                    // target meanwhile (the store happens under the lock, so
+                    // a concurrent callback cannot lose its own latch).
+                    let mut slot = open_thread
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if valid_open_thread(slot.clone()) == thread {
+                        *slot = None;
+                        show_requested.store(false, Ordering::Release);
+                    }
+                }
+            } else if show_failure_for != Some(thread.clone()) {
+                show_failure_for = Some(thread);
                 crate::os_notify::notify(
                     "ctdozlite",
                     "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
                 );
             }
+            // On failure both sources stay pending for the next tick.
         }
         #[cfg(target_os = "linux")]
         if super::tray::take_quit_request() {
@@ -141,6 +178,11 @@ fn initial_account_info(session: &Session) -> Option<crate::ipc::AccountInfo> {
         expired: session.expired_at.is_some(),
         epoch: crate::account_manager::account_epoch(),
     })
+}
+
+/// Normalize a pending open-thread target: empty/`"0"` ids name nothing.
+fn valid_open_thread(thread: Option<String>) -> Option<String> {
+    thread.filter(|id| !id.is_empty() && id != "0")
 }
 
 /// Start the normal (visible) GUI on this data folder, optionally opening
@@ -196,8 +238,9 @@ fn start_ringing() {
     }
 }
 
-/// Stop the ring once the call is no longer incoming.
-fn stop_ringing() {
+/// Stop the ring once the call is no longer incoming. Also called by the
+/// IPC bridge when a viewer attaches (it rings in-app from then on).
+pub(super) fn stop_ringing() {
     RING_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
