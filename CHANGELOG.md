@@ -8,6 +8,7 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 ### Sửa lỗi
 
 - **Chế độ giao diện "Hệ thống" không còn luôn mặc định Tối trên Linux** (`src/os_theme.rs`, `src/gui.rs`): khi winit không báo theme cho cửa sổ (X11 trả `None`, Wayland chỉ phản chiếu theme do ứng dụng yêu cầu và không phát sự kiện `ThemeChanged`), "Hệ thống" giờ đọc tuỳ chọn màu của GNOME (`org.gnome.desktop.interface color-scheme`, dự phòng `gtk-theme`, rồi biến `GTK_THEME`). Trên GNOME, giao diện theo đúng cài đặt Sáng/Tối và tự cập nhật khi đổi; "Sáng" / "Tối" vẫn ép buộc như trước. Các desktop khác hiện dùng giá trị dự phòng cũ.
+- **Thông báo trên Linux gom đúng một nhóm theo ứng dụng** (`src/os_notify.rs`, `src/updater.rs`, `src/main.rs`): trước đây mỗi thông báo mở một tiến trình `notify-send` riêng nên GNOME coi mỗi thông báo là một nhóm và không hiển thị biểu tượng ứng dụng. Ứng dụng nay tự gửi `org.freedesktop.Notifications.Notify` qua D-Bus, nên thông báo chat lẫn thông báo cập nhật đều nằm chung một thẻ `ctdozlite` kèm biểu tượng. Khi không kết nối được phiên D-Bus, `notify-send` vẫn được dùng làm phương án dự phòng.
 
 ## [0.1.8-beta] - 2026-12-12
 

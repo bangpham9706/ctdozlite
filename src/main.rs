@@ -12,9 +12,9 @@ use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
     account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_theme,
-    param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
-    store, tg_bridge, tui, ui, unread, updater, voip_log,
+    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_notify,
+    os_theme, param_cipher, qr, reactions, scheduler, session, single_instance, socket,
+    storage_manager, store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
 
 pub const POLL_SECS: u64 = 4;
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                        updater::notify_os_new_update(
+                        updater::notify_os_new_update_detached(
                             &info.latest_version,
                             &info.current_version,
                             &info.release_title,
@@ -359,6 +359,12 @@ fn main() -> Result<()> {
             std::env::set_var("CTDOZLITE_API_PORT", port.to_string());
         }
     }
+
+    // Resolve the notification desktop id before the event loop: notifying must
+    // not read the application directories on the UI thread, and no banner may be
+    // sent before the id is known. It sits after the headless modes that return
+    // above, so a server-only run does no desktop-file scan.
+    os_notify::prewarm();
 
     // If `--gui` is specified (or default when not `--tui` / `--qr` / `--phone`):
     // Open the native GUI window IMMEDIATELY without blocking on network requests!

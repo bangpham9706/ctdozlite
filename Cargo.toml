@@ -66,6 +66,10 @@ ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
+# Desktop notifications are sent from this process over D-Bus (see src/os_notify.rs);
+# a spawned `notify-send` dies immediately and GNOME then drops its notifications.
+# Same feature set as `ksni` (no default `async-io` executor) plus the blocking API.
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Drives the vendored IME translation in tests/ime_commit_integration.rs.
