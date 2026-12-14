@@ -10106,9 +10106,19 @@ impl ZaloGuiApp {
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
                                         let text = self.input_message.trim().to_string();
-                                        self.input_message.clear();
-                                        self.dismissed_sticker_suggest_for.clear();
-                                        self.composer_sticker_selected = None;
+                                        // Remote+detached: ipc_client will drop
+                                        // this send (and toast DROPPED_MSG), so
+                                        // keep the typed text for a reconnect
+                                        // instead of clearing it into the void.
+                                        // Standalone (`!self.remote`) and the
+                                        // connected remote path are unchanged.
+                                        let keep_text =
+                                            self.remote && !super::ipc_client::is_connected();
+                                        if !keep_text {
+                                            self.input_message.clear();
+                                            self.dismissed_sticker_suggest_for.clear();
+                                            self.composer_sticker_selected = None;
+                                        }
                                         response.request_focus();
                                         // WaveA3: đang sửa → recall cũ + gửi mới.
                                         // Hết hạn/khác text rỗng → hủy sửa, gửi như thường.

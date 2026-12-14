@@ -7,6 +7,7 @@
 //! `ServerMsg` frames back into `GuiEvent`s. This module never spawns a
 //! daemon and never falls back to an in-process worker (M1).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,20 @@ const DROPPED_MSG: &str = "Không gửi được lệnh: chưa kết nối với
 /// support it in remote mode (connected-but-unmapped, distinct from the
 /// disconnected drop above).
 const UNSUPPORTED_MSG: &str = "Không hỗ trợ lệnh này trong chế độ tiến trình nền.";
+
+/// Whether the manager currently holds a live connection it can forward
+/// commands on. Maintained by `manager_loop` only: set once a connection's
+/// reader is spawned (Hello written), cleared on disconnect, during
+/// backoff drains, and in the terminal unsupported-protocol stop. A
+/// best-effort snapshot for UI-side preservation decisions (e.g. keeping
+/// composer text a drop would otherwise lose) — not a delivery guarantee:
+/// a connection can still die between this read and the forward.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a daemon connection is currently live (see `CONNECTED`).
+pub fn is_connected() -> bool {
+    CONNECTED.load(Ordering::Acquire)
+}
 
 /// Why a connection's reader ended.
 enum Disc {
@@ -217,6 +232,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
     let mut hello_want_show = true;
 
     'outer: loop {
+        CONNECTED.store(false, Ordering::Release);
         if stopped {
             // Unsupported-protocol stop: keep draining the local channel
             // dropping sends; never reconnect-hammer a daemon that
@@ -304,6 +320,9 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
         // When the last *complete* frame arrived on this connection;
         // seeded at spawn so a peer that never answers Hello is noticed.
         let mut last_frame_at = Instant::now();
+        // Hello is written and the reader is live: commands forwarded from
+        // here on reach the write half (see `is_connected`).
+        CONNECTED.store(true, Ordering::Release);
         'conn: loop {
             // Any complete frame refreshes liveness; only `Ready` (the
             // snapshot completed) resets the backoff ladder.
@@ -410,12 +429,16 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     // Pump thread ended (app shutting down): end quietly.
+                    CONNECTED.store(false, Ordering::Release);
                     let _ = write_half.shutdown(std::net::Shutdown::Both);
                     return;
                 }
             }
         }
 
+        // Connection ended: disconnected from here through the backoff
+        // drain (and forever in the terminal stopped state).
+        CONNECTED.store(false, Ordering::Release);
         if stopped {
             continue 'outer;
         }
