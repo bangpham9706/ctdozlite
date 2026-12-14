@@ -6,6 +6,30 @@
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-local OS-banner suppression for the remote GUI process (ADR 0005 D7).
+///
+/// In the two-process architecture the daemon is the sole OS banner sender:
+/// a remote (IPC-attached) GUI must never send its own banners, or every
+/// chat generates duplicate banners and banner clicks route to a process
+/// that cannot open the conversation reliably. Defaults to `false`, so
+/// standalone and one-shot CLI behaviour is unchanged.
+static OS_BANNERS_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Suppress (or re-enable) OS banners for this process.
+///
+/// Called by the remote GUI process at startup; see [`OS_BANNERS_SUPPRESSED`].
+pub fn set_os_banners_suppressed(suppressed: bool) {
+    OS_BANNERS_SUPPRESSED.store(suppressed, Ordering::Relaxed);
+}
+
+/// Whether this process must not send OS banners.
+///
+/// See [`set_os_banners_suppressed`].
+pub fn os_banners_suppressed() -> bool {
+    OS_BANNERS_SUPPRESSED.load(Ordering::Relaxed)
+}
 
 /// Desktop id GNOME uses to attribute our notifications to this application.
 ///
@@ -558,6 +582,9 @@ fn dispatch_tagged(
     if title.is_empty() && body.is_empty() {
         return;
     }
+    if os_banners_suppressed() {
+        return;
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -794,5 +821,21 @@ pub fn play_notification_sound() {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_banners_suppressed_defaults_to_false_and_round_trips() {
+        // NOTE: this is the only test touching `OS_BANNERS_SUPPRESSED`; test
+        // threads share process statics, so no parallel test may set it.
+        assert!(!os_banners_suppressed());
+        set_os_banners_suppressed(true);
+        assert!(os_banners_suppressed());
+        set_os_banners_suppressed(false);
+        assert!(!os_banners_suppressed());
     }
 }
