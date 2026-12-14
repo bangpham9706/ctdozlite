@@ -43,6 +43,9 @@ fn main() -> Result<()> {
         && !cfg!(target_os = "macos");
     // `--daemon`: background mode without a window at all (see the GUI branch).
     let daemon = args.iter().any(|a| a == "--daemon");
+    // `--takeover`: started by a handing-over process; the lock is being
+    // released, so wait for it instead of concluding another instance is up.
+    let takeover = args.iter().any(|a| a == "--takeover");
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -242,10 +245,11 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // A GUI handing over to the daemon releases the lock as it
-                // exits, so a background launch waits briefly for it. Any other
-                // launch just asks the running instance to show its window.
-                if hidden {
+                // A GUI handing over to the daemon (or a daemon handing over to
+                // the GUI) releases the lock as it exits, so such a launch waits
+                // briefly for it. Any other launch just asks the running
+                // instance to show its window.
+                if hidden || takeover {
                     for _ in 0..60 {
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         match single_instance::acquire(here) {

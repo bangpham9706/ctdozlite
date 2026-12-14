@@ -61,68 +61,79 @@ pub fn set_open_callback(callback: impl Fn() + Send + Sync + 'static) {
         *OPEN_REQUESTED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::new(callback));
-        ensure_action_listener();
     }
     #[cfg(not(target_os = "linux"))]
     let _ = callback;
 }
 
-/// Listen for `org.freedesktop.Notifications.ActionInvoked` on the session bus.
+/// Listen for `org.freedesktop.Notifications.ActionInvoked` on `conn`.
+///
+/// The signal is addressed to the connection that sent the notification (GNOME
+/// unicasts it to the sender's unique name), so it must be read on that very
+/// connection - a separate connection never sees a real click.
 #[cfg(target_os = "linux")]
-fn ensure_action_listener() {
+fn ensure_action_listener(conn: &zbus::blocking::Connection) {
     ACTION_LISTENER.get_or_init(|| {
+        let connection = conn.inner().clone();
         let spawned = std::thread::Builder::new()
             .name("os-notify-actions".into())
-            .spawn(|| {
-                let Some(conn) = connect() else {
-                    return;
-                };
-                let Ok(rule) = zbus::MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface("org.freedesktop.Notifications")
-                    .and_then(|builder| builder.member("ActionInvoked"))
-                    .map(|builder| builder.build())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
                 else {
                     return;
                 };
-                let Ok(messages) =
-                    zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(16))
-                else {
-                    return;
-                };
-                for message in messages {
-                    let Ok(message) = message else {
-                        continue;
+                runtime.block_on(async move {
+                    let Ok(rule) = zbus::MatchRule::builder()
+                        .msg_type(zbus::message::Type::Signal)
+                        .interface("org.freedesktop.Notifications")
+                        .and_then(|builder| builder.member("ActionInvoked"))
+                        .map(|builder| builder.build())
+                    else {
+                        return;
                     };
-                    let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
-                        continue;
+                    let Ok(mut messages) =
+                        zbus::MessageStream::for_match_rule(rule, &connection, Some(16)).await
+                    else {
+                        return;
                     };
-                    if action != "default" {
-                        continue;
-                    }
-                    let ours = {
-                        let mut ids = CLICKABLE_IDS
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match ids.iter().position(|known| *known == id) {
-                            Some(index) => {
-                                ids.remove(index);
-                                true
-                            }
-                            None => false,
+                    use futures_util::StreamExt;
+                    while let Some(message) = messages.next().await {
+                        let Ok(message) = message else {
+                            continue;
+                        };
+                        let Ok((id, action)) = message.body().deserialize::<(u32, String)>()
+                        else {
+                            continue;
+                        };
+                        if action != "default" {
+                            continue;
                         }
-                    };
-                    if !ours {
-                        continue;
+                        let ours = {
+                            let mut ids = CLICKABLE_IDS
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match ids.iter().position(|known| *known == id) {
+                                Some(index) => {
+                                    ids.remove(index);
+                                    true
+                                }
+                                None => false,
+                            }
+                        };
+                        if !ours {
+                            continue;
+                        }
+                        let callback = OPEN_REQUESTED
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        if let Some(callback) = callback {
+                            callback();
+                        }
                     }
-                    let callback = OPEN_REQUESTED
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    if let Some(callback) = callback {
-                        callback();
-                    }
-                }
+                });
             });
         if let Err(err) = spawned {
             crate::logger::log_error("os_notify::action_listener", &err.to_string());
@@ -446,6 +457,8 @@ fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
             fallback_notify_send(&banner);
             continue;
         };
+        // Clicks are unicast to this connection, so the listener starts here.
+        ensure_action_listener(open);
         if let Err(err) = send_banner(open, &banner) {
             // A `MethodError` is a definitive reply from a live daemon, so the
             // connection stays. Any other error means the transport is suspect:

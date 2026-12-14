@@ -40,6 +40,10 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         muted: settings.muted_threads,
         seen: HashMap::new(),
         primed: false,
+        since_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
     };
     let show_requested = Arc::new(AtomicBool::new(false));
     {
@@ -72,7 +76,8 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         if show_requested.swap(false, Ordering::AcqRel) {
             // Hand the folder over: release it first, then start the GUI.
             drop(guard.take());
-            if launch_gui() {
+            let started = launch_gui();
+            if started {
                 std::process::exit(0);
             }
             // The GUI could not start. Exiting here would leave nothing running
@@ -112,6 +117,9 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
 /// Returns whether the process could be started.
 fn launch_gui() -> bool {
     let mut command = std::process::Command::new(crate::background::launch_program());
+    // The daemon still holds the instance lock for a moment: the GUI waits for
+    // it to be released instead of deciding another instance is running.
+    command.arg("--takeover");
     if let Ok(dir) = std::env::current_dir() {
         command.arg("--data-dir").arg(dir);
     }
@@ -162,11 +170,18 @@ struct Notifier {
     sound: bool,
     /// Thread mutes saved in the settings, by thread id, as an expiry time.
     muted: HashMap<String, i64>,
-    /// Last message id seen per thread, to notify once per new message.
-    seen: HashMap<String, String>,
+    /// Last message timestamp seen per thread, to notify once per new message.
+    ///
+    /// A timestamp, not a message id: the same message can appear under a local
+    /// id in one snapshot and its server id in the next, which would notify
+    /// again every time.
+    seen: HashMap<String, i64>,
     /// Whether the first snapshot has been recorded. Startup unread history is
     /// not news, so it only fills `seen`.
     primed: bool,
+    /// When this daemon started, in Unix ms. Messages older than this are
+    /// startup catch-up, not news.
+    since_ms: i64,
 }
 
 impl Notifier {
@@ -210,8 +225,21 @@ impl Notifier {
             let Some(last) = thread.messages.last() else {
                 continue;
             };
-            let previous = self.seen.insert(thread.id.clone(), last.id.clone());
-            if !self.primed || previous.as_deref() == Some(last.id.as_str()) || last.is_outgoing {
+            let previous = self.seen.insert(thread.id.clone(), last.ts);
+            if !self.primed || last.is_outgoing {
+                continue;
+            }
+            // A thread seen for the first time is baseline, not news: startup
+            // streams the thread list in over many snapshots.
+            let Some(previous) = previous else {
+                continue;
+            };
+            if last.ts <= previous {
+                continue;
+            }
+            // Only what arrived while this daemon runs is news; startup replays
+            // the whole unread history. Two minutes of margin for clock skew.
+            if last.ts < self.since_ms - 120_000 {
                 continue;
             }
             let muted_until = crate::unread::active_mute_until(
