@@ -420,32 +420,23 @@ fn main() -> Result<()> {
         // pointer is the tiny black default there.
         #[cfg(target_os = "linux")]
         os_theme::apply_cursor_env();
-        // `--daemon` runs the headless background mode (no window, no GL),
-        // which holds the lock and hands over to the GUI when asked. It is kept
-        // separate from `--hidden` so the hidden GUI stays the default.
+        // `--daemon` runs the headless background mode (no window, no GL). On
+        // Wayland a `--hidden` launch needs it too: winit cannot hide a Wayland
+        // window, so there is no window to hide - the only way to run in the
+        // background there is to have none. On X11 `--hidden` keeps the GUI.
         #[cfg(not(target_os = "macos"))]
-        if daemon && !force_gui && s.login.is_some() && !s.is_expired_marked() {
+        if (daemon || (hidden && background::on_wayland()))
+            && !force_gui
+            && s.login.is_some()
+            && !s.is_expired_marked()
+        {
             if let Some(guard) = instance_guard.take() {
                 return gui::run_daemon(s, guard);
             }
         }
-        // winit can neither hide nor show a Wayland window, and only a hidden
-        // launch needs that (the start itself, and closing to the tray). So a
-        // `--hidden` launch runs through XWayland when X11 is reachable, while a
-        // normal launch stays on native Wayland (where closing quits). If X11
-        // is not reachable, `--hidden` shows the window instead of hiding it.
-        // Only the GUI does this, so headless modes keep the session as found.
-        #[cfg(target_os = "linux")]
-        if hidden && background::on_wayland() && std::env::var_os("DISPLAY").is_some() {
-            if background::x11_reachable() {
-                std::env::remove_var("WAYLAND_DISPLAY");
-                std::env::remove_var("WAYLAND_SOCKET");
-            } else {
-                eprintln!(
-                    "⚠️ Không kết nối được X11 (XAUTHORITY/XWayland), nên cửa sổ sẽ hiện thay vì chạy nền."
-                );
-            }
-        }
+        // The app stays on Wayland when the session is Wayland: a hidden launch
+        // becomes the daemon above (no window to hide), and a normal launch has
+        // a window it cannot hide, so closing quits there.
         // Warm the OS-theme watcher while the window is created, off the UI thread.
         os_theme::prewarm();
         #[cfg(target_os = "windows")]

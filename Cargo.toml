@@ -70,10 +70,6 @@ ksni = "0.3"
 # a spawned `notify-send` dies immediately and GNOME then drops its notifications.
 # Same feature set as `ksni` (no default `async-io` executor) plus the blocking API.
 zbus = { version = "5", default-features = false, features = ["blocking-api"] }
-# Probes whether X11 is reachable before the app forces that backend (see
-# src/background.rs). Already in the tree through winit's X11 support; the pure
-# Rust connection keeps it off libxcb.
-x11rb = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Drives the vendored IME translation in tests/ime_commit_integration.rs.

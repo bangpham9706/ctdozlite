@@ -59,18 +59,6 @@ fn autostart_command() -> Vec<String> {
     command
 }
 
-/// Whether an X11 connection can actually be opened right now.
-///
-/// Used before forcing the X11 backend: a stale `XAUTHORITY` (or no XWayland)
-/// makes winit fail while creating the event loop, which would leave a hidden
-/// launch with no window at all, so this has to be known beforehand. It opens a
-/// real connection rather than running an `x11-utils` tool, which a GNOME
-/// desktop need not have installed.
-#[cfg(target_os = "linux")]
-pub fn x11_reachable() -> bool {
-    x11rb::connect(None).is_ok()
-}
-
 /// The program that starts this app: the AppImage itself when running from
 /// one, else this executable.
 pub fn launch_program() -> String {
