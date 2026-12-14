@@ -13,7 +13,8 @@ use session::Session;
 pub use zalo_rust::{
     account_manager, agent, api_mcp, audio, auth, background, call, chat, clock, crypto, data_dir,
     endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, mem_compact, message_model,
+    feed, gui, history_sync, ipc, llm, logger, login, media, media_resources, mem_compact,
+    message_model,
     os_notify, os_theme, param_cipher, qr, reactions, scheduler, session, single_instance, socket,
     storage_manager, store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
@@ -42,8 +43,9 @@ fn main() -> Result<()> {
         .any(|a| a == background::HIDDEN_FLAG || a == "--background")
         && !cfg!(target_os = "macos");
     // `--daemon`: background mode without a window at all (see the GUI branch).
-    // Underscored: the daemon branch is compiled out on macOS.
-    let _daemon = args.iter().any(|a| a == "--daemon");
+    let daemon_role = args.iter().any(|a| a == "--daemon");
+    // `--standalone`: refuse to attach to a running daemon (probe below, D2).
+    let standalone = args.iter().any(|a| a == "--standalone");
     // `--takeover`: started by a handing-over process; the lock is being
     // released, so wait for it instead of concluding another instance is up.
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
@@ -221,6 +223,7 @@ fn main() -> Result<()> {
     logger::init(dev_mode);
 
     // Checked before `--logout` so a second launch cannot delete the running GUI's session.
+    let headless_api = api_port.is_some() && args.iter().any(|a| a == "--api-only");
     let launches_gui = LaunchFlags {
         gui: force_gui,
         hidden,
@@ -230,15 +233,87 @@ fn main() -> Result<()> {
         mcp: force_mcp,
         agent: agent_mode,
         tg_bridge,
-        headless_api: api_port.is_some() && args.iter().any(|a| a == "--api-only"),
+        headless_api,
         phone: args.iter().any(|a| a.starts_with("--phone")),
     }
     .launches_gui();
+
+    // Ownership probe (ADR 0005 D2/D3/D10), before the instance lock and any
+    // session load: ask a running daemon whether it owns this data dir.
+    // `--takeover` launches never probe (the handing-over process is still
+    // releasing the lock), and neither do the agent/Telegram/MCP/headless
+    // modes, which never reach the GUI. A bare `--logout` probes too, so it
+    // cannot delete files under a running daemon.
+    let mut remote = false;
+    let probe_eligible = !takeover
+        && !agent_mode
+        && !tg_bridge
+        && !force_mcp
+        && !headless_api
+        && (launches_gui || force_logout);
+    if probe_eligible {
+        // Withhold the open-thread hint when probing only to refuse a
+        // `--logout`, or for a `--daemon --hidden` launch, which must be a
+        // pure no-op towards any attached client (D3).
+        let probe_open_thread = if force_logout || (daemon_role && hidden) {
+            None
+        } else {
+            open_thread.clone()
+        };
+        let probe = ipc::probe_daemon(std::time::Duration::from_millis(500), probe_open_thread);
+        match probe {
+            ipc::ProbeResult::Absent => {}
+            ipc::ProbeResult::Incompatible => {
+                // A daemon answered but speaks another protocol: falling back
+                // to standalone would double-poll the same account (D2).
+                eprintln!(
+                    "ctdozlite: tiến trình nền đang chạy phiên bản không tương thích. \
+                     Hãy nâng cấp ctdozlite hoặc khởi động lại tiến trình nền rồi thử lại."
+                );
+                std::process::exit(1);
+            }
+            ipc::ProbeResult::Available | ipc::ProbeResult::Busy => {
+                let busy = matches!(probe, ipc::ProbeResult::Busy);
+                if force_logout {
+                    eprintln!("ctdozlite đang chạy: hãy thoát tiến trình nền trước khi đăng xuất.");
+                    std::process::exit(1);
+                }
+                if standalone {
+                    eprintln!(
+                        "ctdozlite: tiến trình nền đang chạy; không thể khởi chạy độc lập \
+                         với --standalone. Hãy thoát tiến trình nền trước hoặc bỏ --standalone."
+                    );
+                    std::process::exit(1);
+                }
+                if daemon_role {
+                    // The probe already asked the daemon to show its window
+                    // (except `--hidden`, a pure no-op); never open one here (D3).
+                    if busy && !hidden {
+                        println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
+                    }
+                    return Ok(());
+                }
+                if busy {
+                    // The probe hello already forwarded Show/OpenThread from
+                    // the `--open-thread` argv to the attached client (D2). A
+                    // hidden launch stays silent, as in the lock path below.
+                    if !hidden {
+                        println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
+                    }
+                    return Ok(());
+                }
+                // Daemon ACK and no client attached: attach as a lock-free
+                // remote viewer instead of loading the session ourselves.
+                remote = true;
+            }
+        }
+    }
+
     // Held until exit; the kernel releases the lock when this process ends.
     let mut instance_guard = None;
     // `--logout` also probes the lock, even in a headless mode, so it never deletes the
     // session of a GUI that is running on the same data folder.
-    if launches_gui || force_logout {
+    if (launches_gui || force_logout) && !remote {
         let here = std::path::Path::new(".");
         match single_instance::acquire(here) {
             // A probe-only launch drops the guard at once, releasing the lock.
@@ -328,8 +403,10 @@ fn main() -> Result<()> {
         }
     }
 
-    // Attempt to restore persistent session from disk
-    let session_restored = if !force_logout {
+    // Attempt to restore persistent session from disk. A remote viewer never
+    // loads it: the daemon owns the session, and loading can rewrite a legacy
+    // plaintext file (see `Session::load_from_file`).
+    let session_restored = if !force_logout && !remote {
         if let Ok(_) = s.load_from_file("session.json") {
             if let Some(li) = &s.login {
                 let name = if li.display_name.is_empty() {
@@ -439,7 +516,7 @@ fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         let _hidden_wants_daemon = false;
         #[cfg(not(target_os = "macos"))]
-        if (_daemon || _hidden_wants_daemon)
+        if (daemon_role || _hidden_wants_daemon)
             && !force_gui
             && s.login.is_some()
             && !s.is_expired_marked()
@@ -488,7 +565,8 @@ fn main() -> Result<()> {
 
         let startup_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
         account_manager::set_active_uin(startup_uin);
-        if !startup_uin.is_empty() {
+        // The daemon owns the account snapshot; a remote viewer skips it.
+        if !remote && !startup_uin.is_empty() {
             let _ = account_manager::save_current_account_snapshot(startup_uin);
         }
 
@@ -497,7 +575,8 @@ fn main() -> Result<()> {
             gui::request_open_thread(thread_id);
         }
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
-        let show_target = instance_guard.as_mut();
+        // A remote viewer holds no lock and has no show socket to listen on.
+        let show_target = if remote { None } else { instance_guard.as_mut() };
         let res = eframe::run_native(
             "ctdozlite",
             native_options,
@@ -512,6 +591,7 @@ fn main() -> Result<()> {
                     dev_mode,
                     Vec::new(),
                     hidden,
+                    remote,
                 )))
             }),
         )
