@@ -424,7 +424,7 @@ fn reader_loop(
                     ServerMsg::Pong { .. } => {}
                     ServerMsg::Error { code, message } => {
                         let _ = gui_tx.send(GuiEvent::StatusUpdate(message));
-                        if code == "Busy" {
+                        if code == ipc::ERR_BUSY {
                             let _ = disc_tx.send(Disc::Busy);
                             return;
                         }
