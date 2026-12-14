@@ -17,6 +17,7 @@ pub mod endpoints;
 pub mod feed;
 pub mod gui;
 pub mod history_sync;
+pub mod ipc;
 /// Location parsing, Web Mercator tile math, stitching, and cookieless tile fetching.
 pub mod location;
 pub mod logger;

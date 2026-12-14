@@ -2,8 +2,10 @@
 //!
 //! Keeps the session polling and shows desktop notifications without creating a
 //! window or a GL context, so the process that runs at login stays small. It
-//! holds the single-instance lock like the GUI does; showing the GUI is a
-//! handover: this process releases the lock, starts the normal GUI and exits.
+//! holds the single-instance lock like the GUI does and serves attached GUI
+//! viewers over IPC (ADR 0005): showing the GUI forwards the request to the
+//! attached viewer, or spawns a new GUI process, and this daemon keeps
+//! running either way — it never exits to hand over.
 
 use super::{GuiEvent, GuiTx};
 use crate::session::Session;
@@ -14,7 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-/// How long the loop waits for a worker event before checking its flags again.
+/// How long the loop waits between flag checks. Worker events no longer wake
+/// this loop: the IPC bridge consumer thread owns the event channel.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// Run the app without a window until the tray (or a second launch) asks for it.
@@ -53,8 +56,9 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let open_thread: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     {
-        // Activating a notification hands over to the GUI, like the tray does,
-        // and ends the ring: the user has seen the call.
+        // Activating a notification asks for the window (forwarded to an
+        // attached viewer, or a new GUI process), like the tray does, and
+        // ends the ring: the user has seen the call.
         let show = show_requested.clone();
         let open_thread = open_thread.clone();
         crate::os_notify::set_open_callback(move |tag| {
@@ -74,58 +78,69 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         let show_requested = show_requested.clone();
         instance_guard.spawn_show_listener(move || show_requested.store(true, Ordering::Release));
     }
+    // The bridge takes over the event channel (sole consumer): it runs the
+    // notifier, maintains the snapshot cache and watch-lists, and serves GUI
+    // viewers over IPC. Binding happens here, after the caller has taken the
+    // instance lock, so a stale socket file can only be a dead daemon's.
+    let initial_account = initial_account_info(&session);
+    let bridge = super::ipc_bridge::start(rx, notifier, initial_account);
     // The tray is the Linux tray (ksni). On Windows the GUI's own tray is the
-    // place to open or quit, reached by launching the app again (handover).
+    // place to open or quit, reached by launching the app again.
     #[cfg(target_os = "linux")]
-    let _tray = super::tray::spawn_background(show_requested.clone());
+    let mut tray_handle = super::tray::spawn_background(show_requested.clone());
     super::worker::spawn_session_worker(session, gui_tx, ctx);
     if let Some(tx) = super::WORKER_TX.get() {
         let _ = tx.send(super::WorkerCmd::RefreshThreads);
     }
 
-    let mut guard = Some(instance_guard);
     loop {
         if show_requested.swap(false, Ordering::AcqRel) {
-            // Hand the folder over: release it first, then start the GUI,
-            // on the conversation the clicked banner was about.
+            // Show: forward to the attached viewer when there is one; else
+            // spawn a GUI process on the conversation the banner was about.
+            // The daemon keeps running and keeps the instance lock either way.
             let thread = open_thread
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
-            drop(guard.take());
-            if launch_gui(thread) {
-                std::process::exit(0);
-            }
-            // The GUI could not start. Exiting here would leave nothing running
-            // at all, so take the folder back and stay in the background.
-            match crate::single_instance::acquire(std::path::Path::new(".")) {
-                Ok(crate::single_instance::Acquired::Primary(mut reacquired)) => {
-                    let flag = show_requested.clone();
-                    reacquired.spawn_show_listener(move || flag.store(true, Ordering::Release));
-                    guard = Some(reacquired);
-                    crate::os_notify::notify(
-                        "ctdozlite",
-                        "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
-                    );
-                }
-                // Another instance owns the folder now; it is the visible one.
-                _ => std::process::exit(0),
+            if !bridge.request_show(thread.as_deref()) && !launch_gui(thread) {
+                crate::os_notify::notify(
+                    "ctdozlite",
+                    "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
+                );
             }
         }
         #[cfg(target_os = "linux")]
         if super::tray::take_quit_request() {
             break;
         }
-        match rx.recv_timeout(IDLE_WAIT) {
-            Ok(event) => notifier.handle(event),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        if !bridge.consumer_alive() {
+            break;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(tray) = tray_handle.as_mut() {
+            tray.set_state(bridge.unread_total(), !bridge.client_attached());
+        }
+        std::thread::sleep(IDLE_WAIT);
         // Nothing is drawn here, so anything that became free goes back to the OS.
         crate::mem_compact::trim_process_memory(false);
     }
-    drop(guard);
+    drop(instance_guard);
     Ok(())
+}
+
+/// Profile snapshot for the IPC `SnapshotBegin.account`, taken from the
+/// session the daemon starts with. Secrets in `LoginInfo` are not copied.
+fn initial_account_info(session: &Session) -> Option<crate::ipc::AccountInfo> {
+    let login = session.login.as_ref()?;
+    Some(crate::ipc::AccountInfo {
+        uin: login.uin.clone(),
+        name: login.display_name.clone(),
+        avatar: (!login.avatar.is_empty()).then(|| login.avatar.clone()),
+        send2me_id: login.send2me_id.clone(),
+        is_logged_in: true,
+        expired: session.expired_at.is_some(),
+        epoch: crate::account_manager::account_epoch(),
+    })
 }
 
 /// Start the normal (visible) GUI on this data folder, optionally opening
@@ -134,10 +149,8 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
 /// Returns whether the process could be started.
 fn launch_gui(thread: Option<String>) -> bool {
     let mut command = std::process::Command::new(crate::background::launch_program());
-    // The daemon released the instance lock before this spawn, but another
-    // instance may take it in between (a second autostart entry, for example):
-    // wait briefly for it instead of concluding another instance is running.
-    command.arg(crate::background::TAKEOVER_FLAG);
+    // No `--takeover`: the daemon keeps the instance lock and this GUI
+    // attaches over IPC as a lock-free viewer (ADR 0005, D1/D2).
     if let Ok(dir) = std::env::current_dir() {
         command.arg("--data-dir").arg(dir);
     }
@@ -188,8 +201,9 @@ fn stop_ringing() {
     RING_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Turns worker events into desktop notifications.
-struct Notifier {
+/// Turns worker events into desktop notifications. Owned by the IPC bridge
+/// consumer thread, which calls `handle` per event before caching/forwarding.
+pub(super) struct Notifier {
     enabled: bool,
     /// Whether a notification may play a sound.
     sound: bool,
@@ -223,22 +237,25 @@ struct Notifier {
 }
 
 impl Notifier {
-    fn handle(&mut self, event: GuiEvent) {
+    pub(super) fn handle(&mut self, event: &GuiEvent) {
         match event {
             GuiEvent::ThreadsUpdated { threads, .. }
             | GuiEvent::LiveThreadsUpdated { threads, .. }
             | GuiEvent::SyncThreadsUpdated { threads, .. }
-            | GuiEvent::StartupThreadsLoaded { threads, .. } => self.on_snapshot(&threads),
+            | GuiEvent::StartupThreadsLoaded { threads, .. } => self.on_snapshot(threads),
             GuiEvent::IncomingCall {
                 caller_name,
                 is_video,
                 ..
             } => {
                 if self.enabled {
-                    // Ring like an incoming call, not like a chat message.
-                    if self.sound {
+                    // Ring like an incoming call, not like a chat message —
+                    // unless a GUI viewer is attached and rings in-app; the
+                    // OS call banner below still sends (ADR 0005, D7).
+                    if self.sound && !super::ipc_bridge::gui_attached() {
                         start_ringing();
                     }
+                    let is_video = *is_video;
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
                     crate::os_notify::notify(
                         &format!("Cuộc {kind} đến từ {caller_name}"),
