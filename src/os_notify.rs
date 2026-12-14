@@ -47,14 +47,18 @@ static CLICKABLE_IDS: std::sync::Mutex<std::collections::VecDeque<u32>> =
 #[cfg(target_os = "linux")]
 const MAX_CLICKABLE_IDS: usize = 32;
 
-/// The match-rule listener runs once.
+/// Unique bus name of the connection a listener was started for.
+///
+/// The notifier may reconnect after a transport error, and a click is unicast
+/// to the connection that sent the notification: a listener must then follow
+/// the new connection, so this records which one is armed.
 #[cfg(target_os = "linux")]
-static ACTION_LISTENER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static ARMED_CONNECTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Register what activating a notification does (opening the app).
 ///
 /// On GNOME a notification has no action buttons, only a default click, so
-/// that is the one action. The D-Bus listener starts on the first call.
+/// that is the one action.
 pub fn set_open_callback(callback: impl Fn() + Send + Sync + 'static) {
     #[cfg(target_os = "linux")]
     {
@@ -73,7 +77,19 @@ pub fn set_open_callback(callback: impl Fn() + Send + Sync + 'static) {
 /// connection - a separate connection never sees a real click.
 #[cfg(target_os = "linux")]
 fn ensure_action_listener(conn: &zbus::blocking::Connection) {
-    ACTION_LISTENER.get_or_init(|| {
+    let unique = conn.unique_name().map(|name| name.to_string()).unwrap_or_default();
+    {
+        let mut armed = ARMED_CONNECTION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if armed.as_deref() == Some(unique.as_str()) {
+            return;
+        }
+        // A reconnected notifier gets a fresh listener; the old thread stays on
+        // the old (kept alive) connection and simply never matches again.
+        *armed = Some(unique);
+    }
+    {
         let connection = conn.inner().clone();
         let spawned = std::thread::Builder::new()
             .name("os-notify-actions".into())
@@ -138,7 +154,7 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
         if let Err(err) = spawned {
             crate::logger::log_error("os_notify::action_listener", &err.to_string());
         }
-    });
+    }
 }
 
 /// Resolve [`desktop_entry`] before the first notification can be sent.
@@ -506,10 +522,12 @@ fn send_banner(
     let mut ids = CLICKABLE_IDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ids.push_back(id);
-    while ids.len() > MAX_CLICKABLE_IDS {
+    // Cap first, then append: the list never exceeds its bound, not even
+    // between the two statements.
+    while ids.len() >= MAX_CLICKABLE_IDS {
         ids.pop_front();
     }
+    ids.push_back(id);
     Ok(())
 }
 

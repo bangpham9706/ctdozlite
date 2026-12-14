@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     let daemon = args.iter().any(|a| a == "--daemon");
     // `--takeover`: started by a handing-over process; the lock is being
     // released, so wait for it instead of concluding another instance is up.
-    let takeover = args.iter().any(|a| a == "--takeover");
+    let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -245,10 +245,9 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // A GUI handing over to the daemon (or a daemon handing over to
-                // the GUI) releases the lock as it exits, so such a launch waits
-                // briefly for it. Any other launch just asks the running
-                // instance to show its window.
+                // A process handing over releases the lock as it exits, so a
+                // takeover launch waits briefly for it. Any other launch just
+                // asks the running instance to show its window.
                 if hidden || takeover {
                     for _ in 0..60 {
                         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -428,8 +427,12 @@ fn main() -> Result<()> {
         // Wayland a `--hidden` launch needs it too: winit cannot hide a Wayland
         // window, so there is no window to hide - the only way to run in the
         // background there is to have none. On X11 `--hidden` keeps the GUI.
+        #[cfg(target_os = "linux")]
+        let hidden_wants_daemon = hidden && background::on_wayland();
+        #[cfg(not(target_os = "linux"))]
+        let hidden_wants_daemon = false;
         #[cfg(not(target_os = "macos"))]
-        if (daemon || (hidden && background::on_wayland()))
+        if (daemon || hidden_wants_daemon)
             && !force_gui
             && s.login.is_some()
             && !s.is_expired_marked()

@@ -9,6 +9,10 @@ use std::path::Path;
 /// Flag the autostart entry passes so the launched instance starts without a window.
 pub const HIDDEN_FLAG: &str = "--hidden";
 
+/// Flag a handed-over GUI passes: the handing-over process is still releasing
+/// the instance lock, so the GUI waits for it instead of giving up.
+pub const TAKEOVER_FLAG: &str = "--takeover";
+
 /// Window size while it is hidden, in points.
 ///
 /// Everything sized after the window shrinks with it, so this is most of what a

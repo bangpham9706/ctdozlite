@@ -40,10 +40,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         muted: settings.muted_threads,
         seen: HashMap::new(),
         primed: false,
-        since_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0),
+        baseline_ts: 0,
     };
     let show_requested = Arc::new(AtomicBool::new(false));
     {
@@ -76,8 +73,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         if show_requested.swap(false, Ordering::AcqRel) {
             // Hand the folder over: release it first, then start the GUI.
             drop(guard.take());
-            let started = launch_gui();
-            if started {
+            if launch_gui() {
                 std::process::exit(0);
             }
             // The GUI could not start. Exiting here would leave nothing running
@@ -119,7 +115,7 @@ fn launch_gui() -> bool {
     let mut command = std::process::Command::new(crate::background::launch_program());
     // The daemon still holds the instance lock for a moment: the GUI waits for
     // it to be released instead of deciding another instance is running.
-    command.arg("--takeover");
+    command.arg(crate::background::TAKEOVER_FLAG);
     if let Ok(dir) = std::env::current_dir() {
         command.arg("--data-dir").arg(dir);
     }
@@ -136,31 +132,35 @@ fn launch_gui() -> bool {
     }
 }
 
-/// Whether the incoming-call ring is still playing.
-static RINGING: AtomicBool = AtomicBool::new(false);
+/// Generation of the call ring: a new ring invalidates the previous one.
+static RING_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Ring for an incoming call until the call state changes.
 fn start_ringing() {
-    if RINGING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    std::thread::spawn(|| {
-        while RINGING.load(Ordering::Acquire) {
-            crate::media::play_notification_chime();
-            // Small steps, so a call that ends stops the ring at once.
-            for _ in 0..30 {
-                if !RINGING.load(Ordering::Acquire) {
-                    return;
+    let generation = RING_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let spawned = std::thread::Builder::new()
+        .name("os-call-ring".into())
+        .spawn(move || {
+            while RING_GENERATION.load(Ordering::Acquire) == generation {
+                crate::media::play_notification_chime();
+                // Small steps, so a call that ends stops the ring at once.
+                for _ in 0..30 {
+                    if RING_GENERATION.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
             }
-        }
-    });
+        });
+    if let Err(err) = spawned {
+        crate::logger::log_error("gui::daemon::ring", &err.to_string());
+    }
 }
 
 /// Stop the ring once the call is no longer incoming.
 fn stop_ringing() {
-    RINGING.store(false, Ordering::Release);
+    RING_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Turns worker events into desktop notifications.
@@ -177,11 +177,11 @@ struct Notifier {
     /// again every time.
     seen: HashMap<String, i64>,
     /// Whether the first snapshot has been recorded. Startup unread history is
-    /// not news, so it only fills `seen`.
+    /// not news, so it only fills `seen` and `baseline_ts`.
     primed: bool,
-    /// When this daemon started, in Unix ms. Messages older than this are
-    /// startup catch-up, not news.
-    since_ms: i64,
+    /// Newest message timestamp seen at priming (server time, so no clock
+    /// skew): anything at or below it is startup catch-up.
+    baseline_ts: i64,
 }
 
 impl Notifier {
@@ -225,33 +225,27 @@ impl Notifier {
             let Some(last) = thread.messages.last() else {
                 continue;
             };
-            let previous = self.seen.insert(thread.id.clone(), last.ts);
-            if !self.primed || last.is_outgoing {
+            // Newest message timestamp known for this thread, kept monotone:
+            // snapshots are partial, so an older one must not lower it.
+            let previous = self.seen.get(&thread.id).copied();
+            let floor = previous.unwrap_or(self.baseline_ts);
+            self.seen.insert(thread.id.clone(), floor.max(last.ts));
+            if !self.primed {
+                // Startup replays the history: everything here is baseline.
+                self.baseline_ts = self.baseline_ts.max(last.ts);
                 continue;
             }
-            // A thread seen for the first time is baseline, not news: startup
-            // streams the thread list in over many snapshots.
-            let Some(previous) = previous else {
-                continue;
-            };
-            if last.ts <= previous {
+            // A first-seen thread is judged against the baseline too, so the
+            // first message of a brand-new conversation still notifies.
+            if last.is_outgoing || last.ts <= floor {
                 continue;
             }
-            // Only what arrived while this daemon runs is news; startup replays
-            // the whole unread history. Two minutes of margin for clock skew.
-            if last.ts < self.since_ms - 120_000 {
+            if last.kind == crate::message_model::MessageKind::System
+                || !last.unread_policy.counts_unread()
+            {
                 continue;
             }
-            let muted_until = crate::unread::active_mute_until(
-                &self.muted,
-                &thread.id,
-                thread.is_group,
-                now,
-            );
-            let muted = thread.unread.muted
-                || muted_until.is_some_and(|until| until > now)
-                || thread.unread.muted_until.is_some_and(|until| until > now);
-            if muted {
+            if crate::unread::is_thread_muted(&self.muted, thread, now) {
                 continue;
             }
             let body = if last.text.trim().is_empty() {
@@ -265,6 +259,10 @@ impl Notifier {
             self.primed = true;
         }
         if self.enabled && !banners.is_empty() {
+            // The GUI chimes for chat alerts too; one chime per batch.
+            if self.sound {
+                crate::media::play_notification_chime();
+            }
             crate::os_notify::notify_chat_batch(&banners);
         }
     }
