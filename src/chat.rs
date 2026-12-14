@@ -12245,7 +12245,7 @@ pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteContro
 }
 
 /// Real-time typing notification event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypingEvent {
     pub thread_id: String,
     pub uid: String,
@@ -12253,7 +12253,7 @@ pub struct TypingEvent {
 }
 
 /// Real-time message read receipt / seen event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeenEvent {
     pub thread_id: String,
     pub uid: String,

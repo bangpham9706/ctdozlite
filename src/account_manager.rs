@@ -165,6 +165,20 @@ pub fn set_active_uin(uin: &str) {
     }
 }
 
+/// Adopt an externally-owned active account and epoch verbatim.
+///
+/// Unlike [`set_active_uin`], this never bumps/increments the epoch: `epoch`
+/// is stored exactly as given (including `0`), even when the uin is unchanged.
+/// An empty or unsafe uin clears the active account, matching
+/// [`set_active_uin`]. No file IO or other side effects.
+pub fn adopt_active_account(uin: &str, epoch: u64) {
+    let next = if is_safe_uin(uin) { uin } else { "" };
+    if let Ok(mut guard) = ACTIVE_UIN.write() {
+        *guard = next.to_string();
+    }
+    ACCOUNT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Monotonic generation counter incremented every time [`set_active_uin`] switches account.
 pub fn account_epoch() -> u64 {
     ACCOUNT_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
@@ -666,4 +680,33 @@ pub fn delete_saved_account(uin: &str) -> Result<()> {
     let res = delete_saved_account_in(Path::new("."), uin);
     crate::background_accounts::request_reconcile();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopt_active_account_sets_exact_values_without_bumping() {
+        // Statics are process-global: save and restore the previous values.
+        let prev_uin = active_uin();
+        let prev_epoch = account_epoch();
+
+        adopt_active_account("123456789", 42);
+        assert_eq!(active_uin(), "123456789");
+        assert_eq!(account_epoch(), 42);
+
+        // Adopting again replaces both values; it must not increment.
+        adopt_active_account("987654321", 42);
+        assert_eq!(active_uin(), "987654321");
+        assert_eq!(account_epoch(), 42);
+
+        // The epoch is stored exactly as given, even when it goes down / is 0,
+        // and an empty uin clears the active account (as in set_active_uin("")).
+        adopt_active_account("", 0);
+        assert_eq!(active_uin(), "");
+        assert_eq!(account_epoch(), 0);
+
+        adopt_active_account(&prev_uin, prev_epoch);
+    }
 }
