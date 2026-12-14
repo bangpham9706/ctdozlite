@@ -252,11 +252,20 @@ fn main() -> Result<()> {
         && !headless_api
         && (launches_gui || force_logout);
     if probe_eligible {
-        // The transport probe is a bare hello (`wants_snapshot: false`,
-        // no open thread): it never attaches and, per the bridge's probe
-        // gate, never pops the attached window — so `--logout` and
-        // `--daemon --hidden` probes stay silent no-ops (D3/D10).
-        let probe = ipc::probe_daemon(std::time::Duration::from_millis(500));
+        // The probe carries this launch's show intent: silent launches
+        // (`--hidden`, `--daemon --hidden`, `--logout`, `--standalone`)
+        // pass `want_show: false` and stay no-ops, while a normal launch
+        // and `--daemon` without `--hidden` ask the daemon to show its
+        // attached window (the bridge routes that through the daemon
+        // loop's `request_show` path, never a direct detach).
+        let want_show = !hidden && !force_logout && !standalone;
+        let probe_open_thread =
+            open_thread.clone().filter(|id| !id.is_empty() && id != "0");
+        let probe = ipc::probe_daemon(
+            std::time::Duration::from_millis(500),
+            probe_open_thread,
+            want_show,
+        );
         match probe {
             ipc::ProbeResult::Absent => {}
             ipc::ProbeResult::Incompatible => {
@@ -281,24 +290,29 @@ fn main() -> Result<()> {
                     );
                     std::process::exit(1);
                 }
-                if daemon_role {
-                    // Never open a window here (D3); a bare probe does not
-                    // pop the attached one either (bridge gate).
+                if daemon_role && !force_gui {
+                    // A second `--daemon` never opens a window itself (D3);
+                    // its probe intent already asked the running daemon to
+                    // show the attached one (`want_show`, unless hidden).
                     if busy && !hidden {
                         println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     }
                     return Ok(());
                 }
                 if busy {
-                    // A probe never pops the attached window (bridge
-                    // gate); a hidden launch stays silent, as in the lock
-                    // path below. A genuine second attach
-                    // (`wants_snapshot: true`) is what forwards Show.
+                    // Reaching here means `--daemon --gui` (gated out of the
+                    // branch above by `!force_gui`): the probe already asked
+                    // the daemon to show the attached window, so just say so
+                    // and exit. A hidden launch stays silent, as in the
+                    // lock path below.
                     if !hidden {
                         println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     }
                     return Ok(());
                 }
+                // `--daemon --gui` with a free daemon falls through: the
+                // GUI branch's daemon gate is likewise `!force_gui`, so
+                // this launch opens a visible remote window instead.
                 // Daemon ACK and no client attached: attach as a lock-free
                 // remote viewer instead of loading the session ourselves.
                 remote = true;
@@ -320,8 +334,11 @@ fn main() -> Result<()> {
                 }
             }
             Ok(single_instance::Acquired::AlreadyRunning) if !launches_gui => {
+                // Refused (a bare `--logout` against a running instance):
+                // a non-zero exit, like the daemon-probe refusal above, so
+                // scripts/callers can tell the logout did not happen.
                 eprintln!("ctdozlite đang chạy: hãy thoát ứng dụng trước khi đăng xuất.");
-                return Ok(());
+                std::process::exit(1);
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
                 // A process handing over releases the lock as it exits, so a
@@ -504,8 +521,9 @@ fn main() -> Result<()> {
         // pointer is the tiny black default there.
         #[cfg(target_os = "linux")]
         os_theme::apply_cursor_env();
-        // `--daemon` runs the headless background mode (no window, no GL). On
-        // Wayland a `--hidden` launch needs it too: winit cannot hide a Wayland
+        // `--daemon` runs the headless background mode (no window, no GL), gated
+        // on `!force_gui`: an explicit `--daemon --gui` opens a window instead.
+        // On Wayland a `--hidden` launch needs it too: winit cannot hide a Wayland
         // window, so there is no window to hide - the only way to run in the
         // background there is to have none. On X11 `--hidden` keeps the GUI.
         #[cfg(target_os = "linux")]
@@ -543,11 +561,13 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
-        if hidden && s.login.is_some() && !s.is_expired_marked() {
+        if (hidden && s.login.is_some() && !s.is_expired_marked()) || remote {
             // The window is mapped for the one frame eframe paints before the app
             // hides it (see `ZaloGuiApp::update`), so it starts 1x1: that frame is
             // not noticeable, and the window stays small while hidden. Without a
-            // session the window must stay visible for QR login.
+            // session the window must stay visible for QR login — except a
+            // remote viewer, which has no local login to gate on (`|| remote`)
+            // and sizes/restores through the same hidden path.
             viewport = viewport
                 .with_inner_size(background::HIDDEN_WINDOW_SIZE)
                 .with_min_inner_size(background::HIDDEN_WINDOW_SIZE);

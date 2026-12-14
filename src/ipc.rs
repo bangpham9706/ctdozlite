@@ -20,6 +20,13 @@ pub const PROTOCOL_V: u32 = 1;
 /// Maximum accepted frame payload size (32 MiB).
 pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
 
+/// `Error.code` when a second viewer asks for the snapshot while one is attached.
+pub const ERR_BUSY: &str = "Busy";
+/// `Error.code` when the peer speaks another wire protocol version.
+pub const ERR_UNSUPPORTED_PROTOCOL: &str = "UnsupportedProtocol";
+/// `Error.code` replied (connection kept) for a frame that fails to decode.
+pub const ERR_UNKNOWN_MESSAGE: &str = "UnknownMessage";
+
 /// Socket file name, relative to the current (data) directory.
 const SOCKET_FILE: &str = "ctdozlite-ipc.sock";
 
@@ -39,6 +46,9 @@ pub enum ClientMsg {
         protocol: u32,
         client_version: String,
         wants_snapshot: bool,
+        /// Probe intent: show the attached window (opening `open_thread`).
+        /// Silent launches (hidden/logout/standalone) pass `false`.
+        want_show: bool,
         open_thread: Option<String>,
     },
     Cmd(WireCmd),
@@ -105,7 +115,10 @@ pub struct AccountInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireCmd {
-    RefreshThreads,
+    RefreshThreads {
+        /// True for a user-triggered manual refresh (drops the cache).
+        manual: bool,
+    },
     LoadLocalHistory {
         request: LocalHistoryRequest,
     },
@@ -479,29 +492,45 @@ impl WireEvent {
                 kind,
                 account,
                 epoch,
-                threads,
-            } => match kind {
-                SnapshotKind::Normal => GuiEvent::ThreadsUpdated {
-                    account,
-                    epoch,
-                    threads,
-                },
-                SnapshotKind::Live => GuiEvent::LiveThreadsUpdated {
-                    account,
-                    epoch,
-                    threads,
-                },
-                SnapshotKind::Sync => GuiEvent::SyncThreadsUpdated {
-                    account,
-                    epoch,
-                    threads,
-                },
-                SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
-                    account,
-                    epoch,
-                    threads,
-                },
-            },
+                mut threads,
+            } => {
+                // `fresh`/`settings_fresh` are serde-skipped, so they never
+                // cross the wire. Normal/Live/Sync payloads carry the
+                // daemon's authoritative read cursors and mute settings;
+                // stamp them fresh so the GUI merge applies them. Startup
+                // snapshot threads keep their defaults.
+                if matches!(
+                    kind,
+                    SnapshotKind::Normal | SnapshotKind::Live | SnapshotKind::Sync
+                ) {
+                    for thread in &mut threads {
+                        thread.unread.fresh = true;
+                        thread.unread.settings_fresh = true;
+                    }
+                }
+                match kind {
+                    SnapshotKind::Normal => GuiEvent::ThreadsUpdated {
+                        account,
+                        epoch,
+                        threads,
+                    },
+                    SnapshotKind::Live => GuiEvent::LiveThreadsUpdated {
+                        account,
+                        epoch,
+                        threads,
+                    },
+                    SnapshotKind::Sync => GuiEvent::SyncThreadsUpdated {
+                        account,
+                        epoch,
+                        threads,
+                    },
+                    SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
+                        account,
+                        epoch,
+                        threads,
+                    },
+                }
+            }
             WireEvent::FriendsLoaded {
                 account,
                 epoch,
@@ -665,12 +694,14 @@ impl WireEvent {
 
 /// Translate a worker command to its wire form.
 ///
-/// Returns `None` for commands outside the M1 allowlist. `RefreshThreadsManual`
-/// maps onto [`WireCmd::RefreshThreads`]; the daemon therefore reports
-/// `RefreshFinished { manual: false }` for viewer-triggered manual refreshes.
+/// Returns `None` for commands outside the M1 allowlist.
+/// `RefreshThreadsManual` maps to `RefreshThreads { manual: true }` and plain
+/// `RefreshThreads` to `manual: false`, so the daemon reports the same
+/// `RefreshFinished { manual }` the viewer asked for.
 pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
     Some(match cmd {
-        WorkerCmd::RefreshThreads | WorkerCmd::RefreshThreadsManual => WireCmd::RefreshThreads,
+        WorkerCmd::RefreshThreads => WireCmd::RefreshThreads { manual: false },
+        WorkerCmd::RefreshThreadsManual => WireCmd::RefreshThreads { manual: true },
         WorkerCmd::LoadLocalHistory(request) => WireCmd::LoadLocalHistory {
             request: request.clone(),
         },
@@ -742,7 +773,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
 /// Translate a wire command back into a worker command for the daemon.
 pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
     match cmd {
-        WireCmd::RefreshThreads => WorkerCmd::RefreshThreads,
+        WireCmd::RefreshThreads { manual: true } => WorkerCmd::RefreshThreadsManual,
+        WireCmd::RefreshThreads { manual: false } => WorkerCmd::RefreshThreads,
         WireCmd::LoadLocalHistory { request } => WorkerCmd::LoadLocalHistory(request),
         WireCmd::LoadGroupHistory {
             group_id,
@@ -829,16 +861,17 @@ pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 
 /// Read one length-prefixed frame.
 ///
-/// An oversize length prefix is an error and the body is not read, so callers
-/// must close the connection. A decode failure of the returned bytes is the
-/// caller's concern; framing itself stays in sync frame by frame.
+/// An oversize length prefix is a fatal `InvalidInput` error and the body is
+/// not read, so callers must close the connection (framing is lost). A decode
+/// failure of the returned bytes is the caller's concern; framing itself
+/// stays in sync frame by frame.
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header)?;
     let len = u32::from_le_bytes(header);
     if len > MAX_FRAME_BYTES {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::InvalidInput,
             format!("frame length {len} exceeds {} byte cap", MAX_FRAME_BYTES),
         ));
     }
@@ -859,9 +892,11 @@ pub fn write_envelope<T: Serialize>(
 
 /// Read one frame and deserialize it as an envelope.
 ///
-/// Malformed JSON (including unknown message tags) yields an error; the
-/// frame bytes have still been consumed exactly, so the next frame reads
-/// correctly.
+/// Error kinds are the caller's recovery signal: an oversize length prefix
+/// is fatal (`InvalidInput`, close the connection), while a decode failure
+/// (malformed JSON, unknown message tags) is recoverable (`InvalidData`):
+/// the frame bytes have still been consumed exactly, so the next frame
+/// reads correctly and the caller may reply and continue.
 pub fn read_envelope<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Envelope<T>> {
     let payload = read_frame(reader)?;
     serde_json::from_slice(&payload)
@@ -896,7 +931,9 @@ pub fn bind_listener() -> io::Result<IpcListener> {
         use std::os::unix::fs::PermissionsExt;
         let path = daemon_endpoint();
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        // A socket that cannot be locked down to 0600 stays unbound (the
+        // returned error drops the listener): D4's trust boundary is the mode.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         Ok(listener)
     }
     #[cfg(not(unix))]
@@ -939,14 +976,16 @@ pub enum ProbeResult {
     Absent,
 }
 
-/// Probe for a running daemon with a `wants_snapshot: false` hello.
+/// Probe for a running daemon with a `wants_snapshot: false` hello carrying
+/// the caller's show intent (`want_show`, plus the thread to open).
 ///
 /// A compatible `HelloAck` maps to [`ProbeResult::Available`] or
 /// [`ProbeResult::Busy`] depending on `client_attached`; a `Busy` error maps
 /// to [`ProbeResult::Busy`] and an `UnsupportedProtocol` error (or any other
-/// undecodable reply) to [`ProbeResult::Incompatible`]. Connection failures
+/// undecodable reply, including an envelope whose `v` is not
+/// [`PROTOCOL_V`]) to [`ProbeResult::Incompatible`]. Connection failures
 /// and timeouts map to [`ProbeResult::Absent`].
-pub fn probe_daemon(timeout: Duration) -> ProbeResult {
+pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: bool) -> ProbeResult {
     let mut stream = match connect() {
         Ok(stream) => stream,
         Err(_) => return ProbeResult::Absent,
@@ -956,6 +995,8 @@ pub fn probe_daemon(timeout: Duration) -> ProbeResult {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
     }
+    // Empty/"0" ids name no conversation; never forward them as an open.
+    let open_thread = open_thread.filter(|id| !id.is_empty() && id != "0");
     let hello = Envelope {
         v: PROTOCOL_V,
         seq: 0,
@@ -963,7 +1004,8 @@ pub fn probe_daemon(timeout: Duration) -> ProbeResult {
             protocol: PROTOCOL_V,
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             wants_snapshot: false,
-            open_thread: None,
+            want_show,
+            open_thread,
         },
     };
     if write_envelope(&mut stream, &hello).is_err() {
@@ -971,11 +1013,21 @@ pub fn probe_daemon(timeout: Duration) -> ProbeResult {
     }
     let reply: Envelope<ServerMsg> = match read_envelope(&mut stream) {
         Ok(reply) => reply,
-        // Something answered but spoke gibberish: never fall back (ADR 0005 D2).
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => return ProbeResult::Incompatible,
+        // Something answered but spoke gibberish (undecodable, or a fatal
+        // oversize frame): never fall back (ADR 0005 D2).
+        Err(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                || e.kind() == io::ErrorKind::InvalidInput =>
+        {
+            return ProbeResult::Incompatible
+        }
         Err(_) => return ProbeResult::Absent,
     };
-    let result = match &reply.body {
+    let result = if reply.v != PROTOCOL_V {
+        // Envelope version mismatch: the peer is not speaking this protocol.
+        ProbeResult::Incompatible
+    } else {
+        match &reply.body {
         ServerMsg::HelloAck {
             protocol,
             client_attached,
@@ -989,8 +1041,9 @@ pub fn probe_daemon(timeout: Duration) -> ProbeResult {
                 ProbeResult::Available
             }
         }
-        ServerMsg::Error { code, .. } if code == "Busy" => ProbeResult::Busy,
-        _ => ProbeResult::Incompatible,
+            ServerMsg::Error { code, .. } if code == ERR_BUSY => ProbeResult::Busy,
+            _ => ProbeResult::Incompatible,
+        }
     };
     let bye = Envelope {
         v: PROTOCOL_V,
@@ -1047,7 +1100,8 @@ mod tests {
             .expect("write oversize header");
 
         let err = read_frame(&mut b).expect_err("oversize frame must be rejected");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Fatal on the read path: framing is lost, callers must close.
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         // Writing an oversize payload is rejected before anything is sent.
         let big = vec![0u8; MAX_FRAME_BYTES as usize + 1];
@@ -1170,18 +1224,21 @@ mod tests {
             other => panic!("expected Cmd(SendMessage), got {other:?}"),
         }
 
-        // Nested unit variants (no fields to merge) must roundtrip too.
+        // Nested struct variants must roundtrip too.
         let unit_client: Envelope<ClientMsg> = Envelope {
             v: PROTOCOL_V,
             seq: 2,
-            body: ClientMsg::Cmd(WireCmd::RefreshThreads),
+            body: ClientMsg::Cmd(WireCmd::RefreshThreads { manual: true }),
         };
         let bytes = serde_json::to_vec(&unit_client).expect("unit cmd serializes");
         let decoded: Envelope<ClientMsg> =
             serde_json::from_slice(&bytes).expect("unit cmd decodes");
         assert!(
-            matches!(decoded.body, ClientMsg::Cmd(WireCmd::RefreshThreads)),
-            "expected Cmd(RefreshThreads), got {:?}",
+            matches!(
+                decoded.body,
+                ClientMsg::Cmd(WireCmd::RefreshThreads { manual: true })
+            ),
+            "expected Cmd(RefreshThreads{{manual:true}}), got {:?}",
             decoded.body
         );
 
@@ -1274,5 +1331,52 @@ mod tests {
             worker_cmd_to_wire(&WorkerCmd::RequestQr).is_none(),
             "non-allowlisted commands do not cross the wire"
         );
+
+        // Refresh manual flag survives the roundtrip both ways.
+        assert!(matches!(
+            worker_cmd_to_wire(&WorkerCmd::RefreshThreads),
+            Some(WireCmd::RefreshThreads { manual: false })
+        ));
+        assert!(matches!(
+            wire_cmd_to_worker(WireCmd::RefreshThreads { manual: false }),
+            WorkerCmd::RefreshThreads
+        ));
+        assert!(matches!(
+            worker_cmd_to_wire(&WorkerCmd::RefreshThreadsManual),
+            Some(WireCmd::RefreshThreads { manual: true })
+        ));
+        assert!(matches!(
+            wire_cmd_to_worker(WireCmd::RefreshThreads { manual: true }),
+            WorkerCmd::RefreshThreadsManual
+        ));
+
+        // into_gui_event stamps fresh/settings_fresh for Normal/Live/Sync
+        // threads only, never for Startup snapshot threads.
+        for (kind, stamped) in [
+            (SnapshotKind::Normal, true),
+            (SnapshotKind::Live, true),
+            (SnapshotKind::Sync, true),
+            (SnapshotKind::Startup, false),
+        ] {
+            let wire = WireEvent::Threads {
+                kind,
+                account: "123".to_string(),
+                epoch: 4,
+                threads: vec![Thread::default()],
+            };
+            let gui = wire.into_gui_event();
+            let threads = match &gui {
+                GuiEvent::ThreadsUpdated { threads, .. }
+                | GuiEvent::LiveThreadsUpdated { threads, .. }
+                | GuiEvent::SyncThreadsUpdated { threads, .. }
+                | GuiEvent::StartupThreadsLoaded { threads, .. } => threads,
+                _ => panic!("expected a threads event"),
+            };
+            assert_eq!(threads[0].unread.fresh, stamped, "fresh for {kind:?}");
+            assert_eq!(
+                threads[0].unread.settings_fresh, stamped,
+                "settings_fresh for {kind:?}"
+            );
+        }
     }
 }
