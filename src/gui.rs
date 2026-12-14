@@ -4643,6 +4643,14 @@ impl ZaloGuiApp {
         if !self.is_logged_in {
             return;
         }
+        // Remote gate: LoadLocalHistory is wire-mapped when connected but
+        // dropped silently when disconnected (ipc_client silent list),
+        // which would leave `local_history_request` set forever. No
+        // connected-state accessor is reachable from the GUI layer, so
+        // gate on `remote` (ambient per-frame call: gate silently).
+        if self.remote {
+            return;
+        }
         let Some(thread) = self.threads.get(self.selected_thread_index) else {
             return;
         };
@@ -5227,9 +5235,15 @@ impl ZaloGuiApp {
         self.user_name.clear();
         self.user_uin.clear();
         self.user_avatar = None;
-        crate::account_manager::set_active_uin("");
-        self.active_account_epoch = crate::account_manager::account_epoch();
-        self.settings.save();
+        // Remote: skip the epoch bump (the daemon snapshot owns the epoch)
+        // and skip save(): the prefs switch above cleared the active
+        // fields, and save() would copy them under the still-active
+        // daemon uin, wiping that account's saved prefs on disk.
+        if !self.remote {
+            crate::account_manager::set_active_uin("");
+            self.active_account_epoch = crate::account_manager::account_epoch();
+            self.settings.save();
+        }
         self.background_unread.clear();
         self.threads.clear();
         self.friend_ids.clear();
@@ -5403,9 +5417,61 @@ impl ZaloGuiApp {
                     // epoch was already adopted by the IPC reader (remote)
                     // or set at boot (standalone), so adopt it here and
                     // the checks below then pass unchanged.
+                    // Signed-out snapshot (remote): the daemon has no
+                    // account (empty uin, not logged in). Identity flags
+                    // only — no epoch bump, no prefs switch, no thread wipe.
+                    if self.remote && account.is_empty() && !is_logged_in {
+                        self.is_logged_in = false;
+                        continue;
+                    }
                     if !self.account_switch_in_flight && !account.is_empty() {
-                        let account_changed = self.user_uin != account;
+                        let prev_uin = self.user_uin.clone();
+                        let account_changed = prev_uin != account;
                         if account_changed {
+                            // Per-account reset (AccountSwitched-style) when
+                            // adopting a different account: drop the previous
+                            // account's threads/drafts/counters/caches before
+                            // the downstream merge, instead of merging the new
+                            // account's threads into the old account's list.
+                            if !prev_uin.is_empty() {
+                                self.flush_group_note_pending();
+                                self.clear_map_cache_and_viewer();
+                                self.reset_backup_ui();
+                                self.phone_sync_progress = 0.0;
+                                self.phone_sync_status.clear();
+                                self.phone_sync_last_report = None;
+                                self.image_viewer = None;
+                                self.image_print_modal = None;
+                                self.clear_workspace_caches();
+                                self.clear_pending_texture_uploads();
+                                self.threads.clear();
+                                self.friend_ids.clear();
+                                self.unread_counts.clear();
+                                self.reaction_unread_counts.clear();
+                                self.notified_msg_ids.clear();
+                                self.background_unread.remove(&account);
+                                self.history_reached_start.clear();
+                                self.hydrated_threads.clear();
+                                self.hydrating_threads.clear();
+                                self.vanish_user_disabled.clear();
+                                self.draft_map.clear();
+                                self.draft_reply_map.clear();
+                                self.draft_threads.clear();
+                                self.reminder_items.clear();
+                                self.reminder_due_pending.clear();
+                                self.remind_pick_msg = None;
+                                self.remind_custom_open = false;
+                                self.remind_custom_input.clear();
+                                self.input_message.clear();
+                                self.replying_to = None;
+                                self.local_history_request = None;
+                                self.local_history_failed = false;
+                                self.selected_thread_index = 0;
+                                self.thread_list_cache = None;
+                                self.incoming_popup = None;
+                                self.reaction_inbox =
+                                    crate::reactions::ReactionInbox::default();
+                            }
                             self.user_uin = account.clone();
                             self.user_name = name.clone();
                             self.user_avatar = avatar.clone();
@@ -5418,6 +5484,22 @@ impl ZaloGuiApp {
                                 }
                             }
                             self.is_logged_in = is_logged_in && !expired;
+                            // Load the adopted account's saved prefs BEFORE
+                            // the downstream merge applies muted/pinned
+                            // settings, and before any later save() copies
+                            // the active fields back under this uin —
+                            // otherwise the first settings save after attach
+                            // would wipe the daemon account's on-disk prefs
+                            // (mirrors boot and AccountSwitched).
+                            self.settings.switch_account_preferences(
+                                Some(&prev_uin),
+                                &account,
+                                crate::login::unix_now() as i64,
+                            );
+                            set_backup_media_scope(&account);
+                            self.reset_archived_chat_state(Some(&account));
+                            self.refresh_scheduled_items();
+                            self.refresh_saved_items();
                         } else {
                             if !name.is_empty() {
                                 self.user_name = name.clone();
@@ -5718,8 +5800,16 @@ impl ZaloGuiApp {
                     self.account_switch_in_flight = false;
                     self.user_name = name;
                     self.user_uin = uin;
-                    crate::account_manager::set_active_uin(&self.user_uin);
-                    self.active_account_epoch = crate::account_manager::account_epoch();
+                    // Remote: the IPC reader already adopted the daemon's
+                    // epoch; bumping it here would desync from the next
+                    // snapshot, which owns the epoch. Flags/prefs only
+                    // (the prefs switch below still runs when the account
+                    // differs).
+                    if !self.remote {
+                        crate::account_manager::set_active_uin(&self.user_uin);
+                        self.active_account_epoch =
+                            crate::account_manager::account_epoch();
+                    }
                     self.background_unread.remove(&self.user_uin);
                     if !is_refresh {
                         self.settings.switch_account_preferences(
@@ -10796,10 +10886,16 @@ impl ZaloGuiApp {
                     }
 
                     if request_new_qr && !self.login_in_progress {
-                        self.login_in_progress = true;
-                        self.reset_qr_loading("Đang xin mã QR mới…");
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::RequestQr);
+                        // Remote gate: RequestQr is not wire-mapped in
+                        // remote mode; refuse BEFORE setting the flag.
+                        if self.remote {
+                            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                        } else {
+                            self.login_in_progress = true;
+                            self.reset_qr_loading("Đang xin mã QR mới…");
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::RequestQr);
+                            }
                         }
                     }
                 });
@@ -10920,13 +11016,19 @@ impl ZaloGuiApp {
                 });
 
                 if submit_requested {
-                    self.login_in_progress = true;
-                    self.login_status_msg = "Đang kết nối…".into();
-                    if let Some(tx) = WORKER_TX.get() {
-                        let _ = tx.send(WorkerCmd::LoginPassword {
-                            phone: self.phone_input.clone(),
-                            pass: self.password_input.clone(),
-                        });
+                    // Remote gate: LoginPassword is not wire-mapped in
+                    // remote mode; refuse BEFORE setting the flag.
+                    if self.remote {
+                        self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                    } else {
+                        self.login_in_progress = true;
+                        self.login_status_msg = "Đang kết nối…".into();
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::LoginPassword {
+                                phone: self.phone_input.clone(),
+                                pass: self.password_input.clone(),
+                            });
+                        }
                     }
                 }
             }

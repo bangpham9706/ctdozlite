@@ -3012,7 +3012,14 @@ impl ZaloGuiApp {
                                 || self.hydrating_threads.contains(&tid),
                             self.history_reached_start.contains(&tid),
                         );
-                        if needs_history {
+                        // Remote gate: auto-hydration sends
+                        // LoadGroupHistory { user_initiated: false }, which
+                        // ipc_client drops silently while disconnected;
+                        // setting hydrating_threads then would block retry
+                        // forever. No connected-state accessor is reachable
+                        // here, so skip in remote (ambient: gate silently;
+                        // explicit user-initiated loads still go through).
+                        if needs_history && !self.remote {
                             if let Some(tx) = WORKER_TX.get() {
                                 if tx
                                     .send(WorkerCmd::LoadGroupHistory {
@@ -4031,16 +4038,26 @@ impl ZaloGuiApp {
                                         )
                                         .clicked()
                                         {
-                                            self.feed_modal_open = true;
-                                            self.feed_modal_tab = FeedModalTab::Profile;
-                                            self.feed_target_uid = d_id.clone();
-                                            self.feed_loading_profile = true;
-                                            self.feed_profile_error = None;
-                                            self.trigger_feed_timeline_load();
-                                            if let Some(tx) = WORKER_TX.get() {
-                                                let _ = tx.send(WorkerCmd::FetchSocialProfile {
-                                                    target_uid: d_id.clone(),
-                                                });
+                                            // Remote gate: FetchSocialProfile is
+                                            // not wire-mapped in remote mode;
+                                            // refuse BEFORE opening the modal
+                                            // or setting feed_loading_profile.
+                                            if self.remote {
+                                                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                                            } else {
+                                                self.feed_modal_open = true;
+                                                self.feed_modal_tab = FeedModalTab::Profile;
+                                                self.feed_target_uid = d_id.clone();
+                                                self.feed_loading_profile = true;
+                                                self.feed_profile_error = None;
+                                                self.trigger_feed_timeline_load();
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(
+                                                        WorkerCmd::FetchSocialProfile {
+                                                            target_uid: d_id.clone(),
+                                                        },
+                                                    );
+                                                }
                                             }
                                         }
 
@@ -6176,14 +6193,21 @@ impl ZaloGuiApp {
         }
 
         if let Some(uid) = view_profile_member {
-            self.feed_modal_open = true;
-            self.feed_modal_tab = FeedModalTab::Profile;
-            self.feed_target_uid = uid.clone();
-            self.feed_loading_profile = true;
-            self.feed_profile_error = None;
-            self.trigger_feed_timeline_load();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
+            // Remote gate: FetchSocialProfile is not wire-mapped in
+            // remote mode; refuse BEFORE opening the modal or setting
+            // feed_loading_profile.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                self.feed_modal_open = true;
+                self.feed_modal_tab = FeedModalTab::Profile;
+                self.feed_target_uid = uid.clone();
+                self.feed_loading_profile = true;
+                self.feed_profile_error = None;
+                self.trigger_feed_timeline_load();
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
+                }
             }
         }
 

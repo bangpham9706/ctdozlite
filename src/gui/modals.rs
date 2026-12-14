@@ -898,11 +898,20 @@ impl ZaloGuiApp {
                         {
                             self.settings_modal_open = true;
                             self.settings_tab = SettingsTab::Update;
-                            self.update_checking = true;
-                            self.update_status =
-                                "⏳ Đang kiểm tra bản cập nhật mới trên GitHub Releases…".into();
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::CheckForUpdates { silent: false });
+                            // Remote gate: CheckForUpdates is not
+                            // wire-mapped in remote mode; refuse BEFORE
+                            // setting update_checking.
+                            if self.remote {
+                                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                            } else {
+                                self.update_checking = true;
+                                self.update_status =
+                                    "⏳ Đang kiểm tra bản cập nhật mới trên GitHub Releases…"
+                                        .into();
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ =
+                                        tx.send(WorkerCmd::CheckForUpdates { silent: false });
+                                }
                             }
                             close_menu = true;
                         }
@@ -1032,8 +1041,14 @@ impl ZaloGuiApp {
             }
         }
         if do_wipe {
-            // Destructive and irreversible, so it asks first.
-            self.wipe_confirm_open = true;
+            // Remote gate: WipeLocalData is not wire-mapped in remote
+            // mode; refuse BEFORE opening the confirm dialog.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                // Destructive and irreversible, so it asks first.
+                self.wipe_confirm_open = true;
+            }
         }
         if let Some(target_uin) = switch_target {
             self.switch_to_saved_account(target_uin);
@@ -1049,6 +1064,13 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_phone_sync(&mut self, ctx: &egui::Context) {
+        // Remote gate: SyncPhoneMessages is not wire-mapped in remote
+        // mode; refuse BEFORE setting progress/status flags.
+        if self.remote {
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            ctx.request_repaint();
+            return;
+        }
         if crate::history_sync::PHONE_SYNC_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
             self.show_toast("⚠️ Tiến trình đồng bộ điện thoại đang chạy");
             ctx.request_repaint();
@@ -1069,6 +1091,13 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_resend_phone_sync(&mut self, ctx: &egui::Context) {
+        // Remote gate: same as trigger_phone_sync (not wire-mapped);
+        // refuse BEFORE setting progress/status flags.
+        if self.remote {
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            ctx.request_repaint();
+            return;
+        }
         let threads = self.threads.clone();
         if WORKER_TX
             .get()
@@ -5795,16 +5824,24 @@ impl ZaloGuiApp {
                                                                     )
                                                                     .clicked()
                                                                 {
-                                                                    self.update_checking = true;
-                                                                    self.update_status.clear();
-                                                                    if let Some(tx) =
-                                                                        WORKER_TX.get()
-                                                                    {
-                                                                        let _ = tx.send(
-                                                                            WorkerCmd::CheckForUpdates {
-                                                                                silent: false,
-                                                                            },
+                                                                    // Remote gate: refuse BEFORE setting update_checking.
+                                                                    if self.remote {
+                                                                        self.show_toast(
+                                                                            REMOTE_ACCOUNT_GATE_MSG,
                                                                         );
+                                                                    } else {
+                                                                        self.update_checking =
+                                                                            true;
+                                                                        self.update_status.clear();
+                                                                        if let Some(tx) =
+                                                                            WORKER_TX.get()
+                                                                        {
+                                                                            let _ = tx.send(
+                                                                                WorkerCmd::CheckForUpdates {
+                                                                                    silent: false,
+                                                                                },
+                                                                            );
+                                                                        }
                                                                     }
                                                                 }
                                                             },
@@ -5991,16 +6028,24 @@ impl ZaloGuiApp {
                                                             self.settings.save();
                                                             self.update_info = None;
                                                             self.update_status.clear();
-                                                            self.update_checking = WORKER_TX
-                                                                .get()
-                                                                .is_some_and(|tx| {
-                                                                    tx.send(
-                                                                        WorkerCmd::CheckForUpdates {
-                                                                            silent: true,
-                                                                        },
-                                                                    )
-                                                                    .is_ok()
-                                                                });
+                                                            // Remote gate: refuse BEFORE
+                                                            // setting update_checking.
+                                                            if self.remote {
+                                                                self.show_toast(
+                                                                    REMOTE_ACCOUNT_GATE_MSG,
+                                                                );
+                                                            } else {
+                                                                self.update_checking = WORKER_TX
+                                                                    .get()
+                                                                    .is_some_and(|tx| {
+                                                                        tx.send(
+                                                                            WorkerCmd::CheckForUpdates {
+                                                                                silent: true,
+                                                                            },
+                                                                        )
+                                                                        .is_ok()
+                                                                    });
+                                                            }
                                                         }
                                                     });
                                                 });
@@ -10596,7 +10641,10 @@ impl ZaloGuiApp {
             });
         if confirm {
             self.wipe_confirm_open = false;
-            if let Some(tx) = WORKER_TX.get() {
+            // Remote gate: never send WipeLocalData in remote mode.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::WipeLocalData);
             }
         } else if cancel || !open {
@@ -11725,15 +11773,22 @@ impl ZaloGuiApp {
             });
 
         if action_view_profile {
-            let uid = sheet.uid.clone();
-            self.feed_modal_open = true;
-            self.feed_modal_tab = FeedModalTab::Profile;
-            self.feed_target_uid = uid.clone();
-            self.feed_loading_profile = true;
-            self.feed_profile_error = None;
-            self.trigger_feed_timeline_load();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
+            // Remote gate: FetchSocialProfile is not wire-mapped in
+            // remote mode; refuse BEFORE opening the modal or setting
+            // feed_loading_profile.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                let uid = sheet.uid.clone();
+                self.feed_modal_open = true;
+                self.feed_modal_tab = FeedModalTab::Profile;
+                self.feed_target_uid = uid.clone();
+                self.feed_loading_profile = true;
+                self.feed_profile_error = None;
+                self.trigger_feed_timeline_load();
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
+                }
             }
             close_sheet = true;
         } else if action_open_dm {
@@ -14396,6 +14451,13 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_feed_timeline_load(&mut self) {
+        // Remote gate: FetchTimelineFeed is not wire-mapped in remote
+        // mode; refuse BEFORE setting feed_loading_timeline (which would
+        // otherwise stick and block every retry via the check below).
+        if self.remote {
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            return;
+        }
         if self.feed_loading_timeline {
             return;
         }
