@@ -268,3 +268,47 @@ first window shows; (c) notification click while GUI attached →
 read-only; relaunch GUI → standalone works; (e) `--standalone` while
 daemon runs → refused; (f) `--logout` while daemon runs → refused;
 (g) standalone path (no daemon) unchanged.
+
+## Appendix — Errata (IPC fix wave, on top of the M1 decisions above)
+
+The decisions above stand. Where the implementation refined the frozen
+sketch during the fix wave, this appendix is authoritative. The protocol
+version stays `1`; no wire value changes beyond the shapes below.
+
+- **`Hello.want_show` and `probe_daemon(timeout, open_thread, want_show)`.**
+  `ClientMsg::Hello` gains `want_show: bool`. A bare probe
+  (`wants_snapshot: false`, `want_show: false`, no `open_thread`) stays a
+  silent no-op (e.g. `--daemon --hidden`, `--logout` checks) and never pops
+  the attached window. `want_show: true` asks the daemon to forward
+  `ShowWindow` to the attached client; a non-empty `open_thread` forwards
+  `OpenThread`. The probe helper mirrors the fields —
+  `probe_daemon(timeout, open_thread, want_show)` with
+  `timeout: Duration`, `open_thread` the optional thread id, and
+  `want_show: bool` — sending a `wants_snapshot: false` hello carrying
+  both. Result mapping (`Available`/`Busy`/`Incompatible`/`Absent`) is
+  unchanged.
+- **Adjacently tagged `WireEvent`.** `WireEvent` uses
+  `#[serde(tag = "type", content = "c", rename_all = "snake_case")]`: the
+  variant tag travels under `"type"` and its payload under `"c"`, so tuple
+  variants (e.g. `StatusUpdate(String)`) survive nesting inside the
+  internally tagged `ServerMsg::Event`. The Rust enum shape is the sketch
+  above unchanged; only the JSON shape differs.
+- **`RefreshThreads { manual }`.** `WireCmd::RefreshThreads` is a struct
+  variant carrying `manual: bool` (`RefreshThreads{manual}`):
+  `WorkerCmd::RefreshThreadsManual` maps to `manual: true` and background
+  refreshes to `manual: false`, so the daemon's
+  `RefreshFinished { manual }` reports viewer-triggered refreshes
+  faithfully instead of always `false`.
+- **`ERR_*` error-code constants.** `ServerMsg::Error` codes are named
+  constants in `src/ipc.rs` (`ERR_BUSY`, `ERR_UNSUPPORTED_PROTOCOL`,
+  `ERR_UNKNOWN_MESSAGE`) instead of scattered string literals; the wire
+  values (`"Busy"`, `"UnsupportedProtocol"`, `"UnknownMessage"`) are
+  unchanged. Bridge, client, and probe compare against the constants.
+- **`read_envelope` error contract.** Framing violations are fatal: an
+  oversize length prefix yields `io::ErrorKind::InvalidInput` and the
+  caller must close the connection. Payload decode failures are
+  recoverable: malformed JSON or an unknown tag yields
+  `io::ErrorKind::InvalidData`, the frame bytes have been consumed
+  exactly, and the next frame still reads correctly (InvalidInput =
+  fatal, InvalidData = recoverable). Clean EOF at a frame boundary
+  (`UnexpectedEof`) is a normal detach in both directions.

@@ -8,8 +8,8 @@
 
 **Local IPC socket (`ctdozlite-ipc.sock`):**
 - The daemon/GUI IPC socket is a Unix socket in the `0700` data directory with `0600` permissions — the same trust boundary as `session.json`: same-user processes only, never a network/TCP listener.
-- IPC frame payloads are never logged; on decode errors only the message tag and length are logged.
-- In M1 the only secret crossing this socket is message text. Credential-bearing flows (e.g. login over IPC) are deferred to a later milestone and, when added, must stay within the same boundary.
+- IPC frame payloads are never logged. On a decode/read failure the daemon drops the connection without logging the payload, and the GUI viewer logs only the I/O error kind (e.g. `InvalidData` / `UnexpectedEof`), never frame bytes or message content.
+- Socket content scope (M1): thread snapshots and live events cross the socket — full thread/message content (message text and attachment metadata included), thread/contact lists, account identity fields (uin, display name, avatar, epoch — never session tokens, cookies, or keys), and call signalling. Credential-bearing flows (e.g. login over IPC) are deferred to a later milestone and, when added, must stay within the same boundary.
 
 **Security Requirements:**
 - **Never commit** `session.json` to version control (ensure it remains in `.gitignore`).
