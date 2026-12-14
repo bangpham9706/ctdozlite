@@ -762,6 +762,11 @@ pub(crate) fn reaction_banner_body(reactor: &str, emoji: &str, snippet: &str) ->
 /// Play the notification sound once, fire-and-forget. Only call when both
 /// `enable_notifications` and `play_notification_sound` are on.
 pub fn play_notification_sound() {
+    // Suppression gate (fix wave): a remote GUI process must never play
+    // its own chime; the daemon is the sole sound sender (ADR 0005 D7).
+    if os_banners_suppressed() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         for candidate in [

@@ -20,6 +20,16 @@ use super::{leave_background_mode, request_open_thread, GuiEvent, GuiTx, WorkerC
 
 /// Idle time after which the writer sends `Ping` so a wedged peer is noticed.
 const PING_AFTER_IDLE: Duration = Duration::from_secs(20);
+/// No inbound frame for this long means the peer is wedged: reconnect (fix wave).
+const NO_FRAME_TIMEOUT: Duration = Duration::from_secs(45);
+/// Read slice on the connection stream so the reader can enforce
+/// [`NO_FRAME_TIMEOUT`] instead of blocking forever in `read_exact`.
+const READ_SLICE: Duration = Duration::from_secs(5);
+/// Explicit cap on threads accumulated from one snapshot (fix wave); frames
+/// beyond it are dropped instead of growing memory without bound.
+const MAX_SNAPSHOT_THREADS: usize = 10_000;
+/// Toast for a signed-out snapshot (fix wave): the daemon has no account.
+const SIGNED_OUT_MSG: &str = "Tiến trình nền chưa đăng nhập tài khoản nào.";
 /// Manager poll slice while connected; disconnect notices land within this.
 const POLL_SLICE: Duration = Duration::from_millis(100);
 
@@ -36,11 +46,41 @@ enum Disc {
     Busy,
 }
 
-/// Commands dropped silently everywhere (D5 silent list).
+/// Commands dropped silently everywhere (D5 silent list, extended in the
+/// fix wave): ambient commands fired automatically, per-render, or as
+/// speculative prefetches whose completion/failure is already surfaced (or
+/// legitimately invisible) elsewhere, so a drop must never toast. Discrete
+/// user actions (sends, edits, deletes, calls, login, backup, print) are
+/// deliberately NOT silent: the user is waiting on their outcome.
+///
+/// Enumerated additions (fix wave): the required `SendTyping`,
+/// `FetchStickerImage`, `FetchMapPreview`, `ParseLinkPreview`, plus every
+/// other ambient variant found by grepping the `WorkerCmd` enum:
+/// `FetchBackupImage`, `FetchZInstantCard`, `FetchStickerStore`,
+/// `FetchStickerPack`, `SearchStickers`, `SuggestComposerStickers`,
+/// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
+/// and `CheckForUpdates { silent: true }`.
 fn is_silent(cmd: &WorkerCmd) -> bool {
+    if let WorkerCmd::CheckForUpdates { silent } = cmd {
+        return *silent;
+    }
     matches!(
         cmd,
-        WorkerCmd::PollMessages { .. } | WorkerCmd::PersistThreads { .. }
+        WorkerCmd::PollMessages { .. }
+            | WorkerCmd::PersistThreads { .. }
+            | WorkerCmd::SendTyping { .. }
+            | WorkerCmd::FetchStickerImage { .. }
+            | WorkerCmd::FetchMapPreview { .. }
+            | WorkerCmd::ParseLinkPreview { .. }
+            | WorkerCmd::FetchBackupImage { .. }
+            | WorkerCmd::FetchZInstantCard { .. }
+            | WorkerCmd::FetchStickerStore
+            | WorkerCmd::FetchStickerPack { .. }
+            | WorkerCmd::SearchStickers { .. }
+            | WorkerCmd::SuggestComposerStickers { .. }
+            | WorkerCmd::FetchVideoThumbnail { .. }
+            | WorkerCmd::RefreshBoardPins { .. }
+            | WorkerCmd::ReadNotificationAuthorization { .. }
     )
 }
 
@@ -159,6 +199,10 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                 protocol: ipc::PROTOCOL_V,
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
                 wants_snapshot: true,
+                // IPC-STUB: integrator must keep `want_show: true` once the
+                // daemon-probe slice adds `Hello.want_show` to `src/ipc.rs`
+                // (field owned by that slice; attach asks the daemon to show).
+                want_show: true,
                 open_thread: None,
             },
         };
@@ -169,24 +213,35 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
             backoff_idx = (backoff_idx + 1).min(backoffs.len() - 1);
             continue 'outer;
         }
-        // A fresh hello resets the backoff ladder; a loss restarts it.
-        backoff_idx = 0;
+        // Fix wave: backoff resets only after the FIRST inbound frame, not
+        // on a successful Hello write — a peer that accepts Hello then goes
+        // silent must keep escalating instead of restarting the ladder.
+        let _ = stream.set_read_timeout(Some(READ_SLICE));
 
         let (disc_tx, disc_rx) = std::sync::mpsc::channel::<Disc>();
+        let (activity_tx, activity_rx) = std::sync::mpsc::channel::<()>();
         let reader_tx = gui_tx.clone();
         let reader_ctx = ctx.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("zalo-ipc-reader".into())
-            .spawn(move || reader_loop(stream, reader_tx, reader_ctx, disc_tx))
+            .spawn(move || {
+                reader_loop(stream, reader_tx, reader_ctx, disc_tx, activity_tx)
+            })
         {
             crate::logger::log_error("gui::ipc_client", &err.to_string());
             let _ = write_half.shutdown(std::net::Shutdown::Both);
             drain_for(&rx, &gui_tx, backoffs[backoff_idx]);
+            // Fix wave: advance the backoff ladder on spawn failure too.
+            backoff_idx = (backoff_idx + 1).min(backoffs.len() - 1);
             continue 'outer;
         }
 
         let mut idle = Duration::ZERO;
         'conn: loop {
+            // First-inbound-frame signal from the reader resets the ladder.
+            while activity_rx.try_recv().is_ok() {
+                backoff_idx = 0;
+            }
             match disc_rx.try_recv() {
                 Ok(Disc::Busy) => {
                     stopped = true;
@@ -276,58 +331,142 @@ fn reader_loop(
     gui_tx: GuiTx,
     ctx: egui::Context,
     disc_tx: Sender<Disc>,
+    activity_tx: Sender<()>,
 ) {
     let mut pending_account: Option<ipc::AccountInfo> = None;
     let mut pending_threads: Vec<crate::chat::Thread> = Vec::new();
+    // Fix wave: snapshot accumulation is explicit — threads only accumulate
+    // between SnapshotBegin/SnapshotEnd, capped at MAX_SNAPSHOT_THREADS,
+    // and pending state is cleared at SnapshotEnd.
+    let mut in_snapshot = false;
+    let mut last_inbound = Instant::now();
+    let mut first_frame_seen = false;
+    let mut note_first_frame = |activity_tx: &Sender<()>| {
+        if !first_frame_seen {
+            first_frame_seen = true;
+            let _ = activity_tx.send(());
+        }
+    };
 
     loop {
         match ipc::read_envelope::<ServerMsg>(&mut stream) {
-            Ok(frame) => match frame.body {
-                ServerMsg::HelloAck { .. } => {}
-                ServerMsg::SnapshotBegin { account, .. } => {
-                    pending_threads.clear();
-                    if let Some(acc) = &account {
-                        account_manager::adopt_active_account(&acc.uin, acc.epoch);
+            Ok(frame) => {
+                last_inbound = Instant::now();
+                note_first_frame(&activity_tx);
+                match frame.body {
+                    ServerMsg::HelloAck { .. } => {}
+                    ServerMsg::SnapshotBegin { account, .. } => {
+                        in_snapshot = true;
+                        pending_threads.clear();
+                        if let Some(acc) = &account {
+                            account_manager::adopt_active_account(&acc.uin, acc.epoch);
+                        }
+                        pending_account = account;
                     }
-                    pending_account = account;
-                }
-                ServerMsg::SnapshotThread { thread } => pending_threads.push(thread),
-                ServerMsg::SnapshotEnd { .. } => {
-                    let (account, epoch) = match &pending_account {
-                        Some(acc) => (acc.uin.clone(), acc.epoch),
-                        None => (String::new(), account_manager::account_epoch()),
-                    };
-                    let threads = std::mem::take(&mut pending_threads);
-                    let _ = gui_tx.send(GuiEvent::StartupThreadsLoaded {
-                        account,
-                        epoch,
-                        threads,
-                    });
-                }
-                ServerMsg::Event(wire) => {
-                    if let Some((uin, epoch)) = wire.account_epoch() {
-                        account_manager::adopt_active_account(&uin, epoch);
+                    ServerMsg::SnapshotThread { thread } => {
+                        if !in_snapshot {
+                            crate::logger::log_error(
+                                "gui::ipc_client::reader",
+                                "SnapshotThread ngoài snapshot; bỏ qua",
+                            );
+                        } else if pending_threads.len() >= MAX_SNAPSHOT_THREADS {
+                            if pending_threads.len() == MAX_SNAPSHOT_THREADS {
+                                crate::logger::log_error(
+                                    "gui::ipc_client::reader",
+                                    "snapshot vượt giới hạn thread; bỏ qua phần còn lại",
+                                );
+                            }
+                        } else {
+                            pending_threads.push(thread);
+                        }
                     }
-                    let _ = gui_tx.send(wire.into_gui_event());
-                }
-                ServerMsg::ShowWindow => leave_background_mode(&ctx),
-                ServerMsg::OpenThread { thread_id } => {
-                    request_open_thread(thread_id);
-                    leave_background_mode(&ctx);
-                }
-                ServerMsg::Pong { .. } => {}
-                ServerMsg::Error { code, message } => {
-                    let _ = gui_tx.send(GuiEvent::StatusUpdate(message));
-                    if code == "Busy" {
-                        let _ = disc_tx.send(Disc::Busy);
-                        return;
+                    ServerMsg::SnapshotEnd { .. } => {
+                        in_snapshot = false;
+                        let account_info = pending_account.take();
+                        let mut threads = std::mem::take(&mut pending_threads);
+                        match account_info {
+                            Some(acc) => {
+                                // Fix wave: snapshot threads are authoritative
+                                // server metadata copies; stamp UnreadState
+                                // fresh so merge semantics treat them as such.
+                                for t in &mut threads {
+                                    t.unread.fresh = true;
+                                }
+                                let _ =
+                                    gui_tx.send(GuiEvent::StartupThreadsLoaded {
+                                        account: acc.uin.clone(),
+                                        epoch: acc.epoch,
+                                        threads,
+                                        name: acc.name.clone(),
+                                        avatar: acc.avatar.clone(),
+                                        send2me_id: acc.send2me_id.clone(),
+                                        is_logged_in: acc.is_logged_in,
+                                        expired: acc.expired,
+                                    });
+                            }
+                            None => {
+                                // Signed-out snapshot: surface it instead of
+                                // injecting an identity-less Startup load.
+                                let _ = gui_tx
+                                    .send(GuiEvent::StatusUpdate(SIGNED_OUT_MSG.to_string()));
+                            }
+                        }
+                    }
+                    ServerMsg::Event(wire) => {
+                        if let Some((uin, epoch)) = wire.account_epoch() {
+                            account_manager::adopt_active_account(&uin, epoch);
+                        }
+                        let _ = gui_tx.send(wire.into_gui_event());
+                    }
+                    ServerMsg::ShowWindow => leave_background_mode(&ctx),
+                    ServerMsg::OpenThread { thread_id } => {
+                        request_open_thread(thread_id);
+                        leave_background_mode(&ctx);
+                    }
+                    ServerMsg::Pong { .. } => {}
+                    ServerMsg::Error { code, message } => {
+                        let _ = gui_tx.send(GuiEvent::StatusUpdate(message));
+                        if code == "Busy" {
+                            let _ = disc_tx.send(Disc::Busy);
+                            return;
+                        }
                     }
                 }
-            },
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // Read-slice timeout (stream read timeout): no frame arrived
+                // in this slice. Liveness (fix wave): 45s with no inbound
+                // frame at all wedges the connection — reconnect.
+                if last_inbound.elapsed() >= NO_FRAME_TIMEOUT {
+                    crate::logger::log_error(
+                        "gui::ipc_client::reader",
+                        "không nhận frame nào quá lâu; ngắt kết nối để kết nối lại",
+                    );
+                    let _ = disc_tx.send(Disc::Lost);
+                    return;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                // Decode failure (fix wave): the frame bytes were consumed
+                // exactly, so framing stays in sync — skip and continue.
+                // Never log payloads (D12); kind is enough.
+                last_inbound = Instant::now();
+                note_first_frame(&activity_tx);
+                crate::logger::log_error(
+                    "gui::ipc_client::reader",
+                    "frame IPC lỗi giải mã; bỏ qua frame",
+                );
+            }
             Err(err) => {
-                // Clean EOF at a frame boundary surfaces as UnexpectedEof
-                // from `read_exact`; that is a normal detach, not an error.
-                // Never log frame payloads (D12); the error kind is enough.
+                // InvalidInput (fix wave) and every other transport error are
+                // fatal for this connection. Clean EOF at a frame boundary
+                // surfaces as UnexpectedEof from `read_exact`; that is a
+                // normal detach, not an error. Never log payloads (D12).
                 if err.kind() != std::io::ErrorKind::UnexpectedEof {
                     crate::logger::log_error(
                         "gui::ipc_client::reader",

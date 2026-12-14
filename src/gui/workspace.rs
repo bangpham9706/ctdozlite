@@ -10737,7 +10737,13 @@ impl ZaloGuiApp {
                 });
             });
         }
-        if let Some(s) = run_req {
+        // Remote gate (fix wave): manual script runs are refused in remote
+        // mode; script execution is owned by the daemon (ADR 0005 D11).
+        if self.remote && run_req.is_some() {
+            self.show_toast(
+                "⚠️ Tiến trình nền đang quản lý script: không chạy script cục bộ trong chế độ này.",
+            );
+        } else if let Some(s) = run_req {
             let uin_bg = self.user_uin.clone();
             let snapshot = self.threads.clone();
             let tid_bg = tid.clone();
@@ -11055,7 +11061,13 @@ impl ZaloGuiApp {
                 });
             }
         }
-        if test_req {
+        // Remote gate (fix wave): editor test-runs are manual script runs
+        // and are refused in remote mode (daemon owns execution, D11).
+        if self.remote && test_req {
+            self.show_toast(
+                "⚠️ Tiến trình nền đang quản lý script: không chạy script cục bộ trong chế độ này.",
+            );
+        } else if test_req {
             let uin_bg = self.user_uin.clone();
             let snapshot = self.threads.clone();
             let tid_bg = tid.clone();

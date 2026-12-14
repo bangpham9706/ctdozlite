@@ -1022,8 +1022,14 @@ impl ZaloGuiApp {
         }
 
         if do_logout {
-            // Issue #130: Ask for confirmation before logging out.
-            self.logout_confirm_open = true;
+            // Remote gate (fix wave): refused in remote mode BEFORE opening
+            // the confirm dialog or mutating any session state.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                // Issue #130: Ask for confirmation before logging out.
+                self.logout_confirm_open = true;
+            }
         }
         if do_wipe {
             // Destructive and irreversible, so it asks first.
@@ -6002,9 +6008,15 @@ impl ZaloGuiApp {
             });
 
         if do_logout {
-            // Issue #130: Ask for confirmation before logging out.
-            self.settings_modal_open = false;
-            self.logout_confirm_open = true;
+            // Remote gate (fix wave): refused in remote mode BEFORE closing
+            // the settings modal or mutating any session state.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                // Issue #130: Ask for confirmation before logging out.
+                self.settings_modal_open = false;
+                self.logout_confirm_open = true;
+            }
         }
         if lock_now_requested
             && self.app_lock_config.enabled
@@ -6014,11 +6026,17 @@ impl ZaloGuiApp {
             self.lock_now(ctx);
         }
         if let Some(target) = switch_to_uin {
-            self.settings_modal_open = false;
-            // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
-            self.flush_group_note_pending();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
+            // Remote gate (fix wave): refused BEFORE closing the modal,
+            // flushing pending notes for another account, or sending.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                self.settings_modal_open = false;
+                // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
+                self.flush_group_note_pending();
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
+                }
             }
         }
         if add_new_account {
@@ -10661,7 +10679,12 @@ impl ZaloGuiApp {
                         });
                     });
             });
-        if confirm {
+        // Remote gate (fix wave): logout confirm is refused BEFORE the
+        // snapshot save, identity clearing, thread clearing and sends below.
+        if confirm && self.remote {
+            self.logout_confirm_open = false;
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+        } else if confirm {
             self.logout_confirm_open = false;
             self.settings_modal_open = false;
             self.profile_menu_open = false;
@@ -10891,10 +10914,16 @@ impl ZaloGuiApp {
         }
 
         if let Some(target_uin) = switch_to_uin {
-            self.pending_add_account_uin = None;
-            self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
+            // Remote gate (fix wave): refused BEFORE clearing the pending
+            // add-account state or sending SwitchAccount.
+            if self.remote {
+                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            } else {
+                self.pending_add_account_uin = None;
+                self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
+                }
             }
         }
         if let Some(uin) = delete_uin {

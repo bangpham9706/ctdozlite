@@ -830,6 +830,11 @@ pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String
         .map(|(index, _)| index)
 }
 
+/// Vietnamese toast shown when an account operation is refused in remote
+/// (IPC-attached) mode, where the daemon owns the account (fix wave).
+pub(crate) const REMOTE_ACCOUNT_GATE_MSG: &str =
+    "⚠️ Tiến trình nền đang quản lý tài khoản: không thể chuyển tài khoản, thêm tài khoản hay đăng xuất trong chế độ này.";
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -893,6 +898,15 @@ pub enum GuiEvent {
         account: String,
         epoch: u64,
         threads: Vec<Thread>,
+        // Snapshot identity completeness (fix wave): the daemon snapshot is
+        // the remote GUI's only identity source, so it carries the full
+        // `AccountInfo` fields beside the account/epoch pair. Standalone
+        // boot fills them from the session `LoginInfo`.
+        name: String,
+        avatar: Option<String>,
+        send2me_id: String,
+        is_logged_in: bool,
+        expired: bool,
     },
     LocalHistoryLoaded {
         request: LocalHistoryRequest,
@@ -5372,21 +5386,30 @@ impl ZaloGuiApp {
                     account,
                     epoch,
                     threads,
-                }
-                | GuiEvent::SyncThreadsUpdated {
-                    account,
-                    epoch,
-                    threads,
+                    name,
+                    avatar,
+                    send2me_id,
+                    is_logged_in,
+                    expired,
                 } => {
-                    // Remote snapshot identity (ADR 0005 D11): a remote GUI
-                    // starts from a no-IO session, so the snapshot is the
-                    // first place the account identity exists. Adopt it here;
-                    // the epoch was already adopted by the IPC reader, so the
-                    // checks below then pass unchanged.
-                    if self.remote && !self.account_switch_in_flight {
-                        if self.user_uin.is_empty() && !account.is_empty() {
+                    // Snapshot identity completeness (fix wave): the event
+                    // now carries the full AccountInfo identity. On an
+                    // account change (or first adoption) with no switch
+                    // in flight, replace the identity wholesale; on the
+                    // same account, only present fields overwrite, so a
+                    // wire-relayed Startup event (which cannot carry
+                    // identity fields) never wipes a populated profile.
+                    // `expired` always maps to the logged-out state. The
+                    // epoch was already adopted by the IPC reader (remote)
+                    // or set at boot (standalone), so adopt it here and
+                    // the checks below then pass unchanged.
+                    if !self.account_switch_in_flight && !account.is_empty() {
+                        let account_changed = self.user_uin != account;
+                        if account_changed {
                             self.user_uin = account.clone();
-                            self.is_logged_in = true;
+                            self.user_name = name.clone();
+                            self.user_avatar = avatar.clone();
+                            self.send2me_id = send2me_id.clone();
                             if self.send2me_id.is_empty() {
                                 if let Some(cloud) = threads.iter().find(|t| {
                                     !t.is_group && t.name.contains("Cloud của tôi")
@@ -5394,10 +5417,24 @@ impl ZaloGuiApp {
                                     self.send2me_id = cloud.id.clone();
                                 }
                             }
+                            self.is_logged_in = is_logged_in && !expired;
+                        } else {
+                            if !name.is_empty() {
+                                self.user_name = name.clone();
+                            }
+                            if avatar.is_some() {
+                                self.user_avatar = avatar.clone();
+                            }
+                            if !send2me_id.is_empty() {
+                                self.send2me_id = send2me_id.clone();
+                            }
+                            self.is_logged_in =
+                                (self.is_logged_in || is_logged_in) && !expired;
                         }
-                        if self.user_uin == account && !account.is_empty() {
-                            self.active_account_epoch = epoch;
+                        if expired {
+                            self.is_logged_in = false;
                         }
+                        self.active_account_epoch = epoch;
                     }
                     if !event_matches_active
                         && !(self.remote
@@ -5406,6 +5443,24 @@ impl ZaloGuiApp {
                             && self.user_uin == account
                             && self.active_account_epoch == epoch
                             && cur_epoch == epoch)
+                        || self.user_uin != account
+                        || self.active_account_epoch != epoch
+                        || cur_epoch != epoch
+                    {
+                        continue;
+                    }
+                    GuiEvent::ThreadsUpdated {
+                        account,
+                        epoch,
+                        threads,
+                    }
+                }
+                GuiEvent::SyncThreadsUpdated {
+                    account,
+                    epoch,
+                    threads,
+                } => {
+                    if !event_matches_active
                         || self.user_uin != account
                         || self.active_account_epoch != epoch
                         || cur_epoch != epoch
@@ -6166,7 +6221,9 @@ impl ZaloGuiApp {
                         }
                         let notify = new_incoming_alert && self.settings.enable_notifications;
                         if notify {
-                            if self.settings.play_notification_sound {
+                            // Remote gate (fix wave): the daemon owns all
+                            // notification sound in remote mode.
+                            if !self.remote && self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
                             }
                             #[cfg(not(target_os = "windows"))]
@@ -6651,8 +6708,10 @@ impl ZaloGuiApp {
                         Vec::new();
                     let my_uid = self.user_uin.clone();
                     let reactions_notify_on = self.settings.enable_notifications;
-                    let reactions_sound_on =
-                        self.settings.enable_notifications && self.settings.play_notification_sound;
+                    // Remote gate (fix wave): no GUI-local chime in remote mode.
+                    let reactions_sound_on = !self.remote
+                        && self.settings.enable_notifications
+                        && self.settings.play_notification_sound;
                     let now_ts_react = crate::login::unix_now();
                     if self.reaction_banner_mark.0 != self.user_uin {
                         self.reaction_banner_mark = (
@@ -6787,7 +6846,7 @@ impl ZaloGuiApp {
                     if !reaction_banners.is_empty() && reactions_notify_on {
                         #[cfg(windows)]
                         if self.is_parked_in_windows_tray() {
-                            if reactions_sound_on {
+                            if reactions_sound_on && !self.remote {
                                 crate::media::play_notification_chime();
                             }
                             self.notify_windows_tray_with_body("Bạn có lượt bày tỏ cảm xúc mới");
@@ -6841,7 +6900,7 @@ impl ZaloGuiApp {
                                 }
                             }
                         }
-                        if reactions_sound_on {
+                        if reactions_sound_on && !self.remote {
                             #[cfg(target_os = "windows")]
                             crate::media::play_notification_chime();
                             #[cfg(not(target_os = "windows"))]
@@ -7639,7 +7698,8 @@ impl ZaloGuiApp {
                     let prev_cnt = self.scheduled_items.len();
                     self.refresh_scheduled_items();
                     if self.scheduled_items.len() < prev_cnt {
-                        if self.settings.enable_notifications
+                        if !self.remote
+                            && self.settings.enable_notifications
                             && self.settings.play_notification_sound
                         {
                             crate::media::play_notification_chime();
@@ -7651,7 +7711,10 @@ impl ZaloGuiApp {
                     if items.is_empty() {
                         return;
                     }
-                    if self.settings.enable_notifications && self.settings.play_notification_sound {
+                    if !self.remote
+                        && self.settings.enable_notifications
+                        && self.settings.play_notification_sound
+                    {
                         crate::media::play_notification_chime();
                     }
                     for r in &items {
@@ -10909,7 +10972,7 @@ impl ZaloGuiApp {
             .entry(activity.uin.clone())
             .or_insert(0) += unread;
         if self.settings.enable_notifications {
-            if self.settings.play_notification_sound {
+            if !self.remote && self.settings.play_notification_sound {
                 crate::media::play_notification_chime();
             }
             match self.settings.tray_bubble_mode {
@@ -10977,6 +11040,13 @@ impl ZaloGuiApp {
 
     /// Switch the UI to another saved account without scanning a QR code again.
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
+        // Remote gate (fix wave): account switch/add/logout are refused
+        // BEFORE any state mutation while attached to the daemon; the
+        // daemon owns the account in remote mode (ADR 0005 M1).
+        if self.remote {
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            return;
+        }
         if self.account_switch_in_flight {
             return;
         }
@@ -10990,6 +11060,11 @@ impl ZaloGuiApp {
 
     /// Open the login screen to sign in one more account while keeping the current one.
     pub(crate) fn begin_add_account(&mut self) {
+        // Remote gate (fix wave): refused before any snapshot/save/mutation.
+        if self.remote {
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            return;
+        }
         self.flush_group_note_pending();
         if let Err(e) = crate::account_manager::save_current_account_snapshot(&self.user_uin) {
             self.show_toast(format!("⚠️ Không lưu được phiên hiện tại: {e}"));
@@ -11045,6 +11120,12 @@ impl ZaloGuiApp {
 
     /// Leave the add-account login screen and return to the account used before.
     fn exit_add_account(&mut self) {
+        // Remote gate (fix wave): leaving add-account sends SwitchAccount,
+        // which is refused in remote mode before any state mutation.
+        if self.remote {
+            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            return;
+        }
         let Some(prev_uin) = self.pending_add_account_uin.take() else {
             return;
         };
