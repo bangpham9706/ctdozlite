@@ -317,7 +317,7 @@ impl Notifier {
     }
 
     fn on_snapshot(&mut self, threads: &[crate::chat::Thread]) {
-        let now = crate::login::unix_now() as i64;
+        let now = crate::login::unix_now();
         let mut banners: Vec<(String, String, Option<String>)> = Vec::new();
         for thread in threads {
             let Some(last) = thread.messages.last() else {

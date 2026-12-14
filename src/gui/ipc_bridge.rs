@@ -912,7 +912,7 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         // Second viewer: raise the first window (when it asked to be
         // shown, or named a conversation), refuse the snapshot.
         if want_show
-            || open_thread.as_deref().is_some_and(|id| valid_thread_id(id))
+            || open_thread.as_deref().is_some_and(valid_thread_id)
         {
             forward_show(&shared, open_thread);
         }
@@ -1042,7 +1042,7 @@ fn attach_connection(
             // the show (when asked) before refusing the snapshot.
             drop(slot);
             if want_show
-                || open_thread.as_deref().is_some_and(|id| valid_thread_id(id))
+                || open_thread.as_deref().is_some_and(valid_thread_id)
             {
                 forward_show(&shared, open_thread);
             }
