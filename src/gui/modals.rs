@@ -4913,6 +4913,9 @@ impl ZaloGuiApp {
                                                                         .clicked()
                                                                 {
                                                                     self.settings.theme_mode = mode_key.into();
+                                                                    crate::os_theme::set_system_active(
+                                                                        self.settings.theme_mode == "system",
+                                                                    );
                                                                     self.dark_mode = super::resolve_dark_mode(
                                                                         &self.settings.theme_mode,
                                                                         ui.ctx(),
@@ -6893,11 +6896,17 @@ impl ZaloGuiApp {
         if theme_switched {
             self.theme_dirty = true;
             self.settings.save();
-            self.show_toast(if self.dark_mode {
-                "Đã chuyển sang giao diện Tối"
+            let msg = if self.settings.theme_mode == "system" {
+                lang.pick(
+                    "Đã chuyển sang giao diện theo hệ thống",
+                    "Theme switched to follow the system",
+                )
+            } else if self.dark_mode {
+                lang.pick("Đã chuyển sang giao diện Tối", "Switched to Dark theme")
             } else {
-                "Đã chuyển sang giao diện Sáng"
-            });
+                lang.pick("Đã chuyển sang giao diện Sáng", "Switched to Light theme")
+            };
+            self.show_toast(msg);
         }
         if trigger_sync {
             self.trigger_group_cloud_sync(ctx);

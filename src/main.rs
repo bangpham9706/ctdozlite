@@ -11,7 +11,7 @@ use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
     account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
+    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_theme,
     param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
     store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
@@ -359,6 +359,7 @@ fn main() -> Result<()> {
 
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
+        os_theme::prewarm(gui::saved_theme_mode().as_deref() == Some("system"));
         #[cfg(target_os = "windows")]
         if dev_mode {
             #[link(name = "kernel32")]

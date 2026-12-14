@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Sửa lỗi
+
+- **Chế độ giao diện "Hệ thống" không còn luôn mặc định Tối trên Linux** (`src/os_theme.rs`, `src/gui.rs`, `src/main.rs`): khi winit không báo theme cho cửa sổ (X11 trả `None`, Wayland chỉ phản chiếu theme do ứng dụng yêu cầu và không phát sự kiện `ThemeChanged`), "Hệ thống" giờ đọc tuỳ chọn màu theo đúng thứ tự ưu tiên của mã nguồn: biến `GTK_THEME` (khi được đặt), rồi `org.gnome.desktop.interface color-scheme`, dự phòng `gtk-theme`. Ngoài GNOME chỉ `GTK_THEME` được tin dùng vì schema GNOME có thể tồn tại mà không phản ánh theme đang dùng. Trên GNOME, giao diện theo đúng cài đặt Sáng/Tối và tự cập nhật khi đổi; vòng theo dõi chỉ chạy khi đang ở chế độ "Hệ thống", nên "Sáng" / "Tối" vẫn ép buộc như trước mà không gọi `gsettings` mỗi giây.
+
 ## [0.1.9-beta.3] - 2026-12-18
 
 > **Bản thử nghiệm (Pre-release / Beta 3):** Bổ sung sao chép ảnh bitmap/PNG ra clipboard (`#306`), lưới album ảnh + lưu tất cả + chống giật `ImageViewer` (`#280`), hiện avatar cache trên thông báo desktop Linux (`#313`), chuyển đổi ngôn ngữ Tiếng Việt / English bền vững (`#261`), sửa căn lề thẻ OA (`#309`), sửa hiển thị tên người gửi nhóm, chẩn đoán OpenGL/Win32 SEH (`#314`), hardening đồng bộ và sửa mở lại cửa sổ từ system tray Linux (`#316`). Bản này **không tự động nhắc cập nhật** cho người dùng kênh ổn định (`0.1.8`).
