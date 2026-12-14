@@ -205,6 +205,46 @@ fn gsettings_get(key: &str) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
+/// Strip the quotes gsettings prints around string values, keeping case.
+fn gsettings_unquote(value: &str) -> String {
+    value.trim().trim_matches('\'').trim_matches('"').to_owned()
+}
+
+/// Export the desktop cursor theme for X11 clients.
+///
+/// The GUI runs through XWayland when X11 is reachable, and the Xcursor
+/// library there does not see GNOME's settings: without `XCURSOR_THEME` and
+/// `XCURSOR_SIZE` the pointer falls back to the tiny black default. Paths are
+/// exported too, because the user's cursor theme lives under
+/// `~/.local/share/icons`, which older libXcursor does not search.
+#[cfg(target_os = "linux")]
+pub fn apply_cursor_env() {
+    if std::env::var_os("XCURSOR_THEME").is_none() {
+        let theme = gsettings_get("cursor-theme")
+            .map(|value| gsettings_unquote(&value))
+            .filter(|theme| !theme.is_empty());
+        if let Some(theme) = theme {
+            std::env::set_var("XCURSOR_THEME", theme);
+        }
+    }
+    if std::env::var_os("XCURSOR_SIZE").is_none() {
+        let size = gsettings_get("cursor-size")
+            .filter(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()));
+        if let Some(size) = size {
+            std::env::set_var("XCURSOR_SIZE", size);
+        }
+    }
+    if std::env::var_os("XCURSOR_PATH").is_none() {
+        let mut paths = vec!["/usr/share/icons".to_owned()];
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = home.to_string_lossy();
+            paths.push(format!("{home}/.local/share/icons"));
+            paths.push(format!("{home}/.icons"));
+        }
+        std::env::set_var("XCURSOR_PATH", paths.join(":"));
+    }
+}
+
 /// Resolve the OS preference from injected sources: `get` reads a
 /// `org.gnome.desktop.interface` key, `gtk_theme_env` is the `GTK_THEME` value.
 ///

@@ -416,6 +416,10 @@ fn main() -> Result<()> {
         // Keep the OS autostart entry in step with the saved setting. The write
         // happens on its own thread; startup must not wait for the disk.
         background::apply_setting(gui::autostart_on_boot_setting());
+        // X11 (XWayland) does not inherit GNOME's cursor theme; without this the
+        // pointer is the tiny black default there.
+        #[cfg(target_os = "linux")]
+        os_theme::apply_cursor_env();
         // `--daemon` runs the headless background mode (no window, no GL),
         // which holds the lock and hands over to the GUI when asked. It is kept
         // separate from `--hidden` so the hidden GUI stays the default.
