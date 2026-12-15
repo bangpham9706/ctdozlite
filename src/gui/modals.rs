@@ -809,6 +809,59 @@ pub fn call_bottom_panel_height(has_err: bool, is_incoming_ringing: bool) -> f32
     }
 }
 
+/// Call state label the shell applies once the engine reports an established call.
+const CALL_CONNECTED_LABEL: &str = "Đang trong cuộc gọi (Pure-Rust VoIP)";
+
+/// Cross-frame memory of the call overlay shown for one call id.
+#[derive(Clone)]
+struct CallOverlaySeen {
+    started_at: std::time::Instant,
+    connected: bool,
+    cam_enabled: bool,
+}
+
+/// Record what the overlay currently shows so a repeated invite can be reconciled.
+fn remember_call_overlay(ctx: &egui::Context, call: &ActiveCallOverlay) {
+    if call.call_id == 0 {
+        return;
+    }
+    let seen = CallOverlaySeen {
+        started_at: call.started_at,
+        connected: call.state_label == CALL_CONNECTED_LABEL,
+        cam_enabled: call.cam_enabled,
+    };
+    let _ = ctx.data_mut(|d| d.insert_temp(Id::new(("call_overlay_seen", call.call_id)), seen));
+}
+
+/// Reconcile a repeated invite for the call already on screen (voice → video
+/// upgrade): an established call keeps its connected overlay, camera state and
+/// running timer, and only adopts the new media mode instead of ringing again.
+fn reconcile_upgraded_call(call: &mut ActiveCallOverlay, seen: Option<CallOverlaySeen>) {
+    let Some(seen) = seen else {
+        return;
+    };
+    if !seen.connected || !call.is_incoming_ringing {
+        return;
+    }
+    call.is_incoming_ringing = false;
+    call.cam_enabled = seen.cam_enabled;
+    call.started_at = seen.started_at;
+    call.state_label = CALL_CONNECTED_LABEL.to_string();
+}
+
+/// Camera readiness for in-call toggles without spawning a probe subprocess on the UI thread.
+fn call_camera_readiness_nonblocking() -> CameraReadiness {
+    if !crate::media::is_ffmpeg_available_cached() {
+        return CameraReadiness::MissingFfmpeg;
+    }
+    let (_, cams, scanning) = crate::media::list_media_devices_nonblocking(false);
+    if scanning && cams.is_empty() {
+        CameraReadiness::Ready
+    } else {
+        evaluate_camera_readiness(true, &cams)
+    }
+}
+
 /// Clamp a download or sync progress fraction safely to `[0.0, 1.0]`.
 pub fn clamp_progress_fraction(frac: f32) -> f32 {
     if frac.is_finite() {
@@ -10094,6 +10147,10 @@ impl ZaloGuiApp {
             return;
         };
         push_call_devices(&self.settings);
+        let seen = ctx.data(|d| {
+            d.get_temp::<CallOverlaySeen>(Id::new(("call_overlay_seen", call.call_id)))
+        });
+        reconcile_upgraded_call(&mut call, seen);
         // Keep timer and video textures updating smoothly while call window is open
         ctx.request_repaint_after(Duration::from_millis(66));
 
@@ -10231,27 +10288,38 @@ impl ZaloGuiApp {
                 });
             }
         }
-        let viewport_id = egui::ViewportId::from_hash_of("zalo_dedicated_call_window");
-        let builder = egui::ViewportBuilder::default()
-            .with_title(win_title)
-            .with_inner_size([default_w, default_h])
-            .with_min_inner_size([min_w, min_h])
-            .with_window_level(if call.mini_window {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            });
-
-        ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
-            if vp_ctx.input(|i| i.viewport().close_requested()) {
-                if self.allow_quit {
-                    hangup_clicked = true;
-                } else {
-                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    call.mini_window = true;
-                }
-            }
-            if vp_ctx.input(|i| i.key_pressed(Key::Escape)) && call.error_reason.is_some() {
+        let window_id = if call.mini_window {
+            Id::new(("zalo_call_mini", call.call_id))
+        } else {
+            Id::new(("zalo_call_window", call.call_id))
+        };
+        let window_pos = ctx.screen_rect().center() - Vec2::new(default_w, default_h) * 0.5;
+        let mut window_open = true;
+        let mut call_window = egui::Window::new(win_title)
+            .id(window_id)
+            .open(&mut window_open)
+            .collapsible(false);
+        call_window = if call.mini_window {
+            call_window
+                .title_bar(false)
+                .resizable(false)
+                .fixed_size([default_w, default_h])
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_sidebar)
+                        .rounding(Rounding::same(12.0))
+                        .stroke(Stroke::new(1.0_f32, pal.border)),
+                )
+        } else {
+            call_window
+                .resizable(true)
+                .default_size([default_w, default_h])
+                .min_size([min_w, min_h])
+                .default_pos(window_pos)
+        };
+        let _ = call_window.show(ctx, |ui| {
+            if ui.input(|i| i.key_pressed(Key::Escape)) && call.error_reason.is_some() {
                 hangup_clicked = true;
             }
             if call.mini_window {
@@ -10261,7 +10329,7 @@ impl ZaloGuiApp {
                             .fill(pal.bg_sidebar)
                             .inner_margin(Margin::same(10.0)),
                     )
-                    .show(vp_ctx, |ui| {
+                    .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(truncate_chars(&call.partner_name, 24))
@@ -10366,10 +10434,11 @@ impl ZaloGuiApp {
                             },
                         );
                     });
+                remember_call_overlay(ctx, &call);
                 return;
             }
 
-            let vp_w = vp_ctx.screen_rect().width();
+            let vp_w = ui.available_width();
 
             egui::TopBottomPanel::top("call_vp_top_panel")
                 .resizable(false)
@@ -10385,7 +10454,7 @@ impl ZaloGuiApp {
                             bottom: 4.0,
                         }),
                 )
-                .show(vp_ctx, |ui| {
+                .show_inside(ui, |ui| {
                     let pill_accent = if has_err {
                         pal.danger
                     } else if pal.is_dark {
@@ -10897,7 +10966,7 @@ impl ZaloGuiApp {
                             bottom: 14.0,
                         }),
                 )
-                .show(vp_ctx, |ui| {
+                .show_inside(ui, |ui| {
                     let max_bot_w = (vp_w - 40.0).max(280.0);
                     ui.set_max_width(max_bot_w);
                     ui.vertical_centered(|ui| {
@@ -11107,7 +11176,8 @@ impl ZaloGuiApp {
                                 "Từ chối",
                                 pal.text_secondary,
                                 "Từ chối cuộc gọi (Esc)",
-                            ) || vp_ctx.input(|i| i.key_pressed(Key::Escape))
+                            ) || (!ui.ctx().wants_keyboard_input()
+                                && ui.input(|i| i.key_pressed(Key::Escape)))
                             {
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::AnswerCall {
@@ -11204,7 +11274,8 @@ impl ZaloGuiApp {
                                 "Nghe máy",
                                 accept_label_col,
                                 "Nghe máy (Enter)",
-                            ) || vp_ctx.input(|i| i.key_pressed(Key::Enter))
+                            ) || (!ui.ctx().wants_keyboard_input()
+                                && ui.input(|i| i.key_pressed(Key::Enter)))
                             {
                                 call.is_incoming_ringing = false;
                                 call.quick_reply_popover_open = false;
@@ -11272,10 +11343,10 @@ impl ZaloGuiApp {
                                 resp.clicked()
                             };
 
-                            let toggle_mic_shortcut = !vp_ctx.wants_keyboard_input()
-                                && vp_ctx.input(|i| i.key_pressed(Key::M));
-                            let toggle_cam_shortcut = !vp_ctx.wants_keyboard_input()
-                                && vp_ctx.input(|i| i.key_pressed(Key::V));
+                            let toggle_mic_shortcut = !ui.ctx().wants_keyboard_input()
+                                && ui.input(|i| i.key_pressed(Key::M));
+                            let toggle_cam_shortcut = !ui.ctx().wants_keyboard_input()
+                                && ui.input(|i| i.key_pressed(Key::V));
 
                             if draw_active_slot(
                                 ui,
@@ -11389,7 +11460,21 @@ impl ZaloGuiApp {
                             {
                                 let prev_cam = call.cam_enabled;
                                 if !call.cam_enabled {
-                                    let readiness = self.probe_local_camera_readiness(false);
+                                    let readiness = call_camera_readiness_nonblocking();
+                                    if readiness == CameraReadiness::NoCameraDevice {
+                                        let _ = crate::media::list_media_devices_nonblocking(true);
+                                    }
+                                    if let Some(msg) = match readiness {
+                                        CameraReadiness::MissingFfmpeg => Some(
+                                            "⚠️ Cần cài đặt ffmpeg để bật Camera (winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)",
+                                        ),
+                                        CameraReadiness::NoCameraDevice => Some(
+                                            "⚠️ Không tìm thấy thiết bị Camera nào trên máy (kiểm tra kết nối hoặc bấm Quét lại)",
+                                        ),
+                                        CameraReadiness::Ready => None,
+                                    } {
+                                        self.show_toast(msg);
+                                    }
                                     let (next_cam, _) = crate::gui::next_camera_toggle_state(
                                         call.cam_enabled,
                                         readiness,
@@ -11673,7 +11758,7 @@ impl ZaloGuiApp {
                         egui::Align2::CENTER_BOTTOM,
                         Vec2::new(0.0, -(bottom_panel_h + 10.0)),
                     )
-                    .show(vp_ctx, |ui| {
+                    .show(ui.ctx(), |ui| {
                         egui::Frame::none()
                             .fill(pal.bg_elevated)
                             .rounding(Rounding::same(12.0))
@@ -11711,7 +11796,7 @@ impl ZaloGuiApp {
                             });
                     });
                 if !quick_reply_toggled
-                    && vp_ctx.input(|i| i.pointer.any_click())
+                    && ui.ctx().input(|i| i.pointer.any_click())
                     && !qr_area_resp.response.hovered()
                 {
                     dismiss_quick_reply = true;
@@ -11750,7 +11835,7 @@ impl ZaloGuiApp {
                 .resizable(false)
                 .default_width(300.0)
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -110.0))
-                .show(vp_ctx, |ui| {
+                .show(ui.ctx(), |ui| {
                     ui.label(
                         RichText::new("Đang trong cuộc gọi")
                             .size(11.5)
@@ -11904,7 +11989,7 @@ impl ZaloGuiApp {
                         .fill(pal.bg_sidebar)
                         .inner_margin(Margin::symmetric(20.0, 8.0)),
                 )
-                .show(vp_ctx, |ui| {
+                .show_inside(ui, |ui| {
                     let stage_avail_w = (vp_w - 40.0).max(280.0);
                     let stage_avail_h = ui.available_height().max(180.0);
                     ui.set_max_width(stage_avail_w);
@@ -12441,6 +12526,16 @@ impl ZaloGuiApp {
                     });
                 });
         });
+
+        if !window_open {
+            if self.allow_quit {
+                hangup_clicked = true;
+            } else {
+                call.mini_window = true;
+            }
+        }
+
+        remember_call_overlay(ctx, &call);
 
         if retry_clicked {
             crate::gui::clear_call_video_textures(
@@ -21407,6 +21502,24 @@ fn split_multi_forward_batch(msgs: Vec<ChatMessage>) -> (Vec<ChatMessage>, usize
 mod call_bar_layout_tests {
     use super::*;
 
+    fn overlay(is_video: bool, ringing: bool) -> ActiveCallOverlay {
+        let mut call = ActiveCallOverlay::new(
+            "peer".into(),
+            "An".into(),
+            is_video,
+            false,
+            if ringing {
+                "Cuộc gọi đến đang đổ chuông…".into()
+            } else {
+                CALL_CONNECTED_LABEL.into()
+            },
+            false,
+            ringing,
+        );
+        call.call_id = 9;
+        call
+    }
+
     #[test]
     fn top_bar_fits_viewport_for_three_device_combos() {
         for vp_w in [560.0_f32, 720.0, 900.0] {
@@ -21418,6 +21531,47 @@ mod call_bar_layout_tests {
         let (_, narrow_combo) = compute_call_top_bar_layout(560.0, 132.0);
         assert_eq!(wide_combo, 196.0);
         assert!(narrow_combo < wide_combo, "combos shrink on narrow windows");
+    }
+
+    #[test]
+    fn upgraded_invite_keeps_connected_overlay_and_running_timer() {
+        let mut call = overlay(true, true);
+        let started = std::time::Instant::now() - std::time::Duration::from_secs(42);
+        reconcile_upgraded_call(
+            &mut call,
+            Some(CallOverlaySeen {
+                started_at: started,
+                connected: true,
+                cam_enabled: false,
+            }),
+        );
+        assert!(!call.is_incoming_ringing);
+        assert!(call.is_video, "upgrade keeps the video stage");
+        assert_eq!(call.state_label, CALL_CONNECTED_LABEL);
+        assert_eq!(call.started_at, started);
+    }
+
+    #[test]
+    fn ringing_invite_still_rings_before_the_call_connects() {
+        let mut call = overlay(true, true);
+        let started = call.started_at;
+        reconcile_upgraded_call(
+            &mut call,
+            Some(CallOverlaySeen {
+                started_at: started,
+                connected: false,
+                cam_enabled: false,
+            }),
+        );
+        assert!(call.is_incoming_ringing);
+        assert_eq!(call.started_at, started);
+    }
+
+    #[test]
+    fn fresh_invite_without_memory_is_left_alone() {
+        let mut call = overlay(false, true);
+        reconcile_upgraded_call(&mut call, None);
+        assert!(call.is_incoming_ringing);
     }
 }
 
