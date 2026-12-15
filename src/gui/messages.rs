@@ -6792,6 +6792,10 @@ pub(super) enum BubbleAction {
     RemindMessage,
     DeleteForMe,
     RecallForEveryone,
+    /// Re-send a Pending/Failed local bubble, keyed by its client_message_id.
+    RetrySend {
+        client_message_id: String,
+    },
     CallAgain {
         is_video: bool,
     },
@@ -6934,6 +6938,72 @@ struct ContextMenuMetrics {
     outer_h: f32,
 }
 
+/// Original payload kind a Pending/Failed outgoing bubble can be re-sent from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetrySendKind {
+    Text,
+    Quote,
+    Sticker,
+    Attachment,
+}
+
+/// Classify a local-send bubble for the "Gửi lại" menu entry.
+///
+/// Only outgoing bubbles still `Pending` or `Failed` qualify; the payload must
+/// be recoverable from the in-memory `ChatMessage` fields (text, quote
+/// reference, sticker ids or link metadata). Attachment bubbles qualify for
+/// display even though the original local file path is not retained on the
+/// message: the workspace handler shows a Vietnamese notice for those instead
+/// of inventing a send.
+pub(super) fn retry_send_kind(msg: &ChatMessage) -> Option<RetrySendKind> {
+    if !crate::chat::is_unacked_local_send(msg) {
+        return None;
+    }
+    // A Pending bubble with no client id is an in-flight send we cannot
+    // deduplicate: retrying it could double-send, so it gets no menu entry.
+    if msg.delivery == crate::message_model::DeliveryState::Pending
+        && msg.client_message_id.trim().is_empty()
+    {
+        return None;
+    }
+    if msg.sticker_id.is_some_and(|id| id > 0) {
+        return Some(RetrySendKind::Sticker);
+    }
+    if msg
+        .reply_to_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Some(RetrySendKind::Quote);
+    }
+    let has_link = msg
+        .link_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty());
+    if matches!(
+        msg.kind,
+        crate::message_model::MessageKind::Photo
+            | crate::message_model::MessageKind::Video
+            | crate::message_model::MessageKind::Voice
+            | crate::message_model::MessageKind::File
+            | crate::message_model::MessageKind::Gif
+    ) {
+        return Some(RetrySendKind::Attachment);
+    }
+    if has_link && (is_zalo_photo_message(msg) || is_zalo_file_or_video_message(msg)) {
+        return Some(RetrySendKind::Attachment);
+    }
+    let text = msg.text.trim();
+    if text.is_empty()
+        || text == "[Tin nhắn đã thu hồi]"
+        || text.starts_with("[Đã thu hồi]")
+        || text == crate::chat::VANISH_EXPIRED_TEXT
+    {
+        return None;
+    }
+    Some(RetrySendKind::Text)
+}
+
 /// Compute context menu dimensions from rendered rows alone so hover flyouts never shift size.
 fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMetrics {
     let vanished = msg.text.trim() == crate::chat::VANISH_EXPIRED_TEXT;
@@ -6971,11 +7041,10 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     if msg.is_outgoing && msg.edited {
         rows += 1;
     }
-    if !vanished
-        && msg.is_outgoing
-        && msg.text.trim() != "[Tin nhắn đã thu hồi]"
-        && !msg.text.starts_with("[Đã thu hồi]")
-    {
+    if crate::chat::can_recall_message(msg, now_ms) {
+        rows += 1;
+    }
+    if retry_send_kind(msg).is_some() {
         rows += 1;
     }
     rows += 1;
@@ -7570,15 +7639,19 @@ pub(super) fn bubble_context_menu(
                     }
 
                     ui.separator();
-                    if !vanished
-                        && msg.is_outgoing
-                        && msg.text.trim() != "[Tin nhắn đã thu hồi]"
-                        && !msg.text.starts_with("[Đã thu hồi]")
-                    {
+                    if crate::chat::can_recall_message(msg, now_ms) {
                         if menu_item(ui, lucide::BAN, "Thu hồi", Color32::from_rgb(249, 115, 22))
                             .clicked()
                         {
                             action = Some(BubbleAction::RecallForEveryone);
+                            close_menu = true;
+                        }
+                    }
+                    if retry_send_kind(msg).is_some() {
+                        if menu_item(ui, lucide::REFRESH, "Gửi lại", pal.text_primary).clicked() {
+                            action = Some(BubbleAction::RetrySend {
+                                client_message_id: msg.client_message_id.clone(),
+                            });
                             close_menu = true;
                         }
                     }
