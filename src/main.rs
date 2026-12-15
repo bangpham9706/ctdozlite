@@ -458,9 +458,12 @@ fn main() -> Result<()> {
             cfg.bound_thread = thread_arg;
         }
         return run_async(async move {
+            let enable_background_sync = cfg.enable_background_sync;
             let runtime = api_mcp::McpRuntime::new(shared, cli_db, cfg);
             let _guard = api_mcp::RuntimeShutdownGuard::new(std::sync::Arc::clone(&runtime));
-            runtime.start_background_workers();
+            if enable_background_sync {
+                runtime.start_background_workers();
+            }
             api_mcp::run_mcp_stdio_server_with_runtime(runtime).await
         });
     }
@@ -489,9 +492,12 @@ fn main() -> Result<()> {
             }
             println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
             return run_async(async move {
+                let enable_background_sync = cfg.enable_background_sync;
                 let runtime = api_mcp::McpRuntime::new(shared, cli_db, cfg);
                 let _guard = api_mcp::RuntimeShutdownGuard::new(std::sync::Arc::clone(&runtime));
-                runtime.start_background_workers();
+                if enable_background_sync {
+                    runtime.start_background_workers();
+                }
                 api_mcp::run_local_http_server_with_runtime(runtime, port).await
             });
         }
