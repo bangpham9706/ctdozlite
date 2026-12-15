@@ -2824,7 +2824,6 @@ impl ZaloGuiApp {
         let mut pick_dl_dir = false;
         let mut open_dl_dir = false;
         let mut pick_storage_root = false;
-        let mut clear_cache_now = false;
         let mut open_storage_dir: Option<std::path::PathBuf> = None;
         let mut pick_migrate_file = false;
         let mut pick_migrate_dir = false;
@@ -3884,7 +3883,10 @@ impl ZaloGuiApp {
                                                 crate::storage_manager::trigger_scan();
                                             }
                                             let scanning = crate::storage_manager::is_scanning();
-                                            if scanning {
+                                            if scanning
+                                                || crate::storage_manager::is_cache_clear_running()
+                                                || crate::storage_manager::is_thread_media_busy()
+                                            {
                                                 ctx.request_repaint_after(Duration::from_millis(120));
                                             }
                                             let snap = crate::storage_manager::latest_snapshot()
@@ -4334,12 +4336,17 @@ impl ZaloGuiApp {
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
                                                             |ui| {
+                                                                let clearing = crate::storage_manager::is_cache_clear_running();
                                                                 let (tr_r, tr_resp) = ui
                                                                     .allocate_exact_size(
                                                                         Vec2::splat(28.0),
-                                                                        Sense::click(),
+                                                                        if clearing {
+                                                                            Sense::hover()
+                                                                        } else {
+                                                                            Sense::click()
+                                                                        },
                                                                     );
-                                                                if tr_resp.hovered() {
+                                                                if tr_resp.hovered() && !clearing {
                                                                     ui.painter().rect_filled(
                                                                         tr_r,
                                                                         Rounding::same(6.0),
@@ -4351,35 +4358,323 @@ impl ZaloGuiApp {
                                                                     tr_r.center(),
                                                                     lucide::TRASH_2,
                                                                     15.5,
-                                                                    if tr_resp.hovered() {
+                                                                    if clearing {
+                                                                        pal.text_muted
+                                                                    } else if tr_resp.hovered() {
                                                                         pal.danger_text
                                                                     } else {
                                                                         pal.text_secondary
                                                                     },
                                                                 );
-                                                                if tr_resp
-                                                                    .on_hover_cursor(
-                                                                        CursorIcon::PointingHand,
-                                                                    )
-                                                                    .on_hover_text("Dọn dẹp bộ nhớ đệm")
-                                                                    .clicked()
+                                                                if !clearing
+                                                                    && tr_resp
+                                                                        .on_hover_cursor(
+                                                                            CursorIcon::PointingHand,
+                                                                        )
+                                                                        .on_hover_text("Dọn dẹp bộ nhớ đệm")
+                                                                        .clicked()
                                                                 {
-                                                                    clear_cache_now = true;
+                                                                    crate::storage_manager::request_clear_all_caches();
                                                                 }
                                                                 ui.add_space(6.0);
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        crate::storage_manager::format_bytes(
-                                                                            snap.cache_bytes,
-                                                                        ),
-                                                                    )
-                                                                    .color(pal.text_primary)
-                                                                    .size(14.5)
-                                                                    .strong(),
-                                                                );
+                                                                if clearing {
+                                                                    ui.add(
+                                                                        egui::Spinner::new()
+                                                                            .size(14.0)
+                                                                            .color(pal.text_secondary),
+                                                                    );
+                                                                    ui.label(
+                                                                        RichText::new("Đang dọn…")
+                                                                            .color(pal.text_secondary)
+                                                                            .size(11.8),
+                                                                    );
+                                                                } else {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            crate::storage_manager::format_bytes(
+                                                                                snap.cache_bytes,
+                                                                            ),
+                                                                        )
+                                                                        .color(pal.text_primary)
+                                                                        .size(14.5)
+                                                                        .strong(),
+                                                                    );
+                                                                }
                                                             },
                                                         );
                                                     });
+                                                });
+                                            ui.add_space(10.0);
+
+                                            let thread_sizes = crate::storage_manager::latest_thread_media_sizes();
+                                            let thread_busy = crate::storage_manager::is_thread_media_busy();
+                                            let thread_expanded_id =
+                                                egui::Id::new("storage_thread_media_expanded");
+                                            let thread_delete_armed_id =
+                                                egui::Id::new("storage_thread_media_delete_armed");
+                                            let mut thread_expanded = ui
+                                                .ctx()
+                                                .data(|d| d.get_temp::<bool>(thread_expanded_id))
+                                                .unwrap_or(false);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(inner_w - 28.0);
+                                                    let header_resp =
+                                                        clickable_full_row(ui, pal, |ui| {
+                                                            let (ic_r, _) = ui.allocate_exact_size(
+                                                                Vec2::splat(28.0),
+                                                                Sense::hover(),
+                                                            );
+                                                            draw_lucide_icon(
+                                                                ui.painter(),
+                                                                ic_r.center(),
+                                                                lucide::MESSAGE_SQUARE,
+                                                                17.0,
+                                                                pal.text_secondary,
+                                                            );
+                                                            ui.add_space(4.0);
+                                                            ui.vertical(|ui| {
+                                                                ui.set_max_width(
+                                                                    (inner_w - 170.0).max(140.0),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        "Dung lượng theo hội thoại",
+                                                                    )
+                                                                    .color(pal.text_primary)
+                                                                    .size(13.5)
+                                                                    .strong(),
+                                                                );
+                                                                ui.add_space(2.0);
+                                                                ui.label(
+                                                                    RichText::new("Ảnh, video và file trong bộ nhớ đệm, tính theo từng hội thoại")
+                                                                        .color(pal.text_secondary)
+                                                                        .size(11.8),
+                                                                );
+                                                            });
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    let chev = if thread_expanded {
+                                                                        lucide::CHEVRON_DOWN
+                                                                    } else {
+                                                                        lucide::CHEVRON_RIGHT
+                                                                    };
+                                                                    let (ch_r, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            Vec2::splat(24.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                    draw_lucide_icon(
+                                                                        ui.painter(),
+                                                                        ch_r.center(),
+                                                                        chev,
+                                                                        15.0,
+                                                                        pal.text_secondary,
+                                                                    );
+                                                                    ui.add_space(6.0);
+                                                                    if thread_busy {
+                                                                        ui.add(
+                                                                            egui::Spinner::new()
+                                                                                .size(14.0)
+                                                                                .color(pal.text_secondary),
+                                                                        );
+                                                                    } else if let Some(sizes) =
+                                                                        &thread_sizes
+                                                                    {
+                                                                        if sizes.account_uin.is_empty()
+                                                                            || sizes.account_uin
+                                                                                == active_uin
+                                                                        {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    crate::storage_manager::format_bytes(
+                                                                                        sizes.matched_bytes,
+                                                                                    ),
+                                                                                )
+                                                                                .color(pal.text_primary)
+                                                                                .size(14.5)
+                                                                                .strong(),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    if header_resp.clicked() {
+                                                        thread_expanded = !thread_expanded;
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.insert_temp(
+                                                                thread_expanded_id,
+                                                                thread_expanded,
+                                                            )
+                                                        });
+                                                    }
+                                                    if thread_expanded {
+                                                        ui.add_space(8.0);
+                                                        ui.separator();
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal(|ui| {
+                                                            if thread_busy {
+                                                                ui.add(
+                                                                    egui::Spinner::new()
+                                                                        .size(14.0)
+                                                                        .color(pal.text_secondary),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new("Đang tính dung lượng…")
+                                                                        .color(pal.text_secondary)
+                                                                        .size(11.8),
+                                                                );
+                                                            } else if settings_btn_secondary(
+                                                                ui,
+                                                                "Tính dung lượng",
+                                                                pal,
+                                                            )
+                                                            .on_hover_text("Quét bộ nhớ đệm và khớp với dữ liệu từng hội thoại")
+                                                            .clicked()
+                                                            {
+                                                                crate::storage_manager::request_thread_media_sizes(&active_uin);
+                                                            }
+                                                        });
+                                                        if let Some(sizes) = thread_sizes
+                                                            .as_ref()
+                                                            .filter(|s| {
+                                                                s.account_uin.is_empty()
+                                                                    || s.account_uin == active_uin
+                                                            })
+                                                        {
+                                                            if let Some(err) = &sizes.error {
+                                                                ui.add_space(4.0);
+                                                                ui.label(
+                                                                    RichText::new(err)
+                                                                        .color(pal.danger_text)
+                                                                        .size(11.8),
+                                                                );
+                                                            } else if sizes.threads.is_empty() {
+                                                                ui.add_space(4.0);
+                                                                ui.label(
+                                                                    RichText::new("Không có tệp đệm nào khớp với hội thoại.")
+                                                                        .color(pal.text_muted)
+                                                                        .size(11.8),
+                                                                );
+                                                            } else {
+                                                                ui.add_space(6.0);
+                                                                egui::ScrollArea::vertical()
+                                                                    .max_height(230.0)
+                                                                    .auto_shrink([false, true])
+                                                                    .show(ui, |ui| {
+                                                                        for t in &sizes.threads {
+                                                                            ui.horizontal(|ui| {
+                                                                                let display_name = if t.thread_name.chars().count() > 46 {
+                                                                                    format!(
+                                                                                        "{}…",
+                                                                                        t.thread_name
+                                                                                            .chars()
+                                                                                            .take(46)
+                                                                                            .collect::<String>()
+                                                                                    )
+                                                                                } else {
+                                                                                    t.thread_name.clone()
+                                                                                };
+                                                                                ui.label(
+                                                                                    RichText::new(display_name)
+                                                                                        .color(pal.text_primary)
+                                                                                        .size(12.2),
+                                                                                );
+                                                                                ui.with_layout(
+                                                                                    Layout::right_to_left(Align::Center),
+                                                                                    |ui| {
+                                                                                        let armed = ui
+                                                                                            .ctx()
+                                                                                            .data(|d| {
+                                                                                                d.get_temp::<String>(thread_delete_armed_id)
+                                                                                            })
+                                                                                            .unwrap_or_default()
+                                                                                            == t.thread_id;
+                                                                                        let label = if armed {
+                                                                                            "Chắc chắn?"
+                                                                                        } else {
+                                                                                            "Xoá"
+                                                                                        };
+                                                                                        let del_btn = egui::Button::new(
+                                                                                            RichText::new(label)
+                                                                                                .size(11.2)
+                                                                                                .color(pal.danger_text),
+                                                                                        )
+                                                                                        .fill(pal.soft_tint(pal.danger))
+                                                                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)))
+                                                                                        .rounding(Rounding::same(6.0))
+                                                                                        .min_size(Vec2::new(0.0, 24.0));
+                                                                                        if ui
+                                                                                            .add_enabled(!thread_busy, del_btn)
+                                                                                            .on_hover_text("Chỉ xoá tệp đệm khớp chính xác với hội thoại này")
+                                                                                            .clicked()
+                                                                                        {
+                                                                                            if armed {
+                                                                                                ui.ctx().data_mut(|d| {
+                                                                                                    d.insert_temp(
+                                                                                                        thread_delete_armed_id,
+                                                                                                        String::new(),
+                                                                                                    )
+                                                                                                });
+                                                                                                crate::storage_manager::request_delete_thread_media_cache(&active_uin, &t.thread_id);
+                                                                                            } else {
+                                                                                                ui.ctx().data_mut(|d| {
+                                                                                                    d.insert_temp(
+                                                                                                        thread_delete_armed_id,
+                                                                                                        t.thread_id.clone(),
+                                                                                                    )
+                                                                                                });
+                                                                                            }
+                                                                                        }
+                                                                                        ui.add_space(8.0);
+                                                                                        ui.label(
+                                                                                            RichText::new(
+                                                                                                crate::storage_manager::format_bytes(t.bytes),
+                                                                                            )
+                                                                                            .color(pal.text_secondary)
+                                                                                            .size(12.2)
+                                                                                            .strong(),
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            });
+                                                                            ui.add_space(2.0);
+                                                                        }
+                                                                    });
+                                                            }
+                                                            if sizes.error.is_none() {
+                                                                ui.add_space(4.0);
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "Tệp đệm không khớp hội thoại nào: {}",
+                                                                        crate::storage_manager::format_bytes(
+                                                                            sizes.unmatched_bytes
+                                                                        ),
+                                                                    ))
+                                                                    .color(pal.text_muted)
+                                                                    .size(11.5),
+                                                                );
+                                                                if !sizes.computed_at_label.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "Cập nhật lúc {}",
+                                                                            sizes.computed_at_label,
+                                                                        ))
+                                                                        .color(pal.text_muted)
+                                                                        .size(11.5),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 });
                                             ui.add_space(10.0);
 
@@ -6406,12 +6701,18 @@ impl ZaloGuiApp {
                 FolderPick::Cancelled => {}
             }
         }
-        if clear_cache_now {
-            let freed = crate::storage_manager::clear_all_caches();
+        if let Some(freed) = crate::storage_manager::take_cache_clear_freed() {
             crate::storage_manager::trigger_scan();
             self.show_toast(format!(
                 "🗑 Đã dọn bộ nhớ đệm (giải phóng {})",
                 crate::storage_manager::format_bytes(freed)
+            ));
+        }
+        if let Some(deleted) = crate::storage_manager::take_thread_media_delete_result() {
+            self.show_toast(format!(
+                "🗑 Đã xoá bộ nhớ đệm hội thoại ({} tệp, {})",
+                deleted.deleted_files,
+                crate::storage_manager::format_bytes(deleted.freed_bytes)
             ));
         }
         if let Some(dir) = open_storage_dir {
