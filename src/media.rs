@@ -1080,7 +1080,6 @@ pub struct MediaHandle {
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
-    relay_token: Arc<AtomicU32>,
     threads: Vec<JoinHandle<()>>,
 }
 impl MediaHandle {
@@ -1184,7 +1183,6 @@ impl MediaHandle {
             stop,
             mic_muted,
             cam_enabled,
-            relay_token,
             threads,
         })
     }
@@ -1195,12 +1193,6 @@ impl MediaHandle {
 
     pub fn set_cam_enabled(&self, enabled: bool) {
         self.cam_enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    /// Update the relay token used to frame outbound media after a late ZRTP
-    /// registration reply. The media loop reads it once per iteration.
-    pub fn set_relay_token(&self, token: u32) {
-        self.relay_token.store(token, Ordering::Relaxed);
     }
 }
 
@@ -1517,8 +1509,15 @@ fn drain_stale_udp_packets(sock: Option<&tokio::net::UdpSocket>) -> (usize, Vec<
 /// `call.rs`, which is their permanent reader while it runs; it forwards everything that is not a
 /// ZRTP init reply here so `run_media_loop` never loses inbound media to that task.
 /// Entries keep their arrival instant so a restarted slot discards only a finished session's
-/// leftovers, and the media-generation gate decides which loop owns the inbox.
-static RTCP_INBOX: Mutex<VecDeque<(std::time::Instant, Vec<u8>)>> = Mutex::new(VecDeque::new());
+/// leftovers, and carry the media slot that owns the socket they arrived on.
+struct InboxEntry {
+    at: std::time::Instant,
+    /// Media slot owning the source socket; `None` when the producer cannot name it.
+    owner: Option<u16>,
+    pkt: Vec<u8>,
+}
+
+static RTCP_INBOX: Mutex<VecDeque<InboxEntry>> = Mutex::new(VecDeque::new());
 const RTCP_INBOX_MAX: usize = 512;
 
 /// Datagrams this old when a media loop starts are leftovers of a finished session and are
@@ -1527,11 +1526,25 @@ const RTCP_INBOX_STALE_AFTER: Duration = Duration::from_millis(200);
 
 /// Queue a raw (still relay-framed) datagram read from the RTCP or RTP socket. Bounded; oldest is dropped.
 pub fn push_rtcp_inbox(pkt: &[u8]) {
+    push_rtcp_inbox_entry(None, pkt);
+}
+
+/// Queue a datagram read from `slot`'s sockets. Prefer this over [`push_rtcp_inbox`] so group
+/// legs never drain each other's media.
+pub fn push_rtcp_inbox_for_slot(slot: u16, pkt: &[u8]) {
+    push_rtcp_inbox_entry(Some(slot), pkt);
+}
+
+fn push_rtcp_inbox_entry(owner: Option<u16>, pkt: &[u8]) {
     if let Ok(mut q) = RTCP_INBOX.lock() {
         if q.len() >= RTCP_INBOX_MAX {
             q.pop_front();
         }
-        q.push_back((std::time::Instant::now(), pkt.to_vec()));
+        q.push_back(InboxEntry {
+            at: std::time::Instant::now(),
+            owner,
+            pkt: pkt.to_vec(),
+        });
     }
 }
 
@@ -1574,19 +1587,32 @@ fn relay_token_decision(own: u32, inbound: Option<u32>) -> RelayTokenAction {
 /// session's audio; packets queued during the restart window survive.
 fn discard_rtcp_inbox_older_than(max_age: Duration) {
     if let Ok(mut q) = RTCP_INBOX.lock() {
-        q.retain(|(at, _)| at.elapsed() <= max_age);
+        q.retain(|entry| entry.at.elapsed() <= max_age);
     }
 }
 
-/// Take every queued inbox datagram.
+/// Take the queued datagrams owned by `slot`.
 ///
-/// Ownership of the shared inbox is decided by the media-generation gate before the
-/// drain, so a superseded loop never consumes another session's packets.
-fn drain_rtcp_inbox() -> Vec<Vec<u8>> {
-    RTCP_INBOX
-        .lock()
-        .map(|mut q| q.drain(..).map(|(_, pkt)| pkt).collect())
-        .unwrap_or_default()
+/// Untagged entries stay with slot 0, the primary leg, which was the only consumer before
+/// slots existed; producers that know their leg call [`push_rtcp_inbox_for_slot`].
+/// Cross-slot ownership is best effort for one iteration after a restart: an entry queued just
+/// before the restart may still be claimed by the restarted slot. The 200 ms age cut is a
+/// heuristic, not a session boundary.
+fn drain_rtcp_inbox(slot: u16) -> Vec<Vec<u8>> {
+    let Ok(mut q) = RTCP_INBOX.lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut kept = VecDeque::with_capacity(q.len());
+    while let Some(entry) = q.pop_front() {
+        if entry.owner.map_or(slot == 0, |owner| owner == slot) {
+            out.push(entry.pkt);
+        } else {
+            kept.push_back(entry);
+        }
+    }
+    *q = kept;
+    out
 }
 
 /// Cross-leg audio conference bridge for multi-member group calls (up to 4 slots).
@@ -2020,6 +2046,13 @@ fn pli_target_ssrc(video_ssrc: u32, peer_ssrc: u32) -> u32 {
     } else {
         peer_ssrc
     }
+}
+
+/// SSRC a video RTCP report block and REMB may target: only a real inbound video
+/// SSRC. The PLI fallback to the peer SSRC is deliberately not reused here, so an
+/// audio-only SSRC never receives a video report.
+fn video_report_target(video_ssrc: u32) -> Option<u32> {
+    (video_ssrc != 0).then_some(video_ssrc)
 }
 
 /// Originator SSRC of an RTCP SR/RR header, used as a video SSRC hint when the
@@ -4491,7 +4524,7 @@ fn run_media_loop(
     let mut vsr_sent: u32 = 0;
     let mut vsr_real_blocks: u32 = 0;
     let mut vsr_zero_blocks: u32 = 0;
-    let mut last_logged_vsr_target: u32 = 0;
+    let mut last_logged_vsr_target: Option<u32> = None;
     let mut last_pli = std::time::Instant::now() - Duration::from_secs(10);
     let mut logged_relay_token_mismatches: std::collections::BTreeSet<u32> =
         std::collections::BTreeSet::new();
@@ -4876,10 +4909,10 @@ fn run_media_loop(
                 );
                 pkts.push((0x05, aud_rtcp));
                 if is_video || cam_enabled.load(Ordering::Relaxed) {
-                    let video_report_ssrc = pli_target_ssrc(video_ssrc, peer_ssrc);
+                    let video_report_ssrc = video_report_target(video_ssrc);
                     let had_video_stats = rx_video.started();
-                    let block =
-                        video_report_block(&mut rx_video, video_report_ssrc, vid_lsr, vid_dlsr);
+                    let block = video_report_ssrc
+                        .and_then(|ssrc| video_report_block(&mut rx_video, ssrc, vid_lsr, vid_dlsr));
                     let pkt = build_video_rtcp_report(
                         vid_ssrc,
                         ntp_now(),
@@ -4887,8 +4920,7 @@ fn run_media_loop(
                         vid_pkts_tx,
                         vid_octets_tx,
                         block,
-                        (video_report_ssrc != 0)
-                            .then_some((video_report_ssrc, VIDEO_REMB_BITRATE_BPS)),
+                        video_report_ssrc.map(|ssrc| (ssrc, VIDEO_REMB_BITRATE_BPS)),
                     );
                     vsr_sent = vsr_sent.wrapping_add(1);
                     if block.is_some() {
@@ -4906,8 +4938,9 @@ fn run_media_loop(
                         crate::voip_log::line(
                             "VSR",
                             format!(
-                                "sr={vsr_sent} interval_ms={} target={video_report_ssrc:#010x} real_blocks={vsr_real_blocks} zero_blocks={vsr_zero_blocks} video_ssrc={video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}",
-                                RTCP_SR_INTERVAL.as_millis()
+                                "sr={vsr_sent} interval_ms={} target={:#010x} real_blocks={vsr_real_blocks} zero_blocks={vsr_zero_blocks} video_ssrc={video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}",
+                                RTCP_SR_INTERVAL.as_millis(),
+                                video_report_ssrc.unwrap_or(0)
                             ),
                         );
                     }
@@ -5036,7 +5069,7 @@ fn run_media_loop(
                     .map(|(peer_s, w)| (crate::voip_log::Via::RtpSock, peer_s, w)),
             );
             incoming_dgrams.extend(
-                drain_rtcp_inbox()
+                drain_rtcp_inbox(slot_idx)
                     .into_iter()
                     .map(|w| (crate::voip_log::Via::RtcpSock, rtcp_addr.clone(), w)),
             );
@@ -6266,12 +6299,23 @@ impl UploadBatchProgress {
 #[cfg(test)]
 mod ingress_routing_tests {
     use super::{
-        build_video_rtcp_report, relay_header_token, relay_token_decision,
-        slot_generation_is_current, video_report_block, CamAuSender, RelayTokenAction, RxStats,
-        CAM_AU_QUEUE_DEPTH,
+        build_video_rtcp_report, discard_rtcp_inbox_older_than, drain_rtcp_inbox,
+        pli_target_ssrc, push_rtcp_inbox, push_rtcp_inbox_for_slot, relay_header_token,
+        relay_token_decision, slot_generation_is_current, video_report_block, video_report_target,
+        CamAuSender, RelayTokenAction, RxStats, CAM_AU_QUEUE_DEPTH, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+
+    static INBOX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn locked_inbox() -> std::sync::MutexGuard<'static, ()> {
+        let guard = INBOX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut q) = RTCP_INBOX.lock() {
+            q.clear();
+        }
+        guard
+    }
 
     /// One relay-framed media datagram with a 5-byte header carrying `token`.
     fn relay_packet(token: u32) -> Vec<u8> {
@@ -6316,6 +6360,45 @@ mod ingress_routing_tests {
         assert!(slot_generation_is_current(3, 3));
         assert!(slot_generation_is_current(3, 4));
         assert!(!slot_generation_is_current(4, 3));
+    }
+
+    #[test]
+    fn inbox_entries_are_drained_only_by_their_owning_slot() {
+        let _guard = locked_inbox();
+        push_rtcp_inbox_for_slot(1, b"leg-1");
+        push_rtcp_inbox_for_slot(2, b"leg-2");
+        assert_eq!(drain_rtcp_inbox(1), vec![b"leg-1".to_vec()]);
+        assert_eq!(drain_rtcp_inbox(2), vec![b"leg-2".to_vec()]);
+        assert!(drain_rtcp_inbox(1).is_empty());
+    }
+
+    #[test]
+    fn untagged_inbox_entries_stay_with_the_primary_slot() {
+        let _guard = locked_inbox();
+        push_rtcp_inbox(b"legacy");
+        assert!(drain_rtcp_inbox(1).is_empty());
+        assert!(drain_rtcp_inbox(2).is_empty());
+        assert_eq!(drain_rtcp_inbox(0), vec![b"legacy".to_vec()]);
+    }
+
+    #[test]
+    fn inbox_age_cut_discards_finished_session_leftovers() {
+        let _guard = locked_inbox();
+        push_rtcp_inbox_for_slot(1, b"stale");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        discard_rtcp_inbox_older_than(std::time::Duration::from_millis(1));
+        assert!(drain_rtcp_inbox(1).is_empty());
+    }
+
+    #[test]
+    fn video_rtcp_reports_only_a_known_video_ssrc() {
+        assert_eq!(video_report_target(0), None);
+        assert_eq!(video_report_target(0x0A18_0C31), Some(0x0A18_0C31));
+        assert_eq!(
+            pli_target_ssrc(0, 0x9ABC_DEF0),
+            0x9ABC_DEF0,
+            "PLI keeps the peer-SSRC fallback"
+        );
     }
 
     #[test]

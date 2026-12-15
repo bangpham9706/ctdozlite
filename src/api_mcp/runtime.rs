@@ -51,7 +51,8 @@ const VOIP_LOG_LINE_MAX_CHARS: usize = 400;
 const VOIP_LOG_RTCP_BLOCKS_MAX: usize = 20;
 /// VoIP log tags an MCP caller may request.
 const VOIP_LOG_KNOWN_TAGS: &[&str] = &[
-    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "CALL", "VDEC", "VCAM", "LPDEC",
+    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "CALL", "ADAPT", "CODEC", "LPDEC",
+    "PLI", "TXST", "VAUD", "VCAM", "VDEC", "VSR",
 ];
 /// VoIP log tags returned when the caller does not choose any.
 const VOIP_LOG_DEFAULT_TAGS: &[&str] = &["SIG", "STAT", "CALL"];
@@ -1239,10 +1240,10 @@ impl McpRuntime {
         )
     }
 
-    /// Read-only live call snapshot: call id, state, direction, peer, camera, codecs, media stats.
+    /// Read-only call snapshot request: call id, state, direction, peer, camera, codecs, media stats.
     ///
-    /// The bridge exposes only command senders, so this fails closed instead of guessing the
-    /// active call from MCP events. blocked_on:
+    /// The bridge exposes only command senders, so this always fails closed (501) instead of
+    /// guessing the active call from MCP events. blocked_on:
     /// `CallBridge::active_call_snapshot(&self) -> Option<CallSnapshot>`.
     fn call_state(&self) -> (u16, Value) {
         if let Some(reject) = self.call_active_scope_denied("zalo_call_state") {
@@ -1621,7 +1622,7 @@ pub fn call_tool_definitions() -> Vec<Value> {
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Thẻ log cần lấy: RTP>, RTP<, RTCP>, RTCP<, UNK<, STAT, SIG, CALL, VDEC, VCAM, LPDEC"
+                        "description": format!("Thẻ log cần lấy: {}", VOIP_LOG_KNOWN_TAGS.join(", "))
                     }
                 }
             }
@@ -1899,6 +1900,16 @@ fn stat_rate(body: &str, suffix: &str) -> Option<f64> {
         .find_map(|number| number.parse::<f64>().ok())
 }
 
+/// Text between `key` and its closing bracket in a STAT body: `wire[min=80,max=120]`,
+/// `nal{h264:3}`. The generic `key=value` token split cannot see inside these forms.
+fn bracketed_stat_field<'a>(body: &'a str, key: &str, open: char, close: char) -> Option<&'a str> {
+    let marker = format!("{key}{open}");
+    let start = body.find(&marker)? + marker.len();
+    let rest = &body[start..];
+    let end = rest.find(close)?;
+    Some(&rest[..end])
+}
+
 /// Merge one `STAT` line into the per-stream map (later lines are newer, cumulative counters).
 fn parse_stat_line(line: &str, streams: &mut BTreeMap<String, Value>, mtu_hint: &mut Value) {
     let body = line.split_once('\t').map(|(_, body)| body).unwrap_or(line);
@@ -1936,11 +1947,18 @@ fn parse_stat_line(line: &str, streams: &mut BTreeMap<String, Value>, mtu_hint: 
         .and_then(|value| value.split_once(".."))
         .map(|(first, last)| (first.parse::<u16>().ok(), last.parse::<u16>().ok()))
         .unwrap_or((None, None));
-    let (wire_min, wire_max) = fields
-        .get("wire")
-        .and_then(|value| value.strip_prefix("min="))
-        .and_then(|value| value.trim_end_matches(']').split_once(",max="))
-        .map(|(min, max)| (min.parse::<u64>().ok(), max.parse::<u64>().ok()))
+    let (wire_min, wire_max) = bracketed_stat_field(body, "wire", '[', ']')
+        .and_then(|value| value.split_once(','))
+        .map(|(min, max)| {
+            (
+                min.trim()
+                    .strip_prefix("min=")
+                    .and_then(|v| v.parse::<u64>().ok()),
+                max.trim()
+                    .strip_prefix("max=")
+                    .and_then(|v| v.parse::<u64>().ok()),
+            )
+        })
         .unwrap_or((None, None));
     streams.insert(
         stream.to_string(),
@@ -1960,7 +1978,7 @@ fn parse_stat_line(line: &str, streams: &mut BTreeMap<String, Value>, mtu_hint: 
             "seq_last": seq_last,
             "lost": fields.get("lost").and_then(|v| v.parse::<u64>().ok()),
             "marker": fields.get("marker").and_then(|v| v.parse::<u64>().ok()),
-            "nal": fields.get("nal").map(|v| v.to_string()),
+            "nal": bracketed_stat_field(body, "nal", '{', '}'),
         }),
     );
 }
@@ -2294,6 +2312,9 @@ mod tests {
         assert_eq!(stream["direction"], "in");
         assert_eq!(stream["seq_last"], 25);
         assert_eq!(stream["pps"], 3.0);
+        assert_eq!(stream["wire_min"], 80);
+        assert_eq!(stream["wire_max"], 120);
+        assert_eq!(stream["nal"], "h264:3");
         assert_eq!(mtu["wire_rx_max"], 120);
     }
 
