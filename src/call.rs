@@ -427,6 +427,130 @@ pub fn trace_line(tag: &str, body: impl AsRef<str>) {
     eprintln!("[call] {tag} {body}");
 }
 
+/// One reception report block from a peer RTCP Sender/Receiver Report (RFC 3550 §6.4.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtcpReportBlock {
+    pub ssrc: u32,
+    pub fraction_lost: u8,
+    pub cumulative_lost: u32,
+    pub jitter: u32,
+}
+
+/// Parse the report blocks of every SR (PT 200) and RR (PT 201) packet in a compound RTCP datagram.
+pub fn parse_rtcp_report_blocks(rtcp: &[u8]) -> Vec<RtcpReportBlock> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let count = (rtcp[i] & 0x1F) as usize;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if (pt == 200 || pt == 201) && count > 0 {
+            let base = if pt == 200 { i + 28 } else { i + 8 };
+            for b in 0..count {
+                let off = base + b * 24;
+                if off + 24 > end {
+                    break;
+                }
+                out.push(RtcpReportBlock {
+                    ssrc: u32::from_be_bytes([rtcp[off], rtcp[off + 1], rtcp[off + 2], rtcp[off + 3]]),
+                    fraction_lost: rtcp[off + 4],
+                    cumulative_lost: ((rtcp[off + 5] as u32) << 16)
+                        | ((rtcp[off + 6] as u32) << 8)
+                        | rtcp[off + 7] as u32,
+                    jitter: u32::from_be_bytes([
+                        rtcp[off + 12],
+                        rtcp[off + 13],
+                        rtcp[off + 14],
+                        rtcp[off + 15],
+                    ]),
+                });
+            }
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    out
+}
+
+/// Loss summary of one peer RTCP transport-wide congestion control feedback (PT 205, FMT 15).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TwccFeedbackSummary {
+    pub base_seq: u16,
+    pub total: u32,
+    pub lost: u32,
+}
+
+/// Parse a TWCC feedback packet (RFC 8888 §3.1) and count how many of our sent packets were lost.
+pub fn parse_rtcp_twcc_feedback(rtcp: &[u8]) -> Option<TwccFeedbackSummary> {
+    let mut i = 0usize;
+    while i + 20 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let fmt = rtcp[i] & 0x1F;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if pt == 205 && fmt == 15 && end >= i + 20 {
+            let base_seq = u16::from_be_bytes([rtcp[i + 12], rtcp[i + 13]]);
+            let mut remaining = u16::from_be_bytes([rtcp[i + 14], rtcp[i + 15]]) as u32;
+            let mut off = i + 20;
+            let mut total = 0u32;
+            let mut lost = 0u32;
+            while remaining > 0 && off + 2 <= end {
+                let chunk = u16::from_be_bytes([rtcp[off], rtcp[off + 1]]);
+                off += 2;
+                let status = (chunk & 0x03) as u8;
+                let run = ((chunk >> 2) as u32 + 1).min(remaining);
+                total += run;
+                if status == 0 {
+                    lost += run;
+                }
+                let delta_bytes = match status {
+                    1 => run as usize,
+                    2 => run as usize * 2,
+                    _ => 0,
+                };
+                off = (off + delta_bytes).min(end);
+                remaining -= run;
+            }
+            return Some(TwccFeedbackSummary {
+                base_seq,
+                total,
+                lost,
+            });
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    None
+}
+
+/// Parse the peer receiver-estimated max bitrate from an RTCP REMB packet (PT 206, FMT 15).
+pub fn parse_rtcp_remb_bps(rtcp: &[u8]) -> Option<u32> {
+    let mut i = 0usize;
+    while i + 4 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let fmt = rtcp[i] & 0x1F;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if pt == 206 && fmt == 15 && end >= i + 20 && &rtcp[i + 12..i + 16] == b"REMB" {
+            let exp = (rtcp[i + 17] >> 2) as u32;
+            let mantissa = (((rtcp[i + 17] & 0x03) as u32) << 16)
+                | ((rtcp[i + 18] as u32) << 8)
+                | rtcp[i + 19] as u32;
+            return Some(mantissa << exp.min(31));
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    None
+}
+
 /// Execute the exact Zalo signaling HTTP endpoint for a native `sendSignal` command (`handleSendSignal`).
 /// Every request/response pair is mirrored into `call_trace.log`.
 pub async fn dispatch_send_signal(s: &Session, command: i64, n: &Value) -> Result<Value> {
@@ -4857,4 +4981,75 @@ impl CallBridge {
     pub fn end_call(&self) {
         let _ = self.cmd_tx.send(CallEngineCmd::EndCall);
     }
+}
+
+#[cfg(test)]
+mod rtcp_stats_tests {
+    use super::*;
+
+    fn rr_block(ssrc: u32, fraction_lost: u8, cumulative_lost: u32, jitter: u32) -> Vec<u8> {
+        let mut block = Vec::with_capacity(24);
+        block.extend_from_slice(&ssrc.to_be_bytes());
+        block.push(fraction_lost);
+        block.extend_from_slice(&cumulative_lost.to_be_bytes()[1..]);
+        block.extend_from_slice(&42u32.to_be_bytes());
+        block.extend_from_slice(&jitter.to_be_bytes());
+        block.extend_from_slice(&7u32.to_be_bytes());
+        block.extend_from_slice(&9u32.to_be_bytes());
+        block
+    }
+
+    #[test]
+    fn report_block_parser_reads_rr_and_sr_blocks() {
+        let mut rr = vec![0x81u8, 201, 0, 7];
+        rr.extend_from_slice(&0xAABBCCDDu32.to_be_bytes());
+        rr.extend_from_slice(&rr_block(0x11223344, 64, 300, 4800));
+        let blocks = parse_rtcp_report_blocks(&rr);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ssrc, 0x11223344);
+        assert_eq!(blocks[0].fraction_lost, 64);
+        assert_eq!(blocks[0].cumulative_lost, 300);
+        assert_eq!(blocks[0].jitter, 4800);
+
+        let mut sr = vec![0x81u8, 200, 0, 12];
+        sr.extend_from_slice(&0x01020304u32.to_be_bytes());
+        sr.extend_from_slice(&[0u8; 20]);
+        sr.extend_from_slice(&rr_block(0x55667788, 3, 1, 12));
+        let blocks = parse_rtcp_report_blocks(&sr);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ssrc, 0x55667788);
+        assert_eq!(blocks[0].fraction_lost, 3);
+    }
+
+    #[test]
+    fn twcc_feedback_parser_counts_lost_packets() {
+        let mut pkt = vec![0x8Fu8, 205, 0, 6];
+        pkt.extend_from_slice(&0x11111111u32.to_be_bytes());
+        pkt.extend_from_slice(&0x22222222u32.to_be_bytes());
+        pkt.extend_from_slice(&500u16.to_be_bytes());
+        pkt.extend_from_slice(&7u16.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 1]);
+        pkt.extend_from_slice(&((1u16 << 2) | 0).to_be_bytes());
+        pkt.extend_from_slice(&((1u16 << 2) | 1).to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&((2u16 << 2) | 0).to_be_bytes());
+        let summary = parse_rtcp_twcc_feedback(&pkt).expect("twcc feedback");
+        assert_eq!(summary.base_seq, 500);
+        assert_eq!(summary.total, 7);
+        assert_eq!(summary.lost, 5);
+    }
+
+    #[test]
+    fn remb_parser_decodes_exponent_and_mantissa() {
+        let mut pkt = vec![0x8Fu8, 206, 0, 5];
+        pkt.extend_from_slice(&1u32.to_be_bytes());
+        pkt.extend_from_slice(&0u32.to_be_bytes());
+        pkt.extend_from_slice(b"REMB");
+        pkt.push(1);
+        pkt.push((2 << 2) | 0);
+        pkt.extend_from_slice(&123u16.to_be_bytes());
+        pkt.extend_from_slice(&2u32.to_be_bytes());
+        assert_eq!(parse_rtcp_remb_bps(&pkt), Some((123u32) << 2));
+    }
+
 }

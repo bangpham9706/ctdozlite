@@ -3172,6 +3172,28 @@ impl ZaloGuiApp {
                                                     }
                                                 });
                                                 ui.add_space(4.0);
+                                                let mut ns_on = crate::media::noise_suppression_enabled();
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Khử ồn tiếng ồn xung quanh (Noise suppression)").color(pal.text_primary).size(13.2));
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if render_toggle_switch(ui, &mut ns_on, pal).changed() {
+                                                            crate::media::set_noise_suppression_enabled(ns_on);
+                                                        }
+                                                    });
+                                                });
+                                                ui.label(RichText::new("Lọc nhiễu nền trước khi mã hoá giọng nói (RNNoise-style).").color(pal.text_secondary).size(11.8));
+                                                ui.add_space(4.0);
+                                                let mut adapt_on = crate::media::call_adaptation_enabled();
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Tự động thích ứng chất lượng khi mạng yếu").color(pal.text_primary).size(13.2));
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if render_toggle_switch(ui, &mut adapt_on, pal).changed() {
+                                                            crate::media::set_call_adaptation_enabled(adapt_on);
+                                                        }
+                                                    });
+                                                });
+                                                ui.label(RichText::new("Giảm dần bitrate/FPS khi mất gói kéo dài; tạm dừng video khi mất gói nặng.").color(pal.text_secondary).size(11.8));
+                                                ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Kiểm tra tín hiệu Micro:").color(pal.text_secondary).size(12.0));
                                                     let lvl = (crate::media::mic_level_permille() as f32 / 1000.0).clamp(0.0, 1.0);
