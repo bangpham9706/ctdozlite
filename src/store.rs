@@ -20,6 +20,67 @@ pub struct StoredMessage {
     pub is_outgoing: bool,
     pub raw_json: String,
 }
+
+/// Which media list of the thread info drawer a page belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMediaCategory {
+    #[default]
+    PhotosVideos,
+    Files,
+    Links,
+}
+
+/// Kind of one row returned by [`MessageStore::load_thread_media_page`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMediaKind {
+    #[default]
+    Other,
+    Photo,
+    Video,
+    File,
+    Voice,
+    Link,
+}
+
+/// One message of a thread media page with what its row actions need.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThreadMediaRow {
+    /// Message identity, reused by jump-to-original and doc preview requests.
+    pub msg_id: String,
+    pub kind: ThreadMediaKind,
+    /// Open/download target; may be a `backup-media:` local reference.
+    pub url: String,
+    /// Thumbnail source (photos); empty when the row has no thumbnail.
+    pub thumb_url: String,
+    /// Display name: file name, photo title or link title.
+    pub name: String,
+    /// Human-readable byte size when the stored payload carries one.
+    pub size_label: String,
+    /// Local display time derived from the stored timestamp.
+    pub time_label: String,
+    /// Stored timestamp, also the page order key.
+    pub ts: i64,
+    pub sender: String,
+}
+
+/// One keyset page of a thread media list.
+///
+/// Contract: rows are ordered newest first by `(ts DESC, msg_id DESC)`.
+/// `next_cursor` is the opaque cursor of the last examined message; passing it
+/// back continues exactly where the page stopped, so filtered-out candidates
+/// are never rescanned. `has_more` is true while older messages remain to
+/// scan, which means a following page can still be empty when they are all
+/// filtered out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThreadMediaPage {
+    pub category: ThreadMediaCategory,
+    pub rows: Vec<ThreadMediaRow>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
 /// 1 tin trong hộp "Đã lưu" toàn cục (WaveA2). `due_at` epoch giây, 0 = không hẹn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SavedItem {
@@ -3124,6 +3185,106 @@ impl MessageStore {
         Ok(list)
     }
 
+    /// Page one media list of `thread_id` from SQLite with a keyset cursor.
+    ///
+    /// Account/thread scoping mirrors the neighbouring read queries
+    /// ([`Self::messages_for`], [`Self::hydrate_single_thread`]): the database
+    /// file is already per account ([`db_path_for_account`]) and rows are
+    /// filtered by `thread_id`, so there is no extra account predicate. The
+    /// GUI's in-RAM `take(..)` truncation is not involved: rows come from this
+    /// paged query and are classified one by one.
+    ///
+    /// # Errors
+    /// Returns an error when the cursor is malformed or SQLite fails.
+    pub fn load_thread_media_page(
+        &self,
+        thread_id: &str,
+        category: ThreadMediaCategory,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ThreadMediaPage> {
+        let limit = limit.clamp(1, 200);
+        let (mut cursor_ts, mut cursor_id) = match cursor {
+            Some(raw) => parse_thread_media_cursor(raw)?,
+            None => (i64::MAX, String::new()),
+        };
+        let mut page = ThreadMediaPage {
+            category,
+            ..Default::default()
+        };
+        if thread_id.is_empty() {
+            return Ok(page);
+        }
+        let batch_size = limit.saturating_mul(4).clamp(limit, 400);
+        let sql = "SELECT m.msg_id, COALESCE(m.sender_name, ''), COALESCE(m.text, ''),
+                          COALESCE(m.msg_type, ''), COALESCE(m.ts, 0), COALESCE(m.raw_json, ''),
+                          EXISTS(SELECT 1 FROM backup_media bm WHERE bm.msg_id = m.msg_id)
+                   FROM messages m
+                   WHERE m.thread_id = ?1
+                     AND (m.ts < ?2 OR (m.ts = ?2 AND m.msg_id < ?3))
+                     AND COALESCE(m.raw_json, '') != ?4
+                   ORDER BY m.ts DESC, m.msg_id DESC
+                   LIMIT ?5";
+        let mut last_cursor: Option<(i64, String)> = None;
+        {
+            let mut stmt = self.conn.prepare(sql)?;
+            'scan: loop {
+                let rows = stmt.query_map(
+                    params![
+                        thread_id,
+                        cursor_ts,
+                        cursor_id,
+                        VANISH_TOMBSTONE_JSON,
+                        batch_size as i64
+                    ],
+                    |row| {
+                        Ok(ThreadMediaCandidate {
+                            msg_id: row.get(0)?,
+                            sender: row.get(1)?,
+                            text: row.get(2)?,
+                            msg_type: row.get(3)?,
+                            ts: row.get(4)?,
+                            raw_json: row.get(5)?,
+                            has_backup_media: row.get(6)?,
+                        })
+                    },
+                )?;
+                let mut fetched = 0usize;
+                for row in rows {
+                    let row = row?;
+                    fetched += 1;
+                    cursor_ts = row.ts;
+                    cursor_id = row.msg_id.clone();
+                    last_cursor = Some((row.ts, row.msg_id.clone()));
+                    if let Some(out) = classify_thread_media_row(&row, category) {
+                        page.rows.push(out);
+                        if page.rows.len() >= limit {
+                            break 'scan;
+                        }
+                    }
+                }
+                if fetched < batch_size {
+                    break;
+                }
+            }
+        }
+        let has_more = match &last_cursor {
+            Some((ts, id)) => self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE thread_id = ?1 AND (ts < ?2 OR (ts = ?2 AND msg_id < ?3)))",
+                params![thread_id, ts, id],
+                |r| r.get(0),
+            )?,
+            None => false,
+        };
+        page.has_more = has_more;
+        if has_more {
+            page.next_cursor =
+                last_cursor.map(|(ts, id)| format_thread_media_cursor(ts, &id));
+        }
+        Ok(page)
+    }
+
     /// Đếm toàn bộ tin đã lưu của 1 thread (không cap) — dùng cho thống kê nhóm.
     /// Bảng `messages` thiếu (DB cũ) → `Ok(0)` thay vì lỗi.
     pub fn count_messages(&self, thread_id: &str) -> Result<usize> {
@@ -5496,6 +5657,224 @@ fn import_official_zalo_pc_db(
     )
 }
 
+/// One row read by [`MessageStore::load_thread_media_page`] before classification.
+struct ThreadMediaCandidate {
+    msg_id: String,
+    sender: String,
+    text: String,
+    msg_type: String,
+    ts: i64,
+    raw_json: String,
+    has_backup_media: bool,
+}
+
+/// Encode the keyset cursor for a thread media page.
+fn format_thread_media_cursor(ts: i64, msg_id: &str) -> String {
+    format!("{ts}|{msg_id}")
+}
+
+/// Decode a thread media page cursor produced by [`format_thread_media_cursor`].
+fn parse_thread_media_cursor(raw: &str) -> Result<(i64, String)> {
+    let invalid = || anyhow::anyhow!("Con trỏ trang media không hợp lệ");
+    let (ts, msg_id) = raw.split_once('|').ok_or_else(invalid)?;
+    let ts: i64 = ts.parse().map_err(|_| invalid())?;
+    Ok((ts, msg_id.to_string()))
+}
+
+/// First http(s) URL inside free text, trimmed of trailing punctuation.
+fn first_http_url(text: &str) -> Option<String> {
+    let pos = text.find("https://").or_else(|| text.find("http://"))?;
+    let after = &text[pos..];
+    let end = after.find(char::is_whitespace).unwrap_or(after.len());
+    let candidate = after[..end].trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | ';' | '>' | '.'));
+    (!candidate.is_empty()).then(|| candidate.to_string())
+}
+
+/// Classify one persisted message into the row shape of `category`, mirroring the
+/// photo/file/link rules the in-memory drawer used (`is_zalo_photo_message`,
+/// `is_zalo_file_or_video_message`) but working from the stored payload alone.
+fn classify_thread_media_row(
+    c: &ThreadMediaCandidate,
+    category: ThreadMediaCategory,
+) -> Option<ThreadMediaRow> {
+    let meta: serde_json::Value =
+        serde_json::from_str(&c.raw_json).unwrap_or(serde_json::Value::Null);
+    let field = |key: &str| {
+        meta.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let link_url = field("link_url");
+    let link_title = field("link_title");
+    let link_thumb = field("link_thumb");
+    let link_src = field("link_src");
+    let photo_original_url = field("photo_original_url");
+    let is_sticker = meta.get("stickerId").is_some()
+        || (meta.get("id").is_some() && meta.get("type").is_some());
+    let is_location = meta.get("location").is_some();
+    let size_bytes = ["totalSize", "fileSize", "size"]
+        .iter()
+        .find_map(|key| meta.get(*key).and_then(|v| v.as_u64()));
+    let text = c.text.trim();
+    let lower_type = c.msg_type.to_ascii_lowercase();
+    let src = link_src.as_deref();
+    let backup_ref = c.has_backup_media.then(|| format!("backup-media:{}", c.msg_id));
+
+    let text_url = first_http_url(text);
+    let photo_thumb = link_thumb
+        .as_deref()
+        .filter(|u| crate::chat::is_zalo_photo_cdn_url(u))
+        .map(str::to_string)
+        .or_else(|| {
+            link_url
+                .as_deref()
+                .filter(|u| crate::chat::is_zalo_photo_cdn_url(u))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            text_url
+                .as_deref()
+                .filter(|u| crate::chat::is_zalo_photo_cdn_url(u))
+                .map(str::to_string)
+        });
+
+    let is_video = lower_type.contains("video")
+        || src == Some("Video Zalo")
+        || text.starts_with("[Video]")
+        || link_url.as_deref().is_some_and(|u| {
+            let l = u.to_ascii_lowercase();
+            l.ends_with(".mp4")
+                || l.ends_with(".mov")
+                || l.ends_with(".mkv")
+                || l.ends_with(".webm")
+                || l.contains("video-")
+        });
+    let is_voice = text.starts_with("[Tin nhắn thoại]");
+    let is_file_like = is_video
+        || is_voice
+        || lower_type.contains("file")
+        || src == Some("Tập tin Zalo")
+        || text.starts_with("[Tập tin]")
+        || link_url.as_deref().is_some_and(|u| {
+            let l = u.to_ascii_lowercase();
+            l.contains("/renewmedia") || l.contains(".dlmd.me")
+        });
+    let photo_marker = src == Some("Hình ảnh Zalo")
+        || text == "[Hình ảnh]"
+        || text.starts_with("[Hình ảnh] ");
+    let is_photo =
+        !is_sticker && !is_location && !is_file_like && (photo_marker || photo_thumb.is_some());
+
+    let row_url = backup_ref
+        .clone()
+        .or_else(|| link_url.clone())
+        .or_else(|| photo_original_url.clone())
+        .or_else(|| text_url.clone())
+        .unwrap_or_default();
+    let display_time = if c.ts > 0 {
+        crate::clock::message_time(c.ts)
+    } else {
+        String::new()
+    };
+    let size_label = size_bytes.map(crate::chat::format_file_size).unwrap_or_default();
+    let file_name = |fallback: &str| {
+        let resolved = crate::chat::resolve_attachment_file_name(
+            link_title.as_deref(),
+            text,
+            link_url.as_deref().unwrap_or_default(),
+        );
+        if resolved.trim().is_empty() {
+            link_title
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| fallback.to_string())
+        } else {
+            resolved
+        }
+    };
+    let base = ThreadMediaRow {
+        msg_id: c.msg_id.clone(),
+        kind: ThreadMediaKind::Other,
+        url: row_url,
+        thumb_url: String::new(),
+        name: String::new(),
+        size_label,
+        time_label: display_time,
+        ts: c.ts,
+        sender: c.sender.clone(),
+    };
+
+    match category {
+        ThreadMediaCategory::PhotosVideos => {
+            if is_photo {
+                let thumb = photo_thumb.or_else(|| backup_ref.clone()).unwrap_or_default();
+                let full = link_url
+                    .clone()
+                    .filter(|u| crate::chat::is_safe_external_image_url(u))
+                    .or_else(|| {
+                        crate::chat::is_safe_external_image_url(&thumb).then(|| thumb.clone())
+                    })
+                    .or_else(|| backup_ref.clone())
+                    .unwrap_or_else(|| thumb.clone());
+                Some(ThreadMediaRow {
+                    kind: ThreadMediaKind::Photo,
+                    url: full,
+                    thumb_url: thumb,
+                    name: link_title
+                        .clone()
+                        .unwrap_or_else(|| "Hình ảnh đã chia sẻ".to_string()),
+                    ..base
+                })
+            } else if is_video {
+                Some(ThreadMediaRow {
+                    kind: ThreadMediaKind::Video,
+                    name: file_name("Video đã chia sẻ"),
+                    ..base
+                })
+            } else {
+                None
+            }
+        }
+        ThreadMediaCategory::Files => {
+            if is_file_like {
+                Some(ThreadMediaRow {
+                    kind: if is_video {
+                        ThreadMediaKind::Video
+                    } else if is_voice {
+                        ThreadMediaKind::Voice
+                    } else {
+                        ThreadMediaKind::File
+                    },
+                    name: file_name("Tập tin đã chia sẻ"),
+                    ..base
+                })
+            } else {
+                None
+            }
+        }
+        ThreadMediaCategory::Links => {
+            let link_target = link_url
+                .clone()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .or(text_url);
+            match link_target {
+                Some(url) if !is_sticker && !is_photo && !is_file_like
+                    && !crate::chat::is_zalo_photo_cdn_url(&url) =>
+                {
+                    Some(ThreadMediaRow {
+                        kind: ThreadMediaKind::Link,
+                        name: link_title.clone().unwrap_or_else(|| url.clone()),
+                        url,
+                        ..base
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5655,5 +6034,169 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    fn stored_media(
+        msg_id: &str,
+        thread: &str,
+        ts: i64,
+        text: &str,
+        msg_type: &str,
+        raw: &str,
+    ) -> StoredMessage {
+        StoredMessage {
+            msg_id: msg_id.into(),
+            thread_id: thread.into(),
+            sender_id: "s1".into(),
+            sender_name: "Người gửi".into(),
+            text: text.into(),
+            msg_type: msg_type.into(),
+            ts,
+            is_outgoing: false,
+            raw_json: raw.into(),
+        }
+    }
+
+    #[test]
+    fn thread_media_page_pages_without_gaps_or_duplicates() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        for i in 0..5 {
+            store
+                .upsert_message(&stored_media(
+                    &format!("m{i}"),
+                    "t1",
+                    1000 + i,
+                    "[Hình ảnh]",
+                    "chat.photo",
+                    r#"{"link_url":"https://photo.example/p.jpg"}"#,
+                ))
+                .unwrap();
+        }
+        let first = store
+            .load_thread_media_page("t1", ThreadMediaCategory::PhotosVideos, None, 2)
+            .unwrap();
+        assert_eq!(first.rows.len(), 2);
+        assert_eq!(first.rows[0].msg_id, "m4");
+        assert_eq!(first.rows[1].msg_id, "m3");
+        assert!(first.has_more);
+        let cursor = first.next_cursor.clone().unwrap();
+
+        store
+            .upsert_message(&stored_media(
+                "m_new",
+                "t1",
+                9000,
+                "[Hình ảnh]",
+                "chat.photo",
+                r#"{"link_url":"https://photo.example/new.jpg"}"#,
+            ))
+            .unwrap();
+        let second = store
+            .load_thread_media_page(
+                "t1",
+                ThreadMediaCategory::PhotosVideos,
+                Some(&cursor),
+                2,
+            )
+            .unwrap();
+        assert_eq!(second.rows.len(), 2);
+        assert_eq!(second.rows[0].msg_id, "m2");
+        assert_eq!(second.rows[1].msg_id, "m1");
+        assert!(second.has_more);
+        let third = store
+            .load_thread_media_page(
+                "t1",
+                ThreadMediaCategory::PhotosVideos,
+                second.next_cursor.as_deref(),
+                2,
+            )
+            .unwrap();
+        assert_eq!(third.rows.len(), 1);
+        assert_eq!(third.rows[0].msg_id, "m0");
+        assert!(!third.has_more);
+        assert!(third.next_cursor.is_none());
+    }
+
+    #[test]
+    fn thread_media_page_classifies_categories_from_stored_payload() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store
+            .upsert_message(&stored_media(
+                "p1",
+                "t1",
+                10,
+                "[Hình ảnh]",
+                "chat.photo",
+                r#"{"link_url":"https://photo.example/p.jpg","link_thumb":"https://photo.example/t.jpg"}"#,
+            ))
+            .unwrap();
+        store
+            .upsert_message(&stored_media(
+                "v1",
+                "t1",
+                20,
+                "[Video]",
+                "chat.video",
+                r#"{"link_url":"https://file.example/v.mp4"}"#,
+            ))
+            .unwrap();
+        store
+            .upsert_message(&stored_media(
+                "f1",
+                "t1",
+                30,
+                "[Tập tin] bao-cao.pdf",
+                "chat.file",
+                r#"{"link_url":"https://file.example/bao-cao.pdf","link_title":"bao-cao.pdf","fileSize":2048}"#,
+            ))
+            .unwrap();
+        store
+            .upsert_message(&stored_media(
+                "l1",
+                "t1",
+                40,
+                "đọc https://news.example/bai-viet",
+                "chat.text",
+                r#"{"link_url":"https://news.example/bai-viet","link_title":"Bài viết"}"#,
+            ))
+            .unwrap();
+
+        let photos = store
+            .load_thread_media_page("t1", ThreadMediaCategory::PhotosVideos, None, 20)
+            .unwrap();
+        assert_eq!(
+            photos.rows.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["v1", "p1"]
+        );
+        assert_eq!(photos.rows[1].kind, ThreadMediaKind::Photo);
+        assert_eq!(photos.rows[1].thumb_url, "https://photo.example/t.jpg");
+        assert_eq!(photos.rows[0].kind, ThreadMediaKind::Video);
+
+        let files = store
+            .load_thread_media_page("t1", ThreadMediaCategory::Files, None, 20)
+            .unwrap();
+        assert_eq!(
+            files.rows.iter().map(|r| r.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["f1", "v1"]
+        );
+        assert_eq!(files.rows[0].name, "bao-cao.pdf");
+        assert!(!files.rows[0].size_label.is_empty());
+
+        let links = store
+            .load_thread_media_page("t1", ThreadMediaCategory::Links, None, 20)
+            .unwrap();
+        assert_eq!(links.rows.len(), 1);
+        assert_eq!(links.rows[0].msg_id, "l1");
+        assert_eq!(links.rows[0].url, "https://news.example/bai-viet");
+        assert_eq!(links.rows[0].name, "Bài viết");
+
+        assert!(store
+            .load_thread_media_page(
+                "t1",
+                ThreadMediaCategory::Links,
+                Some("không-phải-cursor"),
+                20
+            )
+            .is_err());
     }
 }

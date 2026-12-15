@@ -140,6 +140,13 @@ pub enum WireCmd {
         have: usize,
         user_initiated: bool,
     },
+    LoadThreadMediaPage {
+        thread_id: String,
+        category: crate::store::ThreadMediaCategory,
+        cursor: Option<String>,
+        limit: usize,
+        request_seq: u64,
+    },
     SendMessage {
         to_id: String,
         text: String,
@@ -200,6 +207,20 @@ impl std::fmt::Debug for WireCmd {
                 .field("is_group", is_group)
                 .field("have", have)
                 .field("user_initiated", user_initiated)
+                .finish(),
+            WireCmd::LoadThreadMediaPage {
+                thread_id,
+                category,
+                cursor,
+                limit,
+                request_seq,
+            } => f
+                .debug_struct("LoadThreadMediaPage")
+                .field("thread_id", thread_id)
+                .field("category", category)
+                .field("cursor", cursor)
+                .field("limit", limit)
+                .field("request_seq", request_seq)
                 .finish(),
             WireCmd::SendMessage { .. } => write!(f, "SendMessage{{..}}"),
             WireCmd::SendSeen {
@@ -1051,6 +1072,19 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             have: *have,
             user_initiated: *user_initiated,
         },
+        WorkerCmd::LoadThreadMediaPage {
+            thread_id,
+            category,
+            cursor,
+            limit,
+            request_seq,
+        } => WireCmd::LoadThreadMediaPage {
+            thread_id: thread_id.clone(),
+            category: *category,
+            cursor: cursor.clone(),
+            limit: *limit,
+            request_seq: *request_seq,
+        },
         WorkerCmd::SendMessage {
             to_id,
             text,
@@ -1195,6 +1229,19 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_group,
             have,
             user_initiated,
+        },
+        WireCmd::LoadThreadMediaPage {
+            thread_id,
+            category,
+            cursor,
+            limit,
+            request_seq,
+        } => WorkerCmd::LoadThreadMediaPage {
+            thread_id,
+            category,
+            cursor,
+            limit,
+            request_seq,
         },
         WireCmd::SendMessage {
             to_id,
@@ -2074,6 +2121,13 @@ mod tests {
                 is_group: true,
                 have: 300,
                 user_initiated: true,
+            },
+            WireCmd::LoadThreadMediaPage {
+                thread_id: "t1".to_string(),
+                category: crate::store::ThreadMediaCategory::PhotosVideos,
+                cursor: Some("1000|m1".to_string()),
+                limit: 30,
+                request_seq: 7,
             },
             WireCmd::SendMessage {
                 to_id: "t1".to_string(),
