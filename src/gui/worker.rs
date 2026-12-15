@@ -6,6 +6,24 @@ pub(super) static KNOWN_THREADS: std::sync::Mutex<(String, u64, Vec<(String, Str
 pub(super) static VANISH_THREADS: std::sync::Mutex<(String, u64, Vec<String>)> =
     std::sync::Mutex::new((String::new(), 0, Vec::new()));
 
+/// Roster freshness resync cadence, counted in ticks of the existing 1.2 s poll
+/// ticker (~10 minutes). A daemon-performed friend/group mutation marks the
+/// roster dirty and resyncs on the next tick, so the daemon stays the only
+/// roster sync owner in two-process mode.
+const ROSTER_SYNC_EVERY_TICKS: u32 = 500;
+
+/// Set when a friend/group mutation completed and the roster cache must resync.
+static ROSTER_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Guards against overlapping roster resyncs (one diff writer at a time).
+static ROSTER_SYNC_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Mark the roster cache stale after a daemon-performed friend/group mutation.
+fn mark_roster_dirty() {
+    ROSTER_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+}
+
 static RECEIVE_BETA_UPDATES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2030,6 +2048,73 @@ fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<
     })
 }
 
+/// One diff-only roster resync: fetch membership ids through the existing roster
+/// calls, diff them against the SQLite roster cache, persist only the deltas, and
+/// emit `RosterUpdated` so the GUI refreshes contacts/thread-list caches.
+///
+/// Only membership ids are compared: display-name/avatar freshness belongs to the
+/// profile loop, so profile-only differences never produce a delta here.
+async fn resync_roster_once(s: Session, gui_tx: GuiTx) {
+    let uin = active_session_uin(&s);
+    if uin.is_empty() {
+        return;
+    }
+    let epoch = crate::account_manager::account_epoch();
+    let (fetched_friends, fetched_groups) = match crate::chat::fetch_roster_ids(&s).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            crate::logger::log_error("gui::roster_resync", &e.to_string());
+            return;
+        }
+    };
+    if fetched_friends.is_empty() && fetched_groups.is_empty() {
+        return;
+    }
+    let db_path = crate::store::db_path_for_account(&uin);
+    let store_uin = uin.clone();
+    let persisted = tokio::task::spawn_blocking(move || {
+        crate::chat::with_account_storage_lock(
+            || -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> {
+                let mut store = crate::store::MessageStore::open(&db_path)?;
+                store.ensure_storage_owner(&store_uin)?;
+                let (cached_friends, cached_groups) = store.roster_cache_load();
+                let (added_friends, removed_friends) =
+                    crate::chat::roster_membership_delta(&cached_friends, &fetched_friends);
+                let (added_groups, removed_groups) =
+                    crate::chat::roster_membership_delta(&cached_groups, &fetched_groups);
+                store.roster_cache_apply(
+                    &added_friends,
+                    &removed_friends,
+                    &added_groups,
+                    &removed_groups,
+                )?;
+                Ok((added_friends, removed_friends, added_groups, removed_groups))
+            },
+        )
+    })
+    .await;
+    let Ok(Ok((added_friends, removed_friends, added_groups, removed_groups))) = persisted else {
+        return;
+    };
+    if added_friends.is_empty()
+        && removed_friends.is_empty()
+        && added_groups.is_empty()
+        && removed_groups.is_empty()
+    {
+        return;
+    }
+    if session_matches_activation(&s, &uin, epoch) {
+        let _ = gui_tx.send(GuiEvent::RosterUpdated {
+            account: uin,
+            epoch,
+            added_friends,
+            removed_friends,
+            added_groups,
+            removed_groups,
+        });
+    }
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -2392,11 +2477,38 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
                 // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
                 // carry live/offline pushes instead of hammering HTTP `lp_chat` every 1.2 s.
-                tokio::spawn(async {
+                let session_tick = session.clone();
+                let gui_tx_tick = gui_tx.clone();
+                tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(1200));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut roster_ticks: u32 = 0;
                     loop {
                         tick.tick().await;
+                        roster_ticks = roster_ticks.wrapping_add(1);
+                        let roster_due = roster_ticks >= ROSTER_SYNC_EVERY_TICKS;
+                        let roster_dirty =
+                            ROSTER_DIRTY.load(std::sync::atomic::Ordering::Acquire);
+                        if (roster_due || roster_dirty)
+                            && !crate::account_manager::active_uin().is_empty()
+                            && !ROSTER_SYNC_RUNNING
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            let s_roster = session_tick.lock().await.clone();
+                            if s_roster.login.is_some() {
+                                roster_ticks = 0;
+                                ROSTER_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+                                let gui_tx_roster = gui_tx_tick.clone();
+                                tokio::spawn(async move {
+                                    resync_roster_once(s_roster, gui_tx_roster).await;
+                                    ROSTER_SYNC_RUNNING
+                                        .store(false, std::sync::atomic::Ordering::Release);
+                                });
+                            } else {
+                                ROSTER_SYNC_RUNNING
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
                         if crate::socket::is_connected() {
                             continue;
                         }
@@ -4044,6 +4156,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                                 match res {
                                     Ok(_) => {
+                                        mark_roster_dirty();
                                         let _ = gui_tx_clone.send(GuiEvent::GroupLeft {
                                             uin,
                                             activation_gen,
@@ -7536,6 +7649,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 match crate::chat::accept_friend_request(&s, &user_id).await {
                                     Ok(_) => {
+                                        mark_roster_dirty();
                                         let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
                                             user_id,
                                             status: crate::chat::FriendshipStatus::Friend,
@@ -7565,6 +7679,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .await
                                     .is_ok()
                                 {
+                                    mark_roster_dirty();
                                     let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
                                         user_id,
                                         status: crate::chat::FriendshipStatus::Stranger,
@@ -7585,6 +7700,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 if crate::chat::undo_friend_request(&s, &user_id).await.is_ok() {
+                                    mark_roster_dirty();
                                     let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
                                         user_id,
                                         status: crate::chat::FriendshipStatus::Stranger,
@@ -7606,6 +7722,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 // Check if there is an incoming request we can accept directly
                                 if crate::chat::accept_friend_request(&s, &user_id).await.is_ok() {
+                                    mark_roster_dirty();
                                     let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
                                         user_id,
                                         status: crate::chat::FriendshipStatus::Friend,
@@ -7626,6 +7743,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await
                                 {
                                     Ok(_) => {
+                                        mark_roster_dirty();
                                         let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
                                             user_id: user_id.clone(),
                                             status: crate::chat::FriendshipStatus::OutgoingPending,

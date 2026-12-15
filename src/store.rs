@@ -1797,6 +1797,110 @@ impl MessageStore {
             .unwrap_or_default()
     }
 
+    /// Roster cache key under `thread_data` for friend memberships.
+    const ROSTER_FRIEND_KEY: &str = "roster_friend";
+
+    /// Roster cache key under `thread_data` for group memberships.
+    const ROSTER_GROUP_KEY: &str = "roster_group";
+
+    /// Load the cached roster membership ids `(friends, groups)` from `thread_data`.
+    ///
+    /// The roster cache is one KV row per id (`roster_friend`/`roster_group`), so it
+    /// reuses the existing thread KV table without a schema change. A missing table
+    /// reads as an empty roster.
+    pub fn roster_cache_load(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut friends = std::collections::HashSet::new();
+        let mut groups = std::collections::HashSet::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT thread_id, key FROM thread_data WHERE key IN (?1, ?2)",
+        ) else {
+            return (friends, groups);
+        };
+        let rows = stmt.query_map(
+            params![Self::ROSTER_FRIEND_KEY, Self::ROSTER_GROUP_KEY],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        );
+        if let Ok(rows) = rows {
+            for (id, key) in rows.flatten() {
+                if id.is_empty() {
+                    continue;
+                }
+                if key == Self::ROSTER_FRIEND_KEY {
+                    friends.insert(id);
+                } else {
+                    groups.insert(id);
+                }
+            }
+        }
+        (friends, groups)
+    }
+
+    /// Persist only roster membership deltas: each added id upserts one KV row and
+    /// each removed id deletes its row, so an unchanged roster writes nothing.
+    pub fn roster_cache_apply(
+        &mut self,
+        added_friends: &[String],
+        removed_friends: &[String],
+        added_groups: &[String],
+        removed_groups: &[String],
+    ) -> Result<()> {
+        if added_friends.is_empty()
+            && removed_friends.is_empty()
+            && added_groups.is_empty()
+            && removed_groups.is_empty()
+        {
+            return Ok(());
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        let now = crate::login::unix_now();
+        for id in removed_friends {
+            Self::roster_cache_write(&self.conn, id, Self::ROSTER_FRIEND_KEY, now, false)?;
+        }
+        for id in removed_groups {
+            Self::roster_cache_write(&self.conn, id, Self::ROSTER_GROUP_KEY, now, false)?;
+        }
+        for id in added_friends {
+            Self::roster_cache_write(&self.conn, id, Self::ROSTER_FRIEND_KEY, now, true)?;
+        }
+        for id in added_groups {
+            Self::roster_cache_write(&self.conn, id, Self::ROSTER_GROUP_KEY, now, true)?;
+        }
+        Ok(())
+    }
+
+    /// Upsert or delete one roster cache row.
+    fn roster_cache_write(
+        conn: &Connection,
+        id: &str,
+        key: &str,
+        now: i64,
+        insert: bool,
+    ) -> Result<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        if insert {
+            conn.execute(
+                "INSERT INTO thread_data (thread_id, key, value_json, updated_at)
+                 VALUES (?1, ?2, '1', ?3)
+                 ON CONFLICT(thread_id, key) DO UPDATE SET value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+                params![id, key, now],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM thread_data WHERE thread_id = ?1 AND key = ?2",
+                params![id, key],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Ghi 1 dòng log chạy script; giữ tối đa 200 dòng/thread (xoá cũ nhất).
     pub fn push_script_log(&mut self, thread_id: &str, name: &str, level: &str, msg: &str) -> Result<()> {
         if thread_id.is_empty() { return Ok(()); }
@@ -5655,5 +5759,41 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    #[test]
+    fn roster_cache_persists_only_deltas() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store
+            .roster_cache_apply(&["f1".to_string()], &[], &["g1".to_string()], &[])
+            .unwrap();
+        let (friends, groups) = store.roster_cache_load();
+        assert_eq!(friends, ["f1".to_string()].into_iter().collect());
+        assert_eq!(groups, ["g1".to_string()].into_iter().collect());
+
+        store
+            .roster_cache_apply(
+                &["f2".to_string()],
+                &["f1".to_string()],
+                &[],
+                &["g1".to_string()],
+            )
+            .unwrap();
+        let (friends, groups) = store.roster_cache_load();
+        assert_eq!(friends, ["f2".to_string()].into_iter().collect());
+        assert!(groups.is_empty());
+        let rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM thread_data WHERE key IN ('roster_friend', 'roster_group')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "removed ids delete their row instead of accumulating");
+
+        store.roster_cache_apply(&[], &[], &[], &[]).unwrap();
+        let (friends, _) = store.roster_cache_load();
+        assert_eq!(friends, ["f2".to_string()].into_iter().collect());
     }
 }

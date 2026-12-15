@@ -886,6 +886,16 @@ pub enum GuiEvent {
         epoch: u64,
         ids: HashSet<String>,
     },
+    /// Diff-only roster refresh relayed from the daemon: membership ids that
+    /// changed since the last sync. Consumed from cache only, never the network.
+    RosterUpdated {
+        account: String,
+        epoch: u64,
+        added_friends: Vec<String>,
+        removed_friends: Vec<String>,
+        added_groups: Vec<String>,
+        removed_groups: Vec<String>,
+    },
     ThreadsUpdated {
         account: String,
         epoch: u64,
@@ -5603,6 +5613,30 @@ impl ZaloGuiApp {
                         ids,
                     }
                 }
+                GuiEvent::RosterUpdated {
+                    account,
+                    epoch,
+                    added_friends,
+                    removed_friends,
+                    added_groups,
+                    removed_groups,
+                } => {
+                    if !event_matches_active
+                        || self.user_uin != account
+                        || self.active_account_epoch != epoch
+                        || cur_epoch != epoch
+                    {
+                        continue;
+                    }
+                    GuiEvent::RosterUpdated {
+                        account,
+                        epoch,
+                        added_friends,
+                        removed_friends,
+                        added_groups,
+                        removed_groups,
+                    }
+                }
                 GuiEvent::MuteSnapshotSynced {
                     account,
                     epoch,
@@ -5857,6 +5891,42 @@ impl ZaloGuiApp {
                                 t.presentation.is_friend = Some(self.friend_ids.contains(&t.id));
                             }
                         }
+                        self.thread_list_cache = None;
+                    }
+                }
+                GuiEvent::RosterUpdated {
+                    added_friends,
+                    removed_friends,
+                    added_groups,
+                    removed_groups,
+                    ..
+                } => {
+                    let mut friend_set_changed = false;
+                    for id in removed_friends {
+                        friend_set_changed |= self.friend_ids.remove(&id);
+                    }
+                    for id in added_friends {
+                        friend_set_changed |= self.friend_ids.insert(id);
+                    }
+                    if friend_set_changed {
+                        for t in &mut self.threads {
+                            if !t.is_group
+                                && !crate::chat::is_cloud_thread(t, &self.send2me_id)
+                                && !crate::chat::is_oa_or_system_thread(t)
+                            {
+                                t.presentation.is_friend = Some(self.friend_ids.contains(&t.id));
+                            }
+                        }
+                    }
+                    for id in &removed_groups {
+                        if self.archived_state.on_group_left(id) {
+                            self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        }
+                    }
+                    if friend_set_changed
+                        || !added_groups.is_empty()
+                        || !removed_groups.is_empty()
+                    {
                         self.thread_list_cache = None;
                     }
                 }
