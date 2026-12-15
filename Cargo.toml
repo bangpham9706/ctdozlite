@@ -62,6 +62,7 @@ hayro = "0.10.0"
 resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
 ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
 ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
+ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
