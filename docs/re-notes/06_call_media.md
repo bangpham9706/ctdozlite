@@ -5,6 +5,7 @@
 - ZRTP UDP keepalive: implemented and verified against live Zalo relay servers (`parse_zrtp_init_response` extracts `res=0`, `token`, and `"public_ip|public_port"`).
 - Audio I/O: Phase 1 done — `src/audio.rs` provides `AudioHandle` (mic->speaker pass-through on a dedicated thread, Send-safe). Wired into call connect (AnswerCall accept + incoming "answer" status 0) and released on EndCall/timeout.
 - Network media (`src/media.rs`, Opus/RTP over the call UDP socket): implemented and wired into `CallBridge`.
+- Inbound audio jitter buffer: per-SSRC, RTP-timestamp paced, adaptive 40–200 ms target, Opus normal/FEC/PLC decode, `AJB` voip.log counters. NetEq time stretching (Accelerate/PreemptiveExpand/Merge/Expand), RED, CNG/DTMF, RTX handling and audio NACK generation (NACKAud) remain follow-ups.
 
 ## Phase 2 plan
 1. Encode captured mic PCM (16 kHz mono) with Opus (`opus` crate, 20 ms frames).
