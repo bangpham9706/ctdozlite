@@ -9,12 +9,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::account_manager;
-use crate::ipc::{self, ClientMsg, Envelope, ServerMsg};
+use crate::ipc::{self, ClientMsg, Envelope, ServerMsg, WireCmd};
 
 use super::worker::WORKER_TX;
 use super::{
@@ -67,6 +68,35 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// frame; the token makes it drop that frame instead of injecting it into the
 /// next connection's GUI state.
 static CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Queue endpoint for `SyncDaemonPrefs` frames, installed by [`install`].
+///
+/// Prefs bypass the `WorkerCmd` pump: there is no worker command for them
+/// (the daemon bridge consumes the wire form), and the manager coalesces
+/// queued syncs so only the newest reaches the daemon.
+static PREFS_TX: Mutex<Option<Sender<WireCmd>>> = Mutex::new(None);
+
+/// Set once the connected daemon refused a newer wire command as unknown
+/// (a legacy daemon without `SyncDaemonPrefs`/`SetProxy` support). While set,
+/// prefs are remembered but not sent and proxy applies are dropped with the
+/// usual toast, instead of provoking a refusal per change. Cleared on the
+/// next `HelloAck`.
+static PREFS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Queue a `SyncDaemonPrefs` wire command for the manager thread.
+///
+/// Called by the GUI (remote mode) on every prefs change and once after
+/// startup; silently ignored before [`install`] (standalone mode applies
+/// prefs locally instead and never calls this).
+pub(crate) fn queue_daemon_prefs(wire: WireCmd) {
+    let tx = PREFS_TX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(tx) = tx {
+        let _ = tx.send(wire);
+    }
+}
 
 /// Whether a daemon connection is currently live (see `CONNECTED`).
 pub fn is_connected() -> bool {
@@ -302,9 +332,14 @@ pub fn install(gui_tx: GuiTx, ctx: egui::Context) {
         return;
     }
 
+    let (prefs_tx, prefs_rx) = std::sync::mpsc::channel::<WireCmd>();
+    *PREFS_TX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prefs_tx);
+
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-ipc-client".into())
-        .spawn(move || manager_loop(pump_rx, gui_tx, ctx))
+        .spawn(move || manager_loop(pump_rx, prefs_rx, gui_tx, ctx))
     {
         crate::logger::log_error("gui::ipc_client::install", &err.to_string());
     }
@@ -327,7 +362,12 @@ fn drain_for(rx: &Receiver<WorkerCmd>, gui_tx: &GuiTx, dur: Duration) {
 
 /// Owns the connection lifecycle: connect, `Hello`, forward commands, ping,
 /// and reconnect with 0.5s → 1s → 2s → 5s (cap) backoff after a loss.
-fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
+fn manager_loop(
+    rx: Receiver<WorkerCmd>,
+    prefs_rx: Receiver<WireCmd>,
+    gui_tx: GuiTx,
+    ctx: egui::Context,
+) {
     let backoffs = [
         Duration::from_millis(500),
         Duration::from_secs(1),
@@ -339,11 +379,13 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
     let mut nonce: u64 = 1;
     let mut stopped = false;
     let mut hello_want_show = true;
+    let mut last_prefs: Option<WireCmd> = None;
 
     'outer: loop {
         CONNECTED.store(false, Ordering::Release);
         let generation = CONNECTION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         if stopped {
+            while prefs_rx.try_recv().is_ok() {}
             match rx.recv() {
                 Ok(cmd) => drop_cmd(&gui_tx, &cmd),
                 Err(_) => return,
@@ -392,6 +434,24 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
             drain_for(&rx, &gui_tx, backoffs[backoff_idx]);
             backoff_idx = (backoff_idx + 1).min(backoffs.len() - 1);
             continue 'outer;
+        }
+        while let Ok(wire) = prefs_rx.try_recv() {
+            last_prefs = Some(wire);
+        }
+        if let Some(wire) = &last_prefs {
+            PREFS_UNSUPPORTED.store(false, Ordering::Release);
+            let frame = Envelope {
+                v: ipc::PROTOCOL_V,
+                seq,
+                body: ClientMsg::Cmd(wire.clone()),
+            };
+            seq += 1;
+            if ipc::write_envelope(&mut write_half, &frame).is_err() {
+                let _ = write_half.shutdown(std::net::Shutdown::Both);
+                drain_for(&rx, &gui_tx, backoffs[backoff_idx]);
+                backoff_idx = (backoff_idx + 1).min(backoffs.len() - 1);
+                continue 'outer;
+            }
         }
         // No read timeout on the live connection (see NO_FRAME_TIMEOUT):
         // the reader blocks in `read_exact` and the manager enforces
@@ -480,6 +540,28 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                 }
             }
 
+            let mut newest_prefs: Option<WireCmd> = None;
+            while let Ok(wire) = prefs_rx.try_recv() {
+                newest_prefs = Some(wire);
+            }
+            if let Some(wire) = newest_prefs {
+                last_prefs = Some(wire.clone());
+                if !PREFS_UNSUPPORTED.load(Ordering::Acquire) {
+                    let frame = Envelope {
+                        v: ipc::PROTOCOL_V,
+                        seq,
+                        body: ClientMsg::Cmd(wire),
+                    };
+                    seq += 1;
+                    if ipc::write_envelope(&mut write_half, &frame).is_err() {
+                        let _ = gui_tx
+                            .send(GuiEvent::StatusUpdate(DISCONNECTED_MSG.to_string()));
+                        let _ = write_half.shutdown(std::net::Shutdown::Both);
+                        break 'conn;
+                    }
+                }
+            }
+
             match rx.recv_timeout(POLL_SLICE) {
                 Ok(cmd) => {
                     // M1 choke point: Logout is never forwarded, the daemon
@@ -489,6 +571,13 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                             .send(GuiEvent::StatusUpdate(REMOTE_ACCOUNT_GATE_MSG.to_string()));
                     } else {
                         let write_err = match super::ipc_convert::worker_cmd_to_wire(&cmd) {
+                            Some(wire)
+                                if PREFS_UNSUPPORTED.load(Ordering::Acquire)
+                                    && matches!(wire, WireCmd::SetProxy { .. }) =>
+                            {
+                                drop_cmd(&gui_tx, &cmd);
+                                false
+                            }
                             Some(wire) => {
                                 let frame = Envelope {
                                     v: ipc::PROTOCOL_V,
@@ -584,6 +673,7 @@ fn reader_loop(
                             let _ = disc_tx.send(Disc::UnsupportedProtocol);
                             return;
                         }
+                        PREFS_UNSUPPORTED.store(false, Ordering::Release);
                     }
                     ServerMsg::SnapshotBegin {
                         account,
@@ -706,15 +796,35 @@ fn reader_loop(
                             leave_background_mode(&ctx);
                         }
                     }
-                    ServerMsg::OpenThread { thread_id } => {
+                    ServerMsg::OpenThread {
+                        thread_id,
+                        reply_focus,
+                    } => {
                         if gui.live() {
+                            if reply_focus {
+                                crate::os_notify::request_banner_reply_focus(
+                                    thread_id.clone(),
+                                );
+                            }
                             request_open_thread(thread_id);
                             leave_background_mode(&ctx);
                         }
                     }
                     ServerMsg::Pong { .. } => {}
                     ServerMsg::Error { code, message } => {
-                        gui.send(GuiEvent::StatusUpdate(message));
+                        if code == ipc::ERR_UNKNOWN_MESSAGE {
+                            // Refusal is not a loop: silence further prefs
+                            // until the next handshake.
+                            if !PREFS_UNSUPPORTED.swap(true, Ordering::AcqRel) {
+                                crate::logger::log_error(
+                                    "gui::ipc_client::reader",
+                                    "tiến trình nền từ chối lệnh không được hỗ trợ; ngừng đồng bộ prefs tới khi kết nối lại",
+                                );
+                                gui.send(GuiEvent::StatusUpdate(UNSUPPORTED_MSG.to_string()));
+                            }
+                        } else {
+                            gui.send(GuiEvent::StatusUpdate(message));
+                        }
                         if code == ipc::ERR_BUSY {
                             let _ = disc_tx.send(Disc::Busy);
                             return;

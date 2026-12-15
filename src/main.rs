@@ -45,12 +45,14 @@ fn main() -> Result<()> {
     let daemon_role = args.iter().any(|a| a == "--daemon");
     let standalone = args.iter().any(|a| a == "--standalone");
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
+    // `--open-thread <id>` or `ctdozlite://open/<id>`: the conversation to
+    // open. A following flag is not an id, and empty/"0" name nothing.
     let open_thread = args
         .iter()
         .position(|a| a == "--open-thread")
         .and_then(|index| args.get(index + 1))
-        .filter(|value| !value.starts_with('-') && !value.is_empty() && value.as_str() != "0")
-        .cloned();
+        .and_then(|value| single_instance::open_target(value))
+        .or_else(|| args.iter().find_map(|arg| deeplink_open_thread(arg)));
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -327,7 +329,8 @@ fn main() -> Result<()> {
                     if hidden {
                         return Ok(());
                     }
-                    match single_instance::notify_running(here) {
+                    // Exits right away: the in-memory log would lose this.
+                    match single_instance::notify_running_open(here, open_thread.as_deref()) {
                         Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
                         Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
                     }
@@ -531,6 +534,16 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
+        // Restore saved bounds before mapping; the first frame clamps them. Wayland compositors may ignore restored position (best effort there; size and maximized still apply).
+        if !hidden {
+            if let Some(geometry) = background::persisted_window_geometry() {
+                if geometry.is_sane() {
+                    viewport = viewport
+                        .with_inner_size([geometry.width, geometry.height])
+                        .with_position([geometry.x, geometry.y]);
+                }
+            }
+        }
         // A hidden launch starts 1x1: eframe maps the window for one frame
         // before hiding it. Without a session it stays visible for QR login,
         // and a visible remote viewer keeps the normal restore size.
@@ -567,7 +580,12 @@ fn main() -> Result<()> {
                 if let Some(guard) = show_target {
                     let ctx = cc.egui_ctx.clone();
                     single_instance::set_show_window_handler(gui::leave_background_mode);
-                    guard.spawn_show_listener(move || single_instance::show_window(&ctx));
+                    guard.spawn_show_listener_with(move |thread| {
+                        if let Some(thread) = thread {
+                            gui::request_open_thread(thread);
+                        }
+                        single_instance::show_window(&ctx);
+                    });
                 }
                 let app =
                     gui::ZaloGuiApp::new(cc, app_session, dev_mode, Vec::new(), hidden, remote);
@@ -776,6 +794,23 @@ fn main() -> Result<()> {
 
     Ok(())
     })
+}
+
+/// Conversation named by a `ctdozlite://open/<tid>` link, if `arg` is one.
+///
+/// On macOS this is currently registration-only: `packaging/macos/Info.plist`
+/// declares the `ctdozlite` URL scheme, but no `kAEGetURL` Apple Event
+/// handler is registered yet, so links opened from other apps never reach
+/// this argv parser there (the in-app dispatch below is inert on macOS
+/// until then). Blocked plan: register the Apple Event handler in the
+/// native macOS glue and route the URL through this parser into
+/// `gui::request_open_thread`; do not claim deeplink support on macOS
+/// before that lands.
+fn deeplink_open_thread(arg: &str) -> Option<String> {
+    let rest = arg.strip_prefix("ctdozlite://")?;
+    let rest = rest.strip_prefix("open/")?;
+    let tid = rest.split(['?', '#']).next().unwrap_or_default();
+    single_instance::open_target(tid)
 }
 
 /// Command-line modes that decide whether this launch ends in the GUI.

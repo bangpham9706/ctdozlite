@@ -1455,18 +1455,39 @@ pub(super) fn load_default_emoji_textures(ctx: &egui::Context) -> HashMap<String
     map
 }
 
-/// Render an iOS/Zalo PC style rounded Toggle Switch in pure egui.
+/// Render an iOS/Zalo PC style rounded Toggle Switch with a generic name.
+///
+/// Callers outside Settings keep using this unnamed form; Settings toggles
+/// use [`render_toggle_switch_labeled`] so screen readers announce the
+/// setting instead of a shared "Bật/tắt".
 pub(super) fn render_toggle_switch(
     ui: &mut egui::Ui,
     value: &mut bool,
     pal: &ThemePalette,
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
+    render_toggle_switch_labeled(ui, value, pal, "Bật/tắt")
+}
+
+/// Render an iOS/Zalo PC style rounded Toggle Switch in pure egui.
+///
+/// `label` is the setting's own Vietnamese name (matching the adjacent
+/// setting text), carried as the checkbox's accessible name.
+pub(super) fn render_toggle_switch_labeled(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    pal: &ThemePalette,
+    label: &str,
+) -> egui::Response {
+    let label = label.to_owned();
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
     if resp.clicked() {
         *value = !*value;
         resp.mark_changed();
     }
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *value, label.as_str())
+    });
 
     let bg = if *value {
         if resp.hovered() {
@@ -1917,4 +1938,87 @@ pub(super) fn clickable_full_row(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
+}
+
+/// Latest OS reduced-motion preference: `-1` unknown, `0` no, `1` yes.
+static OS_REDUCED_MOTION: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+/// Map a GNOME `enable-animations` value to the reduced-motion preference.
+///
+/// Returns `None` for a missing or unrecognised value, so an unavailable schema
+/// never overrides the user's own animation setting.
+pub(crate) fn reduced_motion_from_gnome_animations(value: Option<&str>) -> Option<bool> {
+    let normalized = value
+        .map(|raw| {
+            raw.trim()
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    match normalized.as_str() {
+        "false" | "0" => Some(true),
+        "true" | "1" => Some(false),
+        _ => None,
+    }
+}
+
+/// The OS reduced-motion preference when the platform exposes one.
+///
+/// Never blocks the caller: the first call starts a probe thread and this
+/// returns the cached value (`None` until the probe lands).
+pub(crate) fn os_reduced_motion() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    ensure_linux_reduced_motion_probe();
+    match OS_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_reduced_motion_probe() {
+    use std::sync::Once;
+    static START: Once = Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            let output = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok());
+            let encoded = match reduced_motion_from_gnome_animations(output.as_deref()) {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            };
+            OS_REDUCED_MOTION.store(encoded, std::sync::atomic::Ordering::Relaxed);
+        });
+    });
+}
+
+#[cfg(test)]
+mod reduced_motion_tests {
+    use super::reduced_motion_from_gnome_animations;
+
+    #[test]
+    fn gnome_animations_false_means_reduced_motion() {
+        assert_eq!(reduced_motion_from_gnome_animations(Some("false")), Some(true));
+        assert_eq!(reduced_motion_from_gnome_animations(Some("'false'\n")), Some(true));
+        assert_eq!(reduced_motion_from_gnome_animations(Some("0")), Some(true));
+    }
+
+    #[test]
+    fn gnome_animations_true_means_motion_allowed() {
+        assert_eq!(reduced_motion_from_gnome_animations(Some("true")), Some(false));
+        assert_eq!(reduced_motion_from_gnome_animations(Some("1")), Some(false));
+    }
+
+    #[test]
+    fn unknown_values_stay_undetected() {
+        assert_eq!(reduced_motion_from_gnome_animations(None), None);
+        assert_eq!(reduced_motion_from_gnome_animations(Some("")), None);
+        assert_eq!(reduced_motion_from_gnome_animations(Some("maybe")), None);
+    }
 }

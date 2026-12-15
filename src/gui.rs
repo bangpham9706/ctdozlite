@@ -900,6 +900,11 @@ pub enum GuiEvent {
         operation: std::sync::Arc<BackupOperation>,
         result: Result<(crate::backup::BackupImportSummary, Vec<Thread>, bool), String>,
     },
+    /// Terminal response for restoring an own-format backup.
+    OwnBackupImported {
+        operation: std::sync::Arc<BackupOperation>,
+        result: Result<(crate::backup::OwnBackupImportReport, Vec<Thread>, bool), String>,
+    },
     QrReady {
         qr_login: QrLogin,
         qr_image: egui::ColorImage,
@@ -2659,6 +2664,196 @@ fn settings_default_true() -> bool {
     true
 }
 
+/// One global keyboard shortcut, shared by key handling and the Settings help list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutId {
+    Quit,
+    LockApp,
+    PrivacySettings,
+    Screenshot,
+    SearchInChat,
+}
+
+/// What a registered shortcut does when it fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutAction {
+    Quit,
+    LockApp,
+    OpenPrivacySettings,
+    TriggerScreenshot,
+    SearchInChat,
+}
+
+/// One key chord: a key plus the modifiers that must be held.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShortcutChord {
+    pub(crate) key: Key,
+    pub(crate) modifiers: egui::Modifiers,
+    pub(crate) match_mode: ShortcutMatch,
+}
+
+/// How a chord's modifiers are compared against the pressed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutMatch {
+    /// Require the chord's modifiers; extra Shift/Alt still match.
+    Logical,
+    /// Require exactly the chord's modifiers.
+    Exact,
+    /// Require the chord's modifiers to be held; ignore any extra ones.
+    Contains,
+}
+
+impl ShortcutChord {
+    /// Whether this chord is pressed in the given frame input.
+    pub(crate) fn pressed(&self, input: &egui::InputState) -> bool {
+        input.key_pressed(self.key)
+            && match self.match_mode {
+                ShortcutMatch::Logical => input.modifiers.matches_logically(self.modifiers),
+                ShortcutMatch::Exact => input.modifiers.matches_exact(self.modifiers),
+                ShortcutMatch::Contains => input.modifiers.contains(self.modifiers),
+            }
+    }
+
+    /// Human-readable chord for the Settings help list.
+    pub(crate) fn display(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.modifiers.command {
+            parts.push(if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" });
+        } else if self.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.modifiers.shift {
+            parts.push("Shift");
+        }
+        if self.modifiers.alt {
+            parts.push("Alt");
+        }
+        parts.push(self.key.name());
+        parts.join("+")
+    }
+}
+
+/// A registry entry: id → keys → action → label.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShortcutSpec {
+    pub(crate) id: ShortcutId,
+    pub(crate) chords: &'static [ShortcutChord],
+    pub(crate) action: ShortcutAction,
+    pub(crate) label: &'static str,
+}
+
+/// The single shortcut table: key handling looks ids up here and the Settings help list renders it.
+pub(crate) const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
+    ShortcutSpec {
+        id: ShortcutId::Quit,
+        chords: &[ShortcutChord {
+            key: Key::Q,
+            modifiers: egui::Modifiers::CTRL,
+            match_mode: ShortcutMatch::Logical,
+        }],
+        action: ShortcutAction::Quit,
+        label: "Thoát ứng dụng",
+    },
+    ShortcutSpec {
+        id: ShortcutId::LockApp,
+        chords: &[
+            ShortcutChord {
+                key: Key::L,
+                modifiers: egui::Modifiers::CTRL,
+                match_mode: ShortcutMatch::Exact,
+            },
+            ShortcutChord {
+                key: Key::L,
+                modifiers: egui::Modifiers::COMMAND,
+                match_mode: ShortcutMatch::Exact,
+            },
+        ],
+        action: ShortcutAction::LockApp,
+        label: "Khoá ứng dụng",
+    },
+    ShortcutSpec {
+        id: ShortcutId::PrivacySettings,
+        chords: &[
+            ShortcutChord {
+                key: Key::P,
+                modifiers: egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+            ShortcutChord {
+                key: Key::P,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+        ],
+        action: ShortcutAction::OpenPrivacySettings,
+        label: "Mở cài đặt quyền riêng tư",
+    },
+    ShortcutSpec {
+        id: ShortcutId::Screenshot,
+        chords: &[
+            ShortcutChord {
+                key: Key::A,
+                modifiers: egui::Modifiers::ALT,
+                match_mode: ShortcutMatch::Contains,
+            },
+            ShortcutChord {
+                key: Key::A,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+            ShortcutChord {
+                key: Key::X,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+        ],
+        action: ShortcutAction::TriggerScreenshot,
+        label: "Chụp màn hình",
+    },
+    ShortcutSpec {
+        id: ShortcutId::SearchInChat,
+        chords: &[ShortcutChord {
+            key: Key::F,
+            modifiers: egui::Modifiers::COMMAND,
+            match_mode: ShortcutMatch::Contains,
+        }],
+        action: ShortcutAction::SearchInChat,
+        label: "Tìm kiếm tin nhắn trong hội thoại",
+    },
+];
+
+/// Look up a registered shortcut by id.
+pub(crate) fn shortcut_spec(id: ShortcutId) -> Option<&'static ShortcutSpec> {
+    SHORTCUT_REGISTRY.iter().find(|spec| spec.id == id)
+}
+
+/// Whether the given shortcut is pressed this frame.
+pub(crate) fn shortcut_pressed(input: &egui::InputState, id: ShortcutId) -> bool {
+    shortcut_spec(id).is_some_and(|spec| spec.chords.iter().any(|chord| chord.pressed(input)))
+}
+
+/// The first shell-wide shortcut pressed this frame, in registry order.
+pub(crate) fn shell_shortcut_action(input: &egui::InputState) -> Option<ShortcutAction> {
+    SHORTCUT_REGISTRY
+        .iter()
+        .find(|spec| spec.chords.iter().any(|chord| chord.pressed(input)))
+        .map(|spec| spec.action)
+}
+
+/// Attach an accessible name to a custom-painted control.
+///
+/// Icon-only buttons draw no text, so the name repeats the Vietnamese tooltip/action wording.
+pub(crate) fn a11y_label(resp: &egui::Response, label: impl Into<String>) {
+    let label = label.into();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
+}
+
+/// Name a widget response and hand it back for further chaining.
+pub(crate) fn a11y_named(resp: egui::Response, label: impl Into<String>) -> egui::Response {
+    a11y_label(&resp, label);
+    resp
+}
+
 /// Rule lọc của 1 Chat Folder (WaveA3, Telegram-style).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -2711,42 +2906,15 @@ pub(crate) struct EditingMessage {
     pub old_text: String,
     pub draft: String,
 }
-/// Display mode for the floating notification bubble near the system tray.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TrayBubbleMode {
-    /// Rich corner chat bubble with sender name, message preview, and quick reply.
-    #[default]
-    Full,
-    /// Compact single-line count notice ("Có n tin nhắn mới") without message content.
-    Simple,
-    /// Disable the tray notification bubble completely so it never overlaps other windows.
-    Off,
-}
+pub use crate::ipc::TrayBubbleMode;
 
-impl TrayBubbleMode {
-    /// Vietnamese option title shown in the Notifications settings panel.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Full => "Bong bóng chat đầy đủ",
-            Self::Simple => "Thông báo đơn giản (Có n tin nhắn mới)",
-            Self::Off => "Tắt bong bóng ở khay hệ thống",
-        }
-    }
-
-    /// Vietnamese description explaining how the mode behaves.
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::Full => {
-                "Hiển thị bong bóng xem trước người gửi, nội dung tin nhắn và trả lời nhanh"
-            }
-            Self::Simple => {
-                "Chỉ hiển thị thông báo gọn nhẹ dạng \"Có n tin nhắn mới\", ẩn nội dung tin nhắn"
-            }
-            Self::Off => {
-                "Không hiển thị bong bóng nổi ở khay hệ thống để tránh đè lên các màn hình khác"
-            }
-        }
+/// Windows tray tooltip text driven by the live unread total.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_tray_tip(unread: usize) -> String {
+    if unread > 0 {
+        format!("ctdozlite — {unread} tin chưa đọc")
+    } else {
+        "ctdozlite".to_owned()
     }
 }
 
@@ -2754,6 +2922,100 @@ impl TrayBubbleMode {
 pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
     let count = unread_total.max(1);
     format!("Có {count} tin nhắn mới")
+}
+
+/// Generic body shown instead of message text for preview-hidden threads (and
+/// fully masked banners): the thread name may show, message text never does.
+pub(crate) const PREVIEW_HIDDEN_BODY: &str = "Bạn có thông báo mới";
+
+/// Do-not-disturb duration presets, offered in Settings and the tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DndPreset {
+    /// DND off (`dnd_until == 0`).
+    None,
+    /// Suppress notifications for one hour from now.
+    OneHour,
+    /// Suppress notifications for four hours from now.
+    FourHours,
+    /// Suppress notifications until the next local 08:00.
+    Until8Am,
+}
+
+impl DndPreset {
+    /// Vietnamese button label for this preset.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "Tắt DND",
+            Self::OneHour => "1 giờ",
+            Self::FourHours => "4 giờ",
+            Self::Until8Am => "Đến 8:00 sáng",
+        }
+    }
+
+    /// Vietnamese toast shown after applying this preset.
+    pub(crate) fn toast(self) -> &'static str {
+        match self {
+            Self::None => "🔔 Đã tắt chế độ không làm phiền (DND)",
+            Self::OneHour => "🔕 Đã bật chế độ không làm phiền (DND) trong 1 giờ",
+            Self::FourHours => "🔕 Đã bật chế độ không làm phiền (DND) trong 4 giờ",
+            Self::Until8Am => "🔕 Đã bật chế độ không làm phiền (DND) đến 8:00 sáng",
+        }
+    }
+}
+
+/// Compute the `dnd_until` unix-seconds value for `preset` at `now_unix`.
+pub(crate) fn compute_dnd_until(preset: DndPreset, now_unix: i64) -> i64 {
+    match preset {
+        DndPreset::None => 0,
+        DndPreset::OneHour => now_unix + 3600,
+        DndPreset::FourHours => now_unix + 4 * 3600,
+        DndPreset::Until8Am => next_local_8am_unix(now_unix),
+    }
+}
+
+/// Unix seconds of the next local 08:00 strictly after `now_unix`.
+///
+/// Falls back to `now + 8h` when the local calendar cannot resolve the
+/// target (rare DST gaps), so a preset never silently becomes "no DND".
+pub(crate) fn next_local_8am_unix(now_unix: i64) -> i64 {
+    use chrono::TimeZone;
+    if let Some(dt) = chrono::Local.timestamp_opt(now_unix, 0).single() {
+        let today = dt.date_naive();
+        for date in [today, today.succ_opt().unwrap_or(today)] {
+            if let Some(naive) = date.and_hms_opt(8, 0, 0) {
+                if let Some(target) = chrono::Local.from_local_datetime(&naive).earliest() {
+                    let ts = target.timestamp();
+                    if ts > now_unix {
+                        return ts;
+                    }
+                }
+            }
+        }
+    }
+    now_unix + 8 * 3600
+}
+
+/// Banner payload `(title, body, tag)` for one conversation notification.
+///
+/// The tag is the thread id and is kept in every mode, so activating the
+/// banner opens the right conversation. `masked` (app locked or a locked
+/// hidden thread) hides name and text; `preview_hidden` shows the thread name
+/// with a generic body and no message text; otherwise title/body pass through.
+pub(crate) fn chat_banner_payload(
+    thread_name: &str,
+    body: &str,
+    thread_id: &str,
+    masked: bool,
+    preview_hidden: bool,
+) -> (String, String, Option<String>) {
+    let tag = Some(thread_id.to_owned());
+    if masked {
+        ("ctdozlite".to_owned(), PREVIEW_HIDDEN_BODY.to_owned(), tag)
+    } else if preview_hidden {
+        (thread_name.to_owned(), PREVIEW_HIDDEN_BODY.to_owned(), tag)
+    } else {
+        (thread_name.to_owned(), body.to_owned(), tag)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2789,6 +3051,9 @@ pub(crate) struct AppSettings {
     pub(crate) scroll_speed: f32,
     #[serde(default = "settings_default_true")]
     pub(crate) animations_enabled: bool,
+    /// Set once the user changes the animation toggle, so the OS reduced-motion default stops applying.
+    #[serde(default)]
+    pub(crate) animations_user_override: bool,
     #[serde(default = "settings_default_animation_speed")]
     pub(crate) animation_speed: f32,
     pub(crate) custom_primary_color: Option<String>,
@@ -2799,6 +3064,10 @@ pub(crate) struct AppSettings {
     play_notification_sound: bool,
     #[serde(default)]
     pub(crate) tray_bubble_mode: TrayBubbleMode,
+    /// Global do-not-disturb expiry in unix seconds; 0 = off. Checked first in
+    /// every notification path, so banners, sound and bubbles stop together.
+    #[serde(default)]
+    pub(crate) dnd_until: i64,
     quick_messages_enabled: bool,
     quick_reply_enabled: bool,
     quick_reply_items: Vec<String>,
@@ -2839,6 +3108,9 @@ pub(crate) struct AppSettings {
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
+    /// Conversations whose banners show the thread name but never message text.
+    #[serde(default)]
+    pub(crate) preview_hidden_threads: HashSet<String>,
     /// Nhãn phân loại thread (WaveA3 gán tay chuột phải). Sibling đang dùng nhưng thiếu khai báo.
     #[serde(default)]
     thread_labels: HashMap<String, String>,
@@ -2853,6 +3125,8 @@ pub(crate) struct AppSettings {
     muted_threads_by_uin: HashMap<String, HashMap<String, i64>>,
     #[serde(default)]
     hidden_threads_by_uin: HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    preview_hidden_threads_by_uin: HashMap<String, HashSet<String>>,
     #[serde(default)]
     thread_labels_by_uin: HashMap<String, HashMap<String, String>>,
     #[serde(default)]
@@ -2875,6 +3149,9 @@ pub(crate) struct AppSettings {
     #[serde(default)]
     pub(crate) print_options: crate::image_print::PrintOptions,
     info_drawer_open: bool,
+    /// Main-window size, position and maximized state restored at startup.
+    #[serde(default)]
+    pub(crate) window_geometry: Option<crate::background::WindowGeometry>,
 }
 
 impl Default for AppSettings {
@@ -2915,6 +3192,7 @@ impl Default for AppSettings {
             font_scale: 1.0,
             scroll_speed: default_scroll_speed(),
             animations_enabled: true,
+            animations_user_override: false,
             animation_speed: 1.0,
             custom_primary_color: None,
             custom_accent_color: None,
@@ -2923,6 +3201,7 @@ impl Default for AppSettings {
             enable_notifications: true,
             play_notification_sound: true,
             tray_bubble_mode: TrayBubbleMode::Full,
+            dnd_until: 0,
             quick_messages_enabled: true,
             quick_reply_enabled: true,
             quick_reply_items: default_quick_reply_items(),
@@ -2951,12 +3230,14 @@ impl Default for AppSettings {
             pinned_threads: Vec::new(),
             muted_threads: HashMap::new(),
             hidden_threads: HashSet::new(),
+            preview_hidden_threads: HashSet::new(),
             thread_labels: HashMap::new(),
             chat_folders: Vec::new(),
             active_chat_folder: String::new(),
             pinned_threads_by_uin: HashMap::new(),
             muted_threads_by_uin: HashMap::new(),
             hidden_threads_by_uin: HashMap::new(),
+            preview_hidden_threads_by_uin: HashMap::new(),
             thread_labels_by_uin: HashMap::new(),
             chat_folders_by_uin: HashMap::new(),
             active_chat_folder_by_uin: HashMap::new(),
@@ -2970,6 +3251,7 @@ impl Default for AppSettings {
             llm_model: String::new(),
             print_options: crate::image_print::PrintOptions::default(),
             info_drawer_open: false,
+            window_geometry: None,
         }
     }
 }
@@ -3011,6 +3293,22 @@ impl AppSettings {
         crate::unread::normalize_muted_threads(&mut self.muted_threads, now_unix);
     }
 
+    /// Whether do-not-disturb is active at `now_unix`. An expired or zero
+    /// `dnd_until` is off and never suppresses anything.
+    pub(crate) fn dnd_active_at(&self, now_unix: i64) -> bool {
+        self.dnd_until > now_unix
+    }
+
+    /// Clear an expired `dnd_until` back to 0; returns whether it cleared.
+    pub(crate) fn normalize_dnd_at(&mut self, now_unix: i64) -> bool {
+        if self.dnd_until != 0 && self.dnd_until <= now_unix {
+            self.dnd_until = 0;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn load() -> Self {
         let mut settings = std::fs::read_to_string("app_settings.json")
             .ok()
@@ -3019,6 +3317,7 @@ impl AppSettings {
         settings.pinned_threads =
             crate::chat::sanitize_pinned_thread_ids(&settings.pinned_threads);
         settings.normalize_muted_threads_at(crate::login::unix_now() as i64);
+        settings.normalize_dnd_at(crate::login::unix_now());
         crate::storage_manager::set_storage_root(&settings.storage_root);
         settings
     }
@@ -3043,6 +3342,8 @@ impl AppSettings {
             .insert(uin_key.clone(), self.muted_threads.clone());
         self.hidden_threads_by_uin
             .insert(uin_key.clone(), self.hidden_threads.clone());
+        self.preview_hidden_threads_by_uin
+            .insert(uin_key.clone(), self.preview_hidden_threads.clone());
         self.thread_labels_by_uin
             .insert(uin_key.clone(), self.thread_labels.clone());
         self.chat_folders_by_uin
@@ -3067,12 +3368,14 @@ impl AppSettings {
             let has_saved = self.pinned_threads_by_uin.contains_key(next_uin)
                 || self.muted_threads_by_uin.contains_key(next_uin)
                 || self.hidden_threads_by_uin.contains_key(next_uin)
+                || self.preview_hidden_threads_by_uin.contains_key(next_uin)
                 || self.thread_labels_by_uin.contains_key(next_uin)
                 || self.chat_folders_by_uin.contains_key(next_uin)
                 || self.active_chat_folder_by_uin.contains_key(next_uin);
             let all_maps_empty = self.pinned_threads_by_uin.is_empty()
                 && self.muted_threads_by_uin.is_empty()
                 && self.hidden_threads_by_uin.is_empty()
+                && self.preview_hidden_threads_by_uin.is_empty()
                 && self.thread_labels_by_uin.is_empty()
                 && self.chat_folders_by_uin.is_empty()
                 && self.active_chat_folder_by_uin.is_empty();
@@ -3089,6 +3392,11 @@ impl AppSettings {
                     .unwrap_or_default();
                 self.hidden_threads = self
                     .hidden_threads_by_uin
+                    .get(next_uin)
+                    .cloned()
+                    .unwrap_or_default();
+                self.preview_hidden_threads = self
+                    .preview_hidden_threads_by_uin
                     .get(next_uin)
                     .cloned()
                     .unwrap_or_default();
@@ -3113,6 +3421,7 @@ impl AppSettings {
                 self.pinned_threads.clear();
                 self.muted_threads.clear();
                 self.hidden_threads.clear();
+                self.preview_hidden_threads.clear();
                 self.thread_labels.clear();
                 self.chat_folders.clear();
                 self.active_chat_folder.clear();
@@ -3122,12 +3431,14 @@ impl AppSettings {
             self.pinned_threads.clear();
             self.muted_threads.clear();
             self.hidden_threads.clear();
+            self.preview_hidden_threads.clear();
             self.thread_labels.clear();
             self.chat_folders.clear();
             self.active_chat_folder.clear();
         }
         self.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&self.pinned_threads);
         self.normalize_muted_threads_at(now_unix);
+        self.normalize_dnd_at(now_unix);
     }
 
     fn save(&self) {
@@ -3505,28 +3816,35 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
     call.is_some_and(|c| c.error_reason.is_none())
 }
 
-/// Build OS reaction notification `(title, body)` payloads, collapsing into one masked banner
-/// when lock-screen notification hiding is active.
+/// Build OS reaction notification `(title, body, tag)` payloads, collapsing
+/// into one masked banner when lock-screen notification hiding is active.
+/// Each payload keeps its thread id as the click tag.
 #[cfg(any(not(target_os = "windows"), test))]
 fn reaction_os_notify_payloads(
     mask_notifications: bool,
     masked_reactions: &[(String, String, Option<String>, bool, String)],
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<String>)> {
     if masked_reactions.is_empty() {
         return Vec::new();
     }
     if mask_notifications {
-        vec![crate::app_lock::mask_notification_content(
+        let (title, body) = crate::app_lock::mask_notification_content(
             true,
             true,
             "",
             "",
             masked_reactions.len(),
-        )]
+        );
+        let tag = masked_reactions
+            .first()
+            .map(|(tid, _, _, _, _)| tid.clone());
+        vec![(title, body, tag)]
     } else {
         masked_reactions
             .iter()
-            .map(|(_, title, _, _, body)| (title.clone(), body.clone()))
+            .map(|(tid, title, _, _, body)| {
+                (title.clone(), body.clone(), Some(tid.clone()))
+            })
             .collect()
     }
 }
@@ -3604,6 +3922,8 @@ impl DraftAutosaveState {
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
+    /// Whether the OS reduced-motion preference currently suppresses animations.
+    os_reduced_motion_active: bool,
     cached_palette: ThemePalette,
 
     is_logged_in: bool,
@@ -3900,6 +4220,14 @@ pub struct ZaloGuiApp {
     /// Remote-client mode (ADR 0005): commands go to the daemon over IPC;
     /// tray/OS banners/script runner are gated off (see `ZaloGuiApp::new`).
     remote: bool,
+    /// Monotonic epoch for daemon prefs syncs (the daemon drops stale ones).
+    daemon_prefs_epoch: u64,
+    /// Last prefs payload handed to the daemon (or applied locally); the
+    /// per-frame diff compares against it.
+    daemon_prefs_last_sent: Option<crate::ipc::DaemonPrefs>,
+    /// Force the next prefs sync even if the payload is unchanged (startup:
+    /// the daemon must get one sync right after attach).
+    daemon_prefs_force: bool,
     dev_panel_open: bool,
     dev_tab: DevTab,
     selected_log: Option<LogEntry>,
@@ -3973,7 +4301,21 @@ pub struct ZaloGuiApp {
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
     /// Whether the first frame opens the window maximized.
+    /// A restored geometry supersedes it.
     maximize_on_start: bool,
+    /// Changed window geometry waiting for its resize/move burst to settle
+    /// before it is written to `app_settings.json` once.
+    window_geometry_pending: Option<crate::background::WindowGeometry>,
+    /// egui time (seconds) when `window_geometry_pending` last changed.
+    window_geometry_changed_at: Option<f64>,
+    /// Geometry capture stays off until this egui time so a just-applied
+    /// restore rect becomes the capture baseline instead of a change.
+    window_geometry_settle_until: f64,
+    /// Whether the window was in background mode last frame: showing it again
+    /// re-applies the persisted geometry instead of keeping the default size.
+    window_was_in_background: bool,
+    /// Whether the persisted geometry still has to be applied on the first frame.
+    window_geometry_restore_pending: bool,
     /// Whether the user launched the app in background mode (`--hidden`):
     /// the window goes back to the background after a login.
     wants_background: bool,
@@ -4114,6 +4456,17 @@ const HIDDEN_THREAD_MESSAGE_CAP: usize = 24;
 /// overridden; it is re-sent for a few frames to win.
 const HIDDEN_START_FRAMES: u8 = 3;
 
+/// Seconds a resize/move burst must settle before its geometry is saved once.
+///
+/// The write goes through the existing settings store (`AppSettings::save`),
+/// never per resize event; a save-on-close backstop covers a burst cut short
+/// by quitting.
+const WINDOW_GEOMETRY_SAVE_DEBOUNCE: f64 = 0.5;
+
+/// Seconds after a geometry restore during which capture stays off, so the
+/// asynchronously applied viewport rect is not mistaken for a user change.
+const WINDOW_GEOMETRY_RESTORE_SETTLE: f64 = 1.0;
+
 /// Whether the window is hidden right now.
 pub(crate) fn in_background_mode() -> bool {
     BACKGROUND_MODE.load(std::sync::atomic::Ordering::Acquire)
@@ -4199,9 +4552,13 @@ impl ZaloGuiApp {
         } else {
             0
         };
-        // A visible start opens maximized (on Windows via the frameless path that keeps its titlebar button in step).
-        let maximize_on_start = !hide_start && !cfg!(target_os = "windows");
         let mut loaded_settings = AppSettings::load();
+        let stored_window_geometry = loaded_settings
+            .window_geometry
+            .filter(|geom| geom.is_sane());
+        let maximize_on_start =
+            !hide_start && !cfg!(target_os = "windows") && stored_window_geometry.is_none();
+        let window_geometry_restore_pending = stored_window_geometry.is_some() && !hide_start;
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
         cc.egui_ctx.set_zoom_factor(safe_scale);
@@ -4332,6 +4689,7 @@ impl ZaloGuiApp {
         let app = Self {
             dark_mode,
             theme_dirty: false,
+            os_reduced_motion_active: false,
             cached_palette: initial_palette,
             is_logged_in,
             user_name,
@@ -4547,6 +4905,9 @@ impl ZaloGuiApp {
             last_notified_update_version: None,
             dev_mode,
             remote,
+            daemon_prefs_epoch: 0,
+            daemon_prefs_last_sent: None,
+            daemon_prefs_force: true,
             dev_panel_open: false,
             dev_tab: DevTab::Logs,
             selected_log: None,
@@ -4610,6 +4971,11 @@ impl ZaloGuiApp {
                 tray::spawn(cc.egui_ctx.clone())
             },
             maximize_on_start,
+            window_geometry_pending: None,
+            window_geometry_changed_at: None,
+            window_geometry_settle_until: 0.0,
+            window_was_in_background: hide_start,
+            window_geometry_restore_pending,
             wants_background: start_hidden,
             hidden_start_frames,
             first_frame_traced: false,
@@ -4695,6 +5061,7 @@ impl ZaloGuiApp {
         } else {
             spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         }
+        app.sync_daemon_prefs();
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
         if !remote {
@@ -5404,13 +5771,15 @@ fn push_thread_chat_notification(
     text_raw: &str,
     unread_count: usize,
     should_mask: bool,
+    preview_hidden: bool,
     tray_bubble_mode: TrayBubbleMode,
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     incoming_popup: &mut Option<IncomingPopupState>,
-    chat_banners: &mut Vec<(String, String)>,
+    chat_banners: &mut Vec<(String, String, Option<String>)>,
 ) {
+    let tag = Some(thread.id.clone());
     match tray_bubble_mode {
         TrayBubbleMode::Off => {
             *incoming_popup = None;
@@ -5425,7 +5794,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push(("ctdozlite".to_string(), simple_body));
+            chat_banners.push(("ctdozlite".to_string(), simple_body, tag));
         }
         TrayBubbleMode::Full => {
             let (sender_label, preview_short) = format_incoming_notification_text(
@@ -5435,13 +5804,25 @@ fn push_thread_chat_notification(
                 text_raw,
             );
             let raw_avt = thread.avatar.clone().filter(|u| !u.trim().is_empty());
-            let (title, body, avt_url) = mask_chat_notification_payload(
-                should_mask,
-                &sender_label,
-                &preview_short,
-                raw_avt,
-                unread_count,
-            );
+            let (title, body, avt_url) = if should_mask {
+                mask_chat_notification_payload(
+                    true,
+                    &sender_label,
+                    &preview_short,
+                    raw_avt,
+                    unread_count,
+                )
+            } else if preview_hidden {
+                (thread.name.clone(), PREVIEW_HIDDEN_BODY.to_owned(), raw_avt)
+            } else {
+                mask_chat_notification_payload(
+                    false,
+                    &sender_label,
+                    &preview_short,
+                    raw_avt,
+                    unread_count,
+                )
+            };
             if let Some(ref url) = avt_url {
                 let tex_key = thumb_cache_key(url);
                 queue_sticker_fetch(
@@ -5460,7 +5841,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push((title, body));
+            chat_banners.push((title, body, tag));
         }
     }
 }
@@ -5721,13 +6102,18 @@ impl ZaloGuiApp {
         self.cached_palette
     }
 
+    /// Animations really run unless the OS asks for reduced motion and the user did not choose.
+    pub(super) fn animations_enabled(&self) -> bool {
+        self.settings.animations_enabled && !self.os_reduced_motion_active
+    }
+
     pub(super) fn anim_value(&self, ctx: &egui::Context, id: egui::Id, target: f32, base_secs: f32) -> f32 {
         crate::gui::theme::animate_value_scaled(
             ctx,
             id,
             target,
             base_secs,
-            self.settings.animations_enabled,
+            self.animations_enabled(),
             self.settings.normalized_animation_speed(),
         )
     }
@@ -5738,7 +6124,7 @@ impl ZaloGuiApp {
             id,
             value,
             base_secs,
-            self.settings.animations_enabled,
+            self.animations_enabled(),
             self.settings.normalized_animation_speed(),
         )
     }
@@ -6538,6 +6924,149 @@ impl ZaloGuiApp {
         self.shrink_idle_textures(4 * 1024 * 1024);
         crate::mem_compact::trim_process_memory(true);
         ctx.request_repaint();
+        self.sync_daemon_prefs();
+    }
+
+    /// Conversations whose banner preview must be masked for one snapshot:
+    /// the explicit preview-hidden setting unioned with the hidden threads
+    /// that this viewer session has not unlocked (see
+    /// [`crate::ipc::DaemonPrefs`]).
+    fn derived_preview_hidden_threads(
+        explicit: &HashSet<String>,
+        hidden: &HashSet<String>,
+        unlocked: &HashSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut derived: std::collections::BTreeSet<String> =
+            explicit.iter().cloned().collect();
+        derived.extend(
+            hidden
+                .iter()
+                .filter(|tid| !unlocked.contains(*tid))
+                .cloned(),
+        );
+        derived
+    }
+
+    /// Snapshot the daemon-owner prefs from live GUI state (see
+    /// [`crate::ipc::DaemonPrefs`] for the frozen field semantics).
+    pub(crate) fn build_daemon_prefs(&self) -> crate::ipc::DaemonPrefs {
+        Self::build_prefs_from(
+            &self.settings,
+            &self.unlocked_hidden_threads,
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+        )
+    }
+
+    /// Pure snapshot builder shared by the live app and its unit test.
+    fn build_prefs_from(
+        settings: &AppSettings,
+        unlocked_hidden_threads: &HashSet<String>,
+        app_locked: bool,
+        hide_when_locked: bool,
+    ) -> crate::ipc::DaemonPrefs {
+        crate::ipc::DaemonPrefs {
+            enable_notifications: settings.enable_notifications,
+            sound: settings.play_notification_sound,
+            tray_bubble_mode: settings.tray_bubble_mode,
+            muted_threads: settings.muted_threads.clone(),
+            hidden_threads: settings.hidden_threads.iter().cloned().collect(),
+            preview_hidden_threads: Self::derived_preview_hidden_threads(
+                &settings.preview_hidden_threads,
+                &settings.hidden_threads,
+                unlocked_hidden_threads,
+            ),
+            privacy_blockers: crate::ipc::PrivacyBlockers {
+                typing: settings.block_typing,
+                delivered: settings.block_delivered,
+                seen: settings.block_seen,
+            },
+            app_locked,
+            hide_when_locked,
+            dnd_until: Self::active_dnd_until(settings),
+        }
+    }
+
+    /// The DND expiry to mirror to the daemon: `0` unless DND is still active
+    /// at `now`, in unix seconds.
+    fn current_dnd_until(&self) -> u64 {
+        Self::active_dnd_until(&self.settings)
+    }
+
+    /// Active DND expiry of `settings` in unix seconds, `0` when inactive.
+    fn active_dnd_until(settings: &AppSettings) -> u64 {
+        let now = crate::login::unix_now();
+        if settings.dnd_active_at(now) {
+            settings.dnd_until.max(0) as u64
+        } else {
+            0
+        }
+    }
+
+    /// Whether the live settings still match the last synced snapshot.
+    /// Reference comparisons only (no per-frame cloning of the mute/hidden
+    /// maps), so the end-of-frame catch-all stays cheap.
+    fn daemon_prefs_unchanged(&self) -> bool {
+        let Some(last) = self.daemon_prefs_last_sent.as_ref() else {
+            return false;
+        };
+        last.enable_notifications == self.settings.enable_notifications
+            && last.sound == self.settings.play_notification_sound
+            && last.tray_bubble_mode == self.settings.tray_bubble_mode
+            && last.muted_threads == self.settings.muted_threads
+            && last.hidden_threads.len() == self.settings.hidden_threads.len()
+            && last
+                .hidden_threads
+                .iter()
+                .all(|tid| self.settings.hidden_threads.contains(tid))
+            && last.privacy_blockers.typing == self.settings.block_typing
+            && last.privacy_blockers.delivered == self.settings.block_delivered
+            && last.privacy_blockers.seen == self.settings.block_seen
+            && last.app_locked == self.app_locked
+            && last.hide_when_locked == self.app_lock_config.hide_notifications_when_locked
+            && last.dnd_until == self.current_dnd_until()
+            && last.preview_hidden_threads.iter().all(|tid| {
+                self.settings.preview_hidden_threads.contains(tid)
+                    || (self.settings.hidden_threads.contains(tid)
+                        && !self.unlocked_hidden_threads.contains(tid))
+            })
+            && self
+                .settings
+                .preview_hidden_threads
+                .iter()
+                .all(|tid| last.preview_hidden_threads.contains(tid))
+            && self.settings.hidden_threads.iter().all(|tid| {
+                self.unlocked_hidden_threads.contains(tid)
+                    || last.preview_hidden_threads.contains(tid)
+            })
+    }
+
+    /// Push daemon-owner prefs when they changed (cheap diff; no-op
+    /// otherwise). Each emission bumps the monotonic epoch.
+    ///
+    /// Writers covered by the end-of-frame call in `update_frame`: every
+    /// settings toggle in `modals.rs` (notifications, sound, tray bubble,
+    /// privacy blockers), the app-lock UI writers in `app_lock_ui.rs`
+    /// (lock/unlock, hide-when-locked), and the mute/hidden event handlers in
+    /// this module and `workspace.rs`. `lock_now` and `apply_hide_thread`
+    /// also call it directly so a lock or hide is never a frame late.
+    ///
+    /// Remote mode queues the wire sync for the IPC manager (which resends
+    /// the newest one right after every attach `Hello`); standalone mode
+    /// applies the same process-level path locally.
+    pub(crate) fn sync_daemon_prefs(&mut self) {
+        if !self.daemon_prefs_force && self.daemon_prefs_unchanged() {
+            return;
+        }
+        let prefs = self.build_daemon_prefs();
+        self.daemon_prefs_epoch = self.daemon_prefs_epoch.saturating_add(1).max(1);
+        self.daemon_prefs_last_sent = Some(prefs.clone());
+        self.daemon_prefs_force = false;
+        if self.remote {
+            ipc_client::queue_daemon_prefs(prefs.to_wire_cmd(self.daemon_prefs_epoch));
+        } else {
+            prefs.apply_process_state();
+        }
     }
 
     pub(super) fn is_thread_hidden(&self, tid: &str, presentation_hidden: bool) -> bool {
@@ -6619,13 +7148,15 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Whether previews for `tid` must be fully masked: hidden and not
+    /// unlocked in this viewer session, in both standalone and remote modes
+    /// (the app-lock mask still wins separately).
     pub(super) fn is_thread_hidden_locked(
         &self,
         tid: &str,
         presentation_hidden: bool,
     ) -> bool {
-        self.settings.has_hidden_chat_pin()
-            && self.is_thread_hidden(tid, presentation_hidden)
+        self.is_thread_hidden(tid, presentation_hidden)
             && !self.unlocked_hidden_threads.contains(tid)
     }
 
@@ -6682,6 +7213,7 @@ impl ZaloGuiApp {
                 hidden: prev_hidden,
             },
         );
+        self.sync_daemon_prefs();
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::HideThread {
                 thread_id: tid,
@@ -6947,6 +7479,28 @@ impl ZaloGuiApp {
     /// Return whether notification previews and toast text must be masked while locked.
     pub(super) fn should_mask_notifications(&self) -> bool {
         self.app_locked && self.app_lock_config.hide_notifications_when_locked
+    }
+
+    /// Apply a DND preset, persist it like sibling settings, and sync it.
+    pub(super) fn apply_dnd_preset(&mut self, preset: DndPreset) {
+        let now = crate::login::unix_now();
+        self.settings.dnd_until = compute_dnd_until(preset, now);
+        self.settings.save();
+        self.sync_daemon_prefs();
+    }
+
+    /// Toggle DND from the tray menu: clear it when active, else one hour.
+    pub(super) fn toggle_dnd_from_tray(&mut self) {
+        let preset = if self
+            .settings
+            .dnd_active_at(crate::login::unix_now())
+        {
+            DndPreset::None
+        } else {
+            DndPreset::OneHour
+        };
+        self.apply_dnd_preset(preset);
+        self.show_toast(preset.toast());
     }
 
     /// Return `(title, body, avatar_url)` masked according to `self.should_mask_notifications()`.
@@ -7682,6 +8236,32 @@ impl ZaloGuiApp {
                     };
                     self.show_toast(self.backup_status.clone());
                 }
+                GuiEvent::OwnBackupImported { operation, result } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
+                    self.backup_status = match result {
+                        Ok((report, updates, refreshed)) => {
+                            for incoming in updates {
+                                if let Some(existing) =
+                                    self.threads.iter_mut().find(|t| t.id == incoming.id)
+                                {
+                                    crate::chat::merge_thread_into(existing, incoming, false);
+                                } else {
+                                    self.threads.push(incoming);
+                                }
+                            }
+                            self.local_history_request = None;
+                            self.local_history_failed = false;
+                            self.hydrated_threads.clear();
+                            self.history_reached_start.clear();
+                            format!("Đã khôi phục bản sao lưu: {} tin nhắn mới · {} hội thoại mới · {} tệp phương tiện{}", report.messages_added, report.threads_added, report.media_added, if refreshed { "" } else { " · Không thể làm mới hội thoại, hãy mở lại ứng dụng" })
+                        }
+                        Err(error) => format!("Không thể khôi phục bản sao lưu: {error}"),
+                    };
+                    self.show_toast(self.backup_status.clone());
+                }
                 GuiEvent::QrReady { qr_login, qr_image } => {
                     let blurred = blur_qr_color_image(&qr_image);
                     self.qr_texture =
@@ -7973,12 +8553,18 @@ impl ZaloGuiApp {
                         let mask_notifications = self.should_mask_notifications();
                         let mut new_incoming_alert = false;
                         let mut unread_changed = false;
-                        let mut chat_banners: Vec<(String, String)> = Vec::new();
+                        let mut chat_banners: Vec<(String, String, Option<String>)> =
+                            Vec::new();
                         let mut watch_toasts: Vec<String> = Vec::new();
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
                         let now_ts = crate::login::unix_now() as i64;
                         let mut changed_member_identities: Vec<(String, String, Option<String>)> =
                             Vec::new();
+                        if self.settings.normalize_dnd_at(now_ts) {
+                            self.settings.save();
+                            self.sync_daemon_prefs();
+                        }
+                        let dnd_active = self.settings.dnd_active_at(now_ts);
                         for mut nt in updates {
                             let settings_muted_until = crate::unread::active_mute_until(
                                 &self.settings.muted_threads,
@@ -8021,6 +8607,7 @@ impl ZaloGuiApp {
                                 #[cfg(windows)]
                                 if parked_live
                                     && !is_thread_muted
+                                    && !dnd_active
                                     && self.settings.enable_notifications
                                 {
                                     if let Some(tray) = &mut self.windows_tray {
@@ -8029,6 +8616,7 @@ impl ZaloGuiApp {
                                             &nt.id,
                                             &nt.messages,
                                             seen,
+                                            self.settings.tray_bubble_mode != TrayBubbleMode::Off,
                                         );
                                     }
                                 }
@@ -8139,6 +8727,7 @@ impl ZaloGuiApp {
                                                     .entry(existing.id.clone())
                                                     .or_insert(0) += inc_cnt;
                                                 if !is_thread_muted
+                                                    && !dnd_active
                                                     && !parked
                                                     && !is_history_delivery
                                                 {
@@ -8152,11 +8741,7 @@ impl ZaloGuiApp {
                                                             .copied()
                                                             .unwrap_or(1);
                                                         let existing_hidden_locked =
-                                                            crate::app_lock::hidden_chat_requires_pin(
-                                                                self.settings.hidden_chat_pin_enabled,
-                                                                &self.settings.hidden_chat_pin_salt,
-                                                                &self.settings.hidden_chat_pin_hash,
-                                                            ) && (self.settings.hidden_threads.contains(&existing.id)
+                                                            (self.settings.hidden_threads.contains(&existing.id)
                                                                 || existing.presentation.hidden)
                                                                 && !self.unlocked_hidden_threads.contains(&existing.id);
                                                         push_thread_chat_notification(
@@ -8166,6 +8751,9 @@ impl ZaloGuiApp {
                                                             unread_for_thread,
                                                             mask_notifications
                                                                 || existing_hidden_locked,
+                                                            self.settings
+                                                                .preview_hidden_threads
+                                                                .contains(&existing.id),
                                                             self.settings.tray_bubble_mode,
                                                             &self.sticker_textures,
                                                             &mut self.loading_stickers,
@@ -8200,13 +8788,33 @@ impl ZaloGuiApp {
                                                 );
                                             if !hits.is_empty()
                                                 && !is_thread_muted
+                                                && !dnd_active
                                                 && self.settings.enable_notifications
                                             {
+                                                let watch_masked = self
+                                                    .settings
+                                                    .preview_hidden_threads
+                                                    .contains(&existing.id)
+                                                    || ((self
+                                                        .settings
+                                                        .hidden_threads
+                                                        .contains(&existing.id)
+                                                        || existing.presentation.hidden)
+                                                        && !self
+                                                            .unlocked_hidden_threads
+                                                            .contains(&existing.id));
                                                 for h in hits {
-                                                    watch_toasts.push(format!(
-                                                        "🔔 [{}] {}: {}",
-                                                        h.keyword, h.sender, h.preview
-                                                    ));
+                                                    if watch_masked {
+                                                        watch_toasts.push(format!(
+                                                            "🔔 [{}] {}",
+                                                            h.keyword, PREVIEW_HIDDEN_BODY
+                                                        ));
+                                                    } else {
+                                                        watch_toasts.push(format!(
+                                                            "🔔 [{}] {}: {}",
+                                                            h.keyword, h.sender, h.preview
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -8297,6 +8905,7 @@ impl ZaloGuiApp {
                                 #[cfg(windows)]
                                 if parked_live
                                     && !is_thread_muted
+                                    && !dnd_active
                                     && self.settings.enable_notifications
                                 {
                                     if let Some(tray) = &mut self.windows_tray {
@@ -8305,6 +8914,7 @@ impl ZaloGuiApp {
                                             &nt.id,
                                             &nt.messages,
                                             seen,
+                                            self.settings.tray_bubble_mode != TrayBubbleMode::Off,
                                         );
                                     }
                                 }
@@ -8339,6 +8949,7 @@ impl ZaloGuiApp {
                                 }
                                 if !parked
                                     && !is_thread_muted
+                                    && !dnd_active
                                     && inc_cnt > 0
                                     && (nt.id != active_tid || !is_focused)
                                 {
@@ -8356,6 +8967,9 @@ impl ZaloGuiApp {
                                             text_raw,
                                             inc_cnt,
                                             mask_notifications || nt_hidden_locked,
+                                            self.settings
+                                                .preview_hidden_threads
+                                                .contains(&nt.id),
                                             self.settings.tray_bubble_mode,
                                             &self.sticker_textures,
                                             &mut self.loading_stickers,
@@ -8383,14 +8997,16 @@ impl ZaloGuiApp {
                                 self.show_toast(toast);
                             }
                         }
-                        let notify = new_incoming_alert && self.settings.enable_notifications;
+                        let notify = new_incoming_alert
+                            && !dnd_active
+                            && self.settings.enable_notifications;
                         if notify {
                             // Remote: the daemon owns notification sound.
                             if !self.remote && self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
                             }
                             #[cfg(not(target_os = "windows"))]
-                            crate::os_notify::notify_chat_batch(&chat_banners);
+                            crate::os_notify::notify_chat_batch_tagged(&chat_banners);
                             #[cfg(target_os = "windows")]
                             self.notify_windows_tray();
                             ctx.request_repaint();
@@ -9010,7 +9626,12 @@ impl ZaloGuiApp {
                             crate::reactions::save_banner_mark(&uin, &next_state, generation)
                         });
                     }
-                    if !reaction_banners.is_empty() && reactions_notify_on {
+                    if !reaction_banners.is_empty()
+                        && reactions_notify_on
+                        && !self
+                            .settings
+                            .dnd_active_at(crate::login::unix_now())
+                    {
                         #[cfg(windows)]
                         if self.is_parked_in_windows_tray() {
                             if reactions_sound_on {
@@ -9023,8 +9644,23 @@ impl ZaloGuiApp {
                             reaction_banners
                                 .into_iter()
                                 .map(|(tid, title, avt, is_grp, body)| {
-                                    let (m_title, m_body, m_avt) =
+                                    let (mut m_title, mut m_body, mut m_avt) =
                                         self.mask_notification_payload(&title, &body, avt, 1);
+                                    let presentation_hidden = self
+                                        .threads
+                                        .iter()
+                                        .find(|t| t.id == tid)
+                                        .map(|t| t.presentation.hidden)
+                                        .unwrap_or(false);
+                                    if self.is_thread_hidden_locked(&tid, presentation_hidden) {
+                                        m_title = "ctdozlite".to_owned();
+                                        m_body = PREVIEW_HIDDEN_BODY.to_owned();
+                                        m_avt = None;
+                                    } else if self.settings.preview_hidden_threads.contains(&tid)
+                                        && !self.should_mask_notifications()
+                                    {
+                                        m_body = PREVIEW_HIDDEN_BODY.to_owned();
+                                    }
                                     (tid, m_title, m_avt, is_grp, m_body)
                                 })
                                 .collect();
@@ -9059,12 +9695,12 @@ impl ZaloGuiApp {
                                     ctx.request_repaint();
                                 }
                                 #[cfg(not(target_os = "windows"))]
-                                for (title, body) in reaction_os_notify_payloads(
-                                    self.should_mask_notifications(),
-                                    &masked_reactions,
-                                ) {
-                                    crate::os_notify::notify(&title, &body);
-                                }
+                                crate::os_notify::notify_chat_batch_tagged(
+                                    &reaction_os_notify_payloads(
+                                        self.should_mask_notifications(),
+                                        &masked_reactions,
+                                    ),
+                                );
                             }
                         }
                         if reactions_sound_on {
@@ -9748,14 +10384,29 @@ impl ZaloGuiApp {
                 } => {
                     #[cfg(windows)]
                     self.restore_windows_tray(ctx);
-                    let resolved_name = self
-                        .threads
-                        .iter()
-                        .find(|t| t.id == caller_id)
-                        .map(|t| t.name.clone())
-                        .unwrap_or(caller_name);
-                    self.status_msg =
-                        incoming_call_status_text(self.app_locked, &resolved_name, is_video);
+                    let caller_hidden_locked = {
+                        let presentation_hidden = self
+                            .threads
+                            .iter()
+                            .find(|t| t.id == caller_id)
+                            .map(|t| t.presentation.hidden)
+                            .unwrap_or(false);
+                        self.is_thread_hidden_locked(&caller_id, presentation_hidden)
+                    };
+                    let resolved_name = if caller_hidden_locked {
+                        "ctdozlite".to_string()
+                    } else {
+                        self.threads
+                            .iter()
+                            .find(|t| t.id == caller_id)
+                            .map(|t| t.name.clone())
+                            .unwrap_or(caller_name)
+                    };
+                    self.status_msg = incoming_call_status_text(
+                        self.app_locked || caller_hidden_locked,
+                        &resolved_name,
+                        is_video,
+                    );
                     let cam_enabled = if is_video && crate::media::is_ffmpeg_available() {
                         let (_, cams, scanning) =
                             crate::media::list_media_devices_nonblocking(false);
@@ -9963,6 +10614,9 @@ impl ZaloGuiApp {
                         if !self.remote
                             && self.settings.enable_notifications
                             && self.settings.play_notification_sound
+                            && !self
+                                .settings
+                                .dnd_active_at(crate::login::unix_now())
                         {
                             crate::media::play_notification_chime();
                         }
@@ -9979,6 +10633,9 @@ impl ZaloGuiApp {
                     if !self.remote
                         && self.settings.enable_notifications
                         && self.settings.play_notification_sound
+                        && !self
+                            .settings
+                            .dnd_active_at(crate::login::unix_now())
                     {
                         crate::media::play_notification_chime();
                     }
@@ -10636,7 +11293,14 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                     Err(e) => {
-                        let msg = format!("⚠️ Lỗi cấu hình Proxy: {e}");
+                        // Never render a raw proxy URL: it may carry credentials.
+                        let display = if self.settings.proxy_url.trim().is_empty() {
+                            e
+                        } else {
+                            let current = self.settings.proxy_url.trim().to_string();
+                            e.replace(&current, &crate::session::redact_proxy_url(&current))
+                        };
+                        let msg = format!("⚠️ Lỗi cấu hình Proxy: {display}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
                     }
@@ -11144,6 +11808,14 @@ impl eframe::App for ZaloGuiApp {
             self.hidden_start_frames -= 1;
             enter_background_mode(ctx);
         }
+        let in_background = in_background_mode();
+        if self.window_geometry_restore_pending {
+            self.window_geometry_restore_pending = false;
+            self.apply_restored_window_geometry(ctx);
+        } else if self.window_was_in_background && !in_background {
+            self.apply_restored_window_geometry(ctx);
+        }
+        self.window_was_in_background = in_background;
         // Open maximized: X11 drops the request for an unmapped window, so send it from the first frame.
         if self.maximize_on_start {
             self.maximize_on_start = false;
@@ -11188,6 +11860,7 @@ impl eframe::App for ZaloGuiApp {
         }
         #[cfg(windows)]
         drop(self.windows_tray.take());
+        self.apply_pending_window_geometry();
         #[cfg(not(windows))]
         self.settings.save();
         std::process::exit(0);
@@ -11383,6 +12056,7 @@ impl ZaloGuiApp {
             self.first_frame_traced = true;
             crate::chat::startup_trace::mark(crate::chat::startup_trace::Phase::FirstFrame);
         }
+        self.track_window_geometry(ctx);
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
@@ -11401,9 +12075,10 @@ impl ZaloGuiApp {
             }
         }
 
+        let shell_action = ctx.input(shell_shortcut_action);
         #[cfg(not(windows))]
         {
-            let quit_now = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q))
+            let quit_now = matches!(shell_action, Some(ShortcutAction::Quit))
                 || self.take_tray_quit_request();
             if quit_now {
                 self.allow_quit = true;
@@ -11416,6 +12091,8 @@ impl ZaloGuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 #[cfg(target_os = "macos")]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.apply_pending_window_geometry();
+                self.settings.save();
                 #[cfg(not(target_os = "macos"))]
                 {
                     enter_background_mode(ctx);
@@ -11433,29 +12110,39 @@ impl ZaloGuiApp {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(tray) = self.tray.as_mut() {
-            tray.set_state(self.unread_counts.values().sum(), in_background_mode());
+        {
+            if tray::take_dnd_toggle_request() {
+                let now = crate::login::unix_now();
+                if self.settings.normalize_dnd_at(now) {
+                    self.settings.save();
+                    self.sync_daemon_prefs();
+                }
+                self.toggle_dnd_from_tray();
+            }
+            if let Some(tray) = self.tray.as_mut() {
+                tray.set_state(
+                    self.unread_counts.values().sum(),
+                    in_background_mode(),
+                    self.settings
+                        .dnd_active_at(crate::login::unix_now()),
+                );
+            }
         }
         if !self.app_locked
             && self.app_lock_config.enabled
-            && ctx.input(|i| {
-                (i.modifiers.ctrl || (cfg!(target_os = "macos") && i.modifiers.command))
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt
-                    && i.key_pressed(Key::L)
-            })
+            && matches!(shell_action, Some(ShortcutAction::LockApp))
         {
             self.try_trigger_lock(ctx);
         }
-        if !self.app_locked
-            && ctx.input(|i| {
-                (i.modifiers.ctrl || i.modifiers.command)
-                    && i.modifiers.shift
-                    && i.key_pressed(Key::P)
-            })
-        {
+        if !self.app_locked && matches!(shell_action, Some(ShortcutAction::OpenPrivacySettings)) {
             self.settings_modal_open = true;
             self.settings_tab = SettingsTab::Privacy;
+        }
+        let os_reduced_motion_active =
+            !self.settings.animations_user_override && os_reduced_motion() == Some(true);
+        if os_reduced_motion_active != self.os_reduced_motion_active {
+            self.os_reduced_motion_active = os_reduced_motion_active;
+            self.theme_dirty = true;
         }
         if self.settings.theme_mode == "system" {
             let os_dark = resolve_dark_mode("system", ctx);
@@ -11478,7 +12165,7 @@ impl ZaloGuiApp {
             self.refresh_cached_palette();
             self.cached_palette.apply_to_ctx_with_anim(
                 ctx,
-                self.settings.animations_enabled,
+                self.animations_enabled(),
                 self.settings.normalized_animation_speed(),
             );
             self.theme_dirty = false;
@@ -11501,6 +12188,10 @@ impl ZaloGuiApp {
         self.tick_draft_autosave(ctx);
         self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
+        #[cfg(windows)]
+        if let Some(tray) = self.windows_tray.as_mut() {
+            tray.set_unread(self.unread_counts.values().sum());
+        }
         // Hidden: keep uploads queued (textures would be evicted by `trim_for_background`).
         if !parked && !in_background_mode() {
             self.drain_pending_texture_uploads(ctx);
@@ -11529,6 +12220,7 @@ impl ZaloGuiApp {
 
         #[cfg(windows)]
         if parked || self.allow_quit {
+            self.sync_daemon_prefs();
             return;
         }
 
@@ -11538,6 +12230,7 @@ impl ZaloGuiApp {
                 let pal = self.cached_palette.clone();
                 self.render_toast_overlay(ctx, &pal);
             }
+            self.sync_daemon_prefs();
             return;
         }
 
@@ -11753,6 +12446,7 @@ impl ZaloGuiApp {
             self.texture_lru.touch(k);
         }
         self.last_frame_textures = touched;
+        self.sync_daemon_prefs();
     }
 }
 
@@ -11797,6 +12491,179 @@ impl ZaloGuiApp {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = ctx;
+    }
+
+    /// Fold a debounced geometry change into the settings without a disk write.
+    ///
+    /// A caller that saves right after (the quit paths) uses this as its
+    /// save-on-close backstop.
+    fn apply_pending_window_geometry(&mut self) {
+        if let Some(pending) = self.window_geometry_pending.take() {
+            self.settings.window_geometry = Some(pending);
+        }
+        self.window_geometry_changed_at = None;
+    }
+
+    /// Capture the outer rect into the pending geometry and persist it once
+    /// the resize/move burst settles.
+    ///
+    /// Runs before the close/tray handling can park or hide the window, whose
+    /// rect stops being user geometry from then on. Capture is skipped while
+    /// hidden, parked, minimized or settling after a restore. A maximized rect
+    /// is the work area, not restore bounds, so the last non-maximized rect is
+    /// kept for a later un-maximize. The save goes through
+    /// `AppSettings::save`, the existing settings store, so a burst costs one
+    /// write instead of one per event.
+    fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let capture = !in_background_mode()
+            && !self.is_parked_in_windows_tray()
+            && self.hidden_start_frames == 0
+            && now >= self.window_geometry_settle_until;
+        if capture {
+            let captured = ctx.input(|i| {
+                let viewport = i.viewport();
+                let minimized = viewport.minimized.unwrap_or(false);
+                viewport.outer_rect.filter(|_| !minimized)
+            });
+            if let Some(outer) =
+                captured.filter(|rect| rect.width() >= 64.0 && rect.height() >= 64.0)
+            {
+                let maximized = self.is_window_maximized(ctx);
+                let mut geom = crate::background::WindowGeometry {
+                    x: outer.min.x,
+                    y: outer.min.y,
+                    width: outer.width(),
+                    height: outer.height(),
+                    maximized,
+                };
+                if maximized {
+                    let previous = self
+                        .window_geometry_pending
+                        .filter(|geom| !geom.maximized && geom.is_sane())
+                        .or_else(|| self.settings.window_geometry.filter(|geom| geom.is_sane()));
+                    if let Some(previous) = previous {
+                        geom.x = previous.x;
+                        geom.y = previous.y;
+                        geom.width = previous.width;
+                        geom.height = previous.height;
+                    }
+                }
+                let geom = geom.rounded();
+                let current = self
+                    .window_geometry_pending
+                    .or(self.settings.window_geometry);
+                if current.map(crate::background::WindowGeometry::rounded) != Some(geom) {
+                    self.window_geometry_pending = Some(geom);
+                    self.window_geometry_changed_at = Some(now);
+                }
+            }
+        }
+        if let (Some(pending), Some(changed_at)) = (
+            self.window_geometry_pending,
+            self.window_geometry_changed_at,
+        ) {
+            let elapsed = (now - changed_at).max(0.0);
+            if elapsed >= WINDOW_GEOMETRY_SAVE_DEBOUNCE {
+                self.settings.window_geometry = Some(pending);
+                self.window_geometry_pending = None;
+                self.window_geometry_changed_at = None;
+                self.settings.save();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(
+                    WINDOW_GEOMETRY_SAVE_DEBOUNCE - elapsed,
+                ));
+            }
+        }
+    }
+
+    /// Apply the persisted geometry, clamped to the target monitor work area.
+    ///
+    /// Also called when a background instance is shown again: that path
+    /// resizes the window to the default restore size, which must not replace
+    /// the saved bounds.
+    ///
+    /// Windows reuses the existing `win32_frameless` helpers
+    /// (`get_monitor_work_area`, `set_window_rect`) in physical pixels, so
+    /// secondary monitors and negative origins clamp correctly. Other
+    /// platforms use egui viewport commands clamped to `monitor_size`, which
+    /// carries no origin, so there the work area is assumed to start at
+    /// `(0, 0)`.
+    ///
+    /// Wayland compositors may ignore restored position (best effort there;
+    /// size and maximized still apply).
+    fn apply_restored_window_geometry(&mut self, ctx: &egui::Context) {
+        let Some(stored) = self.settings.window_geometry.filter(|geom| geom.is_sane()) else {
+            return;
+        };
+        self.window_geometry_settle_until = ctx.input(|i| i.time) + WINDOW_GEOMETRY_RESTORE_SETTLE;
+        #[cfg(target_os = "windows")]
+        if self.apply_restored_window_geometry_win32(ctx, stored) {
+            return;
+        }
+        let work = ctx.input(|i| i.viewport().monitor_size);
+        let clamped = match work.filter(|size| size.x > 0.0 && size.y > 0.0) {
+            Some(size) => {
+                crate::background::clamp_window_geometry(stored, 0.0, 0.0, size.x, size.y)
+            }
+            None => stored.sanitized(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            crate::background::RESTORE_MIN_WINDOW_SIZE.into(),
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+            clamped.x, clamped.y,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+            clamped.width,
+            clamped.height,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(clamped.maximized));
+        ctx.request_repaint();
+    }
+
+    /// Place the restored window through the existing Win32 helpers.
+    ///
+    /// Returns `false` when no window handle or work area is available yet, so
+    /// the caller falls back to viewport commands.
+    #[cfg(target_os = "windows")]
+    fn apply_restored_window_geometry_win32(
+        &mut self,
+        ctx: &egui::Context,
+        stored: crate::background::WindowGeometry,
+    ) -> bool {
+        let hwnd = self.resolve_windows_hwnd();
+        if hwnd == 0 {
+            return false;
+        }
+        let Some(work) = win32_frameless::get_monitor_work_area(hwnd) else {
+            return false;
+        };
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let clamped = crate::background::clamp_window_geometry(
+            stored,
+            work.left as f32 / ppp,
+            work.top as f32 / ppp,
+            work.width() as f32 / ppp,
+            work.height() as f32 / ppp,
+        );
+        let px = |value: f32| (value * ppp).round() as i32;
+        let rect = WinRect {
+            left: px(clamped.x),
+            top: px(clamped.y),
+            right: px(clamped.x + clamped.width),
+            bottom: px(clamped.y + clamped.height),
+        };
+        if clamped.maximized {
+            self.win_restore_rect = Some(rect);
+            win32_frameless::set_window_rect(hwnd, work, true);
+            self.win_maximized = true;
+        } else {
+            win32_frameless::set_window_rect(hwnd, rect, true);
+            self.win_maximized = false;
+        }
+        ctx.request_repaint();
+        true
     }
 
     fn is_window_maximized(&self, ctx: &egui::Context) -> bool {
@@ -12150,11 +13017,13 @@ impl ZaloGuiApp {
                             Stroke::new(1.4_f32, close_fg),
                         );
                         let to_tray = self.hides_to_tray();
-                        let close_resp = close_resp.on_hover_text(if to_tray {
+                        let close_tip = if to_tray {
                             "Ẩn xuống khay hệ thống (thoát: menu icon khay hoặc Ctrl+Q)"
                         } else {
                             "Đóng ứng dụng (Ctrl+Q)"
-                        });
+                        };
+                        let close_resp = close_resp.on_hover_text(close_tip);
+                        a11y_label(&close_resp, close_tip);
                         if close_resp.clicked() {
                             #[cfg(windows)]
                             {
@@ -12216,14 +13085,14 @@ impl ZaloGuiApp {
                             ui.painter()
                                 .rect_stroke(sq, Rounding::same(1.2), Stroke::new(1.3_f32, max_fg));
                         }
-                        if max_resp
-                            .on_hover_text(if is_maximized {
-                                "Khôi phục kích thước"
-                            } else {
-                                "Phóng to toàn màn hình"
-                            })
-                            .clicked()
-                        {
+                        let max_tip = if is_maximized {
+                            "Khôi phục kích thước"
+                        } else {
+                            "Phóng to toàn màn hình"
+                        };
+                        let max_resp = max_resp.on_hover_text(max_tip);
+                        a11y_label(&max_resp, max_tip);
+                        if max_resp.clicked() {
                             toggle_max_requested = true;
                         }
 
@@ -12243,7 +13112,9 @@ impl ZaloGuiApp {
                             [Pos2::new(mnc.x - 5.0, mnc.y), Pos2::new(mnc.x + 5.0, mnc.y)],
                             Stroke::new(1.4_f32, min_fg),
                         );
-                        if min_resp.on_hover_text("Thu nhỏ").clicked() {
+                        let min_resp = min_resp.on_hover_text("Thu nhỏ");
+                        a11y_label(&min_resp, "Thu nhỏ");
+                        if min_resp.clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
 
@@ -12279,11 +13150,11 @@ impl ZaloGuiApp {
                                 pal.text_muted
                             },
                         );
-                        if th_resp
+                        let th_resp = th_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Chuyển đổi giao diện Sáng / Tối")
-                            .clicked()
-                        {
+                            .on_hover_text("Chuyển đổi giao diện Sáng / Tối");
+                        a11y_label(&th_resp, "Chuyển đổi giao diện Sáng / Tối");
+                        if th_resp.clicked() {
                             self.dark_mode = !self.dark_mode;
                             self.settings.theme_mode = if self.dark_mode {
                                 "dark".to_string()
@@ -12337,11 +13208,11 @@ impl ZaloGuiApp {
                                 FontId::proportional(13.5),
                                 lock_color,
                             );
-                            if lock_resp
+                            let lock_resp = lock_resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(lock_tip)
-                                .clicked()
-                            {
+                                .on_hover_text(lock_tip);
+                            a11y_label(&lock_resp, lock_tip);
+                            if lock_resp.clicked() {
                                 if self.app_lock_config.enabled {
                                     self.refresh_saved_credentials_cache();
                                     if self.is_logged_in || self.has_saved_credentials_cached {
@@ -13689,9 +14560,27 @@ impl ZaloGuiApp {
             .banners
             .iter()
             .map(|b| {
+                let background_hidden = self
+                    .settings
+                    .hidden_threads_by_uin
+                    .get(&activity.uin)
+                    .is_some_and(|set| set.contains(&b.thread_id));
+                let background_preview_hidden = self
+                    .settings
+                    .preview_hidden_threads_by_uin
+                    .get(&activity.uin)
+                    .is_some_and(|set| set.contains(&b.thread_id));
+                if background_hidden {
+                    return ("ctdozlite".to_string(), PREVIEW_HIDDEN_BODY.to_string());
+                }
                 let raw_title = format!("{} → {}", b.title, activity.account_name);
+                let body = if background_preview_hidden {
+                    PREVIEW_HIDDEN_BODY
+                } else {
+                    b.body.as_str()
+                };
                 let (title, body, _) =
-                    self.mask_notification_payload(&raw_title, &b.body, None, unread);
+                    self.mask_notification_payload(&raw_title, body, None, unread);
                 (title, body)
             })
             .collect();
@@ -13702,7 +14591,11 @@ impl ZaloGuiApp {
             .background_unread
             .entry(activity.uin.clone())
             .or_insert(0) += unread;
-        if self.settings.enable_notifications {
+        if self.settings.enable_notifications
+            && !self
+                .settings
+                .dnd_active_at(crate::login::unix_now())
+        {
             if !self.remote && self.settings.play_notification_sound {
                 crate::media::play_notification_chime();
             }
@@ -14365,6 +15258,9 @@ impl ZaloGuiApp {
     #[cfg(windows)]
     fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
         if self.settings.tray_bubble_mode == TrayBubbleMode::Off {
+            if let Some(tray) = &self.windows_tray {
+                tray.clear_alert_thread();
+            }
             return;
         }
         if let Some(tray) = &self.windows_tray {
@@ -14437,7 +15333,7 @@ impl ZaloGuiApp {
         let (close_requested, ctrl_q, now_ui) = ctx.input(|i| {
             (
                 i.viewport().close_requested(),
-                i.modifiers.ctrl && i.key_pressed(Key::Q),
+                shortcut_pressed(i, ShortcutId::Quit),
                 i.time,
             )
         });
@@ -14489,6 +15385,7 @@ impl ZaloGuiApp {
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::EndCall);
         }
+        self.apply_pending_window_geometry();
         self.settings.save();
         if worker::flush_app_settings() {
             let timeout_secs = 2.0_f64;
@@ -14592,6 +15489,13 @@ mod tray_bubble_tests {
     }
 
     #[test]
+    fn windows_tray_tip_reports_live_unread() {
+        assert_eq!(windows_tray_tip(0), "ctdozlite");
+        assert_eq!(windows_tray_tip(1), "ctdozlite — 1 tin chưa đọc");
+        assert_eq!(windows_tray_tip(42), "ctdozlite — 42 tin chưa đọc");
+    }
+
+    #[test]
     fn app_settings_tray_defaults_and_roundtrip() {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.close_to_tray);
@@ -14628,6 +15532,7 @@ mod tray_bubble_tests {
             "Secret text",
             3,
             false,
+            false,
             TrayBubbleMode::Off,
             &textures,
             &mut loading,
@@ -14647,6 +15552,7 @@ mod tray_bubble_tests {
             "Secret text",
             3,
             false,
+            false,
             TrayBubbleMode::Simple,
             &textures,
             &mut loading,
@@ -14659,7 +15565,11 @@ mod tray_bubble_tests {
         assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
         assert_eq!(
             banners,
-            vec![("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string())]
+            vec![(
+                "ctdozlite".to_string(),
+                "Có 3 tin nhắn mới".to_string(),
+                Some("thread-1".to_string())
+            )]
         );
 
         // Full mode preserves sender and preview text.
@@ -14670,6 +15580,7 @@ mod tray_bubble_tests {
             "Alice",
             "Xin chào",
             2,
+            false,
             false,
             TrayBubbleMode::Full,
             &textures,
@@ -14682,6 +15593,177 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].2, Some("thread-1".to_string()));
+    }
+
+    #[test]
+    fn preview_hidden_banner_shows_name_hides_text_keeps_tag() {
+        let thread = Thread {
+            id: "thread-9".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        };
+        let textures = HashMap::new();
+        let mut loading = HashSet::new();
+        let failed = HashMap::new();
+
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Secret text",
+            1,
+            false,
+            true,
+            TrayBubbleMode::Full,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        let p = popup.expect("preview-hidden popup");
+        assert_eq!(p.thread_id, "thread-9");
+        assert_eq!(p.sender_name, "Alice");
+        assert_eq!(p.preview_text, PREVIEW_HIDDEN_BODY);
+        assert!(!p.preview_text.contains("Secret"));
+        assert_eq!(
+            banners,
+            vec![(
+                "Alice".to_string(),
+                PREVIEW_HIDDEN_BODY.to_string(),
+                Some("thread-9".to_string())
+            )]
+        );
+
+        let (title, body, tag) =
+            chat_banner_payload("Alice", "Secret text", "thread-9", true, true);
+        assert_eq!(title, "ctdozlite");
+        assert_eq!(body, PREVIEW_HIDDEN_BODY);
+        assert_eq!(tag, Some("thread-9".to_string()));
+    }
+
+    #[test]
+    fn reaction_payloads_carry_thread_tags() {
+        let reactions: Vec<(String, String, Option<String>, bool, String)> = vec![
+            (
+                "t1".to_string(),
+                "Alice".to_string(),
+                None,
+                false,
+                "hi".to_string(),
+            ),
+            (
+                "t2".to_string(),
+                "Bob".to_string(),
+                None,
+                false,
+                "yo".to_string(),
+            ),
+        ];
+        let plain = reaction_os_notify_payloads(false, &reactions);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].2.as_deref(), Some("t1"));
+        assert_eq!(plain[1].2.as_deref(), Some("t2"));
+        let masked = reaction_os_notify_payloads(true, &reactions);
+        assert_eq!(masked.len(), 1);
+        assert_eq!(masked[0].2.as_deref(), Some("t1"));
+        assert!(!masked[0].1.contains("hi"));
+    }
+
+    #[test]
+    fn dnd_presets_and_expiry() {
+        let now = 1_800_000_000;
+        assert_eq!(compute_dnd_until(DndPreset::None, now), 0);
+        assert_eq!(compute_dnd_until(DndPreset::OneHour, now), now + 3600);
+        assert_eq!(compute_dnd_until(DndPreset::FourHours, now), now + 14_400);
+
+        let until_8am = compute_dnd_until(DndPreset::Until8Am, now);
+        assert!(until_8am > now && until_8am <= now + 90_000);
+        {
+            use chrono::{Timelike, TimeZone};
+            let dt = chrono::Local
+                .timestamp_opt(until_8am, 0)
+                .single()
+                .expect("8AM target resolves locally");
+            assert_eq!(dt.hour(), 8);
+            assert_eq!(dt.minute(), 0);
+            assert_eq!(dt.second(), 0);
+        }
+
+        let mut settings = AppSettings::default();
+        assert!(!settings.dnd_active_at(now));
+        settings.dnd_until = now + 60;
+        assert!(settings.dnd_active_at(now));
+        assert!(!settings.normalize_dnd_at(now));
+        assert!(settings.normalize_dnd_at(now + 60));
+        assert_eq!(settings.dnd_until, 0);
+    }
+
+    #[test]
+    fn build_daemon_prefs_unions_explicit_preview_and_locked_hidden() {
+        let mut settings = AppSettings::default();
+        settings.preview_hidden_threads.insert("explicit-only".to_string());
+        settings.hidden_threads.insert("hidden-locked".to_string());
+        settings.hidden_threads.insert("hidden-unlocked".to_string());
+        let unlocked: HashSet<String> = HashSet::from(["hidden-unlocked".to_string()]);
+        let prefs = ZaloGuiApp::build_prefs_from(&settings, &unlocked, false, false);
+        assert!(
+            prefs
+                .preview_hidden_threads
+                .contains("explicit-only"),
+            "an explicit-only preview thread reaches the daemon preview set"
+        );
+        assert!(prefs.preview_hidden_threads.contains("hidden-locked"));
+        assert!(
+            !prefs.preview_hidden_threads.contains("hidden-unlocked"),
+            "an unlocked hidden thread leaves the preview set"
+        );
+        assert!(prefs.hidden_threads.contains("hidden-locked"));
+    }
+
+    #[test]
+    fn preview_hidden_and_dnd_settings_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.preview_hidden_threads.is_empty());
+        assert_eq!(legacy.dnd_until, 0);
+
+        let mut custom = AppSettings::default();
+        custom.preview_hidden_threads.insert("thread-1".to_string());
+        custom.dnd_until = 1_900_000_000;
+        let raw = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.preview_hidden_threads.contains("thread-1"));
+        assert_eq!(parsed.dnd_until, 1_900_000_000);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_registry_tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_shortcut_has_keys_and_a_label() {
+        for spec in SHORTCUT_REGISTRY {
+            assert!(!spec.chords.is_empty(), "{:?}", spec.id);
+            assert!(!spec.label.is_empty(), "{:?}", spec.id);
+        }
+    }
+
+    #[test]
+    fn registry_ids_are_unique() {
+        for (i, a) in SHORTCUT_REGISTRY.iter().enumerate() {
+            for b in &SHORTCUT_REGISTRY[i + 1..] {
+                assert_ne!(a.id, b.id);
+            }
+        }
+    }
+
+    #[test]
+    fn quit_chord_displays_its_key() {
+        let quit = shortcut_spec(ShortcutId::Quit).expect("quit registered");
+        assert!(quit.chords[0].display().ends_with('Q'));
     }
 
     #[test]
