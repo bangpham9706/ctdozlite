@@ -13,7 +13,7 @@ use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -1036,6 +1036,7 @@ pub struct MediaHandle {
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
+    relay_token: Arc<AtomicU32>,
     threads: Vec<JoinHandle<()>>,
 }
 impl MediaHandle {
@@ -1054,6 +1055,7 @@ impl MediaHandle {
             None,
             None,
             CallCodecs::default(),
+            None,
         )
     }
 
@@ -1077,10 +1079,20 @@ impl MediaHandle {
         gui_tx: Option<GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
         codecs: CallCodecs,
+        relay_token_cell: Option<Arc<AtomicU32>>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mic_muted = Arc::new(AtomicBool::new(false));
         let cam_enabled = Arc::new(AtomicBool::new(is_video));
+        let relay_token = match relay_token_cell {
+            Some(cell) => {
+                if cell.load(Ordering::Relaxed) == 0 && relay_token != 0 {
+                    cell.store(relay_token, Ordering::Relaxed);
+                }
+                cell
+            }
+            None => Arc::new(AtomicU32::new(relay_token)),
+        };
         let mut threads = Vec::new();
         let slot_idx = if udp_rtp_sock.is_some() {
             local_port
@@ -1098,6 +1110,7 @@ impl MediaHandle {
         let stop_t = stop.clone();
         let mute_t = mic_muted.clone();
         let cam_t = cam_enabled.clone();
+        let token_t = relay_token.clone();
         let t = thread::spawn(move || {
             run_media_loop(
                 stop_t,
@@ -1111,7 +1124,7 @@ impl MediaHandle {
                 from_uid_u32,
                 partner_uid_u32,
                 is_caller,
-                relay_token,
+                token_t,
                 slot_idx,
                 is_video,
                 gui_tx,
@@ -1125,6 +1138,7 @@ impl MediaHandle {
             stop,
             mic_muted,
             cam_enabled,
+            relay_token,
             threads,
         })
     }
@@ -1135,6 +1149,12 @@ impl MediaHandle {
 
     pub fn set_cam_enabled(&self, enabled: bool) {
         self.cam_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Update the relay token used to frame outbound media after a late ZRTP
+    /// registration reply. The media loop reads it once per iteration.
+    pub fn set_relay_token(&self, token: u32) {
+        self.relay_token.store(token, Ordering::Relaxed);
     }
 }
 
@@ -4111,7 +4131,7 @@ fn run_media_loop(
     from_uid_u32: u32,
     partner_uid_u32: u32,
     is_caller: bool,
-    relay_token: u32,
+    relay_token: Arc<AtomicU32>,
     slot_idx: u16,
     is_video: bool,
     gui_tx: Option<GuiTx>,
@@ -4297,7 +4317,7 @@ fn run_media_loop(
         "CALL",
         format!(
             "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
-            relay_token != 0,
+            relay_token.load(Ordering::Relaxed) != 0,
             codecs.audio_pt,
             codecs.video_pts,
             codecs.negotiated
@@ -4338,6 +4358,7 @@ fn run_media_loop(
     }
 
     while !stop.load(Ordering::Relaxed) {
+        let relay_token = relay_token.load(Ordering::Relaxed);
         if let Some((gen, req)) = take_call_device_request(applied_device_gen) {
             applied_device_gen = gen;
             if req.mic != current_mic {

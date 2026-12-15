@@ -1627,6 +1627,7 @@ struct GroupMemberLeg {
     rtcp_ip: String,
     extend_data: String,
     relay_token: u32,
+    relay_token_cell: Arc<std::sync::atomic::AtomicU32>,
     server_tokens: BTreeMap<String, u32>,
     udp_rtp_sock: Option<Arc<tokio::net::UdpSocket>>,
     udp_rtcp_sock: Option<Arc<tokio::net::UdpSocket>>,
@@ -1662,6 +1663,8 @@ struct PureRustCallState {
     from_uid_u32: u32,
     partner_uid_u32: u32,
     relay_token: u32,
+    /// Shared with the media slot; updated when ZRTP returns a token after media start.
+    relay_token_cell: Arc<std::sync::atomic::AtomicU32>,
     group_id_u32: u32,
     group_host_call: String,
     group_partners_str: String,
@@ -1685,6 +1688,10 @@ struct PureRustCallState {
     invite_payload: Value,
     /// Đã gửi 407 ringing lên server chưa (chỉ gửi khi user bấm Nghe).
     ringing_sent: bool,
+    /// Peer camera state learned from `onoff_camera` / `group_broadcast`.
+    peer_cam_enabled: bool,
+    /// An upgrade-to-video prompt for this call is outstanding.
+    video_upgrade_pending: bool,
 }
 
 impl PureRustCallState {
@@ -1703,6 +1710,7 @@ impl PureRustCallState {
         std::mem::swap(&mut self.rtcp_ip, &mut leg.rtcp_ip);
         std::mem::swap(&mut self.extend_data, &mut leg.extend_data);
         std::mem::swap(&mut self.relay_token, &mut leg.relay_token);
+        std::mem::swap(&mut self.relay_token_cell, &mut leg.relay_token_cell);
         std::mem::swap(&mut self.server_tokens, &mut leg.server_tokens);
         std::mem::swap(&mut self.udp_rtp_sock, &mut leg.udp_rtp_sock);
         std::mem::swap(&mut self.udp_rtcp_sock, &mut leg.udp_rtcp_sock);
@@ -2038,6 +2046,8 @@ pub struct ZrtpProbeResult {
     pub selected_rtp: Option<String>,
     /// Token returned by the relay server in `InitZRTP`.
     pub token: u32,
+    /// Shared with the media slot so a token learned after media start takes effect.
+    pub relay_token_cell: Arc<std::sync::atomic::AtomicU32>,
     /// Per-relay token map (`"ip:port" -> token`) so the caller can switch to `rtpSerIp` on `answer`.
     pub server_tokens: BTreeMap<String, u32>,
 }
@@ -2177,14 +2187,15 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
             res = rtp_sock.recv_from(&mut recv_buf) => {
                 let Ok((n, peer)) = res else { continue; };
                 let peer_str = peer.to_string();
-                let rtt_ms = (t_start.elapsed().as_millis() as i64).max(1);
-                if n >= 21 && recv_buf[0] == 0x01 && recv_buf[1] == 0x01 {
-                    let cmd = u16::from_le_bytes([recv_buf[18], recv_buf[19]]);
-                    if cmd == 0x0005 {
-                        let entry = probe.echo_stats.entry(peer_str).or_insert((0, rtt_ms));
-                        entry.0 += 1;
-                        entry.1 = (entry.1 + rtt_ms) / 2;
-                    }
+                if n >= 21
+                    && recv_buf[0] == 0x01
+                    && recv_buf[1] == 0x01
+                    && u16::from_le_bytes([recv_buf[18], recv_buf[19]]) == 0x0005
+                {
+                    let rtt_ms = (t_start.elapsed().as_millis() as i64).max(1);
+                    let entry = probe.echo_stats.entry(peer_str).or_insert((0, rtt_ms));
+                    entry.0 += 1;
+                    entry.1 = (entry.1 + rtt_ms) / 2;
                 } else if let Some((code, ret_call, token, pub_addr)) = parse_zrtp_init_response(&recv_buf[..n]) {
                     trace_line(
                         "ZRTP",
@@ -2195,6 +2206,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         if probe.selected_rtp.is_none() {
                             probe.selected_rtp = Some(peer_str.clone());
                             probe.token = token;
+                            probe
+                                .relay_token_cell
+                                .store(token, std::sync::atomic::Ordering::Relaxed);
                         }
                         if probe.public_p2p.is_none() && pub_addr.is_some() {
                             probe.public_p2p = pub_addr.clone();
@@ -2220,6 +2234,8 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                             let _ = rtp_sock.send_to(&pkt_ping, peer_str.as_str()).await;
                         }
                     }
+                } else {
+                    crate::media::push_rtcp_inbox(&recv_buf[..n]);
                 }
             }
             res = rtcp_sock.recv_from(&mut rtcp_buf) => {
@@ -2234,6 +2250,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         server_tokens.entry(peer_str.clone()).or_insert(token);
                         if probe.token == 0 {
                             probe.token = token;
+                            probe
+                                .relay_token_cell
+                                .store(token, std::sync::atomic::Ordering::Relaxed);
                         }
                         if probe.selected_rtp.is_none() {
                             probe.selected_rtp = servers
@@ -2256,6 +2275,8 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                             let _ = rtcp_sock.send_to(&pkt_ping, peer_str.as_str()).await;
                         }
                     }
+                } else {
+                    crate::media::push_rtcp_inbox(&rtcp_buf[..n]);
                 }
             }
         }
@@ -2270,6 +2291,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     let rtcp_loop = rtcp_sock.clone();
     let sess_owned = sess_id.to_string();
     let active_token = probe.token;
+    let token_cell = probe.relay_token_cell.clone();
 
     tokio::spawn(async move {
         let mut seq: u32 = echo_seq;
@@ -2277,6 +2299,8 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
         let mut buf_rtp = [0u8; 1500];
         let mut buf_rtcp = [0u8; 1500];
         let mut cur_token = active_token;
+        let mut logged_relay_tokens: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
         loop {
             tokio::select! {
                 changed = abort_rx.changed() => {
@@ -2356,12 +2380,14 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                 }
                 Ok((n, peer)) = rtp_loop.recv_from(&mut buf_rtp) => {
                     if let Some((0, _, token, pub_addr)) = parse_zrtp_init_response(&buf_rtp[..n]) {
-                        server_tokens.insert(peer.to_string(), token);
+                        server_tokens.entry(peer.to_string()).or_insert(token);
                         if cur_token == 0 {
                             cur_token = token;
+                            token_cell.store(token, std::sync::atomic::Ordering::Relaxed);
                         }
                         trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
                     } else {
+                        note_relay_token(cur_token, &buf_rtp[..n], &mut logged_relay_tokens);
                         // Not a ZRTP init reply: hand it to the media loop so inbound RTP is never swallowed.
                         crate::media::push_rtcp_inbox(&buf_rtp[..n]);
                     }
@@ -2371,9 +2397,11 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         server_tokens.entry(peer.to_string()).or_insert(token);
                         if cur_token == 0 {
                             cur_token = token;
+                            token_cell.store(token, std::sync::atomic::Ordering::Relaxed);
                             trace_line("ZRTP", format!("late RTCP init ack from {peer}: token={token} pub={pub_addr:?}"));
                         }
                     } else {
+                        note_relay_token(cur_token, &buf_rtcp[..n], &mut logged_relay_tokens);
                         // Not a ZRTP init reply: hand it to the media loop (PLI/FIR handling).
                         crate::media::push_rtcp_inbox(&buf_rtcp[..n]);
                     }
@@ -2654,6 +2682,7 @@ pub fn build_pure_rust_invite_fields_with_probe(
         "gccMode": 1,
         "gccSVLR": 1,
         "maxFT": 60,
+        "negoVidQual": 1,
         "newZrtc": 1,
         "numServers": num_servers,
         "p2p": p2p_entries,
@@ -2920,6 +2949,132 @@ fn end_call_event_ignored(ev_call_id: i64, active_call_id: i64, connected: bool)
     }
 }
 
+/// Read a signaling integer that may be a JSON number or a decimal string.
+fn signal_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|v| i64::try_from(v).ok())),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Camera on/off carried by an `onoff_camera` control event.
+///
+/// `ZaloCall.exe` reads `data.callId` and parses `data.params` for `reason` and
+/// `type`; a live capture logged `type=1` for camera on and `type=0` for off.
+fn onoff_camera_type(data: &Value) -> Option<i64> {
+    data.get("type").and_then(signal_i64).or_else(|| {
+        data.get("params")
+            .map(json_value_or_string)
+            .and_then(|p| p.get("type").and_then(signal_i64))
+    })
+}
+
+/// Classify an invite as video from its explicit call types before falling
+/// back to the `video.enable` hints.
+///
+/// An audio invite still carries a `video.codec` block and `video.enable: 1`
+/// (captured in `call_trace.log`), so those hints alone must not turn a voice
+/// call into a video call.
+fn invite_declares_video(
+    call_type: Option<i64>,
+    ext_call_type: Option<i64>,
+    media_video_enable: bool,
+    data_video_enable: bool,
+) -> bool {
+    if matches!(call_type, Some(3 | 6)) || ext_call_type == Some(1) {
+        return true;
+    }
+    if matches!(call_type, Some(1 | 5)) || ext_call_type == Some(0) {
+        return false;
+    }
+    media_video_enable || data_video_enable
+}
+
+/// True when a peer camera-on event should show the in-call upgrade prompt.
+fn should_offer_video_upgrade(
+    is_connected: bool,
+    is_video: bool,
+    pending: bool,
+    peer_cam_enabled: bool,
+) -> bool {
+    is_connected && !is_video && !pending && peer_cam_enabled
+}
+
+/// User-facing reason for a failed outgoing call `answer` status.
+fn call_failure_reason(status: i64) -> &'static str {
+    match status {
+        3 => "Người nhận đã từ chối cuộc gọi",
+        5 => "Kết nối thoại bị gián đoạn hoặc người nhận từ chối",
+        _ => "Người nhận bận hoặc không phản hồi",
+    }
+}
+
+/// What the relay keepalive learns from the token of one inbound media datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayTokenAction {
+    /// No relay token on the wire, or it matches ours.
+    Keep,
+    /// We have no token yet: only log the observed one; never adopt it as ours.
+    Observe(u32),
+    /// The inbound token differs from ours: log it, keep the packet.
+    Mismatch(u32),
+}
+
+/// Relay token carried by a 5-byte relay media header (`0x03`/`0x05`/`0x0D`/`0x0F` + `token: u32 LE`).
+fn relay_header_token(pkt: &[u8]) -> Option<u32> {
+    if pkt.len() < 5 {
+        return None;
+    }
+    match pkt[0] {
+        0x03 | 0x05 | 0x0D | 0x0F => Some(u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]])),
+        _ => None,
+    }
+}
+
+/// Decide the relay-token action for one inbound datagram.
+///
+/// A zero own token means the ZRTP registration reply had not arrived when
+/// media started. A mismatch is never a reason to drop a packet, and the
+/// inbound token is never adopted as ours (that would replay a stale token).
+fn relay_token_decision(own: u32, inbound: Option<u32>) -> RelayTokenAction {
+    match inbound {
+        Some(token) if own == 0 => RelayTokenAction::Observe(token),
+        Some(token) if token != own => RelayTokenAction::Mismatch(token),
+        _ => RelayTokenAction::Keep,
+    }
+}
+
+/// Log one inbound relay-token observation, at most once per token.
+///
+/// This never changes routing or the local token: the inbound header may be
+/// the peer's token, while only a local ZRTP registration reply is authoritative.
+fn note_relay_token(own: u32, pkt: &[u8], logged: &mut std::collections::HashSet<u32>) {
+    match relay_token_decision(own, relay_header_token(pkt)) {
+        RelayTokenAction::Keep => {}
+        RelayTokenAction::Observe(token) => {
+            if logged.insert(token) {
+                crate::voip_log::line(
+                    "CALL",
+                    format!(
+                        "inbound relay token observed while ours is unknown: rid={token} (packet kept)"
+                    ),
+                );
+            }
+        }
+        RelayTokenAction::Mismatch(token) => {
+            if logged.insert(token) {
+                crate::voip_log::line(
+                    "CALL",
+                    format!("relay token mismatch own={own} inbound={token} (packet kept)"),
+                );
+            }
+        }
+    }
+}
+
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
 }
@@ -2991,6 +3146,7 @@ impl CallBridge {
                         let gui_tx_clone = gui_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         let active_clone = active_call.clone();
+                        let dismissed_clone = dismissed_by_peer.clone();
 
                         tokio::spawn(async move {
                             let mut group_candidates: Vec<String> = Vec::new();
@@ -3378,6 +3534,7 @@ impl CallBridge {
                                                 Some(gui_tx_clone.clone()),
                                                 Some(ctx_clone.clone()),
                                                 CallCodecs::default(),
+                                                Some(zrtp_probe.relay_token_cell.clone()),
                                             )
                                             .ok();
                                         *active_clone.lock().await = Some(PureRustCallState {
@@ -3399,6 +3556,7 @@ impl CallBridge {
                                             from_uid_u32,
                                             partner_uid_u32,
                                             relay_token: zrtp_probe.token,
+                                            relay_token_cell: zrtp_probe.relay_token_cell.clone(),
                                             group_id_u32,
                                             group_host_call: host_call,
                                             group_partners_str: partners_str_updated,
@@ -3414,6 +3572,8 @@ impl CallBridge {
                                             extra_legs: Vec::new(),
                                             invite_payload: Value::Null,
                                             ringing_sent: true,
+                                            peer_cam_enabled: false,
+                                            video_upgrade_pending: false,
                                         });
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::CallStateChanged("calling".into()));
@@ -3585,6 +3745,9 @@ impl CallBridge {
                                                         rtcp_ip,
                                                         extend_data: extend_str,
                                                         relay_token: zrtp_probe.token,
+                                                        relay_token_cell: zrtp_probe
+                                                            .relay_token_cell
+                                                            .clone(),
                                                         server_tokens: zrtp_probe.server_tokens,
                                                         udp_rtp_sock,
                                                         udp_rtcp_sock,
@@ -3676,6 +3839,7 @@ impl CallBridge {
                                 from_uid_u32: primary.from_uid_u32,
                                 partner_uid_u32: primary.partner_uid_u32,
                                 relay_token: primary.relay_token,
+                                relay_token_cell: primary.relay_token_cell.clone(),
                                 group_id_u32: 0,
                                 group_host_call: String::new(),
                                 group_partners_str: String::new(),
@@ -3691,6 +3855,8 @@ impl CallBridge {
                                 extra_legs: dialed_legs,
                                 invite_payload: Value::Null,
                                 ringing_sent: true,
+                                peer_cam_enabled: false,
+                                video_upgrade_pending: false,
                             });
                             let _ = gui_tx_clone.send(GuiEvent::CallStateChanged("calling".into()));
                             let status_txt = if n_ringing > 1 {
@@ -3703,6 +3869,75 @@ impl CallBridge {
                                 )
                             };
                             let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(status_txt));
+                            {
+                                let active_timeout = active_clone.clone();
+                                let gui_timeout = gui_tx_clone.clone();
+                                let ctx_timeout = ctx_clone.clone();
+                                let s_timeout = s_snap.clone();
+                                let dismissed_timeout = dismissed_clone;
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                    let mut g = active_timeout.lock().await;
+                                    let expired = g.as_ref().is_some_and(|st| {
+                                        st.call_id == primary_cid
+                                            && st.is_caller
+                                            && !st.is_connected
+                                    });
+                                    if !expired {
+                                        return;
+                                    }
+                                    let Some(st) = g.take() else {
+                                        return;
+                                    };
+                                    drop(g);
+                                    mark_call_dismissed_by_peer(&dismissed_timeout, st.call_id);
+                                    let partner = st.partner_id.clone();
+                                    let cid = st.call_id;
+                                    let is_vid = st.is_video;
+                                    let thread = st.thread_id.clone();
+                                    let legs: Vec<(String, i64)> = st
+                                        .extra_legs
+                                        .iter()
+                                        .map(|l| (l.partner_id.clone(), l.call_id))
+                                        .collect();
+                                    let _ = gui_timeout.send(GuiEvent::StatusUpdate(
+                                        "Người nhận bận hoặc không phản hồi".into(),
+                                    ));
+                                    let _ = gui_timeout
+                                        .send(GuiEvent::CallStateChanged("ended".into()));
+                                    let _ = gui_timeout.send(GuiEvent::MessageSent {
+                                        client_message_id: String::new(),
+                                        thread_id: thread,
+                                        text: if is_vid {
+                                            "📹 Cuộc gọi video đi (0s) — Người nhận bận hoặc không phản hồi"
+                                                .into()
+                                        } else {
+                                            "📞 Cuộc gọi đi (0s) — Người nhận bận hoặc không phản hồi"
+                                                .into()
+                                        },
+                                        msg_id: format!("call_{}", crate::login::unix_now()),
+                                    });
+                                    ctx_timeout.request_repaint();
+                                    tokio::spawn(async move {
+                                        let call_type = if is_vid { 3 } else { 1 };
+                                        let req_405 = json!({
+                                            "toId": partner,
+                                            "callId": cid,
+                                            "callType": call_type
+                                        });
+                                        let _ =
+                                            dispatch_send_signal(&s_timeout, 405, &req_405).await;
+                                        for (pid, leg_cid) in legs {
+                                            let r = json!({
+                                                "toId": pid,
+                                                "callId": leg_cid,
+                                                "callType": call_type
+                                            });
+                                            let _ = dispatch_send_signal(&s_timeout, 405, &r).await;
+                                        }
+                                    });
+                                });
+                            }
                             ctx_clone.request_repaint();
                         });
                     }
@@ -3730,6 +3965,82 @@ impl CallBridge {
                                     "⚠️ Cuộc gọi đã thay đổi hoặc kết thúc, bỏ qua thao tác trả lời"
                                         .into(),
                                 ));
+                                ctx_clone.request_repaint();
+                                return;
+                            }
+                            let upgrade = {
+                                let mut g = active_clone.lock().await;
+                                match g.as_mut() {
+                                    Some(st)
+                                        if st.is_connected
+                                            && answer_call_id_matches(
+                                                &call_id,
+                                                Some(st.call_id),
+                                            ) =>
+                                    {
+                                        if accept {
+                                            st.is_video = true;
+                                            st.cam_enabled = !cam_start_off;
+                                            st.video_upgrade_pending = false;
+                                            if let Some(media) = &st.media {
+                                                media.set_cam_enabled(!cam_start_off);
+                                            }
+                                            for leg in &st.extra_legs {
+                                                if let Some(media) = &leg.media {
+                                                    media.set_cam_enabled(!cam_start_off);
+                                                }
+                                            }
+                                        } else {
+                                            st.video_upgrade_pending = false;
+                                        }
+                                        Some((
+                                            st.call_id,
+                                            st.partner_id.clone(),
+                                            st.is_group,
+                                            st.group_host_call.clone(),
+                                            st.from_uid_u32,
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some((cid, peer_id, is_group, host_call, self_uid)) = upgrade {
+                                if accept {
+                                    let req_12006 = json!({
+                                        "calleeId": peer_id,
+                                        "callId": cid,
+                                        "isOnCam": if cam_start_off { 0 } else { 1 },
+                                        "isOnMic": 1,
+                                        "data": ""
+                                    });
+                                    let _ = dispatch_send_signal(&s_snap, 12006, &req_12006).await;
+                                    if is_group {
+                                        let host_val: Value = host_call
+                                            .parse::<u64>()
+                                            .map(|n| json!(n))
+                                            .unwrap_or_else(|_| json!(host_call));
+                                        let req_12098 = json!({
+                                            "callId": cid,
+                                            "hostCall": host_val,
+                                            "userId": self_uid as u64,
+                                            "callState": 3,
+                                            "audioState": 1,
+                                            "videoState": if cam_start_off { 0 } else { 1 },
+                                            "params": ""
+                                        });
+                                        let _ =
+                                            dispatch_send_signal(&s_snap, 12098, &req_12098).await;
+                                    }
+                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                        "📹 Đã bật video trong cuộc gọi".into(),
+                                    ));
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::CallStateChanged("connected".into()));
+                                } else {
+                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                        "Đã bỏ qua lời mời bật video".into(),
+                                    ));
+                                }
                                 ctx_clone.request_repaint();
                                 return;
                             }
@@ -3892,6 +4203,12 @@ impl CallBridge {
                                             }
                                             st.extend_data = extend_str;
                                             st.relay_token = zrtp_probe.token;
+                                            st.relay_token_cell =
+                                                zrtp_probe.relay_token_cell.clone();
+                                            st.relay_token_cell.store(
+                                                zrtp_probe.token,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
                                             st.server_tokens = zrtp_probe.server_tokens;
                                             st.udp_rtp_sock = udp_rtp_sock;
                                             st.udp_rtcp_sock = udp_rtcp_sock;
@@ -3939,12 +4256,16 @@ impl CallBridge {
                                 let sess_id = st.sess_id.clone();
                                 let ext = st.extend_data.clone();
                                 let is_group = st.is_group;
-                                let is_video = st.is_video;
+                                let mut is_video = st.is_video;
                                 let group_host_call = st.group_host_call.clone();
                                 let group_partners_str = st.group_partners_str.clone();
                                 let codec_str = build_answer_codec_list(&st.codecs);
 
                                 if accept {
+                                    if st.peer_cam_enabled && !st.is_video {
+                                        st.is_video = true;
+                                        is_video = true;
+                                    }
                                     let was_connected = st.is_connected;
                                     st.is_connected = true;
                                     if !was_connected {
@@ -4020,6 +4341,7 @@ impl CallBridge {
                                             Some(gui_tx_clone.clone()),
                                             Some(ctx_clone.clone()),
                                             st.codecs.clone(),
+                                            Some(st.relay_token_cell.clone()),
                                         ) {
                                             Ok(m) => {
                                                 if cam_start_off {
@@ -4195,6 +4517,7 @@ impl CallBridge {
                                     Some(gui_tx.clone()),
                                     Some(egui_ctx.clone()),
                                     st.codecs.clone(),
+                                    Some(st.relay_token_cell.clone()),
                                 )
                                 .ok();
                             }
@@ -4806,6 +5129,10 @@ impl CallBridge {
                                                         leg.server_tokens.get(sel_srv)
                                                     {
                                                         leg.relay_token = tok;
+                                                        leg.relay_token_cell.store(
+                                                            tok,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
                                                     }
                                                 }
                                                 if let (Some(rsock), Ok(target)) = (
@@ -4834,6 +5161,7 @@ impl CallBridge {
                                                         Some(gui_tx.clone()),
                                                         Some(egui_ctx.clone()),
                                                         leg_codecs,
+                                                        Some(leg.relay_token_cell.clone()),
                                                     )
                                                     .ok();
                                                 let l_cid = leg.call_id;
@@ -4887,6 +5215,10 @@ impl CallBridge {
                                             st.rtcp_ip = sel_srv.to_string();
                                             if let Some(&tok) = st.server_tokens.get(sel_srv) {
                                                 st.relay_token = tok;
+                                                st.relay_token_cell.store(
+                                                    tok,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
                                             }
                                         }
                                         trace_line(
@@ -4960,6 +5292,7 @@ impl CallBridge {
                                                 Some(gui_tx.clone()),
                                                 Some(egui_ctx.clone()),
                                                 st.codecs.clone(),
+                                                Some(st.relay_token_cell.clone()),
                                             ) {
                                                 Ok(m) => {
                                                     if !st.cam_enabled {
@@ -5078,13 +5411,9 @@ impl CallBridge {
                                     }
                                     let taken = guard.take();
                                     drop(guard);
-                                    let reason = match status {
-                                        1 | 2 | 3 | 4 => {
-                                            "Người nhận đang bận hoặc đã từ chối cuộc gọi"
-                                        }
-                                        5 => "Kết nối thoại bị gián đoạn hoặc người nhận từ chối",
-                                        _ => "Người nhận không trả lời cuộc gọi",
-                                    };
+                                    let reason = call_failure_reason(status);
+                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(reason.to_string()));
+                                    let _ = gui_tx.send(GuiEvent::CallStateChanged("ended".into()));
                                     let _ = gui_tx.send(GuiEvent::CallRejected {
                                         code: status,
                                         reason: reason.into(),
@@ -5103,6 +5432,44 @@ impl CallBridge {
                                     }
                                 }
                                 egui_ctx.request_repaint();
+                            }
+                            "onoff_camera" => {
+                                let mut guard = active_call.lock().await;
+                                let Some(st) = guard.as_mut() else {
+                                    continue;
+                                };
+                                if ev_call_id != 0 && ev_call_id != st.call_id {
+                                    continue;
+                                }
+                                let Some(cam_type) = onoff_camera_type(&data) else {
+                                    continue;
+                                };
+                                let was_enabled = st.peer_cam_enabled;
+                                st.peer_cam_enabled = cam_type == 1;
+                                if cam_type == 1
+                                    && should_offer_video_upgrade(
+                                        st.is_connected,
+                                        st.is_video,
+                                        st.video_upgrade_pending,
+                                        st.peer_cam_enabled,
+                                    )
+                                {
+                                    st.video_upgrade_pending = true;
+                                    let _ = gui_tx.send(GuiEvent::IncomingCall {
+                                        call_id: st.call_id,
+                                        caller_id: st.thread_id.clone(),
+                                        caller_name: st.partner_name.clone(),
+                                        is_video: true,
+                                        is_group: st.is_group,
+                                    });
+                                    egui_ctx.request_repaint();
+                                } else if cam_type == 0 {
+                                    st.video_upgrade_pending = false;
+                                } else if cam_type == 1 && st.is_video && !was_enabled {
+                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                        "📷 Đối phương đã bật camera".into(),
+                                    ));
+                                }
                             }
                             "group_broadcast" => {
                                 let mut guard = active_call.lock().await;
@@ -5156,6 +5523,44 @@ impl CallBridge {
                                         st.partner_name
                                     )));
                                     egui_ctx.request_repaint();
+                                }
+                                if let Some(video_state) =
+                                    data.get("videoState").and_then(signal_i64)
+                                {
+                                    let uid = data
+                                        .get("userId")
+                                        .and_then(|v| {
+                                            v.as_u64()
+                                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                        })
+                                        .map(|v| v as u32)
+                                        .unwrap_or(0);
+                                    if uid == 0 || uid != st.from_uid_u32 {
+                                        if video_state == 1 {
+                                            st.peer_cam_enabled = true;
+                                            if should_offer_video_upgrade(
+                                                st.is_connected,
+                                                st.is_video,
+                                                st.video_upgrade_pending,
+                                                st.peer_cam_enabled,
+                                            ) {
+                                                st.video_upgrade_pending = true;
+                                                let _ = gui_tx.send(GuiEvent::IncomingCall {
+                                                    call_id: st.call_id,
+                                                    caller_id: st.thread_id.clone(),
+                                                    caller_name: st.partner_name.clone(),
+                                                    is_video: true,
+                                                    is_group: st.is_group,
+                                                });
+                                                egui_ctx.request_repaint();
+                                            }
+                                        } else if video_state == 0
+                                            && (uid == 0 || uid == st.partner_uid_u32)
+                                        {
+                                            st.peer_cam_enabled = false;
+                                            st.video_upgrade_pending = false;
+                                        }
+                                    }
                                 }
                             }
                             "end_call" | "cancel" | "group_end_call" | "group_cancel" => {
@@ -5343,28 +5748,27 @@ impl CallBridge {
                                     .get("zrtc_config")
                                     .and_then(|z| z.get("callType"))
                                     .or_else(|| data.get("callType"))
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(1);
-                                let ext_call_type = ext_parsed
-                                    .get("callType")
+                                    .and_then(signal_i64);
+                                let ext_call_type = ext_parsed.get("callType").and_then(signal_i64);
+                                let media_video_enable = media
+                                    .get("zrtc_config")
+                                    .and_then(|z| z.get("video"))
+                                    .and_then(|v| v.get("enable"))
                                     .and_then(Value::as_i64)
-                                    .unwrap_or(-1);
-                                let is_video = call_type == 3
-                                    || call_type == 6
-                                    || ext_call_type == 1
-                                    || ext_parsed.get("video").is_some()
-                                    || media
-                                        .get("zrtc_config")
-                                        .and_then(|z| z.get("video"))
-                                        .and_then(|v| v.get("enable"))
-                                        .and_then(Value::as_i64)
-                                        == Some(1)
-                                    || data
-                                        .get("video")
-                                        .and_then(|v| v.get("enable"))
-                                        .and_then(Value::as_i64)
-                                        == Some(1);
-                                let is_group = act == "group_request" || call_type >= 5;
+                                    == Some(1);
+                                let data_video_enable = data
+                                    .get("video")
+                                    .and_then(|v| v.get("enable"))
+                                    .and_then(Value::as_i64)
+                                    == Some(1);
+                                let is_video = invite_declares_video(
+                                    call_type,
+                                    ext_call_type,
+                                    media_video_enable,
+                                    data_video_enable,
+                                );
+                                let is_group =
+                                    act == "group_request" || call_type.unwrap_or(1) >= 5;
                                 let group_id_str = data
                                     .get("groupId")
                                     .or_else(|| media.get("groupId"))
@@ -5523,6 +5927,7 @@ impl CallBridge {
                                             from_uid_u32,
                                             partner_uid_u32,
                                             relay_token: 0,
+                                            relay_token_cell: Default::default(),
                                             group_id_u32,
                                             group_host_call: group_host_call.clone(),
                                             group_partners_str: group_partners_str.clone(),
@@ -5544,6 +5949,8 @@ impl CallBridge {
                                             extra_legs: Vec::new(),
                                             invite_payload: relay_source.clone(),
                                             ringing_sent: false,
+                                            peer_cam_enabled: false,
+                                            video_upgrade_pending: false,
                                         });
                                         show_incoming = true;
                                     } else if let Some(st) = g.as_mut() {
@@ -5984,5 +6391,67 @@ mod tests {
         assert!(call_dismissed_by_peer(&set, 77));
         assert!(!call_dismissed_by_peer(&set, 78));
         assert!(!call_dismissed_by_peer(&set, 0));
+    }
+
+    #[test]
+    fn onoff_camera_reads_type_from_params_string() {
+        assert_eq!(
+            onoff_camera_type(&json!({"params": "{\"type\":1,\"reason\":0}"})),
+            Some(1)
+        );
+        assert_eq!(
+            onoff_camera_type(&json!({"params": "{\"type\":\"0\"}"})),
+            Some(0)
+        );
+        assert_eq!(onoff_camera_type(&json!({"type": 1})), Some(1));
+        assert_eq!(onoff_camera_type(&json!({"params": "{}"})), None);
+    }
+
+    #[test]
+    fn invite_video_classification_ignores_audio_video_codec_block() {
+        assert!(!invite_declares_video(Some(1), Some(0), true, true));
+        assert!(!invite_declares_video(None, Some(0), true, true));
+        assert!(invite_declares_video(Some(3), Some(1), true, true));
+        assert!(invite_declares_video(None, Some(1), false, false));
+        assert!(invite_declares_video(None, None, true, false));
+        assert!(!invite_declares_video(Some(5), None, true, true));
+    }
+
+    #[test]
+    fn upgrade_offer_needs_connected_voice_call_with_peer_camera() {
+        assert!(should_offer_video_upgrade(true, false, false, true));
+        assert!(!should_offer_video_upgrade(false, false, false, true));
+        assert!(!should_offer_video_upgrade(true, true, false, true));
+        assert!(!should_offer_video_upgrade(true, false, true, true));
+        assert!(!should_offer_video_upgrade(true, false, false, false));
+    }
+
+    #[test]
+    fn call_failure_reason_names_busy_and_unresponsive() {
+        assert_eq!(call_failure_reason(1), "Người nhận bận hoặc không phản hồi");
+        assert_eq!(call_failure_reason(4), "Người nhận bận hoặc không phản hồi");
+        assert_eq!(call_failure_reason(9), "Người nhận bận hoặc không phản hồi");
+        assert_eq!(call_failure_reason(3), "Người nhận đã từ chối cuộc gọi");
+    }
+
+    #[test]
+    fn inbound_relay_token_is_observed_and_never_dropped() {
+        let mut pkt = vec![0x0F];
+        pkt.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        pkt.extend_from_slice(&[0x80, 112, 0, 1]);
+        assert_eq!(relay_header_token(&pkt), Some(0x1234_5678));
+        assert_eq!(relay_header_token(&[0x04, 0x80, 112, 0, 1]), None);
+        assert_eq!(relay_header_token(&[]), None);
+        assert_eq!(
+            relay_token_decision(0, Some(9)),
+            RelayTokenAction::Observe(9)
+        );
+        assert_eq!(relay_token_decision(9, Some(9)), RelayTokenAction::Keep);
+        assert_eq!(
+            relay_token_decision(9, Some(11)),
+            RelayTokenAction::Mismatch(11)
+        );
+        assert_eq!(relay_token_decision(9, None), RelayTokenAction::Keep);
+        assert_eq!(relay_token_decision(0, None), RelayTokenAction::Keep);
     }
 }
