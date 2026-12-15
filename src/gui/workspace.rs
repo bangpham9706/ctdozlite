@@ -6,8 +6,7 @@ pub(crate) fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -
     if !avail_h.is_finite() || avail_h <= 0.0 {
         return 64.0;
     }
-    // Never let the message ScrollArea claim more height than remains above the composer;
-    // keep a small floor (48px) only when window is nearly degenerate.
+    // Never let the message ScrollArea claim more height than remains above the composer (48px floor when degenerate).
     (avail_h - reserved_bottom_h).max(48.0)
 }
 
@@ -611,9 +610,14 @@ impl ZaloGuiApp {
                         .on_hover_text("Tường nhà / Nhật ký bạn bè")
                         .clicked()
                     {
-                        self.contacts_view_open = false;
-                        self.feed_modal_open = true;
-                        self.trigger_feed_timeline_load();
+                        // Remote: the feed needs an unmapped fetch; don't open an empty modal.
+                        if self.remote {
+                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                        } else {
+                            self.contacts_view_open = false;
+                            self.feed_modal_open = true;
+                            self.trigger_feed_timeline_load();
+                        }
                     }
 
                     // Push bottom actions to the bottom of the Left Rail
@@ -734,8 +738,6 @@ impl ZaloGuiApp {
 
                     ui.add_space(6.0);
 
-                    // Bottom Action 2: Theme / Settings Icon
-                    // Bottom Action 2: Settings Modal Button
                     let has_upd_badge = self
                         .update_info
                         .as_ref()
@@ -972,10 +974,8 @@ impl ZaloGuiApp {
                                     Pos2::new(edit_min_x, sbox_rect.top() + 4.0),
                                     Pos2::new(edit_max_x, sbox_rect.bottom() - 4.0),
                                 );
-                                // Issue #133: Use a clipped child UI instead of `ui.put` so:
-                                // 1) `ui.horizontal` cursor is NOT advanced a second time (which pushed `+👤` out of bounds).
-                                // 2) Long hint / query text is strictly clipped inside `edit_rect` and never overlaps
-                                //    the clear `X` button or `+👤` button when focused/active.
+                                // Issue #133: clipped child UI instead of `ui.put` so the horizontal
+                                // cursor is not advanced twice and long hint/query text cannot overlap the X buttons.
                                 let mut edit_ui = ui.new_child(
                                     egui::UiBuilder::new()
                                         .max_rect(edit_rect)
@@ -1516,8 +1516,7 @@ impl ZaloGuiApp {
                                     });
                                 }
                             });
-                            // Chat Folders (WaveA3): hàng tab thứ 2, scroll ngang.
-                            // "" = Tất cả; mỗi folder hiện badge unread riêng.
+                            // Chat Folders: second tab row, horizontal scroll ("" = Tất cả, each folder has its own unread badge).
                             if !self.settings.chat_folders.is_empty() {
                                 ui.add_space(2.0);
                                 egui::ScrollArea::horizontal()
@@ -1708,8 +1707,7 @@ impl ZaloGuiApp {
                         });
                 }
 
-                // Sidebar cache (#135): skip re-filter+sort every frame unless
-                // query/filter/threads/selected changed or 500ms passed.
+                // Sidebar cache (#135): skip re-filter+sort every frame unless inputs changed or 500ms passed.
                 let cache_key_fingerprint: u64 = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1811,8 +1809,7 @@ impl ZaloGuiApp {
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
-                            // Like official Zalo: hide contacts that have never had any messages unless
-                            // actively searching, explicitly enabled in settings, or currently selected.
+                            // Like official Zalo: hide never-messaged contacts unless searching, enabled in settings, or selected.
                             let has_messages = !t.messages.is_empty()
                                 || !t.preview.trim().is_empty()
                                 || t.name.contains("Cloud của tôi")
@@ -1895,8 +1892,7 @@ impl ZaloGuiApp {
                                     break;
                                 }
                             }
-                            // Nâng cấp WaveA2: query SQLite với operators khi có operator hoặc RAM ít hit.
-                            // `from:Long has:image` → ra kết quả DB dù RAM chưa tải hết lịch sử.
+                            // WaveA2: query SQLite when operators are present or RAM misses, so `from:X has:image` reaches DB history.
                             let pq = crate::store::parse_search_query(&self.search_query);
                             let use_db = pq.from.is_some() || pq.in_thread.is_some() || !pq.has.is_empty()
                                 || pq.before_ms.is_some() || pq.after_ms.is_some()
@@ -1980,8 +1976,7 @@ impl ZaloGuiApp {
                             && sidebar_stranger_box.count > 0;
                         let mut stranger_box_drawn = !show_stranger_box_row;
                         for &i in &filtered_indices {
-                            // Placing the stranger box row needs every row's pinned state and
-                            // newest timestamp, so those are computed until it is drawn.
+                            // Placing the stranger box row needs every row's pinned state and newest timestamp, computed until drawn.
                             let stranger_anchor = if stranger_box_drawn {
                                 None
                             } else {
@@ -2026,8 +2021,7 @@ impl ZaloGuiApp {
                                 Sense::click(),
                             );
                             let row_rect = alloc_rect.translate(Vec2::new(4.0, 0.0));
-                            // Space is still allocated so the scrollbar is right, but off-screen rows
-                            // skip painting, and with it the avatar download/texture for every thread.
+                            // Off-screen rows keep their space (scrollbar stays right) but skip painting and avatar/texture work.
                             if !ui.is_rect_visible(row_rect) {
                                 continue;
                             }
@@ -2432,9 +2426,7 @@ impl ZaloGuiApp {
                                         Color32::WHITE,
                                     );
                                 }
-                                // Separate reaction indicator (Zalo PC style).
-                                // Message badge stays bottom-right; reaction pill sits just
-                                // left of it (or alone) so counts never mix.
+                                // Separate reaction pill (Zalo PC style), left of the bottom-right message badge so counts never mix.
                                 let react_n =
                                     self.reaction_unread_counts.get(&t.id).copied().unwrap_or(0);
                                 if react_n > 0 {
@@ -3002,8 +2994,7 @@ impl ZaloGuiApp {
                             .threads
                             .get(resolved_idx)
                             .map_or(0, |t| t.messages.len());
-                        // Startup/refresh only preloads `PRELOAD_MSGS` (20) messages per thread;
-                        // hydrate deeper once from SQLite (and cloud for groups/Cloud) on first open.
+                        // Startup preloads only `PRELOAD_MSGS` (20) per thread; hydrate deeper once from SQLite/cloud on first open.
                         let needs_history = crate::history_sync::should_auto_hydrate_thread(
                             switched_thread,
                             current_len,
@@ -3012,13 +3003,8 @@ impl ZaloGuiApp {
                                 || self.hydrating_threads.contains(&tid),
                             self.history_reached_start.contains(&tid),
                         );
-                        // Remote gate: auto-hydration sends
-                        // LoadGroupHistory { user_initiated: false }, which
-                        // ipc_client drops silently while disconnected;
-                        // setting hydrating_threads then would block retry
-                        // forever. No connected-state accessor is reachable
-                        // here, so skip in remote (ambient: gate silently;
-                        // explicit user-initiated loads still go through).
+                        // Remote: the daemon owns history hydration; a dropped auto-hydration would wedge
+                        // hydrating_threads forever. Explicit user-initiated loads still go through.
                         if needs_history && !self.remote {
                             if let Some(tx) = WORKER_TX.get() {
                                 if tx
@@ -3269,9 +3255,7 @@ impl ZaloGuiApp {
         };
         let drawer_w = compute_compact_drawer_width(screen_w);
 
-        // Pre-load group workspace state (note + watch cache) khi chọn nhóm.
-        // DB read/write + save chạy trên worker thread (spawn + GuiEvent),
-        // không block UI. Save fail → giữ pending, tick sau thử lại.
+        // Pre-load group workspace state on select; DB work runs on the worker (save failure keeps pending for retry).
         if show_info_drawer {
             if let Some((d_id, _, _, d_is_group, _, _)) = &thread_meta {
                 if *d_is_group
@@ -3317,8 +3301,7 @@ impl ZaloGuiApp {
                             .get(d_id)
                             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3));
                         if edited.elapsed() >= std::time::Duration::from_secs(1) && retry_ok {
-                            // Đánh dấu đang lưu bằng cách dời mốc edited về hiện tại
-                            // (tránh spawn trùng), nhưng giữ key pending để fail còn retry.
+                            // Mark saving by moving the edited mark to now (avoids duplicate spawns) but keep the pending key for retry.
                             self.group_note_edited_at
                                 .insert(d_id.clone(), std::time::Instant::now());
                             self.group_note_save_retry_at.remove(d_id);
@@ -4038,12 +4021,9 @@ impl ZaloGuiApp {
                                         )
                                         .clicked()
                                         {
-                                            // Remote gate: FetchSocialProfile is
-                                            // not wire-mapped in remote mode;
-                                            // refuse BEFORE opening the modal
-                                            // or setting feed_loading_profile.
+                                            // Remote gate: FetchSocialProfile is not wire-mapped; refuse before opening the modal or setting feed_loading_profile.
                                             if self.remote {
-                                                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
                                             } else {
                                                 self.feed_modal_open = true;
                                                 self.feed_modal_tab = FeedModalTab::Profile;
@@ -4649,9 +4629,8 @@ impl ZaloGuiApp {
                                                 .color(pal.text_primary)
                                                 .strong(),
                                         );
-                                        // Privacy toggle: LLM đọc ảnh/file (mặc định TẮT).
-                                        // Ghi DB trước, chỉ lật UI khi thành công —
-                                        // fail mà vẫn hiện BẬT là mở toang quyền đọc.
+                                        // Privacy toggle: write DB first and flip the UI only on success — showing ON
+                                        // after a failed write would leave the LLM reading images/files.
                                         let dbp = crate::store::db_path_for_account(&self.user_uin);
                                         let stored = crate::store::MessageStore::open(&dbp)
                                             .map(|st| crate::thread_script::privacy_allowed(&st, &ws_id))
@@ -4662,8 +4641,7 @@ impl ZaloGuiApp {
                                             RichText::new("LLM đọc ảnh/file").size(10.5),
                                         );
                                         if tog.changed() {
-                                            // Revert UI ngay nếu không persist được —
-                                            // checkbox đã lật `cur` nhưng DB vẫn là `stored`.
+                                            // Revert the checkbox if the write fails (`cur` flipped, DB still `stored`).
                                             let mut ok = false;
                                             if let Ok(mut st) = crate::store::MessageStore::open(&dbp) {
                                                 let val = if cur { "true" } else { "false" };
@@ -4703,8 +4681,7 @@ impl ZaloGuiApp {
                                         );
                                     });
                                     ui.add_space(6.0);
-                                    // a. Ghi chú (multiline, auto-save debounce).
-                                    // DB lỗi → disable editor + nút thử lại.
+                                    // Note editor (multiline, debounced save); disable it with a retry button on DB errors.
                             let note_resp: Option<egui::Response> = if load_err.is_some() {
                                 ui.label(
                                     RichText::new("Không tải được ghi chú (lỗi DB).")
@@ -4779,8 +4756,7 @@ impl ZaloGuiApp {
                                             },
                                         );
                                     });
-                                    // Cache 30s để không tính lại mỗi frame.
-                                    // DB + tính toán chạy worker thread (spawn + GuiEvent).
+                                    // 30s cache; DB and math run on the worker thread (spawn + GuiEvent).
                                     let stats_fresh = self
                                         .group_stats_cache
                                         .get(&ws_id)
@@ -4799,8 +4775,7 @@ impl ZaloGuiApp {
                                         let tx = self.event_tx.clone();
                                         std::thread::spawn(move || {
                                             let db = crate::store::db_path_for_account(&uin);
-                                            // DB authoritative của acc đang dùng; mở lỗi
-                                            // → chỉ tính trên RAM snapshot.
+                                            // DB of the active account; on open error fall back to the RAM snapshot.
                                             let store =
                                                 crate::store::MessageStore::open(&db).ok();
                                             let st =
@@ -6193,11 +6168,9 @@ impl ZaloGuiApp {
         }
 
         if let Some(uid) = view_profile_member {
-            // Remote gate: FetchSocialProfile is not wire-mapped in
-            // remote mode; refuse BEFORE opening the modal or setting
-            // feed_loading_profile.
+            // Remote gate: FetchSocialProfile is not wire-mapped; refuse before opening the modal or setting feed_loading_profile.
             if self.remote {
-                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
             } else {
                 self.feed_modal_open = true;
                 self.feed_modal_tab = FeedModalTab::Profile;
@@ -6342,8 +6315,7 @@ impl ZaloGuiApp {
                                     ui.painter().circle_filled(dot_pos, 4.2, pal.accent_online);
                                 }
                                 ui.add_space(6.0);
-                                // Reserve room for the right-hand action cluster so the name/tag
-                                // block can never be overlapped by the call buttons.
+                                // Reserve room for the right-hand action cluster so call buttons never overlap the name/tag.
                                 let show_calls = !is_cloud_thread && !is_system_thread && !is_self_thread;
                                 let actions_w = compute_chat_header_actions_width_exact(is_group, header_narrow, show_calls);
                                 let left_info_w =
@@ -7245,23 +7217,28 @@ impl ZaloGuiApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            self.update_downloading = true;
-                                                            self.update_progress =
-                                                                Some((0, upd.asset_size));
-                                                            self.update_modal_open = true;
-                                                            if let Some(tx) = WORKER_TX.get() {
-                                                                let _ = tx.send(
-                                                                    WorkerCmd::DownloadAndApplyUpdate {
-                                                                        download_url: dl_url,
-                                                                        asset_name,
-                                                                        target_version: upd
-                                                                            .latest_version
-                                                                            .clone(),
-                                                                        expected_sha256: upd
-                                                                            .expected_sha256
-                                                                            .clone(),
-                                                                    },
-                                                                );
+                                                            // Remote: DownloadAndApplyUpdate is not wire-mapped; don't leave the banner stuck in "downloading".
+                                                            if self.remote {
+                                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                                            } else {
+                                                                self.update_downloading = true;
+                                                                self.update_progress =
+                                                                    Some((0, upd.asset_size));
+                                                                self.update_modal_open = true;
+                                                                if let Some(tx) = WORKER_TX.get() {
+                                                                    let _ = tx.send(
+                                                                        WorkerCmd::DownloadAndApplyUpdate {
+                                                                            download_url: dl_url,
+                                                                            asset_name,
+                                                                            target_version: upd
+                                                                                .latest_version
+                                                                                .clone(),
+                                                                            expected_sha256: upd
+                                                                                .expected_sha256
+                                                                                .clone(),
+                                                                        },
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -7576,10 +7553,8 @@ impl ZaloGuiApp {
                     } else {
                         self.resolve_composer_link_preview(ctx)
                     };
-                    // Do NOT subtract `contextual_stickers` height from `picker_reserve`!
-                    // The sticker strip is a true floating overlay (`egui::Area`) above the composer bar
-                    // (matching Zalo PC's `PopoverIdentitiesDefine.STICKER_SUGGESTION`), so the message scroll
-                    // area and composer input box never shift or lose IME focus while typing.
+                    // Do NOT subtract `contextual_stickers` height from `picker_reserve`: the sticker strip is a
+                    // floating `egui::Area` overlay (Zalo PC behaviour), so the message area and IME focus never shift.
                     let has_typing_banner = self.settings.show_typing_indicator
                         && self
                             .typing_map
@@ -7620,8 +7595,6 @@ impl ZaloGuiApp {
                     let mut poll_fetches: Vec<(String, i64)> = Vec::new();
                     let mut load_older_clicked = false;
                     let mut custom_toast: Option<String> = None;
-                    // each frame, so a 2 000-message group re-laid out 2 000 galleys per repaint.
-                    // "Tải thêm tin nhắn cũ" widens the window before asking the server.
                     if self.chat_render_window.0 != thread_id {
                         self.chat_render_window = (thread_id.clone(), CHAT_RENDER_STEP);
                     }
@@ -7653,8 +7626,7 @@ impl ZaloGuiApp {
                     }
                     let render_limit = self.chat_render_window.1;
                     let mut widen_window = false;
-                    // Group sender -> avatar and display name map, rebuilt only when
-                    // its inputs change.
+                    // Group sender -> avatar/name map, rebuilt only when its inputs change.
                     let (member_avatar_by_key, member_name_by_uid) = if is_group {
                         let empty_vec = Vec::new();
                         let members = self.group_members_map.get(&thread_id).unwrap_or_else(|| {
@@ -7663,9 +7635,8 @@ impl ZaloGuiApp {
                                 .map(|t| &t.presentation.members)
                                 .unwrap_or(&empty_vec)
                         });
-                        // The version hashes the inputs themselves, not their sizes: a
-                        // member whose name or avatar arrives later (same count) must
-                        // rebuild the maps, or bubbles lose their sender name.
+                        // The version hashes inputs, not sizes: a member whose name/avatar arrives later (same count)
+                        // must rebuild the maps, or bubbles lose their sender name.
                         let map_version = {
                             use std::hash::{Hash, Hasher};
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -7888,8 +7859,7 @@ impl ZaloGuiApp {
                                                 .map(|&i| &thread.messages[i])
                                                 .collect();
                                             let album_runs = album_run_lengths(&visible_msgs);
-                                            // Each poll's card sits under its newest visible event
-                                            // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
+                                            // Each poll card sits under its newest visible event (`getLastMessagePoll`); index -> (id, question, ts).
                                             let mut poll_card_at: HashMap<usize, (String, String, i64)> =
                                                 HashMap::new();
                                             if is_group {
@@ -8298,9 +8268,7 @@ impl ZaloGuiApp {
                                     self.reactions_tab = None;
                                 }
                                 BubbleAction::React(r) => {
-                                    // The count is never edited locally: the server echoes our own
-                                    // reaction back as a `chat.reaction` event, which is the only
-                                    // thing that updates the ledger (deduplicated by event id).
+                                    // The count is never edited locally: the server's `chat.reaction` echo (deduped by event id) is the only writer.
                                     self.status_msg = if crate::chat::is_clear_reaction(r) {
                                         "Đang bỏ thả cảm xúc…".into()
                                     } else {
@@ -8354,8 +8322,7 @@ impl ZaloGuiApp {
                                             self.refresh_saved_items();
                                         }
                                     }
-                                    // Remote pin goes through the group-board API; the local flag is
-                                    // optimistic and rolled back by `GuiEvent::MessagePinResult`.
+                                    // Remote pin goes through the group-board API; the local flag is optimistic until `MessagePinResult`.
                                     if action == BubbleAction::TogglePin {
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::PinMessage {
@@ -8829,8 +8796,6 @@ impl ZaloGuiApp {
                             self.replying_to = None;
                         }
                     }
-                    // text cũ; Enter = recall cũ + gửi mới (bên kia thấy thu hồi
-                    // + tin mới, không phải edit liền mạch). Esc = hủy.
                     if self.editing_message.is_some() {
                         let mut cancel_edit = false;
                         if let Some(em) = &self.editing_message {
@@ -9334,21 +9299,27 @@ impl ZaloGuiApp {
                             if !dropped.is_empty() {
                                 let quick_send = live_drag_ptr.map_or(true, |p| p.y < drop_split_y);
                                 if quick_send {
-                                    let active_tid = self
-                                        .threads
-                                        .get(self.selected_thread_index)
-                                        .map(|t| (t.id.clone(), t.is_group));
-                                    if let (Some((tid, is_grp)), Some(tx)) =
-                                        (active_tid, WORKER_TX.get())
-                                    {
-                                        let _ = tx.send(WorkerCmd::SendAttachments {
-                                            to_id: tid,
-                                            is_group: is_grp,
-                                            paths: dropped,
-                                            caption: String::new(),
-                                            original_hd: self.send_hd_original,
-                                        });
-                                        self.show_toast("Đang tải lên và gửi nhanh…");
+                                    // Remote: SendAttachments is outside the M1
+                                    // allowlist; never claim an upload started.
+                                    if self.remote {
+                                        self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                    } else {
+                                        let active_tid = self
+                                            .threads
+                                            .get(self.selected_thread_index)
+                                            .map(|t| (t.id.clone(), t.is_group));
+                                        if let (Some((tid, is_grp)), Some(tx)) =
+                                            (active_tid, WORKER_TX.get())
+                                        {
+                                            let _ = tx.send(WorkerCmd::SendAttachments {
+                                                to_id: tid,
+                                                is_group: is_grp,
+                                                paths: dropped,
+                                                caption: String::new(),
+                                                original_hd: self.send_hd_original,
+                                            });
+                                            self.show_toast("Đang tải lên và gửi nhanh…");
+                                        }
                                     }
                                 } else if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::PrepareAttachments { paths: dropped });
@@ -10085,43 +10056,45 @@ impl ZaloGuiApp {
                                     } else if (send_clicked || enter_pressed)
                                         && !self.pending_attachments.is_empty()
                                     {
-                                        let paths: Vec<std::path::PathBuf> = self
-                                            .pending_attachments
-                                            .drain(..)
-                                            .map(|a| a.path)
-                                            .collect();
-                                        let cap = self.input_message.trim().to_string();
+                                        // Remote: SendAttachments is outside the M1 allowlist; keep the pasted files and caption instead of draining them into a drop.
+                                        if self.remote {
+                                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                            response.request_focus();
+                                        } else {
+                                            let paths: Vec<std::path::PathBuf> = self
+                                                .pending_attachments
+                                                .drain(..)
+                                                .map(|a| a.path)
+                                                .collect();
+                                            let cap = self.input_message.trim().to_string();
+                                            self.input_message.clear();
+                                            self.dismissed_sticker_suggest_for.clear();
+                                            self.composer_sticker_selected = None;
+                                            response.request_focus();
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::SendAttachments {
+                                                    to_id: thread_id.clone(),
+                                                    is_group,
+                                                    paths,
+                                                    caption: cap,
+                                                    original_hd: self.send_hd_original,
+                                                });
+                                            }
+                                        }
+                                    } else if (send_clicked || enter_pressed) && can_send {
+                                        let text = self.input_message.trim().to_string();
+                                        // Remote+detached: the send would be dropped, so keep the text and edit/reply context for a reconnect.
+                                        let keep_text =
+                                            self.remote && !super::ipc_client::is_connected();
+                                        if keep_text {
+                                            response.request_focus();
+                                            return;
+                                        }
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::SendAttachments {
-                                                to_id: thread_id.clone(),
-                                                is_group,
-                                                paths,
-                                                caption: cap,
-                                                original_hd: self.send_hd_original,
-                                            });
-                                        }
-                                    } else if (send_clicked || enter_pressed) && can_send {
-                                        let text = self.input_message.trim().to_string();
-                                        // Remote+detached: ipc_client will drop
-                                        // this send (and toast DROPPED_MSG), so
-                                        // keep the typed text for a reconnect
-                                        // instead of clearing it into the void.
-                                        // Standalone (`!self.remote`) and the
-                                        // connected remote path are unchanged.
-                                        let keep_text =
-                                            self.remote && !super::ipc_client::is_connected();
-                                        if !keep_text {
-                                            self.input_message.clear();
-                                            self.dismissed_sticker_suggest_for.clear();
-                                            self.composer_sticker_selected = None;
-                                        }
-                                        response.request_focus();
-                                        // WaveA3: đang sửa → recall cũ + gửi mới.
-                                        // Hết hạn/khác text rỗng → hủy sửa, gửi như thường.
+                                        // WaveA3: đang sửa → recall cũ + gửi mới; text rỗng/khác text cũ → hủy sửa, gửi thường.
                                         let editing = self.editing_message.take();
                                         let quoted = self.replying_to.take();
                                         if let Some(tx) = WORKER_TX.get() {
@@ -10771,8 +10744,7 @@ impl ZaloGuiApp {
                 });
             });
         }
-        // Remote gate (fix wave): manual script runs are refused in remote
-        // mode; script execution is owned by the daemon (ADR 0005 D11).
+        // Remote gate: manual script runs are refused; the daemon owns execution (ADR 0005 D11).
         if self.remote && run_req.is_some() {
             self.show_toast(
                 "⚠️ Tiến trình nền đang quản lý script: không chạy script cục bộ trong chế độ này.",
@@ -11095,8 +11067,7 @@ impl ZaloGuiApp {
                 });
             }
         }
-        // Remote gate (fix wave): editor test-runs are manual script runs
-        // and are refused in remote mode (daemon owns execution, D11).
+        // Remote gate: editor test-runs are manual script runs and are refused (daemon owns execution, D11).
         if self.remote && test_req {
             self.show_toast(
                 "⚠️ Tiến trình nền đang quản lý script: không chạy script cục bộ trong chế độ này.",
@@ -11247,9 +11218,8 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
     }
     #[cfg(target_os = "windows")]
     {
-        // Không dùng `cmd /C start`: cmd diễn giải `&` trong tên file thành
-        // toán tử shell (`a&calc&b.mp3` → chạy `calc`). ShellExecuteW mở file
-        // trực tiếp, coi path là target chứ không parse shell syntax.
+        // Không dùng `cmd /C start`: cmd diễn giải `&` trong tên file thành toán tử shell
+        // (`a&calc&b.mp3` → chạy `calc`). ShellExecuteW coi path là target, không parse shell.
         #[link(name = "shell32")]
         extern "system" {
             fn ShellExecuteW(
@@ -11486,6 +11456,11 @@ impl ZaloGuiApp {
 impl ZaloGuiApp {
     /// Bắt đầu thu mic (nút 🎤). Lỗi mic/quyền → toast thân thiện, không crash.
     pub(super) fn toggle_voice_recording(&mut self) {
+        // Remote: SendVoice is outside the M1 allowlist; never capture a recording that cannot be sent.
+        if self.remote {
+            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            return;
+        }
         if self.voice_recorder.is_some() {
             return;
         }
@@ -11502,6 +11477,14 @@ impl ZaloGuiApp {
 
     /// Dừng thu, encode MP3 rồi gửi qua worker (nút Gửi thoại / bấm mic lần nữa).
     pub(super) fn finish_voice_recording(&mut self, thread_id: &str, is_group: bool) {
+        // Remote: SendVoice is outside the M1 allowlist; drop the recording instead of encoding it into a drop.
+        if self.remote {
+            if let Some(rec) = self.voice_recorder.take() {
+                rec.cancel();
+            }
+            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            return;
+        }
         let Some(rec) = self.voice_recorder.take() else {
             return;
         };

@@ -1982,10 +1982,7 @@ impl ZaloGuiApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            // Remote gate: ForgetLockAndSignOutAll
-                                                            // signs out the daemon-owned
-                                                            // account; refuse BEFORE sending
-                                                            // or mutating lock/session state.
+                                                            // Remote gate: ForgetLockAndSignOutAll is daemon-owned; refuse before sending.
                                                             if self.remote {
                                                                 self.show_toast(
                                                                     REMOTE_ACCOUNT_GATE_MSG,

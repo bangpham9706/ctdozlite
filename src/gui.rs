@@ -184,8 +184,7 @@ mod win32_frameless {
     const WM_STYLECHANGING: u32 = 0x007C;
     const WM_NCDESTROY: u32 = 0x0082;
 
-    // winit 0.30 keeps WS_CAPTION | WS_THICKFRAME and WS_EX_WINDOWEDGE even for undecorated
-    // windows. Intel/hybrid WGL drivers use AdjustWindowRectEx on those bits and shift rendering,
+    // winit keeps caption/thickframe bits on undecorated windows; Intel WGL drivers shift rendering on them.
     /// leaving an unrendered black border on the top/left edges.
     const WS_BORDER: u32 = 0x0080_0000;
     const WS_DLGFRAME: u32 = 0x0040_0000;
@@ -835,6 +834,10 @@ pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String
 pub(crate) const REMOTE_ACCOUNT_GATE_MSG: &str =
     "⚠️ Tiến trình nền đang quản lý tài khoản: không thể chuyển tài khoản, thêm tài khoản hay đăng xuất trong chế độ này.";
 
+/// Generic toast for a feature the attached GUI cannot drive in remote mode.
+pub(crate) const REMOTE_UNSUPPORTED_MSG: &str =
+    "⚠️ Không hỗ trợ thao tác này khi đang xem qua tiến trình nền.";
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -898,10 +901,10 @@ pub enum GuiEvent {
         account: String,
         epoch: u64,
         threads: Vec<Thread>,
-        // Snapshot identity completeness (fix wave): the daemon snapshot is
-        // the remote GUI's only identity source, so it carries the full
-        // `AccountInfo` fields beside the account/epoch pair. Standalone
-        // boot fills them from the session `LoginInfo`.
+        /// Snapshot identity completeness (fix wave): the daemon snapshot is
+        /// the remote GUI's only identity source, so it carries the full
+        /// `AccountInfo` fields beside the account/epoch pair. Standalone
+        /// boot fills them from the session `LoginInfo`.
         name: String,
         avatar: Option<String>,
         send2me_id: String,
@@ -1648,7 +1651,7 @@ pub fn autostart_on_boot_setting() -> bool {
     AppSettings::load().autostart_on_boot
 }
 
-/// Run the headless background mode (no window, no GL) until it hands over to the GUI.
+/// Run the headless background mode (no window, no GL) until the daemon is stopped.
 pub fn run_daemon(
     session: crate::session::Session,
     instance_guard: crate::single_instance::InstanceGuard,
@@ -3138,8 +3141,7 @@ pub(crate) fn leave_background_mode(ctx: &egui::Context) {
     ));
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    // The app shows its window maximized, and X11 drops a maximize request for
-    // an unmapped window, so this has to be sent while showing it.
+    // X11 drops maximize for an unmapped window, so send it while showing it.
     #[cfg(not(windows))]
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3179,17 +3181,16 @@ impl ZaloGuiApp {
         start_hidden: bool,
         remote: bool,
     ) -> Self {
-        // A hidden launch without a session shows the window: QR login is the
-        // only way in. With a session it starts hidden, as asked.
-        let hide_start = start_hidden && session.login.is_some() && !session.is_expired_marked();
+        // A hidden launch without a session shows the window (QR login is the only way in); a remote viewer has no local session but still starts hidden.
+        let hide_start = start_hidden
+            && (remote || (session.login.is_some() && !session.is_expired_marked()));
         let hidden_start_frames = if hide_start {
             enter_background_mode(&cc.egui_ctx);
             HIDDEN_START_FRAMES
         } else {
             0
         };
-        // A visible start opens maximized. On Windows the app maximizes through
-        // its own frameless path, which also keeps its titlebar button in step.
+        // A visible start opens maximized (on Windows via the frameless path that keeps its titlebar button in step).
         let maximize_on_start = !hide_start && !cfg!(target_os = "windows");
         let mut loaded_settings = AppSettings::load();
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
@@ -3228,8 +3229,7 @@ impl ZaloGuiApp {
 
         let (tx, rx) = channel();
 
-        // A session the server already refused is not "logged in": jump straight to the
-        // login prompt instead of re-testing it (#21).
+        // A session the server already refused jumps straight to the login prompt (#21).
         let is_logged_in = session.login.is_some() && !session.is_expired_marked();
         let (user_name, user_uin, user_avatar) = session
             .login
@@ -3564,8 +3564,7 @@ impl ZaloGuiApp {
             last_typing_sent_at: None,
             last_synced_icon_unread: None,
             #[cfg(target_os = "linux")]
-            // Remote: the daemon owns the tray; spawning a second one would
-            // double-notify and fight over the same icon (ADR 0005 D7/D11).
+            // Remote: the daemon owns the tray; a second one would double-notify (ADR 0005 D7/D11).
             tray: if remote {
                 None
             } else {
@@ -3619,10 +3618,7 @@ impl ZaloGuiApp {
         let mut app = app;
         #[cfg(target_os = "linux")]
         if !remote {
-            // Clicking a notification brings the window back, if it is hidden,
-            // and opens the conversation the banner was about. Remote mode
-            // registers no callback: the daemon forwards clicks over IPC
-            // (ADR 0005 D7/D11).
+            // Notification clicks restore the window and open the thread; remote mode registers no callback (the daemon forwards clicks, ADR 0005 D7/D11).
             let ctx = cc.egui_ctx.clone();
             crate::os_notify::set_open_callback(move |tag| {
                 if let Some(tag) = tag {
@@ -3650,10 +3646,8 @@ impl ZaloGuiApp {
         worker::start_settings_writer(&gui_tx);
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
         if remote {
-            // ADR 0005 D5/D7: no banners from this process, and no in-process
-            // worker — commands go to the daemon over IPC via `ipc_client`.
-            // The Windows settings writer above stays: it is GUI-owned
-            // settings persistence (the daemon re-reads the file at start).
+            // ADR 0005 D5/D7: remote mode runs no in-process worker or banners; commands
+            // go to the daemon via `ipc_client`. The Windows settings writer stays GUI-owned.
             crate::os_notify::set_os_banners_suppressed(true);
             ipc_client::install(gui_tx.clone(), cc.egui_ctx.clone());
         } else {
@@ -4643,12 +4637,8 @@ impl ZaloGuiApp {
         if !self.is_logged_in {
             return;
         }
-        // Remote gate: LoadLocalHistory is wire-mapped when connected but
-        // dropped silently when disconnected (ipc_client silent list),
-        // which would leave `local_history_request` set forever. No
-        // connected-state accessor is reachable from the GUI layer, so
-        // gate on `remote` (ambient per-frame call: gate silently).
-        if self.remote {
+        // Remote gate: a disconnected viewer drops LoadLocalHistory silently and would wedge `local_history_request`; when connected the daemon serves it (gate silently).
+        if self.remote && !ipc_client::is_connected() {
             return;
         }
         let Some(thread) = self.threads.get(self.selected_thread_index) else {
@@ -5235,11 +5225,13 @@ impl ZaloGuiApp {
         self.user_name.clear();
         self.user_uin.clear();
         self.user_avatar = None;
-        // Remote: skip the epoch bump (the daemon snapshot owns the epoch)
-        // and skip save(): the prefs switch above cleared the active
-        // fields, and save() would copy them under the still-active
-        // daemon uin, wiping that account's saved prefs on disk.
-        if !self.remote {
+        // Remote: clear the active uin by adopting the current epoch verbatim (no bump) and skip save(); a later save must not key under the previous account.
+        if self.remote {
+            crate::account_manager::adopt_active_account(
+                "",
+                crate::account_manager::account_epoch(),
+            );
+        } else {
             crate::account_manager::set_active_uin("");
             self.active_account_epoch = crate::account_manager::account_epoch();
             self.settings.save();
@@ -5395,6 +5387,8 @@ impl ZaloGuiApp {
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
             let cur_epoch = crate::account_manager::account_epoch();
             let event_matches_active = !self.account_switch_in_flight && !self.user_uin.is_empty();
+            // Reseed the unread counters after the snapshot merge when an account change cleared them.
+            let mut reseed_unread = false;
             let event = match event {
                 GuiEvent::StartupThreadsLoaded {
                     account,
@@ -5406,33 +5400,23 @@ impl ZaloGuiApp {
                     is_logged_in,
                     expired,
                 } => {
-                    // Snapshot identity completeness (fix wave): the event
-                    // now carries the full AccountInfo identity. On an
-                    // account change (or first adoption) with no switch
-                    // in flight, replace the identity wholesale; on the
-                    // same account, only present fields overwrite, so a
-                    // wire-relayed Startup event (which cannot carry
-                    // identity fields) never wipes a populated profile.
-                    // `expired` always maps to the logged-out state. The
-                    // epoch was already adopted by the IPC reader (remote)
-                    // or set at boot (standalone), so adopt it here and
-                    // the checks below then pass unchanged.
-                    // Signed-out snapshot (remote): the daemon has no
-                    // account (empty uin, not logged in). Identity flags
-                    // only — no epoch bump, no prefs switch, no thread wipe.
+                    // Snapshot identity: on an account change (or first adoption) replace identity
+                    // and prefs wholesale; on the same account only present fields overwrite, so a
+                    // wire-relayed event never wipes the profile. A signed-out remote snapshot only
+                    // updates identity flags.
                     if self.remote && account.is_empty() && !is_logged_in {
                         self.is_logged_in = false;
                         continue;
                     }
                     if !self.account_switch_in_flight && !account.is_empty() {
+                        // Validate the epoch before touching identity or prefs: a stale snapshot must not overwrite them.
+                        if epoch != cur_epoch {
+                            continue;
+                        }
                         let prev_uin = self.user_uin.clone();
                         let account_changed = prev_uin != account;
                         if account_changed {
-                            // Per-account reset (AccountSwitched-style) when
-                            // adopting a different account: drop the previous
-                            // account's threads/drafts/counters/caches before
-                            // the downstream merge, instead of merging the new
-                            // account's threads into the old account's list.
+                            // Per-account reset: drop the previous account's threads/drafts/counters/caches before merging the new snapshot.
                             if !prev_uin.is_empty() {
                                 self.flush_group_note_pending();
                                 self.clear_map_cache_and_viewer();
@@ -5447,6 +5431,7 @@ impl ZaloGuiApp {
                                 self.threads.clear();
                                 self.friend_ids.clear();
                                 self.unread_counts.clear();
+                                reseed_unread = true;
                                 self.reaction_unread_counts.clear();
                                 self.notified_msg_ids.clear();
                                 self.background_unread.remove(&account);
@@ -5484,12 +5469,8 @@ impl ZaloGuiApp {
                                 }
                             }
                             self.is_logged_in = is_logged_in && !expired;
-                            // Load the adopted account's saved prefs BEFORE
-                            // the downstream merge applies muted/pinned
-                            // settings, and before any later save() copies
-                            // the active fields back under this uin —
-                            // otherwise the first settings save after attach
-                            // would wipe the daemon account's on-disk prefs
+                            // Load the adopted account's saved prefs before the merge applies muted/pinned
+                            // settings, and before any save copies the active fields back under this uin
                             // (mirrors boot and AccountSwitched).
                             self.settings.switch_account_preferences(
                                 Some(&prev_uin),
@@ -5772,8 +5753,11 @@ impl ZaloGuiApp {
                     self.qr_status = err;
                 }
                 GuiEvent::LoginSuccess { name, uin, avatar } => {
-                    // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
-                    // rồi clear cache workspace để acc mới không thấy/đè state cũ.
+                    // Remote: the daemon owns identity/prefs; mirror the bridge guard so a delayed LoginSuccess for another account cannot switch them.
+                    if self.remote && crate::account_manager::active_uin() != uin {
+                        continue;
+                    }
+                    // Đổi acc: flush note pending của acc cũ trước khi đổi identity rồi clear cache workspace.
                     if self.user_uin != uin {
                         self.reset_backup_ui();
                     self.phone_sync_progress = 0.0;
@@ -5800,11 +5784,8 @@ impl ZaloGuiApp {
                     self.account_switch_in_flight = false;
                     self.user_name = name;
                     self.user_uin = uin;
-                    // Remote: the IPC reader already adopted the daemon's
-                    // epoch; bumping it here would desync from the next
-                    // snapshot, which owns the epoch. Flags/prefs only
-                    // (the prefs switch below still runs when the account
-                    // differs).
+                    // Remote: the IPC reader already adopted the daemon's epoch; never bump it
+                    // here. Flags/prefs only (the prefs switch below still runs when the account differs).
                     if !self.remote {
                         crate::account_manager::set_active_uin(&self.user_uin);
                         self.active_account_epoch =
@@ -5853,9 +5834,7 @@ impl ZaloGuiApp {
                     if !self.app_locked {
                         self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
                     }
-                    // The window is a login surface: a `--hidden` launch goes back
-                    // to the background once signed in, and the tray (or a second
-                    // launch) brings it back. Only when a tray can bring it back.
+                    // The window is a login surface: after sign-in, a `--hidden` launch returns to the background when a tray can bring it back.
                     #[cfg(target_os = "linux")]
                     if self.wants_background
                         && !is_refresh
@@ -6133,11 +6112,7 @@ impl ZaloGuiApp {
                                 }
                                 let added = existing.messages.len().saturating_sub(old_len);
                                 if added > 0 {
-                                    // Group Workspace: tin mới khớp từ khóa → toast ưu tiên.
-                                    // Chỉ tin live (id chưa từng thấy) mới match — history
-                                    // load (LoadGroupHistory merge) không bắn toast trùng.
-                                    // Tôn trọng mute thread + toggle notifications; không cộng
-                                    // unread riêng cho watch (tin đã có unread thread).
+                                    // Group Workspace: toast only live keyword matches (history merges never re-toast), respecting mute and the notifications toggle.
                                     if !is_history_delivery && existing.is_group {
                                         let fresh: Vec<&ChatMessage> = existing
                                             .messages
@@ -6167,9 +6142,7 @@ impl ZaloGuiApp {
                                             }
                                         }
                                     }
-                                    // Script per-thread trigger on_message/on_keyword: gom vào hàng đợi
-                                    // (tránh borrow self.threads trong iter_mut), chạy sau merge.
-                                    // Exclude hydrated history so opening an older chat never fires live scripts.
+                                    // Script triggers are queued during the merge (avoids borrowing `self.threads`) and skip hydrated history.
                                     if !is_history_delivery {
                                         let fresh_msgs: Vec<ChatMessage> = existing
                                             .messages
@@ -6209,14 +6182,9 @@ impl ZaloGuiApp {
                                     now_ts,
                                 );
                             } else if !nt.id.is_empty() && nt.id != "0" {
-                                // Brand-new thread chưa có read-point (#1445): đây là lần
-                                // đầu thấy thread (history load hoặc poll đầu), KHÔNG
-                                // đếm toàn bộ history thành unread và không banner tin cũ.
-                                // Lựa chọn: seed read-point = tin mới nhất rồi đếm 0 —
-                                // lần đầu mở app không báo ồ ạt, tin mới sau đó (WS
-                                // event / poll batch tiếp theo) mới đếm qua nhánh
-                                // merge ở trên. Đơn giản và đúng vì mọi tin trong
-                                // batch đầu đều là history, không phải tin mới.
+                                // Brand-new thread without a read-point (#1445): seed the read-point at
+                                // the newest message and count 0, so the first history batch never floods
+                                // as unread; later events count normally.
                                 let is_thread_muted = crate::unread::is_thread_muted(
                                     &self.settings.muted_threads,
                                     &nt,
@@ -6311,8 +6279,7 @@ impl ZaloGuiApp {
                         }
                         let notify = new_incoming_alert && self.settings.enable_notifications;
                         if notify {
-                            // Remote gate (fix wave): the daemon owns all
-                            // notification sound in remote mode.
+                            // Remote: the daemon owns notification sound.
                             if !self.remote && self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
                             }
@@ -6337,8 +6304,10 @@ impl ZaloGuiApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                         }
                         crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
-                        // Restore selected thread by exact `id` first so contacts sharing the
-                        // same Zalo display name never jump to each other's chat window (#63).
+                        if reseed_unread {
+                            self.unread_counts = unread_counts_from_read_points(&self.threads);
+                        }
+                        // Restore the selected thread by exact id first (#63).
                         if let Some(prev) = prev_selected {
                             if let Some(idx) = self.threads.iter().position(|t| t.id == prev.id) {
                                 self.selected_thread_index = idx;
@@ -6369,9 +6338,7 @@ impl ZaloGuiApp {
                         if !is_history_delivery && !startup_summaries {
                             self.persist_threads_async();
                         }
-                        // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
-                        // Remote: the daemon owns script execution; a GUI-local
-                        // runner would double-run (ADR 0005 D11).
+                        // Script hooks: cheap DB gate then run on the RAM snapshot; remote mode skips them (the daemon runs scripts, D11).
                         if !self.remote && !script_msg_pending.is_empty() {
                             let db = crate::store::db_path_for_account(&self.user_uin);
                             let gated: Vec<(String, Vec<ChatMessage>)> =
@@ -6396,8 +6363,7 @@ impl ZaloGuiApp {
                                 });
                             }
                         }
-                        // A pin/unpin from another device arrives only as an event message, so the
-                        // board has to be re-read before the banner/chips can match the server.
+                        // A pin/unpin from another device arrives only as an event, so re-read the board.
                         self.maybe_refresh_board_pins();
                     }
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
@@ -6418,8 +6384,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("{reason} (Lịch sử tin nhắn vẫn được bảo toàn)");
                 }
                 GuiEvent::SessionUnreachable(reason) => {
-                    // Only the network failed: stay logged in, keep the thread list, and
-                    // let the next poll retry (#21).
+                    // Only the network failed: stay logged in and let the next poll retry (#21).
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
@@ -6760,18 +6725,13 @@ impl ZaloGuiApp {
                         }
                         self.status_msg = "Đã thu hồi cảm xúc".into();
                     } else {
-                        // Counts come only from the `chat.reaction` echo (ReactionEventsReceived);
-                        // adding here as well double-counted every click.
+                        // Counts come only from the `chat.reaction` echo; adding here double-counted every click.
                         self.status_msg = "Đã thả cảm xúc".into();
                     }
                 }
                 GuiEvent::ReactionEventsReceived(events) => {
-                    // Count/banner ONLY newly accepted events (replays ignored) and
-                    // only onto MY OWN messages (peer→peer reactions excluded).
-                    // Target lookup is ID-first, timestamp-fallback (#1745); the
-                    // per-thread unread loop additionally requires `is_outgoing`
-                    // like the banner gate (#1812), and both loops iterate the
-                    // accepted subset so repeats never double-count (#473, #1773).
+                    // Count/banner only newly accepted peer reactions onto MY OWN messages; ID-first
+                    // target lookup (#1745), `is_outgoing` gate (#1812), accepted subset only (#473, #1773).
                     let total = events.len();
                     let pending_before = self.reaction_inbox.pending_len();
                     let accepted = self.reaction_inbox.record_new(&events);
@@ -6792,8 +6752,7 @@ impl ZaloGuiApp {
                     if changed {
                         self.persist_threads_async();
                     }
-                    // Reaction banners for peer reactions onto MY OWN messages
-                    // (gate: skip own/removal/historical; respect mute + master toggle).
+                    // Banners for peer reactions onto MY OWN messages (skip own/removal/historical; respect mute + master toggle).
                     let mut reaction_banners: Vec<(String, String, Option<String>, bool, String)> =
                         Vec::new();
                     let my_uid = self.user_uin.clone();
@@ -6847,8 +6806,7 @@ impl ZaloGuiApp {
                             break;
                         }
                     }
-                    // Per-thread reaction unread counts (in-memory only; summaries persist).
-                    // Gate mirrors the banner block + focus/active-thread skip.
+                    // Per-thread reaction unread counts (in-memory; summaries persist), same gate as banners plus focus skip.
                     let active_tid_now = self
                         .threads
                         .get(self.selected_thread_index)
@@ -6904,8 +6862,7 @@ impl ZaloGuiApp {
                         }
                         *self.reaction_unread_counts.entry(tid).or_insert(0) += 1;
                     }
-                    // A peer reaction whose target message is not loaded yet got no banner
-                    // decision: keep it pending so a later replay can still banner it.
+                    // Keep a reaction whose target is not loaded yet pending so a later replay can banner it.
                     let mut next_state = banner_state.clone();
                     for ev in &accepted {
                         let Some(seq) = crate::reactions::banner_seq(ev) else {
@@ -6936,7 +6893,7 @@ impl ZaloGuiApp {
                     if !reaction_banners.is_empty() && reactions_notify_on {
                         #[cfg(windows)]
                         if self.is_parked_in_windows_tray() {
-                            if reactions_sound_on && !self.remote {
+                            if reactions_sound_on {
                                 crate::media::play_notification_chime();
                             }
                             self.notify_windows_tray_with_body("Bạn có lượt bày tỏ cảm xúc mới");
@@ -6990,7 +6947,7 @@ impl ZaloGuiApp {
                                 }
                             }
                         }
-                        if reactions_sound_on && !self.remote {
+                        if reactions_sound_on {
                             #[cfg(target_os = "windows")]
                             crate::media::play_notification_chime();
                             #[cfg(not(target_os = "windows"))]
@@ -7053,9 +7010,7 @@ impl ZaloGuiApp {
                     new_msg_id,
                     new_ts,
                 } => {
-                    // Sửa tin xong (WaveA3): thay text ngay tại chỗ, gắn cờ edited,
-                    // lưu bản cũ vào SQLite. Hạn chế đã nói rõ: bên kia thấy
-                    // thu hồi + tin mới (không phải edit liền mạch).
+                    // Sửa tin xong: thay text tại chỗ, gắn cờ edited, lưu bản cũ; bên kia thấy thu hồi + tin mới.
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         if let Some(m) = t.messages.iter_mut().find(|m| {
                             (!old_msg_id.is_empty() && m.id == old_msg_id)
@@ -7123,12 +7078,9 @@ impl ZaloGuiApp {
                             let mut flipped = false;
                             for m in t.messages.iter_mut() {
                                 if expired_ids.contains(&m.id) {
-                                    // `apply_vanish_expiry` clears link/sticker metadata
-                                    // so `StoredMessage::from` yields empty raw_json +
-                                    // tombstone text; `upsert_message` then overwrites
-                                    // the SQLite row (non-empty tombstone marker) instead
-                                    // of skipping it — the sweep ignores tombstones and
-                                    // restart never restores original content (#1908).
+                                    // `apply_vanish_expiry` clears metadata, so `upsert_message` overwrites
+                                    // the row with a tombstone instead of skipping it; the sweep ignores
+                                    // tombstones and restart never restores content (#1908).
                                     flipped |= crate::chat::apply_vanish_expiry(m);
                                 }
                             }
@@ -8288,11 +8240,9 @@ impl ZaloGuiApp {
                     error,
                 } => {
                     if let Some(_err) = error {
-                        // Board read-back is parked (the list API rejects every shape we can build),
-                        // so stay completely silent: a toast on each thread switch is unacceptable.
+                        // Board read-back is parked (the list API rejects every shape), so stay silent.
                     } else {
-                        // The server is authoritative: match each topic back to its bubble and drop
-                        // stale local pin flags inside this thread.
+                        // The server is authoritative: match topics to bubbles and drop stale local pin flags.
                         let pinned_ids: Vec<String> =
                             topics.iter().map(|t| t.id.clone()).collect();
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -8356,8 +8306,7 @@ impl ZaloGuiApp {
                 },
                 GuiEvent::FileDownloaded(res) => match res {
                     Ok((fname, path)) => {
-                        // The toast's "Mở thư mục" button reveals the file on demand (#102)
-                        // instead of popping the file manager up after every download.
+                        // The toast's "Mở thư mục" button reveals the file on demand (#102).
                         self.show_toast_with_reveal(
                             format!("✅ Đã lưu tập tin \"{fname}\" tại {path}"),
                             path,
@@ -8619,9 +8568,7 @@ fn reveal_in_file_manager(path: &str) {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        // Ask the file manager to open the folder with the file selected
-        // (`org.freedesktop.FileManager1`, Nautilus/Dolphin/Nemo); fall back to opening the
-        // parent folder. Runs on its own thread because `gdbus` is waited on.
+        // Reveal the file via `org.freedesktop.FileManager1`, falling back to the folder, on its own thread (`gdbus` is waited on).
         let path = path.to_string();
         let _ = std::thread::Builder::new()
             .name("reveal-file".into())
@@ -8687,16 +8634,12 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // Keep a `--hidden` launch invisible: eframe maps the window once after
-        // the first painted frame, so the hide is re-sent for a few frames.
+        // Keep a `--hidden` launch invisible: eframe maps the window after the first frame, so re-send the hide for a few frames.
         if self.hidden_start_frames > 0 {
             self.hidden_start_frames -= 1;
             enter_background_mode(ctx);
         }
-        // Open maximized. eframe draws the frame before it applies this frame's
-        // viewport commands and before it shows the window, and X11 drops a
-        // maximize request for an unmapped window, so the request goes out from
-        // the first frame and lands as the window becomes visible.
+        // Open maximized: X11 drops the request for an unmapped window, so send it from the first frame.
         if self.maximize_on_start {
             self.maximize_on_start = false;
             #[cfg(not(windows))]
@@ -8706,8 +8649,7 @@ impl eframe::App for ZaloGuiApp {
             }
         }
         self.update_frame(ctx, frame);
-        // Nothing is on screen while running in the background: painting emoji
-        // would only clone galleys into a frame that is never shown.
+        // Background mode paints nothing: don't clone emoji galleys into a frame nobody sees.
         if !ctx.will_discard()
             && !self.is_parked_in_windows_tray()
             && !in_background_mode()
@@ -8718,8 +8660,7 @@ impl eframe::App for ZaloGuiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::os_theme::shutdown();
-        // Stop the notifier too: it owns a D-Bus connection and a thread, and the
-        // GUI exit is its owner's termination point.
+        // Stop the notifier too: it owns a D-Bus connection and a thread.
         crate::os_notify::shutdown();
         self.reset_backup_ui();
         if !self.allow_quit {
@@ -8777,8 +8718,7 @@ impl ZaloGuiApp {
             let close_requested = ctx.input(|i| i.viewport().close_requested());
             if close_requested && !self.allow_quit && self.hides_to_tray() {
                 self.try_trigger_lock(ctx);
-                // Hand the background work to the daemon, which is far smaller
-                // than a hidden GUI, and end this process. If it cannot start,
+                // Hand the background work to the daemon and end this process. If it cannot start,
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 #[cfg(target_os = "macos")]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -8865,8 +8805,7 @@ impl ZaloGuiApp {
         self.check_events(ctx);
         self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
-        // While hidden, uploads would create GPU textures that
-        // `trim_for_background` evicts again: keep the queue for the next show.
+        // Hidden: keep uploads queued (textures would be evicted by `trim_for_background`).
         if !parked && !in_background_mode() {
             self.drain_pending_texture_uploads(ctx);
         }
@@ -8933,9 +8872,7 @@ impl ZaloGuiApp {
                 _ => false,
             }) || i.key_down(Key::Space);
 
-            // Check whether Enter, non-space punctuation/navigation, or a mouse click
-            // occurred in the same frame so we only auto-append a trailing space when
-            // Spacebar triggered the macOS Vietnamese Telex IME commit (#71).
+            // Auto-append a trailing space only for a Space-triggered macOS Telex IME commit (#71).
             let enter_pressed = i.events.iter().any(|e| {
                 matches!(
                     e,
@@ -9016,8 +8953,7 @@ impl ZaloGuiApp {
             }
 
             if self.ime_is_cjk && (self.ime_active || ime_commit_in_frame) {
-                // Suppress Enter key events during CJK IME composition/commit so pressing Enter
-                // to accept an IME candidate does not blur TextEdit or send prematurely (#71).
+                // Suppress Enter during CJK IME composition so accepting a candidate does not send (#71).
                 i.events.retain(|e| {
                     !matches!(
                         e,
@@ -9342,8 +9278,7 @@ impl ZaloGuiApp {
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
             return;
         };
-        // Keep the top-right window control buttons (Close / Max / Min / Theme / Lock)
-        // clickable even right up to the top-right corner of the frameless window.
+        // Keep the top-right window controls clickable up to the frameless corner.
         let reserve_w = title_bar_controls_reserve_width(title_bar_shows_lock_button(
             self.app_locked,
             self.is_logged_in || self.has_saved_credentials_cached,
@@ -10886,10 +10821,9 @@ impl ZaloGuiApp {
                     }
 
                     if request_new_qr && !self.login_in_progress {
-                        // Remote gate: RequestQr is not wire-mapped in
-                        // remote mode; refuse BEFORE setting the flag.
+                        // Remote gate: RequestQr is not wire-mapped; refuse before setting the flag.
                         if self.remote {
-                            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
                         } else {
                             self.login_in_progress = true;
                             self.reset_qr_loading("Đang xin mã QR mới…");
@@ -11016,10 +10950,9 @@ impl ZaloGuiApp {
                 });
 
                 if submit_requested {
-                    // Remote gate: LoginPassword is not wire-mapped in
-                    // remote mode; refuse BEFORE setting the flag.
+                    // Remote gate: LoginPassword is not wire-mapped; refuse before setting the flag.
                     if self.remote {
-                        self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                        self.show_toast(REMOTE_UNSUPPORTED_MSG);
                     } else {
                         self.login_in_progress = true;
                         self.login_status_msg = "Đang kết nối…".into();
@@ -11053,8 +10986,7 @@ impl ZaloGuiApp {
         if activity.uin == self.user_uin {
             return;
         }
-        // Mute state is evaluated by the listener from that account's own thread list;
-        // `settings.muted_threads` describes the active account and must not apply here.
+        // Mute state is evaluated per account by the listener; `settings.muted_threads` is the active account's and must not apply here.
         let unread = activity.incoming.max(1);
         let banners: Vec<(String, String)> = activity
             .banners
@@ -11142,9 +11074,7 @@ impl ZaloGuiApp {
 
     /// Switch the UI to another saved account without scanning a QR code again.
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
-        // Remote gate (fix wave): account switch/add/logout are refused
-        // BEFORE any state mutation while attached to the daemon; the
-        // daemon owns the account in remote mode (ADR 0005 M1).
+        // Remote gate: account switch/add/logout are refused before any state mutation (the daemon owns the account, ADR 0005 M1).
         if self.remote {
             self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             return;
@@ -11222,8 +11152,7 @@ impl ZaloGuiApp {
 
     /// Leave the add-account login screen and return to the account used before.
     fn exit_add_account(&mut self) {
-        // Remote gate (fix wave): leaving add-account sends SwitchAccount,
-        // which is refused in remote mode before any state mutation.
+        // Remote gate: leaving add-account sends SwitchAccount, refused before any state mutation.
         if self.remote {
             self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             return;
