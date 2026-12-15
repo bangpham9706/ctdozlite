@@ -1435,6 +1435,7 @@ pub(super) fn load_default_emoji_textures(ctx: &egui::Context) -> HashMap<String
 /// Callers outside Settings keep using this unnamed form; Settings toggles
 /// use [`render_toggle_switch_labeled`] so screen readers announce the
 /// setting instead of a shared "Bật/tắt".
+#[allow(dead_code)]
 pub(super) fn render_toggle_switch(
     ui: &mut egui::Ui,
     value: &mut bool,
