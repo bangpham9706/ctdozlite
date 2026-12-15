@@ -3442,16 +3442,102 @@ pub async fn send_attachment_ext(
     caption: &str,
     is_original_hd: bool,
 ) -> Result<(Value, ChatMessage)> {
-    send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None).await
+    send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None, None)
+        .await
+}
+
+/// Chunk-level progress of one attachment upload, reported after every uploaded chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadChunkProgress {
+    pub done_chunks: u64,
+    pub total_chunks: u64,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Cancellation and progress hooks threaded through one attachment upload.
+///
+/// The cancel flag is shared with the GUI upload queue: the UI only flips the
+/// [`AtomicBool`](std::sync::atomic::AtomicBool), while the upload loop checks it
+/// between chunks (never mid-request), so a cancelled send stops at a chunk
+/// boundary and already-uploaded chunks are not resent.
+#[derive(Clone)]
+pub struct UploadMonitor {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<dyn Fn(UploadChunkProgress) + Send + Sync>,
+}
+
+impl UploadMonitor {
+    /// Build a monitor over a shared cancel flag and a progress callback.
+    pub fn new(
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        progress: impl Fn(UploadChunkProgress) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            cancel,
+            progress: std::sync::Arc::new(progress),
+        }
+    }
+
+    /// Whether the upload queue asked this send to stop.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Report one finished chunk to the queue.
+    pub fn report(&self, progress: UploadChunkProgress) {
+        (self.progress)(progress);
+    }
+
+    /// Stop at the next chunk boundary when the queue cancelled this send.
+    ///
+    /// # Errors
+    /// Returns [`UploadCancelled`] when the cancel flag is set.
+    pub fn check_cancel(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(UploadCancelled.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Marker error for an attachment upload stopped by the queue's cancel token.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UploadCancelled;
+
+impl std::fmt::Display for UploadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "đã hủy tải lên")
+    }
+}
+
+impl std::error::Error for UploadCancelled {}
+
+/// Cancel check for the optional monitor, so the upload loops stay readable.
+fn check_upload_cancel(monitor: Option<&UploadMonitor>) -> Result<()> {
+    match monitor {
+        Some(m) => m.check_cancel(),
+        None => Ok(()),
+    }
+}
+
+/// Progress report for the optional monitor.
+fn report_upload_progress(monitor: Option<&UploadMonitor>, progress: UploadChunkProgress) {
+    if let Some(m) = monitor {
+        m.report(progress);
+    }
 }
 
 /// Upload and send one attachment; when `layout` is set and the file is a photo sent via
 /// `photo_original/send`, it joins that album. Videos, files and the single-shot photo
-/// fallback ignore `layout`.
+/// fallback ignore `layout`. `monitor`, when set, receives per-chunk progress and can
+/// cancel the upload between chunks.
 ///
 /// # Errors
-/// Returns an error when not logged in, the file is unreadable or empty, or every upload
-/// and send path fails.
+/// Returns an error when not logged in, the file is unreadable or empty, the upload was
+/// cancelled ([`UploadCancelled`]), or every upload and send path fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_attachment_in_layout(
     s: &Session,
     to_id: &str,
@@ -3460,6 +3546,7 @@ pub async fn send_attachment_in_layout(
     caption: &str,
     is_original_hd: bool,
     layout: Option<&MediaGroupLayout>,
+    monitor: Option<&UploadMonitor>,
 ) -> Result<(Value, ChatMessage)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
@@ -3521,7 +3608,9 @@ pub async fn send_attachment_in_layout(
 
         let mut last_up_dec = Value::Null;
         let mut chunk_buf = Vec::new();
+        let mut done_bytes = 0u64;
         for chunk_id in 1..=total_chunks {
+            check_upload_cancel(monitor)?;
             let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
             if read_len == 0 {
                 break;
@@ -3549,7 +3638,18 @@ pub async fn send_attachment_in_layout(
                 .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
                 .await?;
             last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+            done_bytes += read_len as u64;
+            report_upload_progress(
+                monitor,
+                UploadChunkProgress {
+                    done_chunks: chunk_id,
+                    total_chunks,
+                    done_bytes,
+                    total_bytes: total_size,
+                },
+            );
         }
+        check_upload_cancel(monitor)?;
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
         let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
@@ -3758,7 +3858,9 @@ pub async fn send_attachment_in_layout(
 
     let mut last_up_dec = Value::Null;
     let mut chunk_buf = Vec::new();
+    let mut done_bytes = 0u64;
     for chunk_id in 1..=total_chunks {
+        check_upload_cancel(monitor)?;
         let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
         if read_len == 0 {
             break;
@@ -3786,6 +3888,16 @@ pub async fn send_attachment_in_layout(
             .await
             .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
         last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+        done_bytes += read_len as u64;
+        report_upload_progress(
+            monitor,
+            UploadChunkProgress {
+                done_chunks: chunk_id,
+                total_chunks,
+                done_bytes,
+                total_bytes: total_size,
+            },
+        );
         if let Some(code) = last_up_dec.get("error_code").and_then(Value::as_i64) {
             if code != 0 {
                 let msg = last_up_dec
@@ -3796,6 +3908,7 @@ pub async fn send_attachment_in_layout(
             }
         }
     }
+    check_upload_cancel(monitor)?;
 
     let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
     let file_id = pick_str(data_node, &["fileId", "clientFileId"]).filter(|id| id != "-1");
@@ -15432,5 +15545,32 @@ mod attachment_tests {
         assert_eq!(attachment_file_extension("README"), "");
         assert_eq!(attachment_file_extension(".gitignore"), "");
         assert_eq!(attachment_file_extension("file."), "");
+    }
+}
+
+#[cfg(test)]
+mod upload_monitor_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn monitor_reports_progress_and_stops_when_cancelled() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let monitor = UploadMonitor::new(cancel.clone(), move |p| {
+            sink.lock().unwrap().push(p);
+        });
+        monitor.report(UploadChunkProgress {
+            done_chunks: 1,
+            total_chunks: 2,
+            done_bytes: 512,
+            total_bytes: 1024,
+        });
+        assert!(monitor.check_cancel().is_ok());
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = monitor.check_cancel().expect_err("cancelled upload");
+        assert!(err.downcast_ref::<UploadCancelled>().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

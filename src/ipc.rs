@@ -170,6 +170,8 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
+    CancelUploads,
 }
 
 impl std::fmt::Debug for WireCmd {
@@ -245,6 +247,7 @@ impl std::fmt::Debug for WireCmd {
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
                 .finish(),
+            WireCmd::CancelUploads => write!(f, "CancelUploads"),
         }
     }
 }
@@ -386,6 +389,10 @@ pub enum WireEvent {
     CallRejected {
         code: i64,
         reason: String,
+    },
+    /// Per-file attachment upload progress pushed by the daemon-side uploader.
+    UploadProgress {
+        progress: crate::gui::attachments::UploadBatchProgress,
     },
 }
 
@@ -897,6 +904,10 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::UploadProgress { progress } => {
+                crate::gui::attachments::apply_remote_upload_progress(progress.clone());
+                GuiEvent::StatusUpdate(progress.summary_vi())
+            }
         }
     }
 
@@ -934,7 +945,8 @@ impl WireEvent {
             | WireEvent::HistoryStatusUpdate { .. }
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
-            | WireEvent::CallRejected { .. } => None,
+            | WireEvent::CallRejected { .. }
+            | WireEvent::UploadProgress { .. } => None,
         }
     }
 }
@@ -1013,6 +1025,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::CancelUploads => WireCmd::CancelUploads,
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1157,6 +1170,7 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_mic,
             is_on_cam,
         },
+        WireCmd::CancelUploads => WorkerCmd::CancelUploads,
     }
 }
 
@@ -1956,6 +1970,21 @@ mod tests {
                 code: 486,
                 reason: "bận".to_string(),
             },
+            WireEvent::UploadProgress {
+                progress: crate::gui::attachments::UploadBatchProgress {
+                    files: vec![crate::gui::attachments::UploadFileProgress {
+                        path: std::path::PathBuf::from("/tmp/ảnh.png"),
+                        index: 0,
+                        total_files: 1,
+                        done_chunks: 1,
+                        total_chunks: 2,
+                        done_bytes: 512,
+                        total_bytes: 1024,
+                        state: crate::gui::attachments::UploadFileState::Uploading,
+                    }],
+                    active: true,
+                },
+            },
         ]
     }
 
@@ -2001,6 +2030,7 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::CancelUploads,
         ]
     }
 
@@ -2041,7 +2071,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2050,7 +2080,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
