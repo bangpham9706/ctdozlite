@@ -8713,7 +8713,7 @@ impl ZaloGuiApp {
                 text: text.to_string(),
                 time: crate::ui::clock(),
                 is_outgoing: true,
-                ts: (crate::login::unix_now() * 1000) as i64,
+                ts: crate::login::unix_now() * 1000,
                 delivery: crate::message_model::DeliveryState::Pending,
                 ..Default::default()
             });

@@ -9875,11 +9875,11 @@ fn spawn_db_maintenance(task: impl FnOnce() + Send + 'static) -> bool {
         return false;
     };
     update_db_maintenance(|state| state.busy = true);
-    let _ = handle.spawn_blocking(move || {
+    drop(handle.spawn_blocking(move || {
         task();
         DB_MAINTENANCE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
         update_db_maintenance(|state| state.busy = false);
-    });
+    }));
     true
 }
 
@@ -10495,6 +10495,8 @@ mod thread_list_index_tests {
         assert_eq!(list.len(), 4);
     }
 }
+
+#[cfg(test)]
 mod db_maintenance_tests {
     use super::*;
 

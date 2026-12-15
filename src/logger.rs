@@ -526,8 +526,10 @@ mod tests {
         assert!(prod.entries.is_empty());
         assert_eq!(prod.error_ring_len(), 1);
 
-        let mut dev = LoggerState::default();
-        dev.dev_mode = true;
+        let mut dev = LoggerState {
+            dev_mode: true,
+            ..Default::default()
+        };
         dev.record_request(entry(3));
         dev.record_error(entry(4));
         assert_eq!(dev.entries.len(), 2);
