@@ -1560,8 +1560,8 @@ impl NoiseSuppressor {
                 };
             }
             ns_fft(&mut buf, false);
-            for k in 0..=NS_FFT_SIZE / 2 {
-                let power = buf[k].re * buf[k].re + buf[k].im * buf[k].im;
+            for (k, slot) in buf.iter().take(NS_FFT_SIZE / 2 + 1).enumerate() {
+                let power = slot.re * slot.re + slot.im * slot.im;
                 if !self.primed {
                     self.smooth_power[k] = power;
                     self.noise_psd[k] = power;
@@ -1578,14 +1578,14 @@ impl NoiseSuppressor {
                 self.gains[k] = 0.5 * self.gains[k] + 0.5 * target;
             }
             self.primed = true;
-            for k in 0..NS_FFT_SIZE {
+            for (k, slot) in buf.iter_mut().enumerate() {
                 let mirror = if k <= NS_FFT_SIZE / 2 {
                     k
                 } else {
                     NS_FFT_SIZE - k
                 };
-                buf[k].re *= self.gains[mirror];
-                buf[k].im *= self.gains[mirror];
+                slot.re *= self.gains[mirror];
+                slot.im *= self.gains[mirror];
             }
             ns_fft(&mut buf, true);
             for i in 0..NS_HOP {

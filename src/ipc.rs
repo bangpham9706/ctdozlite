@@ -27,7 +27,7 @@ pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
 pub const MAX_CALL_AU_BYTES: usize = 1024 * 1024;
 
 /// Worst-case base64 length of an access unit at [`MAX_CALL_AU_BYTES`].
-pub const MAX_CALL_AU_B64_CHARS: usize = (MAX_CALL_AU_BYTES + 2) / 3 * 4;
+pub const MAX_CALL_AU_B64_CHARS: usize = MAX_CALL_AU_BYTES.div_ceil(3) * 4;
 
 /// Encoded call AUs dropped at the IPC boundary (oversize or undecodable).
 static CALL_AU_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -717,10 +717,7 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
-            GuiEvent::CallVideoAu(job) => match call_video_au_to_wire(job) {
-                Some(wire) => wire,
-                None => return None,
-            },
+            GuiEvent::CallVideoAu(job) => call_video_au_to_wire(job)?,
             GuiEvent::CallParticipants(list) => WireEvent::CallParticipants(list.clone()),
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.

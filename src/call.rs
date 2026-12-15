@@ -5128,10 +5128,10 @@ mod rtcp_stats_tests {
         pkt.extend_from_slice(&500u16.to_be_bytes());
         pkt.extend_from_slice(&7u16.to_be_bytes());
         pkt.extend_from_slice(&[0, 0, 0, 1]);
-        pkt.extend_from_slice(&((1u16 << 2) | 0).to_be_bytes());
+        pkt.extend_from_slice(&(1u16 << 2).to_be_bytes());
         pkt.extend_from_slice(&((1u16 << 2) | 1).to_be_bytes());
         pkt.extend_from_slice(&[0, 0]);
-        pkt.extend_from_slice(&((2u16 << 2) | 0).to_be_bytes());
+        pkt.extend_from_slice(&(2u16 << 2).to_be_bytes());
         let summary = parse_rtcp_twcc_feedback(&pkt).expect("twcc feedback");
         assert_eq!(summary.base_seq, 500);
         assert_eq!(summary.total, 7);
@@ -5145,7 +5145,7 @@ mod rtcp_stats_tests {
         pkt.extend_from_slice(&0u32.to_be_bytes());
         pkt.extend_from_slice(b"REMB");
         pkt.push(1);
-        pkt.push((2 << 2) | 0);
+        pkt.push(2 << 2);
         pkt.extend_from_slice(&123u16.to_be_bytes());
         pkt.extend_from_slice(&2u32.to_be_bytes());
         assert_eq!(parse_rtcp_remb_bps(&pkt), Some((123u32) << 2));
