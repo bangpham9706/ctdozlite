@@ -1161,6 +1161,17 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_group: *is_group,
             client_message_id: client_message_id.clone(),
         },
+        WorkerCmd::Forward {
+            target_id,
+            target_is_group,
+            msg,
+            target_name,
+        } => WireCmd::ForwardMany {
+            target_id: target_id.clone(),
+            target_is_group: *target_is_group,
+            msgs: vec![msg.clone()],
+            target_name: target_name.clone(),
+        },
         WorkerCmd::ForwardMany {
             target_id,
             target_is_group,
@@ -1241,7 +1252,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::PollMessages { .. }
         | WorkerCmd::SyncHistory { .. }
         | WorkerCmd::SendQuote { .. }
-        | WorkerCmd::Forward { .. }
         | WorkerCmd::FlushDrafts { .. }
         | WorkerCmd::React { .. }
         | WorkerCmd::DeleteForMe { .. }
@@ -2016,6 +2026,30 @@ mod tests {
             worker_cmd_to_wire(&WorkerCmd::RequestQr).is_none(),
             "non-allowlisted commands do not cross the wire"
         );
+        let forward_cmd = WorkerCmd::Forward {
+            target_id: "t2".to_string(),
+            target_is_group: true,
+            msg: ChatMessage {
+                id: "m1".to_string(),
+                text: "chào".to_string(),
+                ..Default::default()
+            },
+            target_name: "Bình".to_string(),
+        };
+        let forward_wire =
+            worker_cmd_to_wire(&forward_cmd).expect("Forward is allowlisted");
+        assert!(
+            matches!(
+                forward_wire,
+                WireCmd::ForwardMany { ref target_id, target_is_group: true, ref msgs, ref target_name }
+                    if target_id == "t2" && msgs.len() == 1 && msgs[0].id == "m1" && target_name == "Bình"
+            ),
+            "Forward maps to a one-message ForwardMany"
+        );
+        assert!(matches!(
+            wire_cmd_to_worker(forward_wire),
+            WorkerCmd::ForwardMany { .. }
+        ));
 
         let draft_cmd = WorkerCmd::SaveDraft {
             uin: "123".to_string(),

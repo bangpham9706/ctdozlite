@@ -49,6 +49,9 @@ const DROPPED_MSG: &str = "Không gửi được lệnh: chưa kết nối với
 /// support it in remote mode (connected-but-unmapped, distinct from the
 /// disconnected drop above).
 const UNSUPPORTED_MSG: &str = "Không hỗ trợ lệnh này trong chế độ tiến trình nền.";
+/// Shown when a command is dropped because its serialized frame exceeds
+/// the IPC frame cap; the connection stays up.
+const OVERSIZE_MSG: &str = "Không gửi được lệnh: nội dung quá lớn.";
 
 /// Whether the manager currently holds a live connection it can forward
 /// commands on. Maintained by `manager_loop` only: set once a connection's
@@ -440,11 +443,21 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                                     seq,
                                     body: ClientMsg::Cmd(wire),
                                 };
-                                seq += 1;
-                                ipc::write_envelope(&mut write_half, &frame).is_err()
+                                match serde_json::to_vec(&frame) {
+                                    Ok(payload)
+                                        if payload.len() > ipc::MAX_FRAME_BYTES as usize =>
+                                    {
+                                        drop_cmd_msg(&gui_tx, &cmd, OVERSIZE_MSG);
+                                        false
+                                    }
+                                    Ok(payload) => {
+                                        seq += 1;
+                                        ipc::write_frame(&mut write_half, &payload).is_err()
+                                    }
+                                    Err(_) => true,
+                                }
                             }
                             None => {
-                                // Unmapped in remote mode: toast, don't send.
                                 drop_cmd_msg(&gui_tx, &cmd, UNSUPPORTED_MSG);
                                 false
                             }
