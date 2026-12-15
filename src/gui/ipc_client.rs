@@ -18,7 +18,7 @@ use crate::ipc::{self, ClientMsg, Envelope, ServerMsg};
 
 use super::worker::WORKER_TX;
 use super::{
-    leave_background_mode, request_open_thread, GuiEvent, GuiTx, WorkerCmd,
+    leave_background_mode, request_open_thread, GuiEvent, GuiTx, ThreadFlagKind, WorkerCmd,
     REMOTE_ACCOUNT_GATE_MSG,
 };
 
@@ -172,8 +172,43 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
     )
 }
 
-/// Drop a command that cannot be forwarded, toasting `msg` unless silent.
+/// Drop a command that cannot reach the daemon. Pin/hide/unread were applied
+/// optimistically before the command reached this path, so they are rolled
+/// back (the rollback itself toasts) instead of only reporting the drop.
 fn drop_cmd_msg(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str) {
+    let flag = match cmd {
+        WorkerCmd::PinThread {
+            thread_id,
+            pin,
+            op_seq,
+            ..
+        } => Some((ThreadFlagKind::Pin, thread_id, *pin, *op_seq)),
+        WorkerCmd::MarkThreadUnread {
+            thread_id,
+            unread,
+            op_seq,
+            ..
+        } => Some((ThreadFlagKind::MarkUnread, thread_id, *unread, *op_seq)),
+        WorkerCmd::HideThread {
+            thread_id,
+            hide,
+            op_seq,
+            ..
+        } => Some((ThreadFlagKind::Hide, thread_id, *hide, *op_seq)),
+        _ => None,
+    };
+    if let Some((kind, thread_id, desired, op_seq)) = flag {
+        if op_seq != 0 {
+            let _ = gui_tx.send(GuiEvent::ThreadFlagDropped {
+                kind,
+                thread_id: thread_id.clone(),
+                desired,
+                op_seq,
+                message: msg.to_string(),
+            });
+            return;
+        }
+    }
     if !is_silent(cmd) {
         let _ = gui_tx.send(GuiEvent::StatusUpdate(msg.to_string()));
     }

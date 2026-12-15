@@ -7622,7 +7622,9 @@ fn extract_group_member_ids(info: &Value) -> (Vec<String>, usize) {
             sorted.push(uid.clone());
         }
     }
-    let total = server_total_members(info).map(|n| n as usize).unwrap_or(0);
+    let total = server_total_members(info)
+        .map(|n| n as usize)
+        .unwrap_or(sorted.len());
     sorted.truncate(4);
     (sorted, total)
 }
@@ -15474,6 +15476,33 @@ mod attachment_tests {
         assert_eq!(
             resolve_attachment_file_name(Some("Hình ảnh (1200×800 · 1.2 MB)"), "", ""),
             "Hình ảnh (1200×800 · 1.2 MB)"
+        );
+    }
+
+    #[test]
+    fn roster_membership_delta_never_removes_on_empty_fetch() {
+        let cached: std::collections::HashSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        assert_eq!(
+            roster_membership_delta(&cached, &std::collections::HashSet::new()),
+            (Vec::new(), Vec::new()),
+            "an empty fetch is a failed/absent response, not an empty roster"
+        );
+    }
+
+    #[test]
+    fn roster_membership_delta_reports_added_removed_and_identical() {
+        let cached: std::collections::HashSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        let fetched: std::collections::HashSet<String> =
+            ["b".to_string(), "c".to_string()].into_iter().collect();
+        assert_eq!(
+            roster_membership_delta(&cached, &fetched),
+            (vec!["c".to_string()], vec!["a".to_string()])
+        );
+        assert_eq!(
+            roster_membership_delta(&cached, &cached),
+            (Vec::new(), Vec::new())
         );
     }
 

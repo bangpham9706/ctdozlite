@@ -6607,10 +6607,16 @@ impl ZaloGuiApp {
                             self.persist_threads_async();
                             if let Some(tx) = WORKER_TX.get() {
                                 for (tid, is_group) in hidden_ids {
+                                    let op_seq = self.begin_thread_flag_op(
+                                        ThreadFlagKind::Hide,
+                                        &tid,
+                                        ThreadFlagPrev::Hide { hidden: true },
+                                    );
                                     let _ = tx.send(WorkerCmd::HideThread {
                                         thread_id: tid,
                                         is_group,
                                         hide: false,
+                                        op_seq,
                                     });
                                 }
                             }
@@ -14166,6 +14172,10 @@ impl ZaloGuiApp {
                                                 .filter(|t| {
                                                     let in_tab = if want_group {
                                                         t.is_group
+                                                            && !self.is_thread_hidden(
+                                                                &t.id,
+                                                                t.presentation.hidden,
+                                                            )
                                                     } else {
                                                         self.contacts_page_is_friend_thread(t)
                                                     };
@@ -14359,6 +14369,9 @@ impl ZaloGuiApp {
                                                             &self.send2me_id,
                                                         )
                                                         && (t.presentation.is_oa == Some(true)
+                                                            || crate::chat::is_system_or_oa_thread(
+                                                                &t.id, &t.name,
+                                                            )
                                                             || t.messages
                                                                 .iter()
                                                                 .any(|m| m.oa_card.is_some()))
