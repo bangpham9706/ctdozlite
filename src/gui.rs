@@ -1891,8 +1891,12 @@ struct ActiveCallOverlay {
     mic_muted: bool,
     cam_enabled: bool,
     is_incoming_ringing: bool,
+    /// Engine reached an in-call state; the ring watchdog no longer applies.
+    connected: bool,
     error_code: Option<i64>,
     error_reason: Option<String>,
+    /// When a terminal error was shown; the watchdog closes the dialog after a bounded linger.
+    error_at: Option<std::time::Instant>,
     speaker_view: bool,
     pinned_tile_idx: usize,
     call_page: usize,
@@ -1929,8 +1933,10 @@ impl ActiveCallOverlay {
             mic_muted: false,
             cam_enabled,
             is_incoming_ringing,
+            connected: false,
             error_code: None,
             error_reason: None,
+            error_at: None,
             speaker_view: false,
             pinned_tile_idx: 0,
             call_page: 0,
@@ -1939,6 +1945,14 @@ impl ActiveCallOverlay {
             quick_reply_popover_open: false,
             participants: Vec::new(),
             mini_window: false,
+        }
+    }
+
+    /// Time since the phase the watchdog bounds began: error display, else call start.
+    fn watchdog_elapsed(&self) -> Duration {
+        match self.error_at {
+            Some(at) if self.error_reason.is_some() => at.elapsed(),
+            _ => self.started_at.elapsed(),
         }
     }
 }
@@ -3819,6 +3833,73 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
     call.is_some_and(|c| c.error_reason.is_none())
 }
 
+/// Call states that end the lifecycle: the overlay must not outlive them.
+fn call_state_is_terminal(state: &str) -> bool {
+    matches!(
+        state,
+        "ended"
+            | "free"
+            | "rejected"
+            | "busy"
+            | "timeout"
+            | "no_answer"
+            | "unresponsive"
+            | "failed"
+            | "cancelled"
+            | "canceled"
+    )
+}
+
+/// Toast for a terminal state the user did not trigger, `None` for a normal hangup.
+fn call_state_terminal_toast(state: &str) -> Option<&'static str> {
+    matches!(state, "busy" | "timeout" | "no_answer" | "unresponsive")
+        .then_some("Người nhận bận hoặc không phản hồi")
+}
+
+/// Toast for a server rejection code: `1..=5` mean busy, declined, interrupted or no answer.
+fn call_rejected_toast(code: i64, reason: &str) -> Option<&'static str> {
+    let reason = reason.to_lowercase();
+    let busy = matches!(code, 1..=5)
+        || reason.contains("bận")
+        || reason.contains("không trả lời")
+        || reason.contains("không phản hồi");
+    busy.then_some("Người nhận bận hoặc không phản hồi")
+}
+
+/// Absorbs a repeated or voice→video `IncomingCall` for the overlay already on screen:
+/// one window keeps its lifecycle state and only the media kind is upgraded.
+fn absorb_incoming_call_replay(
+    call: &mut ActiveCallOverlay,
+    call_id: i64,
+    is_video: bool,
+) -> bool {
+    if call_id == 0 || call.call_id != call_id || call.error_reason.is_some() {
+        return false;
+    }
+    if is_video {
+        call.is_video = true;
+    }
+    true
+}
+
+/// Pre-connect watchdog: a ringing/connecting call older than this is closed.
+const CALL_CONNECT_WATCHDOG: Duration = Duration::from_secs(120);
+/// Hard cap for a connected call whose terminal event was missed.
+const CALL_MAX_WATCHDOG: Duration = Duration::from_secs(6 * 60 * 60);
+/// Post-error linger: the rejection dialog stays readable but never hangs.
+const CALL_ERROR_WATCHDOG: Duration = Duration::from_secs(30);
+
+/// Watchdog deadline for an overlay phase, measured from its anchor.
+fn call_watchdog_timeout(has_error: bool, connected: bool) -> Duration {
+    if has_error {
+        CALL_ERROR_WATCHDOG
+    } else if connected {
+        CALL_MAX_WATCHDOG
+    } else {
+        CALL_CONNECT_WATCHDOG
+    }
+}
+
 /// Build OS reaction notification `(title, body, tag)` payloads, collapsing
 /// into one masked banner when lock-screen notification hiding is active.
 /// Each payload keeps its thread id as the click tag.
@@ -5678,6 +5759,60 @@ pub(super) fn incoming_initial_cam_enabled(
     is_video && ffmpeg_ok && (scanning || !cams.is_empty())
 }
 
+/// Warmed camera readiness for UI reads: `0` unknown, otherwise [`CameraReadiness`] encoded.
+static CAMERA_READINESS_CACHE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+/// Keeps at most one blocking readiness probe in flight.
+static CAMERA_READINESS_WARMING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn encode_camera_readiness(readiness: CameraReadiness) -> u8 {
+    match readiness {
+        CameraReadiness::Ready => 1,
+        CameraReadiness::MissingFfmpeg => 2,
+        CameraReadiness::NoCameraDevice => 3,
+    }
+}
+
+fn decode_camera_readiness(code: u8) -> Option<CameraReadiness> {
+    match code {
+        1 => Some(CameraReadiness::Ready),
+        2 => Some(CameraReadiness::MissingFfmpeg),
+        3 => Some(CameraReadiness::NoCameraDevice),
+        _ => None,
+    }
+}
+
+/// Last warmed readiness, readable without touching ffmpeg or enumerating devices.
+pub(super) fn camera_readiness_cached() -> Option<CameraReadiness> {
+    decode_camera_readiness(
+        CAMERA_READINESS_CACHE.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Runs the blocking ffmpeg/device probe and stores the result; worker blocking pool only.
+pub(super) fn warm_camera_readiness_now() {
+    struct WarmReset;
+    impl Drop for WarmReset {
+        fn drop(&mut self) {
+            CAMERA_READINESS_WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if CAMERA_READINESS_WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _reset = WarmReset;
+    let ffmpeg_ok = crate::media::is_ffmpeg_available();
+    let (_, mut cams) = crate::media::list_media_devices(false);
+    if cams.is_empty() {
+        cams = crate::media::list_media_devices(true).1;
+    }
+    CAMERA_READINESS_CACHE.store(
+        encode_camera_readiness(evaluate_camera_readiness(ffmpeg_ok, &cams)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Formats the call toolbar camera label without masking an empty camera list as an active default.
 pub(super) fn format_call_camera_label<'a>(
     selected_camera: &'a str,
@@ -5850,25 +5985,26 @@ fn push_thread_chat_notification(
 }
 
 impl ZaloGuiApp {
-    /// Checks FFmpeg availability and discovered camera devices, displaying a distinct toast
-    /// when FFmpeg is absent versus when no local camera device is detected.
+    /// Reads the warmed FFmpeg/camera readiness, displaying a distinct toast when FFmpeg is
+    /// absent versus when no local camera device is detected.
+    ///
+    /// The blocking probe runs on the worker ([`worker::warm_camera_readiness`]); the UI thread
+    /// never waits on `ffmpeg -version` or device enumeration. A cold cache returns
+    /// [`CameraReadiness::Ready`] while that warm runs, so the first toggle is never refused.
     pub(super) fn probe_local_camera_readiness(&mut self, call_start: bool) -> CameraReadiness {
-        let ff_ok = crate::media::is_ffmpeg_available();
-        if !ff_ok {
+        let Some(readiness) = camera_readiness_cached() else {
+            worker::warm_camera_readiness(None);
+            return CameraReadiness::Ready;
+        };
+        if readiness == CameraReadiness::MissingFfmpeg {
             let msg = if call_start {
                 "⚠️ Không tìm thấy ffmpeg để bật Camera (cài bằng: winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
             } else {
                 "⚠️ Cần cài đặt ffmpeg để bật Camera (winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
             };
             self.show_toast(msg);
-            return CameraReadiness::MissingFfmpeg;
+            return readiness;
         }
-        let (_, cams, scanning) = crate::media::list_media_devices_nonblocking(false);
-        let readiness = if scanning && cams.is_empty() {
-            CameraReadiness::Ready
-        } else {
-            evaluate_camera_readiness(true, &cams)
-        };
         if readiness == CameraReadiness::NoCameraDevice {
             let _ = crate::media::list_media_devices_nonblocking(true);
             let msg = if call_start {
@@ -5881,8 +6017,43 @@ impl ZaloGuiApp {
         readiness
     }
 
+    /// Closes the call window when the engine's terminal event is missed: a bounded deadline
+    /// per phase so no overlay can hang forever.
+    fn tick_call_watchdog(&mut self, ctx: &egui::Context) {
+        let Some(call) = self.active_call.as_ref() else {
+            return;
+        };
+        let has_error = call.error_reason.is_some();
+        if call.watchdog_elapsed() < call_watchdog_timeout(has_error, call.connected) {
+            return;
+        }
+        let connected = call.connected;
+        if !has_error {
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::EndCall);
+            }
+        }
+        self.active_call = None;
+        clear_call_video_textures(
+            &mut self.sticker_textures,
+            &mut self.texture_lru,
+            &mut self.last_frame_textures,
+            true,
+        );
+        if !has_error {
+            self.show_toast(if connected {
+                "Đã kết thúc cuộc gọi do quá thời lượng tối đa"
+            } else {
+                "Cuộc gọi không phản hồi"
+            });
+        }
+        ctx.request_repaint();
+    }
+
     /// Initializes the call overlay and dispatches `WorkerCmd::StartCall` with consistent
     /// camera readiness checks across header buttons and call-again bubble actions.
+    ///
+    /// The overlay is created before the readiness probe so the call window opens immediately.
     pub(super) fn start_outgoing_call(
         &mut self,
         partner_id: String,
@@ -5891,20 +6062,23 @@ impl ZaloGuiApp {
         is_group: bool,
         state_label: String,
     ) {
-        let can_cam = if is_video {
-            self.probe_local_camera_readiness(true) == CameraReadiness::Ready
-        } else {
-            false
-        };
         self.active_call = Some(ActiveCallOverlay::new(
             partner_id.clone(),
             partner_name.clone(),
             is_video,
             is_group,
             state_label,
-            can_cam,
+            false,
             false,
         ));
+        let can_cam = if is_video {
+            self.probe_local_camera_readiness(true) == CameraReadiness::Ready
+        } else {
+            false
+        };
+        if let Some(call) = self.active_call.as_mut() {
+            call.cam_enabled = can_cam;
+        }
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::StartCall {
                 partner_id,
@@ -10331,27 +10505,28 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Không gửi được: {error}");
                 }
                 GuiEvent::CallStateChanged(state) => {
-                    if state == "free" {
-                        // Keep modal open if there is a rejection reason so the user can read it
-                        let has_error = self
-                            .active_call
-                            .as_ref()
-                            .and_then(|c| c.error_reason.as_ref())
-                            .is_some();
+                    if call_state_is_terminal(&state) {
+                        let keep_error_dialog = self.active_call.as_ref().is_some_and(|c| {
+                            c.error_reason.is_some() && c.watchdog_elapsed() < CALL_ERROR_WATCHDOG
+                        });
                         clear_call_video_textures(
                             &mut self.sticker_textures,
                             &mut self.texture_lru,
                             &mut self.last_frame_textures,
                             true,
                         );
-                        if !has_error {
+                        if !keep_error_dialog {
                             self.active_call = None;
                         }
+                        if let Some(msg) = call_state_terminal_toast(&state) {
+                            self.show_toast(msg);
+                        }
+                        ctx.request_repaint();
                     } else if let Some(ref mut call) = self.active_call {
-                        let was_connected =
-                            call.state_label == "Đang trong cuộc gọi (Pure-Rust VoIP)";
+                        let was_connected = call.connected;
                         if state == "incall" || state == "connected" {
                             call.is_incoming_ringing = false;
+                            call.connected = true;
                         }
                         if call.error_reason.is_none() {
                             call.state_label = match state.as_str() {
@@ -10385,6 +10560,24 @@ impl ZaloGuiApp {
                     is_video,
                     is_group,
                 } => {
+                    if is_video {
+                        worker::warm_camera_readiness(Some(ctx.clone()));
+                    }
+                    let was_video = self
+                        .active_call
+                        .as_ref()
+                        .filter(|c| c.call_id == call_id && call_id != 0 && c.error_reason.is_none())
+                        .is_some_and(|c| c.is_video);
+                    let absorbed = self.active_call.as_mut().is_some_and(|existing| {
+                        absorb_incoming_call_replay(existing, call_id, is_video)
+                    });
+                    if absorbed {
+                        if is_video && !was_video {
+                            self.status_msg = "Cuộc gọi đã chuyển sang Video".into();
+                        }
+                        ctx.request_repaint();
+                        continue;
+                    }
                     #[cfg(windows)]
                     self.restore_windows_tray(ctx);
                     let caller_hidden_locked = {
@@ -10410,7 +10603,10 @@ impl ZaloGuiApp {
                         &resolved_name,
                         is_video,
                     );
-                    let cam_enabled = if is_video && crate::media::is_ffmpeg_available_cached() {
+                    let ffmpeg_ok = camera_readiness_cached()
+                        .map(|r| r != CameraReadiness::MissingFfmpeg)
+                        .unwrap_or_else(crate::media::is_ffmpeg_available_cached);
+                    let cam_enabled = if is_video && ffmpeg_ok {
                         let (_, cams, scanning) =
                             crate::media::list_media_devices_nonblocking(false);
                         incoming_initial_cam_enabled(true, true, &cams, scanning)
@@ -10433,12 +10629,27 @@ impl ZaloGuiApp {
                     ));
                 }
                 GuiEvent::CallRejected { code, reason } => {
+                    let toast = call_rejected_toast(code, &reason);
+                    let busy = toast.is_some();
+                    if let Some(msg) = toast {
+                        self.show_toast(msg);
+                    }
                     self.status_msg = format!("⚠️ Từ chối cuộc gọi (mã {code}): {reason}");
-                    if let Some(ref mut call) = self.active_call {
+                    if busy {
+                        clear_call_video_textures(
+                            &mut self.sticker_textures,
+                            &mut self.texture_lru,
+                            &mut self.last_frame_textures,
+                            true,
+                        );
+                        self.active_call = None;
+                    } else if let Some(call) = self.active_call.as_mut() {
                         call.state_label = "Không thể thực hiện cuộc gọi".into();
                         call.error_code = Some(code);
                         call.error_reason = Some(reason);
+                        call.error_at = Some(std::time::Instant::now());
                     }
+                    ctx.request_repaint();
                 }
                 GuiEvent::CallVideoAu(job) => {
                     if self.remote && self.active_call.is_some() && !job.au.is_empty() {
@@ -12190,6 +12401,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        self.tick_call_watchdog(ctx);
         self.tick_draft_autosave(ctx);
         self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
@@ -16009,5 +16221,123 @@ mod doc_preview_pages_tests {
             failed_pages: Vec::new(),
         };
         assert_eq!(pages.heap_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod call_lifecycle_tests {
+    use super::*;
+
+    fn overlay(call_id: i64, is_video: bool) -> ActiveCallOverlay {
+        let mut call = ActiveCallOverlay::new(
+            "u1".into(),
+            "An".into(),
+            is_video,
+            false,
+            "Đang đổ chuông…".into(),
+            false,
+            true,
+        );
+        call.call_id = call_id;
+        call
+    }
+
+    #[test]
+    fn terminal_call_states_end_the_overlay() {
+        for state in [
+            "ended",
+            "free",
+            "rejected",
+            "busy",
+            "timeout",
+            "no_answer",
+            "failed",
+        ] {
+            assert!(call_state_is_terminal(state), "{state} must be terminal");
+        }
+        for state in ["calling", "ringing", "connecting", "incall", "connected"] {
+            assert!(!call_state_is_terminal(state), "{state} is not terminal");
+        }
+    }
+
+    #[test]
+    fn busy_and_timeout_states_share_the_vietnamese_toast() {
+        assert_eq!(
+            call_state_terminal_toast("busy"),
+            Some("Người nhận bận hoặc không phản hồi")
+        );
+        assert_eq!(
+            call_state_terminal_toast("timeout"),
+            Some("Người nhận bận hoặc không phản hồi")
+        );
+        assert_eq!(call_state_terminal_toast("ended"), None);
+        assert_eq!(call_state_terminal_toast("free"), None);
+    }
+
+    #[test]
+    fn rejection_codes_map_to_busy_toast() {
+        assert_eq!(
+            call_rejected_toast(1, ""),
+            Some("Người nhận bận hoặc không phản hồi")
+        );
+        assert_eq!(
+            call_rejected_toast(5, "Kết nối thoại bị gián đoạn"),
+            Some("Người nhận bận hoặc không phản hồi")
+        );
+        assert_eq!(
+            call_rejected_toast(0, "Người nhận đang bận"),
+            Some("Người nhận bận hoặc không phản hồi")
+        );
+        assert_eq!(call_rejected_toast(0, "boom"), None);
+    }
+
+    #[test]
+    fn watchdog_is_bounded_per_phase() {
+        assert_eq!(call_watchdog_timeout(false, false), CALL_CONNECT_WATCHDOG);
+        assert_eq!(call_watchdog_timeout(false, true), CALL_MAX_WATCHDOG);
+        assert_eq!(call_watchdog_timeout(true, true), CALL_ERROR_WATCHDOG);
+        assert!(CALL_CONNECT_WATCHDOG < CALL_MAX_WATCHDOG);
+        assert!(CALL_CONNECT_WATCHDOG <= Duration::from_secs(180));
+        assert!(CALL_ERROR_WATCHDOG <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn repeated_incoming_call_upgrades_without_replacing_state() {
+        let mut call = overlay(7, false);
+        assert!(absorb_incoming_call_replay(&mut call, 7, true));
+        assert!(call.is_video);
+        assert!(call.is_incoming_ringing);
+        assert_eq!(call.call_id, 7);
+        assert_eq!(call.partner_id, "u1");
+        assert!(!absorb_incoming_call_replay(&mut call, 8, true));
+        assert!(!absorb_incoming_call_replay(&mut call, 0, true));
+        assert_eq!(call.call_id, 7);
+    }
+
+    #[test]
+    fn watchdog_ignores_a_stale_error_anchor_after_retry() {
+        let mut call = overlay(0, true);
+        call.error_at = Some(std::time::Instant::now());
+        call.error_reason = Some("boom".into());
+        assert!(call.watchdog_elapsed() < Duration::from_secs(1));
+        call.error_reason = None;
+        call.started_at = std::time::Instant::now() - Duration::from_secs(5);
+        assert!(call.watchdog_elapsed() >= Duration::from_secs(4));
+    }
+
+    #[test]
+    fn camera_readiness_cache_roundtrips() {
+        for readiness in [
+            CameraReadiness::Ready,
+            CameraReadiness::MissingFfmpeg,
+            CameraReadiness::NoCameraDevice,
+        ] {
+            assert_eq!(
+                decode_camera_readiness(encode_camera_readiness(readiness)),
+                Some(readiness)
+            );
+        }
+        assert_eq!(decode_camera_readiness(0), None);
+        assert_eq!(decode_camera_readiness(9), None);
     }
 }
