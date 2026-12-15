@@ -163,13 +163,14 @@ fn load_account(uin: &str) -> anyhow::Result<(Session, Vec<Thread>)> {
         .and_then(|text| serde_json::from_str::<Vec<Thread>>(&text).ok())
         .unwrap_or_default();
     let mut shells = thread_shells(threads);
+    let mut shell_ids: HashSet<String> = shells.iter().map(|t| t.id.clone()).collect();
     if let Some(cloud_id) = session
         .login
         .as_ref()
         .map(|l| l.send2me_id.trim())
         .filter(|id| !id.is_empty() && *id != "0")
     {
-        if !shells.iter().any(|t| t.id == cloud_id) {
+        if shell_ids.insert(cloud_id.to_owned()) {
             shells.push(Thread {
                 id: cloud_id.to_owned(),
                 name: "Cloud của tôi".to_owned(),
@@ -201,6 +202,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
     }
 
     let started_ms = crate::clock::normalize_ts_ms(crate::login::unix_now());
+    let mut known_ids: HashSet<String> = known.iter().map(|t| t.id.clone()).collect();
     let mut notified: HashSet<String> = HashSet::new();
     let mut events = crate::socket::spawn_passive(session.clone());
     while let Some(event) = events.recv().await {
@@ -214,9 +216,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
             continue;
         }
 
-        let has_new_thread = touched
-            .iter()
-            .any(|t| !known.iter().any(|k| k.id == t.id));
+        let has_new_thread = touched.iter().any(|t| !known_ids.contains(&t.id));
         if has_new_thread {
             // Best effort: on timeout the placeholder name ("Người dùng <id>") is kept.
             let _ = tokio::time::timeout(
@@ -225,7 +225,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
             )
             .await;
             for thread in &touched {
-                if !known.iter().any(|k| k.id == thread.id) {
+                if known_ids.insert(thread.id.clone()) {
                     let mut shell = thread.clone();
                     shell.messages.clear();
                     known.push(shell);

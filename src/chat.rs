@@ -1959,13 +1959,67 @@ pub fn merge_thread_into(
     }
 }
 
+/// Hashed identity key of one thread for the linear dedupe index.
+///
+/// Every key is a superset of one match path in [`threads_represent_same_contact`],
+/// so a lookup can only return candidates that the full predicate then confirms.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum DedupeKey {
+    Id(String),
+    Cloud,
+    Avatar(bool, String),
+}
+
+impl DedupeKey {
+    /// Keys a thread is registered under and looked up by: current id, the
+    /// singleton "Cloud của tôi" contact, and the stable avatar filename.
+    fn for_thread(t: &Thread) -> Vec<Self> {
+        let mut keys = Vec::with_capacity(3);
+        if !t.id.is_empty() {
+            keys.push(Self::Id(t.id.clone()));
+        }
+        if !t.is_group && t.name.contains("Cloud của tôi") {
+            keys.push(Self::Cloud);
+        }
+        if let Some(k) = avatar_file_key(t.avatar.as_deref()) {
+            if !k.contains("default") {
+                keys.push(Self::Avatar(t.is_group, k));
+            }
+        }
+        keys
+    }
+}
+
+/// Same decision as the former linear `find` closure in [`deduplicate_threads`].
+fn dedupe_entry_matches(
+    existing: &Thread,
+    incoming: &Thread,
+    authoritative_ids: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    if existing.id == incoming.id {
+        return true;
+    }
+    if let Some(auth) = authoritative_ids {
+        if auth.contains(&existing.id) && auth.contains(&incoming.id) {
+            return false;
+        }
+    }
+    threads_represent_same_contact(existing, incoming)
+}
+
 /// Deduplicate `threads` in-place, merging entries that represent the same contact/group
 /// (by `id`, avatar hash, or non-generic display name) and preserving the authoritative/newer `id`.
+///
+/// Single pass with a keyed index: the first already-merged entry that matches wins,
+/// exactly as the former linear scan did, but without rescanning every merged entry.
 pub fn deduplicate_threads(
     threads: &mut Vec<Thread>,
     authoritative_ids: Option<&std::collections::HashSet<String>>,
 ) {
     let mut merged: Vec<Thread> = Vec::with_capacity(threads.len());
+    let mut keys_by_index: Vec<Vec<DedupeKey>> = Vec::with_capacity(threads.len());
+    let mut index: std::collections::HashMap<DedupeKey, std::collections::BTreeSet<usize>> =
+        std::collections::HashMap::new();
     for mut t in threads.drain(..) {
         if t.id.is_empty() || t.id == "0" {
             continue;
@@ -1978,31 +2032,52 @@ pub fn deduplicate_threads(
                 t.time = newest.time.clone();
             }
         }
-        if let Some(existing) = merged.iter_mut().find(|e| {
-            if e.id == t.id {
-                return true;
+        let lookup = DedupeKey::for_thread(&t);
+        let mut candidates: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for key in &lookup {
+            if let Some(indices) = index.get(key) {
+                candidates.extend(indices.iter().copied());
             }
-            if let Some(auth) = authoritative_ids {
-                if auth.contains(&e.id) && auth.contains(&t.id) {
-                    return false;
-                }
-            }
-            threads_represent_same_contact(e, &t)
-        }) {
+        }
+        let found = candidates
+            .into_iter()
+            .find(|&idx| dedupe_entry_matches(&merged[idx], &t, authoritative_ids));
+        if let Some(idx) = found {
             let incoming_auth = if let Some(auth) = authoritative_ids {
-                auth.contains(&t.id) && !auth.contains(&existing.id)
+                auth.contains(&t.id) && !auth.contains(&merged[idx].id)
             } else {
                 // In cache order, later entries or entries with newer avatar URL timestamps come from newer sessions
                 let t_time = avatar_url_time(t.avatar.as_deref());
-                let e_time = avatar_url_time(existing.avatar.as_deref());
+                let e_time = avatar_url_time(merged[idx].avatar.as_deref());
                 if t_time != e_time {
                     t_time > e_time
                 } else {
                     true
                 }
             };
-            merge_thread_into(existing, t, incoming_auth);
+            merge_thread_into(&mut merged[idx], t, incoming_auth);
+            for key in std::mem::take(&mut keys_by_index[idx]) {
+                let now_empty = if let Some(indices) = index.get_mut(&key) {
+                    indices.remove(&idx);
+                    indices.is_empty()
+                } else {
+                    false
+                };
+                if now_empty {
+                    index.remove(&key);
+                }
+            }
+            let fresh_keys = DedupeKey::for_thread(&merged[idx]);
+            for key in &fresh_keys {
+                index.entry(key.clone()).or_default().insert(idx);
+            }
+            keys_by_index[idx] = fresh_keys;
         } else {
+            let idx = merged.len();
+            for key in &lookup {
+                index.entry(key.clone()).or_default().insert(idx);
+            }
+            keys_by_index.push(lookup);
             merged.push(t);
         }
     }
@@ -2423,10 +2498,16 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
 
     // Merge user groups (`getlg/v4` + `getmg-v2`) into threads list, upgrading any placeholder group names
     if let Ok(mut groups) = get_groups(s).await {
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(threads.len());
+        for (idx, thread) in threads.iter().enumerate() {
+            positions.entry(thread.id.clone()).or_insert(idx);
+        }
         for g in groups.drain(..) {
-            if let Some(existing) = threads.iter_mut().find(|t| t.id == g.id) {
-                merge_thread_into(existing, g, true);
+            if let Some(&idx) = positions.get(&g.id) {
+                merge_thread_into(&mut threads[idx], g, true);
             } else {
+                positions.insert(g.id.clone(), threads.len());
                 threads.push(g);
             }
         }
@@ -8354,10 +8435,15 @@ async fn poll_messages_and_previews(
             .filter(|t| t.is_group && !t.id.is_empty())
             .map(|t| t.id.clone())
             .collect();
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(threads.len());
+        for (idx, thread) in threads.iter().enumerate() {
+            positions.entry(thread.id.clone()).or_insert(idx);
+        }
         for gid in group_ids {
             if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
-                if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
-                    merge_group_history(t, &cm_resp);
+                if let Some(&idx) = positions.get(&gid) {
+                    merge_group_history(&mut threads[idx], &cm_resp);
                 }
             }
         }
@@ -10633,6 +10719,11 @@ pub fn merge_previews_for_account(
             index
         })
         .collect();
+    let mut thread_positions: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(threads.len());
+    for (idx, thread) in threads.iter().enumerate() {
+        thread_positions.entry(thread.id.clone()).or_insert(idx);
+    }
 
     for (entry, is_grp_bucket, is_page_bucket) in entries {
         let mut raw_msgs: Vec<(&Value, bool, bool)> = Vec::new();
@@ -10768,7 +10859,7 @@ pub fn merge_previews_for_account(
                 }
             }
 
-            if let Some(thread_index) = threads.iter().position(|thread| thread.id == tid) {
+            if let Some(&thread_index) = thread_positions.get(&tid) {
                 let t = &mut threads[thread_index];
                 let identities = &mut message_indices[thread_index];
                 if thread_is_group {
@@ -10889,6 +10980,7 @@ pub fn merge_previews_for_account(
                 let mut identities = MessageIdentityIndex::default();
                 identities.insert(&parsed, 0);
                 message_indices.push(identities);
+                thread_positions.insert(tid.clone(), threads.len());
                 threads.push(Thread {
                     presentation: SidebarPresentation {
                         is_oa: if is_page { Some(true) } else { None },
@@ -15432,5 +15524,249 @@ mod attachment_tests {
         assert_eq!(attachment_file_extension("README"), "");
         assert_eq!(attachment_file_extension(".gitignore"), "");
         assert_eq!(attachment_file_extension("file."), "");
+    }
+}
+
+#[cfg(test)]
+mod thread_list_index_tests {
+    use super::*;
+
+    /// Former O(N^2) implementation, kept verbatim as the behavioural reference.
+    fn naive_deduplicate_threads(
+        threads: &mut Vec<Thread>,
+        authoritative_ids: Option<&std::collections::HashSet<String>>,
+    ) {
+        let mut merged: Vec<Thread> = Vec::with_capacity(threads.len());
+        for mut t in threads.drain(..) {
+            if t.id.is_empty() || t.id == "0" {
+                continue;
+            }
+            t.messages.retain(|m| m.text != "sendBubbleMessage");
+            if let Some(newest) = t.messages.last() {
+                if !newest.text.is_empty()
+                    && (t.preview.is_empty() || t.preview == "sendBubbleMessage")
+                {
+                    t.preview = newest.text.replace('\n', " ");
+                    t.time = newest.time.clone();
+                }
+            }
+            if let Some(existing) = merged.iter_mut().find(|e| {
+                if e.id == t.id {
+                    return true;
+                }
+                if let Some(auth) = authoritative_ids {
+                    if auth.contains(&e.id) && auth.contains(&t.id) {
+                        return false;
+                    }
+                }
+                threads_represent_same_contact(e, &t)
+            }) {
+                let incoming_auth = if let Some(auth) = authoritative_ids {
+                    auth.contains(&t.id) && !auth.contains(&existing.id)
+                } else {
+                    let t_time = avatar_url_time(t.avatar.as_deref());
+                    let e_time = avatar_url_time(existing.avatar.as_deref());
+                    if t_time != e_time {
+                        t_time > e_time
+                    } else {
+                        true
+                    }
+                };
+                merge_thread_into(existing, t, incoming_auth);
+            } else {
+                merged.push(t);
+            }
+        }
+        let cloud_msg_ids: std::collections::HashSet<String> = merged
+            .iter()
+            .filter(|t| t.name.contains("Cloud của tôi"))
+            .flat_map(|t| t.messages.iter())
+            .filter_map(|m| {
+                if !m.id.is_empty() && !m.id.starts_with("out_") && !m.id.starts_with("local_") {
+                    Some(m.id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !cloud_msg_ids.is_empty() {
+            for t in merged.iter_mut() {
+                if !t.name.contains("Cloud của tôi") {
+                    let before = t.messages.len();
+                    t.messages.retain(|m| !cloud_msg_ids.contains(&m.id));
+                    if t.messages.len() != before {
+                        if let Some(newest) = t.messages.last() {
+                            t.preview = newest.text.replace('\n', " ");
+                            t.time = newest.time.clone();
+                        } else {
+                            t.preview.clear();
+                            t.time.clear();
+                        }
+                    }
+                }
+            }
+        }
+        for t in merged.iter_mut() {
+            repair_thread_quote_replies(&mut t.messages);
+        }
+        *threads = merged;
+    }
+
+    fn avatar_url(key: usize, time: i64) -> String {
+        format!("https://cdn.example/avatar/s120/{key:012}.jpg?time={time}")
+    }
+
+    fn message(id: &str, ts: i64, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            ts,
+            time: format!("t{ts}"),
+            text: text.to_string(),
+            sender: "sender".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Deterministic 10k-thread corpus: exact id duplicates, shared-avatar contacts,
+    /// generic names, groups, cloud threads and unique contacts, with no randomness source.
+    fn fixture() -> Vec<Thread> {
+        let mut threads = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let base = i / 10;
+            let slot = i % 10;
+            let (id, name, avatar, is_group): (String, String, Option<String>, bool) = match slot {
+                0 | 1 => (format!("u{base}"), format!("Contact {base}"), None, false),
+                2 => (
+                    format!("u{base}-alt"),
+                    format!("Contact {base}"),
+                    Some(avatar_url(base, base as i64)),
+                    false,
+                ),
+                3 => (
+                    format!("x{base}"),
+                    format!("Người dùng {base}"),
+                    Some(avatar_url(base, base as i64 + 1)),
+                    false,
+                ),
+                4 => (
+                    format!("g{base}"),
+                    format!("Group {base}"),
+                    Some(avatar_url(base, base as i64)),
+                    true,
+                ),
+                5 => (
+                    format!("cloud{}", base % 5),
+                    "Cloud của tôi".to_string(),
+                    None,
+                    false,
+                ),
+                6 | 7 => (format!("u{i}"), format!("Unique {i}"), None, false),
+                8 => (
+                    format!("g{i}"),
+                    format!("Nhóm {i}"),
+                    Some(avatar_url(900_000 + i, i as i64)),
+                    true,
+                ),
+                _ => (
+                    format!("u{i}"),
+                    String::new(),
+                    Some(avatar_url(800_000 + i, i as i64)),
+                    false,
+                ),
+            };
+            let messages = if i % 3 == 0 {
+                vec![
+                    message(&format!("m{i}-a"), i as i64, &format!("hello {i}")),
+                    message(&format!("m{i}-b"), i as i64 + 1, &format!("reply {i}")),
+                ]
+            } else {
+                vec![message(&format!("m{i}"), i as i64, &format!("msg {i}"))]
+            };
+            threads.push(Thread {
+                presentation: SidebarPresentation {
+                    last_message_ts: i as i64 + 1,
+                    ..Default::default()
+                },
+                unread: Default::default(),
+                id,
+                name,
+                preview: String::new(),
+                time: String::new(),
+                avatar,
+                is_group,
+                messages,
+                vanish: None,
+            });
+        }
+        threads
+    }
+
+    fn assert_same_threads(indexed: &[Thread], naive: &[Thread]) {
+        let indexed_ids: Vec<&str> = indexed.iter().map(|t| t.id.as_str()).collect();
+        let naive_ids: Vec<&str> = naive.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            indexed_ids, naive_ids,
+            "thread order and ids must match the reference"
+        );
+        for (pos, (a, b)) in indexed.iter().zip(naive.iter()).enumerate() {
+            assert_eq!(
+                format!("{a:?}"),
+                format!("{b:?}"),
+                "thread {pos} differs from the reference"
+            );
+        }
+    }
+
+    #[test]
+    fn dedupe_index_matches_naive_reference_on_10k_threads() {
+        let mut indexed = fixture();
+        let mut naive = fixture();
+        deduplicate_threads(&mut indexed, None);
+        naive_deduplicate_threads(&mut naive, None);
+        assert_same_threads(&indexed, &naive);
+    }
+
+    #[test]
+    fn dedupe_index_matches_naive_reference_with_authoritative_ids() {
+        let auth: std::collections::HashSet<String> = (0..10_000usize)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("u{i}"))
+            .collect();
+        let mut indexed = fixture();
+        let mut naive = fixture();
+        deduplicate_threads(&mut indexed, Some(&auth));
+        naive_deduplicate_threads(&mut naive, Some(&auth));
+        assert_same_threads(&indexed, &naive);
+    }
+
+    #[test]
+    fn dedupe_keeps_first_seen_slot_and_authoritative_id() {
+        let threads = vec![
+            Thread {
+                id: "a".into(),
+                name: "One".into(),
+                ..Default::default()
+            },
+            Thread {
+                id: "b".into(),
+                name: "Two".into(),
+                ..Default::default()
+            },
+            Thread {
+                id: "a".into(),
+                name: "One newer".into(),
+                ..Default::default()
+            },
+        ];
+        let auth: std::collections::HashSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        let mut indexed = threads.clone();
+        let mut naive = threads;
+        deduplicate_threads(&mut indexed, Some(&auth));
+        naive_deduplicate_threads(&mut naive, Some(&auth));
+        assert_same_threads(&indexed, &naive);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[0].id, "a");
+        assert_eq!(indexed[1].id, "b");
     }
 }
