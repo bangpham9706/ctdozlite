@@ -1004,6 +1004,12 @@ pub enum GuiEvent {
         /// Generation lúc request được gửi; stale completion bị bỏ qua.
         generation: u64,
     },
+    /// Kết quả tìm tin trong SQLite do worker trả về. `generation` khớp lần
+    /// gửi gần nhất thì mới áp; kết quả của query cũ bị bỏ.
+    MessageSearchResults {
+        generation: u64,
+        hits: Vec<crate::ipc::SearchHit>,
+    },
     GroupMembersLoaded {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
@@ -2702,6 +2708,22 @@ pub struct ZaloGuiApp {
     selected_thread_index: usize,
     thread_filter: ThreadFilter,
     search_query: String,
+    /// Generation of the newest DB message search dispatched for the sidebar.
+    search_generation: u64,
+    /// Raw query that generation was sent for: a mismatch means the cached
+    /// hits belong to an older query and must not be merged.
+    search_sent_query: String,
+    /// Query watched by the 500ms debounce before a search is dispatched.
+    search_debounce_query: String,
+    /// egui frame time (seconds) when `search_debounce_query` last changed.
+    search_debounce_at: f64,
+    /// egui frame time when the in-flight search was dispatched; `None` once
+    /// its answer was applied. A command dropped by an IPC reconnect leaves it
+    /// `Some`, so the sidebar can retry instead of waiting forever.
+    search_dispatched_at: Option<f64>,
+    /// Latest worker hits for `search_generation`, resolved against the
+    /// live thread list when merged into the sidebar.
+    search_db_hits: Vec<crate::ipc::SearchHit>,
     input_message: String,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
@@ -2979,6 +3001,10 @@ pub struct ZaloGuiApp {
     wants_background: bool,
     /// Frames still to keep a `--hidden` start's window hidden; 0 otherwise.
     hidden_start_frames: u8,
+    /// Whether the `first_frame` startup-trace milestone was already emitted.
+    /// The mark lives in the first `update_frame`, not in app construction
+    /// (which runs before startup ingest and would understate the timeline).
+    first_frame_traced: bool,
     event_rx: Receiver<GuiEvent>,
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
@@ -3345,6 +3371,12 @@ impl ZaloGuiApp {
 
             selected_thread_index,            thread_filter: ThreadFilter::All,
             search_query: String::new(),
+            search_generation: 0,
+            search_sent_query: String::new(),
+            search_debounce_query: String::new(),
+            search_debounce_at: 0.0,
+            search_dispatched_at: None,
+            search_db_hits: Vec::new(),
             input_message: String::new(),
             voice_recorder: None,
             replying_to: None,
@@ -3571,6 +3603,7 @@ impl ZaloGuiApp {
             maximize_on_start,
             wants_background: start_hidden,
             hidden_start_frames,
+            first_frame_traced: false,
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
@@ -5210,6 +5243,11 @@ impl ZaloGuiApp {
         self.group_stats_loading.clear();
         self.group_summary_pending = None;
         self.group_jump_pending = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_sent_query.clear();
+        self.search_debounce_query.clear();
+        self.search_dispatched_at = None;
+        self.search_db_hits.clear();
     }
 
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
@@ -7431,6 +7469,13 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                GuiEvent::MessageSearchResults { generation, hits } => {
+                    if generation == self.search_generation {
+                        self.search_db_hits = hits;
+                        self.search_dispatched_at = None;
+                        self.thread_list_cache = None;
+                    }
+                }
                 GuiEvent::GroupMembersLoaded { group_id, members } => {
                     self.fetching_group_members.remove(&group_id);
                     for m in &members {
@@ -8752,6 +8797,10 @@ impl ZaloGuiApp {
     }
 
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.first_frame_traced {
+            self.first_frame_traced = true;
+            crate::chat::startup_trace::mark(crate::chat::startup_trace::Phase::FirstFrame);
+        }
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {

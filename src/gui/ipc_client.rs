@@ -129,7 +129,9 @@ impl ReaderGui {
 /// `CheckForUpdates { silent: true }`, and (fix wave r2) `FetchPoll`
 /// (auto-fetched per poll-card render), `CheckFriendStatus` (auto-sent once
 /// per thread header render) and `FetchGroupMembers` (auto-sent per group
-/// header render when the members map misses).
+/// header render when the members map misses). `SearchMessages` is ambient
+/// too: it is dispatched automatically (debounced) while the user types, and
+/// the sidebar's in-RAM matches still answer when the daemon is unreachable.
 ///
 /// Flag-carrying ambient commands are decided by their own flag rather than
 /// listed wholesale: `LoadGroupHistory { user_initiated: false }` is the
@@ -160,6 +162,7 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchStickerStore
             | WorkerCmd::FetchStickerPack { .. }
             | WorkerCmd::SearchStickers { .. }
+            | WorkerCmd::SearchMessages { .. }
             | WorkerCmd::SuggestComposerStickers { .. }
             | WorkerCmd::FetchVideoThumbnail { .. }
             | WorkerCmd::RefreshBoardPins { .. }

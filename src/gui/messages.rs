@@ -6488,6 +6488,7 @@ pub(super) fn render_chat_bubble(
                                 });
                                 if msg.delivery == crate::message_model::DeliveryState::Failed
                                     && !msg.text.trim().is_empty()
+                                    && retry_send_supported(msg)
                                 {
                                     let retry = ui.add(
                                         egui::Label::new(
@@ -6498,6 +6499,7 @@ pub(super) fn render_chat_bubble(
                                     if retry.clicked() {
                                         retry_action = Some(BubbleAction::RetrySend {
                                             text: msg.text.clone(),
+                                            bubble_id: retry_bubble_id(msg),
                                         });
                                     }
                                 }
@@ -6762,6 +6764,38 @@ pub(super) fn render_chat_bubble(
     }
 }
 
+/// Whether a Failed bubble's "Gửi lại" can replay it through the text send path.
+///
+/// The retry action only knows how to resend text: a media bubble (photo,
+/// sticker, voice, file, rich card…) retried as text would post its placeholder
+/// caption as a plain message and orphan the original attachment. Such bubbles
+/// hide the action until an attachment-aware retry exists.
+fn retry_send_supported(msg: &ChatMessage) -> bool {
+    use crate::message_model::MessageKind;
+    msg.sticker_id.is_none()
+        && msg.photo_original_url.is_none()
+        && msg.media_group.is_none()
+        && msg.media_size.is_none()
+        && msg.backup_media_ref.is_none()
+        && msg.location.is_none()
+        && msg.oa_card.is_none()
+        && matches!(
+            msg.kind,
+            MessageKind::Text | MessageKind::Link | MessageKind::Unknown
+        )
+}
+
+/// Stable RAM identity of a Failed bubble for [`BubbleAction::RetrySend`]:
+/// the adopted client id when the worker acknowledged it, else the local
+/// bubble id (a failed send never receives an ack, so this is the common case).
+fn retry_bubble_id(msg: &ChatMessage) -> String {
+    if msg.client_message_id.is_empty() {
+        msg.id.clone()
+    } else {
+        msg.client_message_id.clone()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) enum BubbleAction {
     Reply,
@@ -6825,8 +6859,11 @@ pub(super) enum BubbleAction {
         url: String,
     },
     /// Gửi lại tin nhắn đang ở trạng thái Failed qua đúng đường gửi hiện có.
+    /// `bubble_id` là định danh RAM của bubble (client id nếu đã adopt, nếu
+    /// không là bubble id cục bộ) để retry xoá đúng bubble, không theo text.
     RetrySend {
         text: String,
+        bubble_id: String,
     },
     OpenMentionProfile {
         name: String,

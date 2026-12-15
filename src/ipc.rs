@@ -34,8 +34,9 @@ const SOCKET_FILE: &str = "ctdozlite-ipc.sock";
 ///
 /// Warning: the derived `Debug` prints the body. Never log an envelope's
 /// `Debug` output for payloads that carry message text (only
-/// [`WireCmd::SendMessage`] is redacted, by its manual `Debug` impl); log
-/// only the message tag and the frame length instead (ADR 0005 D12).
+/// [`WireCmd::SendMessage`] and [`WireCmd::SearchMessages`] are redacted, by
+/// their manual `Debug` impl); log only the message tag and the frame length
+/// instead (ADR 0005 D12).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope<T> {
     pub v: u32,
@@ -150,6 +151,12 @@ pub enum WireCmd {
         last_msg_id: String,
         is_group: bool,
     },
+    /// Search stored messages for `query`; `generation` is echoed back so the
+    /// viewer can drop results for a query it has already replaced.
+    SearchMessages {
+        query: String,
+        generation: u64,
+    },
     Logout,
     StartCall {
         partner_id: String,
@@ -173,8 +180,9 @@ pub enum WireCmd {
 }
 
 impl std::fmt::Debug for WireCmd {
-    /// Redacted `Debug`: `SendMessage` prints no fields, so message text
-    /// can never leak through a `{:?}` of a command (or of an enclosing
+    /// Redacted `Debug`: `SendMessage` prints no fields and `SearchMessages`
+    /// only its generation, so message text and the search query can never
+    /// leak through a `{:?}` of a command (or of an enclosing
     /// `ClientMsg`/`Envelope<ClientMsg>`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -199,6 +207,10 @@ impl std::fmt::Debug for WireCmd {
                 .field("user_initiated", user_initiated)
                 .finish(),
             WireCmd::SendMessage { .. } => write!(f, "SendMessage{{..}}"),
+            WireCmd::SearchMessages { generation, .. } => f
+                .debug_struct("SearchMessages")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
             WireCmd::SendSeen {
                 thread_id,
                 last_msg_id,
@@ -257,6 +269,18 @@ pub enum SnapshotKind {
     Live,
     Sync,
     Startup,
+}
+
+/// One message-content search hit returned by the worker's SQLite scan.
+///
+/// Carries raw stored fields only: the GUI resolves the thread index, display
+/// name and formatted time from its own live thread list when it applies the
+/// result, so a hit for a thread that is no longer loaded is simply dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub thread_id: String,
+    pub text: String,
+    pub ts: i64,
 }
 
 /// The M1 subset of [`GuiEvent`] that crosses the IPC boundary.
@@ -355,6 +379,12 @@ pub enum WireEvent {
     },
     TypingEventsReceived(Vec<TypingEvent>),
     SeenEventsReceived(Vec<SeenEvent>),
+    /// Result of [`WireCmd::SearchMessages`], tagged with the generation the
+    /// viewer sent so stale results are dropped on arrival.
+    MessageSearchResults {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
     StatusUpdate(String),
     RefreshFinished {
         threads: usize,
@@ -561,6 +591,12 @@ impl WireEvent {
                 WireEvent::TypingEventsReceived(events.clone())
             }
             GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events.clone()),
+            GuiEvent::MessageSearchResults { generation, hits } => {
+                WireEvent::MessageSearchResults {
+                    generation: *generation,
+                    hits: hits.clone(),
+                }
+            }
             GuiEvent::StatusUpdate(text) => WireEvent::StatusUpdate(text.clone()),
             GuiEvent::RefreshFinished {
                 threads,
@@ -825,6 +861,9 @@ impl WireEvent {
             }
             GuiEvent::TypingEventsReceived(events) => WireEvent::TypingEventsReceived(events),
             GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events),
+            GuiEvent::MessageSearchResults { generation, hits } => {
+                WireEvent::MessageSearchResults { generation, hits }
+            }
             other => return Self::from_gui_event(&other),
         })
     }
@@ -979,6 +1018,9 @@ impl WireEvent {
             },
             WireEvent::TypingEventsReceived(events) => GuiEvent::TypingEventsReceived(events),
             WireEvent::SeenEventsReceived(events) => GuiEvent::SeenEventsReceived(events),
+            WireEvent::MessageSearchResults { generation, hits } => {
+                GuiEvent::MessageSearchResults { generation, hits }
+            }
             WireEvent::StatusUpdate(text) => GuiEvent::StatusUpdate(text),
             WireEvent::RefreshFinished {
                 threads,
@@ -1055,6 +1097,7 @@ impl WireEvent {
             | WireEvent::MessageRecalled { .. }
             | WireEvent::TypingEventsReceived(_)
             | WireEvent::SeenEventsReceived(_)
+            | WireEvent::MessageSearchResults { .. }
             | WireEvent::StatusUpdate(_)
             | WireEvent::RefreshFinished { .. }
             | WireEvent::HistoryReachedStart { .. }
@@ -1096,12 +1139,28 @@ impl ThreadSummary {
     /// semantics as merging the full thread, without materialising its
     /// messages: the cached side merges by value in place, the incoming side
     /// is reduced to a shell first.
+    ///
+    /// The display pair `(preview, time)` follows one rule: an incoming
+    /// thread older than this entry must not overwrite them. Snapshot replay
+    /// and per-thread updates can arrive out of order, and `merge_thread_into`
+    /// unions presentation flags instead of ordering by time, so the summary
+    /// compares the presentation timestamps itself before the merge and keeps
+    /// the cached pair when the incoming one is older. Within an accepted
+    /// (not older) update, `preview` is replaced only when non-empty and
+    /// `time` only when non-empty too: a metadata-only payload must not blank
+    /// the cached label. A payload without a preview keeps both display
+    /// fields, even if it carries a formatted time.
     pub(crate) fn merge(&mut self, incoming: &Thread) {
+        let incoming_ts = crate::clock::normalize_ts_ms(incoming.presentation.last_message_ts);
+        let cached_ts = crate::clock::normalize_ts_ms(self.0.presentation.last_message_ts);
+        let not_older = incoming_ts >= cached_ts;
         let mut merged = std::mem::take(&mut self.0);
         crate::chat::merge_thread_into(&mut merged, thread_shell(incoming), true);
-        if !incoming.preview.is_empty() {
+        if not_older && !incoming.preview.is_empty() {
             merged.preview = incoming.preview.clone();
-            merged.time = incoming.time.clone();
+            if !incoming.time.is_empty() {
+                merged.time = incoming.time.clone();
+            }
         }
         self.0 = merged;
     }
@@ -1186,6 +1245,10 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             thread_id: thread_id.clone(),
             last_msg_id: last_msg_id.clone(),
             is_group: *is_group,
+        },
+        WorkerCmd::SearchMessages { query, generation } => WireCmd::SearchMessages {
+            query: query.clone(),
+            generation: *generation,
         },
         WorkerCmd::Logout => WireCmd::Logout,
         WorkerCmd::StartCall {
@@ -1331,6 +1394,9 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_group,
             last_msg_id,
         },
+        WireCmd::SearchMessages { query, generation } => {
+            WorkerCmd::SearchMessages { query, generation }
+        }
         WireCmd::Logout => WorkerCmd::Logout,
         WireCmd::StartCall {
             partner_id,
@@ -1982,6 +2048,43 @@ mod tests {
             WorkerCmd::RefreshThreadsManual
         ));
 
+        // Search crosses the wire in both directions; its generation is what
+        // lets the viewer drop an answer for a query it already replaced.
+        let search_cmd = WorkerCmd::SearchMessages {
+            query: "from:An has:image".to_string(),
+            generation: 7,
+        };
+        let wire_search = worker_cmd_to_wire(&search_cmd).expect("SearchMessages is allowlisted");
+        assert!(matches!(
+            wire_search,
+            WireCmd::SearchMessages { generation: 7, .. }
+        ));
+        assert!(matches!(
+            wire_cmd_to_worker(wire_search),
+            WorkerCmd::SearchMessages { ref query, generation: 7 } if query == "from:An has:image"
+        ));
+        let hits = vec![SearchHit {
+            thread_id: "t1".to_string(),
+            text: "xin chào".to_string(),
+            ts: 9,
+        }];
+        let wire = WireEvent::from_gui_event(&GuiEvent::MessageSearchResults {
+            generation: 3,
+            hits: hits.clone(),
+        })
+        .expect("MessageSearchResults maps to wire");
+        assert_eq!(wire.account_epoch(), None, "search results carry no epoch");
+        match wire.into_gui_event() {
+            GuiEvent::MessageSearchResults {
+                generation,
+                hits: back,
+            } => {
+                assert_eq!(generation, 3);
+                assert_eq!(back, hits);
+            }
+            _ => panic!("expected MessageSearchResults"),
+        }
+
         // into_gui_event stamps fresh/settings_fresh for Normal/Live
         // threads only: never for Sync (excluded from the blanket stamp)
         // or Startup snapshot threads.
@@ -2162,6 +2265,14 @@ mod tests {
                 code: 486,
                 reason: "bận".to_string(),
             },
+            WireEvent::MessageSearchResults {
+                generation: 3,
+                hits: vec![SearchHit {
+                    thread_id: "t1".to_string(),
+                    text: "chào".to_string(),
+                    ts: 9,
+                }],
+            },
         ]
     }
 
@@ -2207,6 +2318,10 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::SearchMessages {
+                query: "from:An".to_string(),
+                generation: 3,
+            },
         ]
     }
 
@@ -2247,7 +2362,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2256,7 +2371,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -2619,6 +2734,14 @@ mod tests {
             text: "hi".to_string(),
             msg_id: "m1".to_string(),
         });
+        assert_parity(|| GuiEvent::MessageSearchResults {
+            generation: 5,
+            hits: vec![SearchHit {
+                thread_id: "t1".to_string(),
+                text: "hi".to_string(),
+                ts: 3,
+            }],
+        });
         assert_parity(|| GuiEvent::QrFailed("boom".to_string()));
     }
 
@@ -2705,5 +2828,82 @@ mod tests {
         assert_eq!(shell.preview, "mới");
         assert_eq!(shell.time, "11:00");
         assert_eq!(shell.unread.last_seen_id.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn thread_summary_merge_orders_display_pair_by_timestamp() {
+        let mut cached = Thread {
+            id: "t1".to_string(),
+            preview: "cũ".to_string(),
+            time: "10:00".to_string(),
+            ..Thread::default()
+        };
+        cached.presentation.last_message_ts = 100;
+        let mut summary = ThreadSummary::from_thread(&cached);
+
+        // Same id, newer payload: the display pair follows.
+        summary.merge(&Thread {
+            id: "t1".to_string(),
+            preview: "mới".to_string(),
+            time: "11:00".to_string(),
+            presentation: crate::chat::SidebarPresentation {
+                last_message_ts: 200,
+                ..Default::default()
+            },
+            ..Thread::default()
+        });
+        let shell = summary.to_thread();
+        assert_eq!((shell.preview.as_str(), shell.time.as_str()), ("mới", "11:00"));
+
+        // Metadata-only update (no preview): an empty preview must not blank
+        // the cached one, even though it carries a formatted time.
+        summary.merge(&Thread {
+            id: "t1".to_string(),
+            time: "12:00".to_string(),
+            presentation: crate::chat::SidebarPresentation {
+                last_message_ts: 300,
+                ..Default::default()
+            },
+            unread: crate::unread::UnreadState {
+                last_seen_id: Some("9".to_string()),
+                ..Default::default()
+            },
+            ..Thread::default()
+        });
+        let shell = summary.to_thread();
+        assert_eq!((shell.preview.as_str(), shell.time.as_str()), ("mới", "11:00"));
+        assert_eq!(
+            shell.unread.last_seen_id.as_deref(),
+            Some("9"),
+            "metadata still merges from a display-rejected payload"
+        );
+
+        // Newer preview with an empty time: the preview moves, the time stays.
+        summary.merge(&Thread {
+            id: "t1".to_string(),
+            preview: "khác".to_string(),
+            presentation: crate::chat::SidebarPresentation {
+                last_message_ts: 300,
+                ..Default::default()
+            },
+            ..Thread::default()
+        });
+        let shell = summary.to_thread();
+        assert_eq!((shell.preview.as_str(), shell.time.as_str()), ("khác", "11:00"));
+
+        // Out-of-order replay (older timestamp): the newer display pair wins.
+        summary.merge(&Thread {
+            id: "t1".to_string(),
+            preview: "cũ hơn".to_string(),
+            time: "09:00".to_string(),
+            presentation: crate::chat::SidebarPresentation {
+                last_message_ts: 50,
+                ..Default::default()
+            },
+            ..Thread::default()
+        });
+        let shell = summary.to_thread();
+        assert_eq!((shell.preview.as_str(), shell.time.as_str()), ("khác", "11:00"));
+        assert!(shell.messages.is_empty());
     }
 }
