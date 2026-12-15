@@ -1,6 +1,9 @@
 # Native video capture
 
-Native camera enumeration and RGB capture through a managed helper process.
+Native camera discovery and RGB capture isolated in a same-executable helper.
+
+A killed helper releases blocking driver reads before its owned pipe reader is
+joined.
 
 The host executable must call `run_helper_if_requested` before normal startup
 and honour its result:

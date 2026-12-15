@@ -1,7 +1,3 @@
-//! Native camera discovery and RGB capture isolated in a same-executable helper.
-//!
-//! A killed helper releases blocking driver reads before its owned pipe reader is joined.
-
 use anyhow::{anyhow, bail, Context, Result};
 use nokhwa::{
     pixel_format::RgbFormat,

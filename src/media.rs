@@ -5026,6 +5026,7 @@ mod device_switch_tests {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::{next_outbound_video_au, parse_native_camera_capture_setting};
 
@@ -5062,6 +5063,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 mod capture_enhancement_tests {
     use super::*;
 

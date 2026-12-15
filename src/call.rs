@@ -5152,6 +5152,7 @@ mod rtcp_stats_tests {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
