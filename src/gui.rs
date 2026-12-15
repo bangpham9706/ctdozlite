@@ -838,6 +838,21 @@ pub(crate) const REMOTE_ACCOUNT_GATE_MSG: &str =
 pub(crate) const REMOTE_UNSUPPORTED_MSG: &str =
     "⚠️ Không hỗ trợ thao tác này khi đang xem qua tiến trình nền.";
 
+/// One remote participant of a group call, keyed by uid so tiles and media
+/// flags follow the member identity instead of a display name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallParticipant {
+    /// Zalo user id of the participant.
+    pub uid: String,
+    /// Display name when the daemon knows it; the viewer may resolve it from
+    /// its group member list when empty.
+    pub name: String,
+    /// Whether the participant's audio is above the speaking threshold.
+    pub speaking: bool,
+    /// Whether the participant sent video within the activity window.
+    pub has_video: bool,
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -1095,6 +1110,8 @@ pub enum GuiEvent {
         code: i64,
         reason: String,
     },
+    /// Live group-call roster with per-participant media flags, keyed by uid.
+    CallParticipants(Vec<CallParticipant>),
     StatusUpdate(String),
     RefreshFinished {
         threads: usize,
@@ -1678,6 +1695,11 @@ struct ActiveCallOverlay {
     members_popover_open: bool,
     invite_search_query: String,
     quick_reply_popover_open: bool,
+    /// Remote group-call participants keyed by uid, as reported over IPC.
+    participants: Vec<CallParticipant>,
+    /// Collapsed PiP/mini state of the call viewport; closing it enters this
+    /// state instead of hanging up, and only the hangup button ends the call.
+    mini_window: bool,
 }
 
 impl ActiveCallOverlay {
@@ -1710,6 +1732,8 @@ impl ActiveCallOverlay {
             members_popover_open: false,
             invite_search_query: String::new(),
             quick_reply_popover_open: false,
+            participants: Vec::new(),
+            mini_window: false,
         }
     }
 }
@@ -7579,6 +7603,12 @@ impl ZaloGuiApp {
                         call.state_label = "Không thể thực hiện cuộc gọi".into();
                         call.error_code = Some(code);
                         call.error_reason = Some(reason);
+                    }
+                }
+                GuiEvent::CallParticipants(list) => {
+                    if let Some(ref mut call) = self.active_call {
+                        call.participants = list;
+                        ctx.request_repaint();
                     }
                 }
                 GuiEvent::StatusUpdate(msg) => {
