@@ -802,14 +802,14 @@ pub enum WorkerCmd {
     PrepareAttachments {
         paths: Vec<std::path::PathBuf>,
     },
-    /// Upload and send queued files one after another. Still photos are moved together to
-    /// the first photo's position (see `attachments::album_send_order`) so they form one
-    /// album; everything else keeps its order. `caption` goes on the first photo, or, when
-    /// the queue has no photo, is sent as a text message after the files.
+    /// Upload and send queued items one after another. Album photos are moved together to
+    /// the first photo's position (see `attachments::album_send_order_for`) so they form one
+    /// album; everything else keeps its order. `caption` goes on the first photo or video,
+    /// or, when the queue has neither, is sent as a text message after the files.
     SendAttachments {
         to_id: String,
         is_group: bool,
-        paths: Vec<std::path::PathBuf>,
+        items: Vec<crate::chat::SendAttachmentItem>,
         caption: String,
         original_hd: bool,
     },
@@ -1087,6 +1087,10 @@ pub enum WorkerCmd {
         cached_path: Option<std::path::PathBuf>,
         backup_scope: std::sync::Arc<BackupMediaScope>,
     },
+    /// Cancel the download-manager transfer behind row `id`; every coalesced row ends cancelled.
+    CancelDownload {
+        id: u64,
+    },
     /// Fetch full-resolution image bytes, decode preview, and enumerate OS printers.
     LoadPrintPreview {
         request_id: u64,
@@ -1115,9 +1119,21 @@ pub enum WorkerCmd {
         url: String,
         file_name: String,
     },
+    /// Read an image from the clipboard on the worker; answered with `GuiEvent::ClipboardImageReady`.
+    ReadClipboardImage,
     FetchVideoThumbnail {
         key: String,
         url: String,
+    },
+    /// Page one drawer media list of a thread from SQLite. The answer comes
+    /// back as [`GuiEvent::ThreadMediaPageLoaded`] so the UI thread never
+    /// waits on the database.
+    LoadThreadMediaPage {
+        thread_id: String,
+        category: crate::store::ThreadMediaCategory,
+        cursor: Option<String>,
+        limit: usize,
+        request_seq: u64,
     },
     SendSeen {
         thread_id: String,
@@ -4106,6 +4122,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 ));
                 let media_fetch_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
                 let video_thumb_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+                let doc_preview_bytes: std::sync::Arc<DocPreviewByteCache> =
+                    std::sync::Arc::new(std::sync::Mutex::new(
+                        crate::mem_compact::BoundedCache::new(
+                            DOC_PREVIEW_CACHE_ENTRIES,
+                            DOC_PREVIEW_CACHE_MAX_BYTES,
+                        ),
+                    ));
                 #[derive(Clone, Copy)]
                 struct HistoryLoadRequest {
                     is_group: bool,
@@ -8232,11 +8255,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             size,
                                             pixels.as_slice(),
                                         );
+                                        let anim_key = key.clone();
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                             key,
                                             image: color_img,
                                         });
                                         ctx_clone.request_repaint();
+                                        if anim_key.starts_with("thumb_") {
+                                            if let Some((frames, delays)) =
+                                                decode_animation_frames(&bytes)
+                                            {
+                                                crate::gui::messages::register_animation(
+                                                    anim_key.clone(),
+                                                    &delays,
+                                                );
+                                                for (idx, frame) in
+                                                    frames.into_iter().enumerate()
+                                                {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::StickerImageReady {
+                                                            key: format!(
+                                                                "{anim_key}#a{}",
+                                                                idx + 1
+                                                            ),
+                                                            image: frame,
+                                                        },
+                                                    );
+                                                }
+                                                ctx_clone.request_repaint();
+                                            }
+                                        }
                                     }
                                 })
                                 .await;
@@ -8573,7 +8621,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         WorkerCmd::SendAttachments {
                             to_id,
                             is_group,
-                            paths,
+                            items,
                             caption,
                             original_hd,
                         } => {
@@ -8589,9 +8637,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .map(|l| l.uin.clone())
                                     .unwrap_or_default();
                                 let media_db = outbox_db(&media_uin);
-                                let attachment_ref = paths
+                                let attachment_ref = items
                                     .iter()
-                                    .map(|p| p.to_string_lossy().to_string())
+                                    .map(|p| p.path.to_string_lossy().to_string())
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 let batch_cli = crate::chat::next_client_message_id().to_string();
@@ -8611,16 +8659,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .await;
                                 }
                                 let mut first_error: Option<String> = None;
-                                let paths = super::attachments::album_send_order(paths);
-                                let total = paths.len();
+                                let items = super::attachments::album_send_order_for(items);
+                                let total = items.len();
                                 // Two or more still photos go out as one album; GIFs, videos
                                 // and files are sent standalone (same split as Zalo Web).
-                                let album_slots = super::attachments::plan_album_slots(&paths);
+                                let album_slots = super::attachments::plan_album_slots_for(&items);
                                 // Only photo sends carry a description; for a queue without
                                 // photos the caption goes out as its own text message.
-                                let caption_idx = paths.iter().position(|p| {
-                                    super::attachments::is_image_path(p)
-                                        || super::attachments::is_video_path(p)
+                                let caption_idx = items.iter().position(|it| {
+                                    matches!(
+                                        super::attachments::effective_send_kind(&it.path, it.kind),
+                                        crate::chat::SendKind::Photo | crate::chat::SendKind::Video
+                                    )
                                 });
                                 let album_id = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -8629,8 +8679,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .to_string();
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
-                                for (idx, path) in paths.into_iter().enumerate() {
-                                    let fname = path
+                                for (idx, item) in items.into_iter().enumerate() {
+                                    let fname = item
+                                        .path
                                         .file_name()
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("tập tin")
@@ -8647,22 +8698,62 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
+                                    let mut send_item = item.clone();
+                                    let mut compressed = None;
+                                    if !original_hd
+                                        && super::attachments::effective_send_kind(
+                                            &item.path,
+                                            item.kind,
+                                        ) == crate::chat::SendKind::Photo
+                                    {
+                                        let source = item.path.clone();
+                                        let item_id = item.id;
+                                        if let Ok(Some((tmp, before, after))) =
+                                            tokio::task::spawn_blocking(move || {
+                                                super::attachments::recompress_non_hd(
+                                                    &source, item_id,
+                                                )
+                                            })
+                                            .await
+                                        {
+                                            send_item.path = tmp;
+                                            compressed = Some((before, after));
+                                        }
+                                    }
                                     let s = session_clone.lock().await.clone();
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
-                                    match crate::chat::send_attachment_in_layout(
+                                    let result = crate::chat::send_attachment_item(
                                         &s,
                                         &to_id,
                                         is_group,
-                                        &path,
+                                        &send_item,
                                         item_caption,
                                         original_hd,
                                         layout.as_ref(),
+                                        None,
                                     )
-                                    .await
-                                    {
-                                        Ok((_resp, cm)) => {
+                                    .await;
+                                    if send_item.path != item.path {
+                                        let temp = send_item.path.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            std::fs::remove_file(temp)
+                                        })
+                                        .await;
+                                    }
+                                    match result {
+                                        Ok((_resp, mut cm)) => {
+                                            if let Some((before, after)) = compressed {
+                                                cm.link_title = Some(fname.clone());
+                                                if cm.link_desc.is_none() {
+                                                    cm.link_desc = Some(format!(
+                                                        "nén {} → {}",
+                                                        crate::chat::format_file_size(before),
+                                                        crate::chat::format_file_size(after)
+                                                    ));
+                                                }
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id.clone(),
                                                 msg: cm,
@@ -8740,11 +8831,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::TriggerScreenshot => {
-                            let gui_tx_clone = gui_tx.clone();
-                            let ctx_clone = egui_ctx.clone();
-                            tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone);
-                            });
+                            if cancel_screenshot_watch() {
+                                egui_ctx.request_repaint();
+                            } else {
+                                let gui_tx_clone = gui_tx.clone();
+                                let ctx_clone = egui_ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    capture_screen_interactive(gui_tx_clone, ctx_clone);
+                                });
+                            }
                         }
                         WorkerCmd::SendVoice {
                             to_id,
@@ -9758,7 +9853,39 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             download_dir,
                             backup_scope,
                         } => {
-                            if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
+                            let admission = downloads().admit(download_dedup_key(
+                                &url,
+                                &download_dir,
+                                Some(&backup_scope),
+                            ));
+                            let (id, generation, ticket) = match admission {
+                                DownloadAdmission::Started {
+                                    id,
+                                    generation,
+                                    ticket,
+                                } => (id, generation, ticket),
+                                DownloadAdmission::Coalesced {
+                                    id,
+                                    downloaded,
+                                    total,
+                                } => {
+                                    let _ = gui_tx.send(GuiEvent::DownloadProgress {
+                                        id,
+                                        name: file_name,
+                                        downloaded,
+                                        total,
+                                        percent: download_percent(downloaded, total),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let guard = DownloadGuard::new(id, gui_tx.clone());
+                            let mut progress =
+                                DownloadProgressSink::new(id, file_name.clone(), gui_tx.clone());
+                            progress.flush();
+                            if let Some(backup_id) =
+                                url.strip_prefix("backup-media:").map(str::to_owned)
+                            {
                                 let tx = gui_tx.clone();
                                 let ctx = egui_ctx.clone();
                                 tokio::task::spawn_blocking(move || {
@@ -9767,9 +9894,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             &download_dir,
                                         )
                                         .and_then(|dir| {
-                                            save_backup_media(&backup_scope, &id, &file_name, &dir)
+                                            save_backup_media(
+                                                &backup_scope,
+                                                &backup_id,
+                                                &file_name,
+                                                &dir,
+                                                &generation,
+                                                ticket,
+                                            )
                                         });
-                                    let _ = tx.send(GuiEvent::FileDownloaded(result));
+                                    let outcome = download_outcome(&result);
+                                    if outcome != DownloadOutcome::Cancelled {
+                                        let _ = tx.send(GuiEvent::FileDownloaded(result));
+                                    }
+                                    guard.settle(outcome);
                                     ctx.request_repaint();
                                 });
                                 continue;
@@ -9784,9 +9922,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     &url,
                                     &file_name,
                                     &download_dir,
+                                    &generation,
+                                    ticket,
+                                    &mut progress,
                                 )
                                 .await;
-                                let _ = gui_tx_clone.send(GuiEvent::FileDownloaded(res));
+                                let outcome = download_outcome(&res);
+                                if outcome != DownloadOutcome::Cancelled {
+                                    let _ = gui_tx_clone.send(GuiEvent::FileDownloaded(res));
+                                }
+                                guard.settle(outcome);
                                 ctx_clone.request_repaint();
                             });
                         }
@@ -9797,6 +9942,40 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             cached_path,
                             backup_scope,
                         } => {
+                            let source = match cached_path.as_ref() {
+                                Some(path) if url.is_empty() => path.display().to_string(),
+                                _ => url.clone(),
+                            };
+                            let admission = downloads().admit(download_dedup_key(
+                                &source,
+                                &download_dir,
+                                Some(&backup_scope),
+                            ));
+                            let (id, generation, ticket) = match admission {
+                                DownloadAdmission::Started {
+                                    id,
+                                    generation,
+                                    ticket,
+                                } => (id, generation, ticket),
+                                DownloadAdmission::Coalesced {
+                                    id,
+                                    downloaded,
+                                    total,
+                                } => {
+                                    let _ = gui_tx.send(GuiEvent::DownloadProgress {
+                                        id,
+                                        name: file_name,
+                                        downloaded,
+                                        total,
+                                        percent: download_percent(downloaded, total),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let guard = DownloadGuard::new(id, gui_tx.clone());
+                            let mut progress =
+                                DownloadProgressSink::new(id, file_name.clone(), gui_tx.clone());
+                            progress.flush();
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -9805,6 +9984,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let dl_dir = download_dir.clone();
                                     let fname = file_name.clone();
                                     let media_url = url.clone();
+                                    let copy_generation = generation.clone();
+                                    let copy_ticket = ticket;
+                                    let progress_tx = gui_tx_clone.clone();
+                                    let progress_name = file_name.clone();
                                     let cached_copy = tokio::task::spawn_blocking(move || {
                                         if !src_path.is_file() {
                                             return Ok(None);
@@ -9839,10 +10022,25 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 content_type,
                                                 crate::login::unix_now(),
                                             );
-                                        crate::storage_manager::copy_file_to_user_download_dir(
+                                        let mut throttle =
+                                            ProgressThrottle::new(DOWNLOAD_PROGRESS_INTERVAL);
+                                        crate::storage_manager::copy_file_to_user_download_dir_cancellable(
                                             &src_path,
                                             &dl_dir,
                                             &clean_name,
+                                            &copy_generation,
+                                            copy_ticket,
+                                            |copied, total| {
+                                                if throttle.ready() {
+                                                    emit_download_progress(
+                                                        id,
+                                                        &progress_name,
+                                                        copied,
+                                                        Some(total),
+                                                        &progress_tx,
+                                                    );
+                                                }
+                                            },
                                         )
                                         .map(Some)
                                     })
@@ -9852,18 +10050,33 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                     match cached_copy {
                                         Ok(Some(saved)) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                                url,
-                                                result: Ok(saved),
-                                            });
+                                            let result = Ok(saved);
+                                            let outcome = download_outcome(&result);
+                                            if outcome != DownloadOutcome::Cancelled {
+                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                    url,
+                                                    result,
+                                                });
+                                            }
+                                            guard.settle(outcome);
                                             ctx_clone.request_repaint();
                                             return;
                                         }
                                         Err(e) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                                url,
-                                                result: Err(e),
-                                            });
+                                            let outcome =
+                                                if e == crate::storage_manager::DOWNLOAD_CANCELLED_MSG
+                                                {
+                                                    DownloadOutcome::Cancelled
+                                                } else {
+                                                    DownloadOutcome::Failed(e.clone())
+                                                };
+                                            if outcome != DownloadOutcome::Cancelled {
+                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                    url,
+                                                    result: Err(e),
+                                                });
+                                            }
+                                            guard.settle(outcome);
                                             ctx_clone.request_repaint();
                                             return;
                                         }
@@ -9872,34 +10085,53 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 || url.starts_with("https://")
                                                 || url.starts_with("backup-media:"))
                                             {
-                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                                    url,
-                                                    result: Err(
-                                                        "Không tìm thấy tập tin video trong bộ nhớ đệm"
-                                                            .to_string(),
-                                                    ),
-                                                });
+                                                let err = "Không tìm thấy tập tin video trong bộ nhớ đệm"
+                                                    .to_string();
+                                                let outcome = DownloadOutcome::Failed(err.clone());
+                                                if outcome != DownloadOutcome::Cancelled {
+                                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                        url,
+                                                        result: Err(err),
+                                                    });
+                                                }
+                                                guard.settle(outcome);
                                                 ctx_clone.request_repaint();
                                                 return;
                                             }
                                         }
                                     }
                                 }
-                                if let Some(id) =
+                                if let Some(backup_id) =
                                     url.strip_prefix("backup-media:").map(str::to_owned)
                                 {
+                                    let backup_generation = generation.clone();
+                                    let backup_ticket = ticket;
                                     let result = tokio::task::spawn_blocking(move || {
                                         crate::storage_manager::ensure_writable_download_dir(
                                             &download_dir,
                                         )
                                         .and_then(|dir| {
-                                            save_backup_media(&backup_scope, &id, &file_name, &dir)
+                                            save_backup_media(
+                                                &backup_scope,
+                                                &backup_id,
+                                                &file_name,
+                                                &dir,
+                                                &backup_generation,
+                                                backup_ticket,
+                                            )
                                         })
                                     })
                                     .await
                                     .map_err(|e| format!("Lỗi tác vụ lưu tập tin: {e}"))
                                     .and_then(|r| r);
-                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved { url, result });
+                                    let outcome = download_outcome(&result);
+                                    if outcome != DownloadOutcome::Cancelled {
+                                        let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                            url,
+                                            result,
+                                        });
+                                    }
+                                    guard.settle(outcome);
                                     ctx_clone.request_repaint();
                                     return;
                                 }
@@ -9909,11 +10141,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     &url,
                                     &file_name,
                                     &download_dir,
+                                    &generation,
+                                    ticket,
+                                    &mut progress,
                                 )
                                 .await;
-                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved { url, result });
+                                let outcome = download_outcome(&result);
+                                if outcome != DownloadOutcome::Cancelled {
+                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                        url,
+                                        result,
+                                    });
+                                }
+                                guard.settle(outcome);
                                 ctx_clone.request_repaint();
                             });
+                        }
+                        WorkerCmd::CancelDownload { id } => {
+                            downloads().cancel(id);
                         }
                         WorkerCmd::LoadPrintPreview {
                             request_id,
@@ -10021,75 +10266,148 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
+                            let byte_cache = doc_preview_bytes.clone();
                             tokio::spawn(async move {
-                                let client = { session_clone.lock().await.clone().http };
-                                let res = download_preview_bytes(&client, &url).await;
-                                match res {
-                                    Ok(bytes) => {
-                                        let ext = crate::chat::attachment_file_extension(&file_name);
-                                        let extracted = tokio::task::spawn_blocking(move || {
-                                            let text_res =
-                                                crate::doc_preview::extract_text(&bytes, &ext);
-                                            let page_pngs = crate::doc_preview::render_visual_pages(
-                                                &bytes,
-                                                &ext,
-                                                crate::doc_preview::MAX_PREVIEW_PAGES,
-                                            );
-                                            let thumb = page_pngs.first().and_then(|png| {
-                                                let dyn_img = image::load_from_memory(png).ok()?;
-                                                let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
-                                                    dyn_img.thumbnail(360, 480)
-                                                } else {
-                                                    dyn_img
-                                                };
-                                                let rgba = small.to_rgba8();
-                                                let size = [
-                                                    rgba.width() as usize,
-                                                    rgba.height() as usize,
-                                                ];
-                                                Some(egui::ColorImage::from_rgba_unmultiplied(
-                                                    size,
-                                                    rgba.as_flat_samples().as_slice(),
-                                                ))
-                                            });
-                                            let pages_png: Vec<Box<[u8]>> = page_pngs
-                                                .into_iter()
-                                                .map(Vec::into_boxed_slice)
-                                                .collect();
-                                            match text_res {
-                                                Ok(text) => Ok((text, thumb, pages_png)),
-                                                Err(_) if !pages_png.is_empty() => {
-                                                    Ok((String::new(), thumb, pages_png))
+                                let cached = byte_cache.lock().ok().and_then(|mut cache| {
+                                    let (cached_url, bytes) = cache.remove(&msg_id)?;
+                                    if cached_url != url {
+                                        return None;
+                                    }
+                                    let bytes_len = msg_id
+                                        .len()
+                                        .saturating_add(cached_url.len())
+                                        .saturating_add(bytes.len());
+                                    cache.insert(
+                                        msg_id.clone(),
+                                        (cached_url, bytes.clone()),
+                                        bytes_len,
+                                    );
+                                    Some(bytes)
+                                });
+                                let bytes = match cached {
+                                    Some(bytes) => bytes,
+                                    None => {
+                                        let client = { session_clone.lock().await.clone().http };
+                                        match download_preview_bytes(&client, &url).await {
+                                            Ok(raw) => {
+                                                let bytes = std::sync::Arc::new(raw);
+                                                if let Ok(mut cache) = byte_cache.lock() {
+                                                    let bytes_len = msg_id
+                                                        .len()
+                                                        .saturating_add(url.len())
+                                                        .saturating_add(bytes.len());
+                                                    cache.insert(
+                                                        msg_id.clone(),
+                                                        (url.clone(), bytes.clone()),
+                                                        bytes_len,
+                                                    );
                                                 }
-                                                Err(e) => Err(e),
-                                            }
-                                        })
-                                        .await
-                                        .map_err(|e| format!("Lỗi tác vụ: {e}"))
-                                        .and_then(|r| r);
-                                        match extracted {
-                                            Ok((text, thumb, pages_png)) => {
-                                                let _ = gui_tx_clone.send(
-                                                    GuiEvent::DocPreviewReady {
-                                                        msg_id,
-                                                        text,
-                                                        thumb,
-                                                        pages_png,
-                                                    },
-                                                );
+                                                bytes
                                             }
                                             Err(err) => {
-                                                let _ = gui_tx_clone.send(
-                                                    GuiEvent::DocPreviewFailed { msg_id, err },
-                                                );
+                                                let _ = gui_tx_clone
+                                                    .send(GuiEvent::DocPreviewFailed { msg_id, err });
+                                                ctx_clone.request_repaint();
+                                                return;
                                             }
                                         }
                                     }
+                                };
+                                let ext = crate::chat::attachment_file_extension(&file_name);
+                                let rendered = tokio::task::spawn_blocking(move || {
+                                    let text = crate::doc_preview::extract_text(&bytes, &ext);
+                                    let pages = crate::doc_preview::render_visual_pages(
+                                        &bytes,
+                                        &ext,
+                                        crate::doc_preview::MAX_PREVIEW_PAGES,
+                                    );
+                                    let thumb = pages.first().and_then(|png| decode_doc_thumb(png));
+                                    (text, pages, thumb)
+                                })
+                                .await;
+                                let Ok((text, pages, thumb)) = rendered else {
+                                    let _ = gui_tx_clone.send(GuiEvent::DocPreviewFailed {
+                                        msg_id,
+                                        err: "Lỗi tác vụ xem trước tài liệu".to_string(),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
+                                let total = pages.len();
+                                let text = match text {
+                                    Ok(text) => text,
+                                    Err(_) if total > 0 => String::new(),
                                     Err(err) => {
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::DocPreviewFailed { msg_id, err });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                    msg_id: msg_id.clone(),
+                                    text,
+                                    thumb,
+                                    total_pages: total,
+                                    failed_pages: Vec::new(),
+                                    pages: Vec::new(),
+                                });
+                                ctx_clone.request_repaint();
+                                for (index, png) in pages.into_iter().enumerate() {
+                                    let png = std::sync::Arc::new(png);
+                                    let decode_input = png.clone();
+                                    let image = tokio::task::spawn_blocking(move || {
+                                        decode_doc_page(&decode_input)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    match image {
+                                        Some(image) => {
+                                            let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                                msg_id: msg_id.clone(),
+                                                text: String::new(),
+                                                thumb: None,
+                                                total_pages: total,
+                                                failed_pages: Vec::new(),
+                                                pages: vec![(index, image, png)],
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
+                                        None => {
+                                            let failed = u32::try_from(index).unwrap_or(u32::MAX);
+                                            let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                                msg_id: msg_id.clone(),
+                                                text: String::new(),
+                                                thumb: None,
+                                                total_pages: total,
+                                                failed_pages: vec![failed],
+                                                pages: Vec::new(),
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
                                     }
                                 }
+                            });
+                        }
+                        WorkerCmd::ReadClipboardImage => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(|| {
+                                    crate::gui::messages::read_clipboard_image_to_png()
+                                        .map(|(path, width, height, _image)| (path, width, height))
+                                })
+                                .await;
+                                let (path, width, height) = match result.ok().flatten() {
+                                    Some((path, width, height)) => (Some(path), width, height),
+                                    None => (None, 0, 0),
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::ClipboardImageReady {
+                                    path,
+                                    width,
+                                    height,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
@@ -10099,26 +10417,54 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             let fetch_sem = media_fetch_sem.clone();
                             let vthumb_sem = video_thumb_sem.clone();
+                            let decode_sem = media_decode_sem.clone();
                             tokio::spawn(async move {
                                 let cache_path = crate::account_manager::ensure_media_cache_dir()
                                     .join(format!("{key}.png"));
-                                if let Ok(cached_bytes) = std::fs::read(&cache_path) {
-                                    if let Ok(dyn_img) = image::load_from_memory(&cached_bytes) {
-                                        let rgba = dyn_img.to_rgba8();
-                                        let size = [rgba.width() as usize, rgba.height() as usize];
-                                        let pixels = rgba.as_flat_samples();
-                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                            size,
-                                            pixels.as_slice(),
-                                        );
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
-                                            key,
-                                            image: color_img,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
-                                    }
-                                    let _ = std::fs::remove_file(&cache_path);
+                                let cached_rgba = if !cache_path.is_file() {
+                                    None
+                                } else if let Ok(_decode_permit) =
+                                    decode_sem.acquire_owned().await
+                                {
+                                    let hit_path = cache_path.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let _permit_guard = _decode_permit;
+                                        match std::fs::read(&hit_path) {
+                                            Ok(cached_bytes) => {
+                                                match image::load_from_memory(&cached_bytes) {
+                                                    Ok(dyn_img) => Some(dyn_img.to_rgba8()),
+                                                    Err(_) => {
+                                                        let _ = std::fs::remove_file(&hit_path);
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => None,
+                                        }
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key: key.clone(),
+                                        permanent: false,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
+                                if let Some(rgba) = cached_rgba {
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                        size,
+                                        rgba.as_raw(),
+                                    );
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
+                                        key,
+                                        image: color_img,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
                                 }
                                 if !crate::media::is_ffmpeg_available() {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
@@ -10258,6 +10604,42 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     image: color_img,
                                 });
                                 ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::LoadThreadMediaPage {
+                            thread_id,
+                            category,
+                            cursor,
+                            limit,
+                            request_seq,
+                        } => {
+                            let media_tx = gui_tx.clone();
+                            let media_ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let page = crate::chat::with_account_storage_lock(|| {
+                                    let uin = crate::account_manager::active_uin();
+                                    if !crate::account_manager::is_safe_uin(&uin) {
+                                        return Err("Thiếu mã tài khoản hiện tại".to_string());
+                                    }
+                                    let db = crate::store::db_path_for_account(&uin);
+                                    let store = crate::store::MessageStore::open(&db)
+                                        .map_err(|e| e.to_string())?;
+                                    store
+                                        .load_thread_media_page(
+                                            &thread_id,
+                                            category,
+                                            cursor.as_deref(),
+                                            limit,
+                                        )
+                                        .map_err(|e| e.to_string())
+                                });
+                                let _ = media_tx.send(GuiEvent::ThreadMediaPageLoaded {
+                                    request_seq,
+                                    thread_id,
+                                    category,
+                                    page,
+                                });
+                                media_ctx.request_repaint();
                             });
                         }
                         WorkerCmd::SendTyping {
@@ -10561,59 +10943,655 @@ async fn apply_github_release_update(
     Ok(false)
 }
 
-/// Stream an HTTP response body chunk-by-chunk directly into a newly created unique file on disk,
-/// using a bounded channel so RAM stays O(1) regardless of file size.
-/// Automatically removes the partial file if any network or disk I/O error occurs.
-pub(crate) async fn stream_response_to_unique_file(
-    resp: &mut reqwest::Response,
-    target_dir: std::path::PathBuf,
-    file_name: String,
-) -> Result<(String, std::path::PathBuf), String> {
-    let (file, final_name, dest_path) = tokio::task::spawn_blocking(move || {
-        crate::storage_manager::create_unique_file_atomic(&target_dir, &file_name)
-    })
-    .await
-    .map_err(|e| format!("Lỗi tác vụ tạo file: {e}"))??;
+/// Minimum gap between two progress events sent to the GUI for one download.
+const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<Vec<u8>>>(4);
-    let writer_path = dest_path.clone();
-    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        use std::io::Write;
+/// Rate limiter for download progress events, so a fast stream does not flood the UI channel
+/// (the pattern reviewed in PR #257, adapted to the download-manager events).
+struct ProgressThrottle {
+    interval: Duration,
+    last_report: std::time::Instant,
+}
 
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let mut completed = false;
-        while let Some(msg) = rx.blocking_recv() {
-            match msg {
-                Some(chunk) => {
-                    if let Err(e) = writer.write_all(&chunk) {
-                        drop(writer);
-                        let _ = std::fs::remove_file(&writer_path);
-                        return Err(format!("Không thể ghi tập tin: {e}"));
-                    }
-                }
-                None => {
-                    completed = true;
-                    break;
+impl ProgressThrottle {
+    /// Starts the clock now: the first throttled report is allowed once `interval` has passed.
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_report: std::time::Instant::now(),
+        }
+    }
+
+    /// Returns `true` (and restarts the clock) when a progress event may be sent now.
+    fn ready(&mut self) -> bool {
+        if self.last_report.elapsed() < self.interval {
+            return false;
+        }
+        self.last_report = std::time::Instant::now();
+        true
+    }
+}
+
+/// One in-flight download transfer, shared by every request coalesced onto it.
+struct DownloadTransfer {
+    /// Dedup key: media URL (or cached source path) plus the target download directory.
+    key: String,
+    /// Cancellation ticket shared by the transfer loop and every coalesced row.
+    generation: crate::media_resources::RequestGeneration,
+    /// GUI row ids attached to the transfer; the first one owns the legacy completion event.
+    ids: Vec<u64>,
+    /// Latest byte counters, replayed when another row coalesces onto the transfer.
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+/// Result of admitting one download request into [`DOWNLOADS`].
+enum DownloadAdmission {
+    /// A new transfer was registered; run it with this row id, generation and ticket.
+    Started {
+        id: u64,
+        generation: crate::media_resources::RequestGeneration,
+        ticket: u64,
+    },
+    /// An identical transfer already runs; the new row was attached to it.
+    Coalesced {
+        id: u64,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+}
+
+/// Registry of in-flight downloads: dedup by key, row aliases per transfer, cancel by row id.
+struct DownloadRegistry {
+    next_id: u64,
+    by_key: HashMap<String, u64>,
+    by_id: HashMap<u64, u64>,
+    transfers: HashMap<u64, DownloadTransfer>,
+}
+
+static DOWNLOADS: std::sync::LazyLock<std::sync::Mutex<DownloadRegistry>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(DownloadRegistry {
+            next_id: 1,
+            by_key: HashMap::new(),
+            by_id: HashMap::new(),
+            transfers: HashMap::new(),
+        })
+    });
+
+/// The process-wide download registry; a poisoned lock still serves its data.
+fn downloads() -> std::sync::MutexGuard<'static, DownloadRegistry> {
+    DOWNLOADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl DownloadRegistry {
+    /// Admit a request for `key`: start a transfer, or coalesce the row onto the running one.
+    fn admit(&mut self, key: String) -> DownloadAdmission {
+        if let Some(owner) = self.by_key.get(&key).copied() {
+            if self.transfers.contains_key(&owner) {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.by_id.insert(id, owner);
+                if let Some(transfer) = self.transfers.get_mut(&owner) {
+                    transfer.ids.push(id);
+                    return DownloadAdmission::Coalesced {
+                        id,
+                        downloaded: transfer.downloaded,
+                        total: transfer.total,
+                    };
                 }
             }
         }
-        if !completed {
-            drop(writer);
-            let _ = std::fs::remove_file(&writer_path);
-            return Err("Quá trình tải tập tin bị gián đoạn.".to_string());
+        let id = self.next_id;
+        self.next_id += 1;
+        let generation = crate::media_resources::RequestGeneration::default();
+        let ticket = generation.capture();
+        self.by_key.insert(key.clone(), id);
+        self.by_id.insert(id, id);
+        self.transfers.insert(
+            id,
+            DownloadTransfer {
+                key,
+                generation: generation.clone(),
+                ids: vec![id],
+                downloaded: 0,
+                total: None,
+            },
+        );
+        DownloadAdmission::Started {
+            id,
+            generation,
+            ticket,
         }
-        if let Err(e) = writer.flush() {
-            drop(writer);
-            let _ = std::fs::remove_file(&writer_path);
-            return Err(format!("Không thể ghi tập tin: {e}"));
+    }
+
+    /// Row ids currently attached to the transfer owned by `owner`.
+    fn ids_for(&self, owner: u64) -> Vec<u64> {
+        self.transfers
+            .get(&owner)
+            .map(|transfer| transfer.ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// Record the latest counters so a later coalesced row starts from them.
+    fn record_progress(&mut self, owner: u64, downloaded: u64, total: Option<u64>) {
+        if let Some(transfer) = self.transfers.get_mut(&owner) {
+            transfer.downloaded = downloaded;
+            transfer.total = total;
         }
-        Ok(())
+    }
+
+    /// Remove the transfer (and every row alias) and return the row ids owed a terminal event.
+    fn finish(&mut self, owner: u64) -> Vec<u64> {
+        let Some(transfer) = self.transfers.remove(&owner) else {
+            return Vec::new();
+        };
+        if self.by_key.get(&transfer.key) == Some(&owner) {
+            self.by_key.remove(&transfer.key);
+        }
+        for id in &transfer.ids {
+            self.by_id.remove(id);
+        }
+        transfer.ids
+    }
+
+    /// Cancel the transfer behind row `id`; every coalesced row of it ends cancelled.
+    fn cancel(&mut self, id: u64) {
+        if let Some(owner) = self.by_id.get(&id).copied() {
+            if let Some(transfer) = self.transfers.get(&owner) {
+                transfer.generation.cancel();
+            }
+        }
+    }
+}
+
+/// Removes a finished transfer and sends its terminal event to every attached row.
+fn finish_download(owner: u64, outcome: DownloadOutcome, gui_tx: &GuiTx) {
+    let ids = downloads().finish(owner);
+    for id in ids {
+        let _ = gui_tx.send(GuiEvent::DownloadFinished {
+            id,
+            outcome: outcome.clone(),
+        });
+    }
+}
+
+/// Owns one registry transfer so it is removed even when its task is aborted.
+struct DownloadGuard {
+    owner: u64,
+    gui_tx: GuiTx,
+    settled: bool,
+}
+
+impl DownloadGuard {
+    fn new(owner: u64, gui_tx: GuiTx) -> Self {
+        Self {
+            owner,
+            gui_tx,
+            settled: false,
+        }
+    }
+
+    /// Sends the terminal event to every coalesced row and removes the transfer.
+    fn settle(mut self, outcome: DownloadOutcome) {
+        self.settled = true;
+        finish_download(self.owner, outcome, &self.gui_tx);
+    }
+}
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            finish_download(
+                self.owner,
+                DownloadOutcome::Failed("Tác vụ tải xuống đã dừng.".to_string()),
+                &self.gui_tx,
+            );
+        }
+    }
+}
+
+/// Emits throttled [`GuiEvent::DownloadProgress`] for every row coalesced onto one transfer.
+struct DownloadProgressSink {
+    owner: u64,
+    name: String,
+    gui_tx: GuiTx,
+    throttle: ProgressThrottle,
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+impl DownloadProgressSink {
+    fn new(owner: u64, name: String, gui_tx: GuiTx) -> Self {
+        Self {
+            owner,
+            name,
+            gui_tx,
+            throttle: ProgressThrottle::new(DOWNLOAD_PROGRESS_INTERVAL),
+            downloaded: 0,
+            total: None,
+        }
+    }
+
+    /// Records the counters and emits at most one batch of events per interval.
+    fn report(&mut self, downloaded: u64, total: Option<u64>) {
+        self.downloaded = downloaded;
+        self.total = total;
+        if self.throttle.ready() {
+            self.emit();
+        }
+    }
+
+    /// Emits the current counters regardless of the throttle (start and end of a transfer).
+    fn flush(&mut self) {
+        self.emit();
+    }
+
+    fn emit(&self) {
+        emit_download_progress(
+            self.owner,
+            &self.name,
+            self.downloaded,
+            self.total,
+            &self.gui_tx,
+        );
+    }
+}
+
+/// Records counters and sends one progress event per row attached to `owner`.
+fn emit_download_progress(
+    owner: u64,
+    name: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    gui_tx: &GuiTx,
+) {
+    let ids = {
+        let mut registry = downloads();
+        registry.record_progress(owner, downloaded, total);
+        registry.ids_for(owner)
+    };
+    let percent = download_percent(downloaded, total);
+    for id in ids {
+        let _ = gui_tx.send(GuiEvent::DownloadProgress {
+            id,
+            name: name.to_string(),
+            downloaded,
+            total,
+            percent,
+        });
+    }
+}
+
+/// Maps a download result to the panel outcome, treating the cancellation sentinel as cancelled.
+fn download_outcome(result: &Result<(String, String), String>) -> DownloadOutcome {
+    match result {
+        Ok((file_name, path)) => DownloadOutcome::Saved {
+            file_name: file_name.clone(),
+            path: path.clone(),
+        },
+        Err(err) if err == crate::storage_manager::DOWNLOAD_CANCELLED_MSG => {
+            DownloadOutcome::Cancelled
+        }
+        Err(err) => DownloadOutcome::Failed(err.clone()),
+    }
+}
+
+/// Lexically normalized absolute form of a configured download directory string.
+fn normalized_download_dir(download_dir: &str) -> String {
+    use std::path::Component;
+    let raw = std::path::Path::new(download_dir.trim());
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(raw)
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out.to_string_lossy().into_owned()
+}
+
+/// Shared identity of one download: its source, the normalized target
+/// directory, and for restored backup media the owning account and cache
+/// generation so two accounts never coalesce or share a partial file.
+fn download_identity(
+    source: &str,
+    download_dir: &str,
+    backup_scope: Option<&BackupMediaScope>,
+) -> String {
+    let dir = normalized_download_dir(download_dir);
+    if source.starts_with("backup-media:") {
+        let (account, generation) = backup_scope
+            .map(|scope| (scope.account_id.as_str(), scope.generation))
+            .unwrap_or(("", 0));
+        format!("{source}\u{1f}{dir}\u{1f}backup:{account}:{generation}")
+    } else {
+        format!("{source}\u{1f}{dir}")
+    }
+}
+
+/// Dedup key of one download request, derived from [`download_identity`].
+fn download_dedup_key(
+    source: &str,
+    download_dir: &str,
+    backup_scope: Option<&BackupMediaScope>,
+) -> String {
+    download_identity(source, download_dir, backup_scope)
+}
+
+/// Completed percentage clamped to 0..=100, present only when the total size is known.
+fn download_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|total| *total > 0)?;
+    Some((downloaded.min(total) as u128 * 100 / total as u128) as u8)
+}
+
+/// `.part` sidecar name of one download: the MD5 of its download identity
+/// keeps two different sources that sanitize to the same file name from
+/// sharing a partial file, and survives process restarts.
+fn part_file_name(identity: &str) -> String {
+    format!("zalo-download-{}.part", crate::crypto::md5_hex(identity))
+}
+
+/// Static Vietnamese message for a failed download request, carrying only the
+/// error kind or HTTP status so a signed URL inside the reqwest error text
+/// never reaches logs or UI toasts.
+fn reqwest_download_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("Máy chủ trả về mã HTTP {status}");
+    }
+    if err.is_timeout() {
+        return "Không thể tải tập tin: hết thời gian chờ".to_string();
+    }
+    if err.is_connect() {
+        return "Không thể kết nối máy chủ tải tập tin".to_string();
+    }
+    "Không thể tải tập tin".to_string()
+}
+
+/// Static Vietnamese message for a failed download body read, carrying only
+/// the error kind or HTTP status for the same signed-URL reason.
+fn reqwest_stream_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("Máy chủ trả về mã HTTP {status}");
+    }
+    if err.is_timeout() {
+        return "Lỗi đọc dữ liệu tập tin: hết thời gian chờ".to_string();
+    }
+    "Lỗi đọc dữ liệu tập tin".to_string()
+}
+
+/// True when the streamed byte count disagrees with any known expectation:
+/// the `Content-Range` end, the `Content-Range` total, or the response
+/// `Content-Length` on top of the resumed prefix.
+fn download_length_mismatch(
+    downloaded: u64,
+    resume_from: u64,
+    expected_end: Option<u64>,
+    expected_total: Option<u64>,
+    response_len: Option<u64>,
+) -> bool {
+    if let Some(end) = expected_end {
+        if downloaded != end.saturating_add(1) {
+            return true;
+        }
+    }
+    if let Some(total) = expected_total {
+        if downloaded != total {
+            return true;
+        }
+    }
+    if let Some(len) = response_len {
+        if downloaded != resume_from.saturating_add(len) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `bytes <start>-<end>/<total|*>` from a `Content-Range` header.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = value.trim().split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.trim().split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        total => Some(total.parse().ok()?),
+    };
+    (start <= end).then_some((start, end, total))
+}
+
+/// How the final file name is chosen once the response headers are known.
+enum DownloadTargetName {
+    /// Already resolved by the caller (attachment original name).
+    Fixed(String),
+    /// Resolved from the media hint, URL and response `Content-Type`.
+    Media { hint: String },
+}
+
+impl DownloadTargetName {
+    /// Final file name, resolved with the response's content type.
+    fn resolve(&self, url: &str, content_type: &str) -> String {
+        match self {
+            Self::Fixed(name) => name.clone(),
+            Self::Media { hint } => crate::storage_manager::sanitize_media_file_name(
+                hint,
+                url,
+                content_type,
+                crate::login::unix_now(),
+            ),
+        }
+    }
+}
+
+/// Best-effort removal of a partial file, off the runtime thread.
+async fn remove_part_file(path: std::path::PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+}
+
+/// Streams `url` into a `.part` sidecar inside `target_dir` and renames it into place when the
+/// body ends, resuming a leftover partial with an HTTP `Range` request.
+///
+/// Resume rules: a partial is resumed with `Range: bytes=<len>-`, and appended to only when the
+/// answer is `206` with a `Content-Range` starting at `<len>`. A `200` answer, a missing or
+/// mismatched `Content-Range`, a transport error or an HTTP error while resuming restarts once
+/// from zero. Transport errors keep the partial for a later resume; cancellation and HTTP
+/// refusals delete it. The URL and every protocol parameter stay untouched for the resume.
+async fn stream_download_with_resume(
+    client: &reqwest::Client,
+    url: &str,
+    target_dir: std::path::PathBuf,
+    name: DownloadTargetName,
+    generation: &crate::media_resources::RequestGeneration,
+    ticket: u64,
+    progress: &mut DownloadProgressSink,
+) -> Result<(String, String), String> {
+    generation
+        .check(ticket)
+        .map_err(|_| crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string())?;
+
+    let identity = download_identity(url, &target_dir.to_string_lossy(), None);
+    let part_path = target_dir.join(part_file_name(&identity));
+    let part_path_probe = part_path.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&part_path_probe) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = std::fs::remove_file(&part_path_probe);
+                0
+            }
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => 0,
+        }
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ kiểm tra tập tin tạm: {e}"))?;
+
+    let mut resume_from = existing;
+    let mut restarted = false;
+    let total: Option<u64>;
+    let expected_end: Option<u64>;
+    let expected_response_len: Option<u64>;
+    let accepted_resume_from: u64;
+    let mut response = loop {
+        generation
+            .check(ticket)
+            .map_err(|_| crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string())?;
+        let mut request = client.get(url);
+        if resume_from > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+        }
+        match request.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if resume_from > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    restarted = true;
+                    resume_from = 0;
+                    continue;
+                }
+                if resume_from > 0 {
+                    let content_range = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_content_range);
+                    match content_range {
+                        Some((start, end, full_total))
+                            if start == resume_from
+                                && full_total.is_none_or(|full| end < full)
+                                && resp
+                                    .content_length()
+                                    .is_none_or(|len| len == end - start + 1) =>
+                        {
+                            total = full_total;
+                            expected_end = Some(end);
+                            expected_response_len = resp.content_length();
+                            accepted_resume_from = resume_from;
+                            break resp;
+                        }
+                        _ => {
+                            restarted = true;
+                            resume_from = 0;
+                            continue;
+                        }
+                    }
+                } else if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    remove_part_file(part_path.clone()).await;
+                    return Err(
+                        "Máy chủ trả về nội dung không đầy đủ cho tập tin".to_string()
+                    );
+                } else {
+                    total = resp.content_length();
+                    expected_end = None;
+                    expected_response_len = total;
+                    accepted_resume_from = 0;
+                    break resp;
+                }
+            }
+            Ok(resp) => {
+                if resume_from > 0 && !restarted {
+                    restarted = true;
+                    resume_from = 0;
+                    continue;
+                }
+                remove_part_file(part_path.clone()).await;
+                return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
+            }
+            Err(err) => {
+                if resume_from > 0 && !restarted {
+                    restarted = true;
+                    resume_from = 0;
+                    continue;
+                }
+                return Err(reqwest_download_error(&err));
+            }
+        }
+    };
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let final_name = name.resolve(url, &content_type);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<Vec<u8>>>(4);
+    let writer_part = part_path.clone();
+    let append = resume_from > 0;
+    let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        let append = append
+            && !matches!(
+                std::fs::symlink_metadata(&writer_part),
+                Ok(meta) if meta.file_type().is_symlink()
+            );
+        if std::fs::symlink_metadata(&writer_part)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&writer_part);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true);
+        if append {
+            options.append(true);
+        } else {
+            options.truncate(true);
+        }
+        let file = options
+            .open(&writer_part)
+            .map_err(|e| format!("Không thể tạo tập tin tạm: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                Some(chunk) => writer
+                    .write_all(&chunk)
+                    .map_err(|e| format!("Không thể ghi tập tin: {e}"))?,
+                None => {
+                    return writer
+                        .flush()
+                        .map_err(|e| format!("Không thể ghi tập tin: {e}"));
+                }
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Không thể ghi tập tin: {e}"))
     });
 
+    let mut downloaded = resume_from;
+    progress.report(downloaded, total);
+    let mut cancelled = false;
     let mut stream_err: Option<String> = None;
     loop {
-        match resp.chunk().await {
+        if generation.check(ticket).is_err() {
+            cancelled = true;
+            break;
+        }
+        match response.chunk().await {
             Ok(Some(chunk)) => {
+                downloaded += chunk.len() as u64;
+                progress.report(downloaded, total);
                 if tx.send(Some(chunk.to_vec())).await.is_err() {
                     break;
                 }
@@ -10622,33 +11600,66 @@ pub(crate) async fn stream_response_to_unique_file(
                 let _ = tx.send(None).await;
                 break;
             }
-            Err(e) => {
-                stream_err = Some(format!("Lỗi đọc dữ liệu tập tin: {e}"));
+            Err(err) => {
+                stream_err = Some(reqwest_stream_error(&err));
                 break;
             }
         }
     }
     drop(tx);
-
-    let writer_res = writer_task
+    let writer_res = writer
         .await
-        .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"));
+        .map_err(|e| format!("Lỗi tác vụ lưu tập tin: {e}"))
+        .and_then(|result| result);
+
+    if cancelled {
+        remove_part_file(part_path).await;
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
     if let Some(err) = stream_err {
         return Err(err);
     }
-    writer_res??;
-    Ok((final_name, dest_path))
+    if let Err(err) = writer_res {
+        remove_part_file(part_path).await;
+        return Err(err);
+    }
+    if generation.check(ticket).is_err() {
+        remove_part_file(part_path).await;
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
+    if download_length_mismatch(
+        downloaded,
+        accepted_resume_from,
+        expected_end,
+        total,
+        expected_response_len,
+    ) {
+        return Err(
+            "Tải xuống chưa hoàn tất: kích thước tập tin không khớp".to_string(),
+        );
+    }
+    progress.flush();
+
+    let finalize_dir = target_dir;
+    let part_for_finalize = part_path;
+    tokio::task::spawn_blocking(move || {
+        crate::storage_manager::finalize_part_file(&finalize_dir, &final_name, &part_for_finalize)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ hoàn tất tập tin: {e}"))?
 }
 
 /// Download a Zalo file attachment (`share.file` / `chat.file` / `/renewMedia`) and save it
 /// directly inside the resolved user download directory using the sender's original filename
-/// instead of `renewMedia.doc` (#74), streaming directly to disk without buffering the whole
-/// file in RAM.
+/// instead of `renewMedia.doc` (#74), streaming through the resumable `.part` path.
 async fn download_attachment_with_original_name(
     client: &reqwest::Client,
     url: &str,
     file_name: &str,
     download_dir: &str,
+    generation: &crate::media_resources::RequestGeneration,
+    ticket: u64,
+    progress: &mut DownloadProgressSink,
 ) -> Result<(String, String), String> {
     let dl_dir = download_dir.to_owned();
     let target_dir = tokio::task::spawn_blocking(move || {
@@ -10658,27 +11669,28 @@ async fn download_attachment_with_original_name(
     .map_err(|e| format!("Lỗi tác vụ kiểm tra thư mục tải về: {e}"))??;
 
     let clean_name = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Không thể tải tập tin: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
-    }
-
-    let (final_name, dest_path) =
-        stream_response_to_unique_file(&mut resp, target_dir, clean_name).await?;
-    Ok((final_name, dest_path.display().to_string()))
+    stream_download_with_resume(
+        client,
+        url,
+        target_dir,
+        DownloadTargetName::Fixed(clean_name),
+        generation,
+        ticket,
+        progress,
+    )
+    .await
 }
 
 /// Download a photo or video and save it directly into the resolved user download directory,
-/// streaming directly to disk so large videos do not spike RAM.
+/// streaming through the resumable `.part` path so large videos do not spike RAM.
 async fn save_media_to_downloads(
     client: &reqwest::Client,
     url: &str,
     hint: &str,
     download_dir: &str,
+    generation: &crate::media_resources::RequestGeneration,
+    ticket: u64,
+    progress: &mut DownloadProgressSink,
 ) -> Result<(String, String), String> {
     let dl_dir = download_dir.to_owned();
     let target_dir = tokio::task::spawn_blocking(move || {
@@ -10687,29 +11699,18 @@ async fn save_media_to_downloads(
     .await
     .map_err(|e| format!("Lỗi tác vụ kiểm tra thư mục tải về: {e}"))??;
 
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Không thể tải tập tin: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
-    }
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let name = crate::storage_manager::sanitize_media_file_name(
-        hint,
+    stream_download_with_resume(
+        client,
         url,
-        &content_type,
-        crate::login::unix_now(),
-    );
-    let (final_name, dest_path) =
-        stream_response_to_unique_file(&mut resp, target_dir, name).await?;
-    Ok((final_name, dest_path.display().to_string()))
+        target_dir,
+        DownloadTargetName::Media {
+            hint: hint.to_string(),
+        },
+        generation,
+        ticket,
+        progress,
+    )
+    .await
 }
 
 /// Download attachment bytes for in-app preview, bounded at 10 MiB (no disk write).
@@ -10746,6 +11747,52 @@ async fn fetch_and_parse_zinstant_card(
     }
     let html = String::from_utf8_lossy(&buf);
     crate::chat::parse_zinstant_html(&html, base)
+}
+
+/// Worker-side LRU of downloaded document-preview bytes keyed by message id.
+///
+/// Each entry keeps its source URL so a stale URL (or another account reusing
+/// the id) is never served from cache. At most [`DOC_PREVIEW_CACHE_ENTRIES`]
+/// entries live under a hard byte budget and whole entries are evicted, so
+/// reopening a document reuses its bytes without re-downloading while memory
+/// stays bounded.
+type DocPreviewByteCache = std::sync::Mutex<
+    crate::mem_compact::BoundedCache<String, (String, std::sync::Arc<Vec<u8>>)>,
+>;
+
+/// Entries kept in the worker document-preview byte cache.
+const DOC_PREVIEW_CACHE_ENTRIES: usize = 2;
+/// Byte budget of the worker document-preview cache: two max-size documents plus keys.
+const DOC_PREVIEW_CACHE_MAX_BYTES: usize = 2 * crate::doc_preview::MAX_PREVIEW_BYTES + 64 * 1024;
+
+/// Downscaled RGBA thumbnail for the document bubble card.
+fn decode_doc_thumb(png: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(png).ok()?;
+    let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
+        dyn_img.thumbnail(360, 480)
+    } else {
+        dyn_img
+    };
+    let rgba = small.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_flat_samples().as_slice(),
+    ))
+}
+
+/// Decode one rendered page PNG into RGBA pixels.
+///
+/// Runs on a blocking thread: the egui update path only uploads the result as
+/// a texture and never decodes a PNG itself.
+fn decode_doc_page(png: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(png).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_flat_samples().as_slice(),
+    ))
 }
 
 async fn download_preview_bytes(
@@ -10910,86 +11957,476 @@ fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>
     )
 }
 
+/// Frames kept per animated image: bounded texture memory while motion is still visible.
+const ANIM_MAX_FRAMES: usize = 8;
+/// Longest edge of one animation frame; bubbles draw thumbnails rather than full photos.
+const ANIM_FRAME_MAX_DIM: u32 = 320;
+/// Delay used when a container carries no usable per-frame duration.
+const ANIM_DEFAULT_DELAY_MS: u32 = 100;
+
+/// Clamp one frame delay into a range that neither freezes nor spins the repaint loop.
+fn anim_delay(ms: u32) -> u32 {
+    if ms == 0 {
+        ANIM_DEFAULT_DELAY_MS
+    } else {
+        ms.clamp(20, 1000)
+    }
+}
+
+/// Downscale one decoded frame to [`ANIM_FRAME_MAX_DIM`] and convert it for `egui`.
+fn anim_frame_color_image(frame: &image::RgbaImage) -> egui::ColorImage {
+    let scaled;
+    let rgba = if frame.width() > ANIM_FRAME_MAX_DIM || frame.height() > ANIM_FRAME_MAX_DIM {
+        scaled = image::imageops::thumbnail(frame, ANIM_FRAME_MAX_DIM, ANIM_FRAME_MAX_DIM);
+        &scaled
+    } else {
+        frame
+    };
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )
+}
+
+/// Decode a bounded number of frames (and their delays) from an animated GIF or WebP.
+fn decode_animation_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return decode_gif_frames(bytes);
+    }
+    if is_animated_webp(bytes) {
+        return decode_webp_frames(bytes);
+    }
+    None
+}
+
+fn decode_gif_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    use image::AnimationDecoder;
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut images = Vec::new();
+    let mut delays = Vec::new();
+    for frame in decoder.into_frames().take(ANIM_MAX_FRAMES) {
+        let Ok(frame) = frame else { break };
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let ms = numer.checked_div(denom).unwrap_or(0);
+        delays.push(anim_delay(ms));
+        images.push(anim_frame_color_image(frame.buffer()));
+    }
+    (images.len() > 1).then_some((images, delays))
+}
+
+/// Walk RIFF chunks: whether the WebP container declares an `ANIM` animation chunk.
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        pos = pos.saturating_add(8).saturating_add(size).saturating_add(size & 1);
+    }
+    false
+}
+
+/// Per-frame durations from the `ANMF` chunks of an animated WebP.
+fn webp_frame_delays(bytes: &[u8]) -> Vec<u32> {
+    let mut delays = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        let payload = pos + 8;
+        if fourcc == b"ANMF" && size >= 16 && payload + size <= bytes.len() {
+            let d = &bytes[payload + 12..payload + 15];
+            let ms = u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16);
+            delays.push(anim_delay(ms));
+        }
+        pos = payload.saturating_add(size).saturating_add(size & 1);
+    }
+    delays
+}
+
+fn decode_webp_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    let pngs = webp_frames_to_png(bytes)?;
+    let delays = webp_frame_delays(bytes);
+    let mut images = Vec::new();
+    for png in pngs.iter().take(ANIM_MAX_FRAMES) {
+        let Ok(img) = image::load_from_memory(png) else {
+            continue;
+        };
+        images.push(anim_frame_color_image(&img.to_rgba8()));
+    }
+    if images.len() < 2 {
+        return None;
+    }
+    let delays = (0..images.len())
+        .map(|i| delays.get(i).copied().unwrap_or(ANIM_DEFAULT_DELAY_MS))
+        .collect();
+    Some((images, delays))
+}
+
+/// Extract the first [`ANIM_MAX_FRAMES`] WebP frames as PNG through the system ffmpeg.
+fn webp_frames_to_png(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if !crate::media::is_ffmpeg_available() {
+        return None;
+    }
+    let mut cmd = crate::media::ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i", "pipe:0"])
+        .args(["-vsync", "0", "-frames:v"])
+        .arg(ANIM_MAX_FRAMES.to_string())
+        .args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
+    let out = crate::media::run_bounded_pipe_command(
+        &mut cmd,
+        Some(bytes),
+        FFMPEG_TRANSCODE_TIMEOUT,
+        MAX_TRANSCODE_PNG_BYTES,
+    )?;
+    let frames = split_png_stream(&out);
+    (!frames.is_empty()).then(|| frames.into_iter().map(|f| f.to_vec()).collect())
+}
+
+/// Split concatenated PNG streams (ffmpeg `image2pipe` output) at their IEND boundaries.
+fn split_png_stream(data: &[u8]) -> Vec<&[u8]> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while let Some(offset) = data
+        .get(pos..)
+        .and_then(|rest| rest.windows(8).position(|w| w == PNG_SIG))
+    {
+        let start = pos + offset;
+        let mut cur = start + PNG_SIG.len();
+        let mut end = None;
+        while cur + 8 <= data.len() {
+            let len = u32::from_be_bytes([
+                data[cur],
+                data[cur + 1],
+                data[cur + 2],
+                data[cur + 3],
+            ]) as usize;
+            let chunk_end = cur.saturating_add(12).saturating_add(len);
+            if chunk_end > data.len() {
+                break;
+            }
+            let is_end = &data[cur + 4..cur + 8] == b"IEND";
+            cur = chunk_end;
+            if is_end {
+                end = Some(cur);
+                break;
+            }
+        }
+        let Some(end) = end else { break };
+        frames.push(&data[start..end]);
+        pos = end;
+    }
+    frames
+}
+
+#[cfg(test)]
+mod animation_format_tests {
+    use super::*;
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(w, h))
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn concatenated_png_frames_split_at_iend() {
+        let mut stream = png_bytes(2, 2);
+        stream.extend(png_bytes(3, 3));
+        let frames = split_png_stream(&stream);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(image::load_from_memory(frames[1]).unwrap().width(), 3);
+    }
+
+    #[test]
+    fn gif_frames_are_decoded_with_delays() {
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frames = (0..3).map(|i| {
+                let mut buf = image::RgbaImage::new(4, 4);
+                buf.put_pixel(i, 0, image::Rgba([255, 0, 0, 255]));
+                image::Frame::from_parts(
+                    buf,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                )
+            });
+            enc.encode_frames(frames).unwrap();
+        }
+        let (images, delays) = decode_gif_frames(&gif).unwrap();
+        assert_eq!(images.len(), 3);
+        assert_eq!(delays, vec![100, 100, 100]);
+    }
+}
+
+
+#[cfg(unix)]
+fn is_executable_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Whether `program` resolves to an executable file on `PATH`. Checked before launching a
+/// capture tool so a missing tool fails fast with an actionable notice instead of a silent no-op.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn executable_in_path(program: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let is_executable = |path: &std::path::Path| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        meta.is_file() && is_executable_file(&meta)
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        if is_executable(&dir.join(program)) {
+            return true;
+        }
+        cfg!(windows) && is_executable(&dir.join(format!("{program}.exe")))
+    })
+}
+
+fn push_capture_inbox(ctx: &egui::Context, item: crate::gui::messages::ScreenshotInbox) {
+    crate::gui::messages::push_screenshot_inbox(item);
+    ctx.request_repaint();
+}
+
+fn push_capture_notice(ctx: &egui::Context, msg: impl Into<String>) {
+    push_capture_inbox(ctx, crate::gui::messages::ScreenshotInbox::Notice(msg.into()));
+}
+
+fn push_capture_snip(ctx: &egui::Context, rgba: image::RgbaImage) {
+    push_capture_inbox(ctx, crate::gui::messages::ScreenshotInbox::Snip(rgba));
+}
+
+/// Cancel an in-flight Windows clipboard watch. Always false on other platforms.
+fn cancel_screenshot_watch() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        if SCREENSHOT_WATCH_ACTIVE.load(Ordering::SeqCst) {
+            SCREENSHOT_WATCH_CANCEL.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
 
 pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::Context) {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
-        let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
-            "Đã mở công cụ chụp ảnh màn hình — sau khi chụp hãy nhấn Ctrl+V để dán".into(),
-        ));
-        ctx.request_repaint();
+        capture_screen_windows(&gui_tx, &ctx);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let now = crate::login::unix_now();
-        let temp_path = std::env::temp_dir().join(format!("ctdozlite_screenshot_{now}.png"));
+        capture_screen_macos(&gui_tx, &ctx);
+    }
 
-        #[cfg(target_os = "macos")]
-        let status = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-i", "-x", temp_path.to_str().unwrap_or("")])
-            .status();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        capture_screen_linux(&gui_tx, &ctx);
+    }
+}
 
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let status = {
-            let temp_str = temp_path.to_str().unwrap_or("");
-            std::process::Command::new("flameshot")
-                .args(["gui", "-r", "-p", temp_str])
-                .status()
-                .or_else(|_| {
-                    std::process::Command::new("gnome-screenshot")
-                        .args(["-a", "-f", temp_str])
-                        .status()
-                })
-                .or_else(|_| {
-                    std::process::Command::new("spectacle")
-                        .args(["-b", "-r", "-o", temp_str])
-                        .status()
-                })
-                .or_else(|_| {
-                    std::process::Command::new("scrot")
-                        .args(["-s", temp_str])
-                        .status()
-                })
-        };
+#[cfg(not(target_os = "windows"))]
+fn screenshot_temp_path() -> std::path::PathBuf {
+    let now = crate::login::unix_now();
+    std::env::temp_dir().join(format!("ctdozlite_screenshot_{now}.png"))
+}
 
-        if let Ok(st) = status {
-            if st.success() && temp_path.exists() {
-                if let Ok(meta) = std::fs::metadata(&temp_path) {
-                    if meta.len() > 0 {
-                        if let Ok(bytes) = std::fs::read(&temp_path) {
-                            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                                if let Some((final_path, w, h, col_img)) =
-                                    crate::gui::messages::finalize_clipboard_rgba_image(
-                                        dyn_img.to_rgba8(),
-                                    )
-                                {
-                                    let _ = std::fs::remove_file(&temp_path);
-                                    let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
-                                        path: final_path,
-                                        width: w,
-                                        height: h,
-                                        image: col_img,
-                                    });
-                                    ctx.request_repaint();
-                                    return;
-                                }
-                            }
-                        }
-                    }
+/// Read the capture tool's temp file, hand a decoded snip to the annotate modal, and clean up.
+#[cfg(not(target_os = "windows"))]
+fn finish_capture(
+    gui_tx: &crate::gui::GuiTx,
+    ctx: &egui::Context,
+    tool: &str,
+    temp_path: &std::path::Path,
+    status: std::io::Result<std::process::ExitStatus>,
+) {
+    let captured = match status {
+        Ok(st) if st.success() => std::fs::read(temp_path)
+            .ok()
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| img.to_rgba8()),
+        Err(err) => {
+            let _ = std::fs::remove_file(temp_path);
+            push_capture_notice(
+                ctx,
+                format!(
+                    "Không mở được công cụ chụp màn hình {tool}: {err}. Hãy kiểm tra lại cài đặt của {tool}."
+                ),
+            );
+            return;
+        }
+        _ => None,
+    };
+    let _ = std::fs::remove_file(temp_path);
+    match captured {
+        Some(rgba) => push_capture_snip(ctx, rgba),
+        None => {
+            let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
+                "Đã huỷ chụp màn hình".into(),
+            ));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LINUX_SCREENSHOT_TOOLS: &[(&str, &[&str])] = &[
+    ("flameshot", &["gui", "-r", "-p"]),
+    ("gnome-screenshot", &["-a", "-f"]),
+    ("spectacle", &["-b", "-r", "-o"]),
+    ("scrot", &["-s"]),
+];
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn capture_screen_linux(gui_tx: &crate::gui::GuiTx, ctx: &egui::Context) {
+    let Some(&(tool, args)) = LINUX_SCREENSHOT_TOOLS
+        .iter()
+        .find(|(tool, _)| executable_in_path(tool))
+    else {
+        push_capture_notice(
+            ctx,
+            "Không tìm thấy công cụ chụp màn hình (flameshot, gnome-screenshot, spectacle, scrot). Hãy cài một trong số đó, ví dụ: sudo apt install flameshot",
+        );
+        return;
+    };
+    let temp_path = screenshot_temp_path();
+    let status = std::process::Command::new(tool)
+        .args(args)
+        .arg(temp_path.to_str().unwrap_or_default())
+        .status();
+    finish_capture(gui_tx, ctx, tool, &temp_path, status);
+}
+
+#[cfg(target_os = "macos")]
+fn capture_screen_macos(gui_tx: &crate::gui::GuiTx, ctx: &egui::Context) {
+    let tool = "/usr/sbin/screencapture";
+    if !std::path::Path::new(tool).exists() {
+        push_capture_notice(
+            ctx,
+            "Không tìm thấy công cụ chụp màn hình macOS (screencapture). Hãy dùng Cmd+Shift+4 rồi dán ảnh bằng Ctrl+V.",
+        );
+        return;
+    }
+    let temp_path = screenshot_temp_path();
+    let status = std::process::Command::new(tool)
+        .args(["-i", "-x", temp_path.to_str().unwrap_or_default()])
+        .status();
+    finish_capture(gui_tx, ctx, "screencapture", &temp_path, status);
+}
+
+#[cfg(target_os = "windows")]
+const CLIPBOARD_WATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(target_os = "windows")]
+const CLIPBOARD_WATCH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(target_os = "windows")]
+static SCREENSHOT_WATCH_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static SCREENSHOT_WATCH_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn clipboard_sequence_number() -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_screen_windows(gui_tx: &crate::gui::GuiTx, ctx: &egui::Context) {
+    use std::os::windows::process::CommandExt;
+    if !executable_in_path("powershell") {
+        push_capture_notice(
+            ctx,
+            "Không tìm thấy PowerShell để mở công cụ chụp màn hình Windows. Hãy mở Snipping Tool từ Start Menu hoặc cài từ Microsoft Store.",
+        );
+        return;
+    }
+    let before = clipboard_sequence_number();
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
+        .creation_flags(0x0800_0000)
+        .status();
+    match status {
+        Ok(st) if st.success() => {
+            let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
+                "Đã mở công cụ chụp ảnh màn hình — ảnh chụp sẽ tự động được nhập".into(),
+            ));
+            watch_clipboard_snip(ctx, before);
+        }
+        _ => push_capture_notice(
+            ctx,
+            "Không mở được công cụ chụp màn hình Windows (ms-screenclip). Hãy thử mở Snipping Tool từ Start Menu hoặc cài lại từ Microsoft Store.",
+        ),
+    }
+}
+
+/// Bounded clipboard watch after a Windows snip: stops on import, timeout or cancel.
+#[cfg(target_os = "windows")]
+fn watch_clipboard_snip(ctx: &egui::Context, before: u32) {
+    use std::sync::atomic::Ordering;
+    SCREENSHOT_WATCH_CANCEL.store(false, Ordering::SeqCst);
+    SCREENSHOT_WATCH_ACTIVE.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + CLIPBOARD_WATCH_TIMEOUT;
+    let mut last_seq = before;
+    let mut imported = false;
+    while std::time::Instant::now() < deadline {
+        if SCREENSHOT_WATCH_CANCEL.load(Ordering::SeqCst) {
+            break;
+        }
+        let seq = clipboard_sequence_number();
+        if seq != last_seq {
+            last_seq = seq;
+            if let Some((path, _, _, _)) = crate::gui::messages::read_clipboard_image_to_png() {
+                let rgba = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                    .map(|img| img.to_rgba8());
+                let _ = std::fs::remove_file(&path);
+                if let Some(rgba) = rgba {
+                    push_capture_snip(ctx, rgba);
+                    imported = true;
+                    break;
                 }
             }
         }
-        let _ = std::fs::remove_file(&temp_path);
-        let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
-            "Đã huỷ chụp màn hình".into(),
-        ));
-        ctx.request_repaint();
+        std::thread::sleep(CLIPBOARD_WATCH_POLL);
+    }
+    SCREENSHOT_WATCH_ACTIVE.store(false, Ordering::SeqCst);
+    if !imported {
+        if SCREENSHOT_WATCH_CANCEL.load(Ordering::SeqCst) {
+            push_capture_notice(ctx, "Đã huỷ chờ ảnh chụp màn hình");
+        } else {
+            push_capture_notice(ctx, "Hết thời gian chờ ảnh chụp màn hình (30 giây)");
+        }
     }
 }
 
@@ -11378,90 +12815,332 @@ mod streaming_download_tests {
         dir
     }
 
+    fn test_sink(owner: u64, name: &str) -> DownloadProgressSink {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        DownloadProgressSink::new(
+            owner,
+            name.to_string(),
+            crate::gui::GuiTx::new(tx, egui::Context::default()),
+        )
+    }
+
+    #[test]
+    fn parses_content_range_headers() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/200"),
+            Some((100, 199, Some(200)))
+        );
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
+        assert_eq!(parse_content_range("bytes 5-4/10"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+        assert_eq!(parse_content_range("bytes 1-2"), None);
+    }
+
+    #[test]
+    fn computes_percent_only_with_a_known_total() {
+        assert_eq!(download_percent(0, None), None);
+        assert_eq!(download_percent(5, Some(0)), None);
+        assert_eq!(download_percent(50, Some(200)), Some(25));
+        assert_eq!(download_percent(500, Some(200)), Some(100));
+    }
+
+    #[test]
+    fn part_names_are_stable_per_url_and_distinct_across_urls() {
+        let dir_a = normalized_download_dir("/tmp/downloads");
+        let identity_a = download_identity("https://example/media/1", &dir_a, None);
+        let a = part_file_name(&identity_a);
+        assert_eq!(a, part_file_name(&identity_a));
+        let identity_b = download_identity("https://example/media/2", &dir_a, None);
+        assert_ne!(a, part_file_name(&identity_b));
+        assert_eq!(
+            a,
+            format!("zalo-download-{}.part", crate::crypto::md5_hex(&identity_a))
+        );
+    }
+
+    #[test]
+    fn dedup_keys_normalize_dir_and_separate_backup_scopes() {
+        let first = download_dedup_key("https://example/media/1", "/tmp/downloads/", None);
+        let second = download_dedup_key("https://example/media/1", "/tmp/./downloads", None);
+        assert_eq!(first, second);
+        let parent =
+            download_dedup_key("https://example/media/1", "/tmp/other/../downloads", None);
+        assert_eq!(first, parent);
+        let other_dir = download_dedup_key("https://example/media/1", "/tmp/other", None);
+        assert_ne!(first, other_dir);
+        let source = "backup-media:m1";
+        let scope_a_gen1 = BackupMediaScope {
+            account_id: "acct-a".to_string(),
+            generation: 1,
+            retired: Default::default(),
+        };
+        let scope_a_gen2 = BackupMediaScope {
+            account_id: "acct-a".to_string(),
+            generation: 2,
+            retired: Default::default(),
+        };
+        let scope_b_gen1 = BackupMediaScope {
+            account_id: "acct-b".to_string(),
+            generation: 1,
+            retired: Default::default(),
+        };
+        let backup_first = download_identity(source, "/tmp/downloads/", Some(&scope_a_gen1));
+        let backup_plain_dir = download_identity(source, "/tmp/downloads", Some(&scope_a_gen1));
+        assert_eq!(backup_first, backup_plain_dir);
+        assert_ne!(
+            backup_first,
+            download_identity(source, "/tmp/downloads/", Some(&scope_a_gen2))
+        );
+        assert_ne!(
+            backup_first,
+            download_identity(source, "/tmp/downloads/", Some(&scope_b_gen1))
+        );
+        let backup_key_first =
+            download_dedup_key(source, "/tmp/downloads/", Some(&scope_a_gen1));
+        let backup_key_plain =
+            download_dedup_key(source, "/tmp/downloads", Some(&scope_a_gen1));
+        assert_eq!(backup_key_first, backup_key_plain);
+        assert_ne!(
+            backup_key_first,
+            download_dedup_key(source, "/tmp/downloads/", Some(&scope_a_gen2))
+        );
+        assert_ne!(
+            backup_key_first,
+            download_dedup_key(source, "/tmp/downloads/", Some(&scope_b_gen1))
+        );
+    }
+
+    #[test]
+    fn length_mismatch_detects_short_and_long_bodies() {
+        assert!(!download_length_mismatch(200, 0, None, Some(200), Some(200)));
+        assert!(download_length_mismatch(100, 0, None, Some(200), Some(200)));
+        assert!(download_length_mismatch(300, 0, None, Some(200), Some(200)));
+        assert!(!download_length_mismatch(200, 100, Some(199), Some(200), Some(100)));
+        assert!(download_length_mismatch(150, 100, Some(199), Some(200), Some(100)));
+        assert!(!download_length_mismatch(50, 0, None, None, None));
+    }
+
+    #[test]
+    fn registry_coalesces_one_key_and_frees_it_after_finish() {
+        let key = "dedup-test-key".to_string();
+        let first = downloads().admit(key.clone());
+        let (owner, generation, ticket) = match first {
+            DownloadAdmission::Started {
+                id,
+                generation,
+                ticket,
+            } => (id, generation, ticket),
+            _ => panic!("first admission must start a transfer"),
+        };
+        let second = downloads().admit(key.clone());
+        let alias = match second {
+            DownloadAdmission::Coalesced { id, .. } => id,
+            _ => panic!("second admission must coalesce"),
+        };
+        assert_ne!(owner, alias);
+        downloads().cancel(alias);
+        assert!(generation.check(ticket).is_err());
+        assert_eq!(downloads().finish(owner), vec![owner, alias]);
+        assert!(matches!(
+            downloads().admit(key),
+            DownloadAdmission::Started { .. }
+        ));
+    }
+
     #[tokio::test]
-    async fn stream_response_to_unique_file_writes_multi_chunk_and_deduplicates_name() {
-        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    async fn resume_appends_range_and_finalizes_the_partial_file() {
+        let payload: Vec<u8> = (0..200_000).map(|i| (i % 253) as u8).collect();
+        let half = payload.len() / 2;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         let server_payload = payload.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut req_buf = [0u8; 1024];
-                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    server_payload.len()
-                );
-                sock.write_all(header.as_bytes()).await.unwrap();
-                for part in server_payload.chunks(16 * 1024) {
-                    sock.write_all(part).await.unwrap();
-                }
-                sock.shutdown().await.unwrap();
-            }
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&server_payload[..half]).await.unwrap();
+            let _ = sock.shutdown().await;
+
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let read = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf)
+                .await
+                .unwrap();
+            let request = String::from_utf8_lossy(&req_buf[..read]).to_string();
+            let range_start: usize = request
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .and_then(|rest| rest.strip_suffix('-'))
+                        .map(str::to_owned)
+                })
+                .expect("resume request must carry a Range header")
+                .parse()
+                .unwrap();
+            assert!(range_start > 0, "resume must start after the partial bytes");
+            let remaining = &server_payload[range_start..];
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                range_start,
+                server_payload.len() - 1,
+                server_payload.len(),
+                remaining.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(remaining).await.unwrap();
+            let _ = sock.shutdown().await;
         });
 
-        let dir = unique_temp_dir("ok");
+        let dir = unique_temp_dir("resume");
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/file.bin");
+        let generation = crate::media_resources::RequestGeneration::default();
+        let ticket = generation.capture();
+        let mut sink = test_sink(1, "file.bin");
+        let first = stream_download_with_resume(
+            &client,
+            &url,
+            dir.clone(),
+            DownloadTargetName::Fixed("file.bin".into()),
+            &generation,
+            ticket,
+            &mut sink,
+        )
+        .await;
+        assert!(first.is_err(), "truncated body must fail");
+        let part_identity = download_identity(&url, &dir.to_string_lossy(), None);
+        let part = dir.join(part_file_name(&part_identity));
+        let partial_len = std::fs::metadata(&part).unwrap().len();
+        assert!(
+            partial_len > 0 && partial_len <= half as u64,
+            "failed stream must keep its partial, got {partial_len}"
+        );
 
-        let mut resp1 = client.get(&url).send().await.unwrap();
-        let (name1, path1) =
-            stream_response_to_unique_file(&mut resp1, dir.clone(), "report.pdf".into())
-                .await
-                .unwrap();
-        assert_eq!(name1, "report.pdf");
-        assert_eq!(std::fs::read(&path1).unwrap(), payload);
-
-        let mut resp2 = client.get(&url).send().await.unwrap();
-        let (name2, path2) =
-            stream_response_to_unique_file(&mut resp2, dir.clone(), "report.pdf".into())
-                .await
-                .unwrap();
-        assert_eq!(name2, "report (1).pdf");
-        assert_eq!(std::fs::read(&path2).unwrap(), payload);
+        let second = stream_download_with_resume(
+            &client,
+            &url,
+            dir.clone(),
+            DownloadTargetName::Fixed("file.bin".into()),
+            &generation,
+            ticket,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.0, "file.bin");
+        assert_eq!(std::fs::read(&second.1).unwrap(), payload);
+        assert!(!part.exists(), "part file must be renamed into place");
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn stream_response_to_unique_file_removes_partial_file_on_truncated_stream() {
+    async fn ignored_range_restarts_cleanly_instead_of_appending() {
+        let payload: Vec<u8> = (0..120_000).map(|i| (i % 251) as u8).collect();
+        let half = payload.len() / 2;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
+        let server_payload = payload.clone();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut req_buf = [0u8; 1024];
+            let mut req_buf = [0u8; 4096];
             let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
-            let header = "HTTP/1.1 200 OK\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
             sock.write_all(header.as_bytes()).await.unwrap();
-            sock.write_all(&vec![b'A'; 4096]).await.unwrap();
+            sock.write_all(&server_payload[..half]).await.unwrap();
             let _ = sock.shutdown().await;
+
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let read = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf)
+                    .await
+                    .unwrap();
+                let request = String::from_utf8_lossy(&req_buf[..read]).to_string();
+                if attempt == 0 {
+                    assert!(
+                        request.to_ascii_lowercase().contains("range:"),
+                        "second attempt must ask for a range, got: {request}"
+                    );
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_payload.len()
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(&server_payload).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
         });
 
-        let dir = unique_temp_dir("truncated");
+        let dir = unique_temp_dir("range-ignored");
         let client = reqwest::Client::new();
-        let mut resp = client
-            .get(format!("http://{addr}/broken.bin"))
-            .send()
-            .await
-            .unwrap();
-        let res = stream_response_to_unique_file(&mut resp, dir.clone(), "broken.bin".into()).await;
-        assert!(res.is_err(), "truncated HTTP body must return error");
-
-        let leftover: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "partial download file must be cleaned up on stream error, found: {leftover:?}"
+        let url = format!("http://{addr}/file.bin");
+        let generation = crate::media_resources::RequestGeneration::default();
+        let ticket = generation.capture();
+        let mut sink = test_sink(1, "file.bin");
+        let first = stream_download_with_resume(
+            &client,
+            &url,
+            dir.clone(),
+            DownloadTargetName::Fixed("file.bin".into()),
+            &generation,
+            ticket,
+            &mut sink,
+        )
+        .await;
+        assert!(first.is_err(), "truncated body must fail");
+        let second = stream_download_with_resume(
+            &client,
+            &url,
+            dir.clone(),
+            DownloadTargetName::Fixed("file.bin".into()),
+            &generation,
+            ticket,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&second.1).unwrap(),
+            payload,
+            "a 200 answer must restart from zero, never append to the partial"
         );
 
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_ticket_stops_before_the_request() {
+        let dir = unique_temp_dir("cancel");
+        let generation = crate::media_resources::RequestGeneration::default();
+        let ticket = generation.capture();
+        generation.cancel();
+        let mut sink = test_sink(1, "file.bin");
+        let res = stream_download_with_resume(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:9/never",
+            dir.clone(),
+            DownloadTargetName::Fixed("file.bin".into()),
+            &generation,
+            ticket,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(
+            res.unwrap_err(),
+            crate::storage_manager::DOWNLOAD_CANCELLED_MSG
+        );
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -11510,10 +13189,15 @@ fn save_backup_media(
     msg_id: &str,
     file_name: &str,
     dir: &std::path::Path,
+    generation: &crate::media_resources::RequestGeneration,
+    ticket: u64,
 ) -> Result<(String, String), String> {
     if !scope.is_current() {
         return Err("Tài khoản đã thay đổi".into());
     }
+    generation
+        .check(ticket)
+        .map_err(|_| crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string())?;
     let store = crate::store::MessageStore::open_for_backup_account(&scope.account_id)
         .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
     let extension: String = store
@@ -11532,8 +13216,16 @@ fn save_backup_media(
         name.push('.');
         name.push_str(&extension);
     }
+    if generation.check(ticket).is_err() {
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
     let (mut file, chosen, dest) =
         crate::storage_manager::create_unique_file_atomic(dir, &name)?;
+    if generation.check(ticket).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
     if crate::backup::copy_backup_media(&store, msg_id, &mut file)
         .and_then(|_| file.sync_all().map_err(Into::into))
         .is_err()
@@ -11541,6 +13233,11 @@ fn save_backup_media(
         drop(file);
         let _ = std::fs::remove_file(&dest);
         return Err("Không thể lưu tệp đã khôi phục".to_string());
+    }
+    if generation.check(ticket).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
     }
     Ok((chosen, dest.to_string_lossy().into_owned()))
 }

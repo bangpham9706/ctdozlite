@@ -385,6 +385,32 @@ pub(super) fn open_external_url(url: &str) -> Result<(), String> {
     open_external_url_with_monitor(url, true)
 }
 
+/// Name of the OS mechanism that [`open_external_url`] uses for a local video,
+/// so toasts never claim one player on every platform.
+pub(super) fn external_video_player_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "trình phát video mặc định của Windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "QuickTime Player"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "trình phát video mặc định của hệ thống"
+    }
+}
+
+/// Vietnamese toast text for the result of handing a video to the OS player:
+/// success names the per-OS player, failure keeps the concrete error.
+pub(super) fn external_video_open_toast(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => format!("🎬 Đang phát video bằng {}…", external_video_player_name()),
+        Err(error) => format!("⚠️ Không mở được trình phát video: {error}"),
+    }
+}
+
 /// Mở URL; `monitor_exit=true` thì spawn watcher báo lỗi khi opener exit fail
 /// (xdg-open start được nhưng không mở được URL vẫn toast, #2311).
 pub(super) fn open_external_url_with_monitor(
@@ -720,6 +746,234 @@ pub(super) fn finalize_clipboard_rgba_image(
     let col_img =
         egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], thumb.as_raw());
     Some((path, width, height, col_img))
+}
+
+/// One-shot handoff from the screenshot capture worker to the UI thread. Single slot: a newer
+/// item replaces an older one, which bounds memory to one captured image.
+pub(super) enum ScreenshotInbox {
+    /// User-facing notice to toast (missing tool, watch timeout or cancel).
+    Notice(String),
+    /// Captured image that must be reviewed in the annotate modal before queueing.
+    Snip(image::RgbaImage),
+}
+
+static SCREENSHOT_INBOX: std::sync::Mutex<Option<ScreenshotInbox>> = std::sync::Mutex::new(None);
+
+pub(super) fn push_screenshot_inbox(item: ScreenshotInbox) {
+    if let Ok(mut slot) = SCREENSHOT_INBOX.lock() {
+        *slot = Some(item);
+    }
+}
+
+pub(super) fn take_screenshot_inbox() -> Option<ScreenshotInbox> {
+    SCREENSHOT_INBOX
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+/// One annotation operation in image-pixel coordinates, composited into the exported PNG.
+#[derive(Clone, Debug)]
+pub(crate) enum AnnotateOp {
+    Stroke {
+        points: Vec<[f32; 2]>,
+        color: [u8; 4],
+        width: f32,
+    },
+    Rect {
+        from: [f32; 2],
+        to: [f32; 2],
+        color: [u8; 4],
+        width: f32,
+    },
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        color: [u8; 4],
+        width: f32,
+        arrow: bool,
+    },
+    Blur {
+        from: [f32; 2],
+        to: [f32; 2],
+    },
+}
+
+fn blend_annotate_pixel(
+    img: &mut image::RgbaImage,
+    x: i32,
+    y: i32,
+    color: [u8; 4],
+    coverage: f32,
+) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x >= img.width() || y >= img.height() {
+        return;
+    }
+    let alpha = (color[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let dst = img.get_pixel_mut(x, y);
+    for i in 0..3 {
+        dst[i] = (color[i] as f32 * alpha + dst[i] as f32 * (1.0 - alpha)).round() as u8;
+    }
+    dst[3] = 255;
+}
+
+fn stamp_annotate_disc(img: &mut image::RgbaImage, center: [f32; 2], radius: f32, color: [u8; 4]) {
+    let r = radius.max(0.5);
+    let x0 = (center[0] - r - 1.0).floor() as i32;
+    let x1 = (center[0] + r + 1.0).ceil() as i32;
+    let y0 = (center[1] - r - 1.0).floor() as i32;
+    let y1 = (center[1] + r + 1.0).ceil() as i32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - center[0];
+            let dy = y as f32 + 0.5 - center[1];
+            let coverage = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                blend_annotate_pixel(img, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+fn stamp_annotate_line(
+    img: &mut image::RgbaImage,
+    from: [f32; 2],
+    to: [f32; 2],
+    color: [u8; 4],
+    width: f32,
+) {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let steps = ((dx * dx + dy * dy).sqrt() * 2.0).ceil().max(1.0) as usize;
+    let radius = (width * 0.5).max(0.5);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        stamp_annotate_disc(img, [from[0] + dx * t, from[1] + dy * t], radius, color);
+    }
+}
+
+fn blur_annotate_region(img: &mut image::RgbaImage, from: [f32; 2], to: [f32; 2]) {
+    let x0 = from[0].min(to[0]).floor().clamp(0.0, img.width() as f32) as u32;
+    let y0 = from[1].min(to[1]).floor().clamp(0.0, img.height() as f32) as u32;
+    let x1 = from[0].max(to[0]).ceil().clamp(0.0, img.width() as f32) as u32;
+    let y1 = from[1].max(to[1]).ceil().clamp(0.0, img.height() as f32) as u32;
+    let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if w < 2 || h < 2 {
+        return;
+    }
+    let region = image::imageops::crop_imm(img, x0, y0, w, h).to_image();
+    let small_w = (w / 10).max(1);
+    let small_h = (h / 10).max(1);
+    let small = image::imageops::resize(
+        &region,
+        small_w,
+        small_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let blurred = image::imageops::resize(&small, w, h, image::imageops::FilterType::Triangle);
+    image::imageops::replace(img, &blurred, x0 as i64, y0 as i64);
+}
+
+/// Composite the annotations onto the captured image. Runs off the UI thread.
+pub(super) fn compose_annotations(
+    base: &image::RgbaImage,
+    ops: &[AnnotateOp],
+) -> image::RgbaImage {
+    let mut out = base.clone();
+    for op in ops {
+        match op {
+            AnnotateOp::Stroke {
+                points,
+                color,
+                width,
+            } => {
+                if points.len() == 1 {
+                    stamp_annotate_disc(&mut out, points[0], width * 0.5, *color);
+                }
+                for pair in points.windows(2) {
+                    stamp_annotate_line(&mut out, pair[0], pair[1], *color, *width);
+                }
+            }
+            AnnotateOp::Rect {
+                from,
+                to,
+                color,
+                width,
+            } => {
+                let corners = [
+                    [from[0], from[1]],
+                    [to[0], from[1]],
+                    [to[0], to[1]],
+                    [from[0], to[1]],
+                ];
+                for i in 0..4 {
+                    stamp_annotate_line(&mut out, corners[i], corners[(i + 1) % 4], *color, *width);
+                }
+            }
+            AnnotateOp::Line {
+                from,
+                to,
+                color,
+                width,
+                arrow,
+            } => {
+                stamp_annotate_line(&mut out, *from, *to, *color, *width);
+                if *arrow {
+                    let dx = to[0] - from[0];
+                    let dy = to[1] - from[1];
+                    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                    let unit = (dx / len, dy / len);
+                    let head = (width * 4.0).max(14.0);
+                    for sign in [-1.0_f32, 1.0] {
+                        let (sin, cos) = (0.5 * sign).sin_cos();
+                        let dir = (unit.0 * cos - unit.1 * sin, unit.0 * sin + unit.1 * cos);
+                        stamp_annotate_line(
+                            &mut out,
+                            *to,
+                            [to[0] - dir.0 * head, to[1] - dir.1 * head],
+                            *color,
+                            *width,
+                        );
+                    }
+                }
+            }
+            AnnotateOp::Blur { from, to } => blur_annotate_region(&mut out, *from, *to),
+        }
+    }
+    out
+}
+
+/// Composite and save the annotated PNG on a background thread, then queue it in the composer.
+/// Finalize or queue failures report through [`ScreenshotInbox::Notice`] so
+/// the UI thread can toast them instead of failing silently.
+pub(super) fn export_annotated_screenshot(base: image::RgbaImage, ops: Vec<AnnotateOp>) {
+    std::thread::spawn(move || {
+        let composed = compose_annotations(&base, &ops);
+        let Some((path, _, _, _)) = finalize_clipboard_rgba_image(composed) else {
+            push_screenshot_inbox(ScreenshotInbox::Notice(
+                "Không lưu được ảnh đã chú thích — hãy thử chụp lại.".to_string(),
+            ));
+            return;
+        };
+        let queued = match WORKER_TX.get() {
+            Some(tx) => tx
+                .send(WorkerCmd::PrepareAttachments { paths: vec![path] })
+                .is_ok(),
+            None => false,
+        };
+        if !queued {
+            push_screenshot_inbox(ScreenshotInbox::Notice(
+                "Không gửi được ảnh đã chú thích vào khung soạn — hãy thử lại.".to_string(),
+            ));
+        }
+    });
 }
 
 /// Read an image from the Windows Clipboard supporting:
@@ -2617,7 +2871,7 @@ pub(super) fn render_message_body(
             let title_label = msg
                 .link_title
                 .as_deref()
-                .map(str::trim)
+                .map(|t| clean_photo_file_name(t.trim()))
                 .filter(|t| {
                     !t.is_empty()
                         && !t.starts_with("http://")
@@ -2678,6 +2932,12 @@ pub(super) fn render_message_body(
                 } else {
                     let src = media_source_size(msg, Some([tw, th])).unwrap_or(Vec2::splat(1.0));
                     let disp = photo_display_size(src, max_text_width);
+                    let photo_rect = Rect::from_min_size(ui.cursor().min, disp);
+                    let tex = if ui.is_rect_visible(photo_rect) {
+                        animated_frame(ui, &key, sticker_textures).unwrap_or(tex)
+                    } else {
+                        tex
+                    };
                     let img = egui::Image::new(tex)
                         .fit_to_exact_size(disp)
                         .maintain_aspect_ratio(false)
@@ -2882,6 +3142,14 @@ pub(super) fn render_message_body(
                         body_action = Some(BubbleAction::OpenMentionProfile { name });
                     }
                 }
+            }
+            if let Some(summary) = photo_compression_summary(msg) {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(summary)
+                        .size(11.0)
+                        .color(text_col.linear_multiply(0.65)),
+                );
             }
             return body_action;
         }
@@ -4379,21 +4647,20 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
     if ext.is_empty() {
         return Some(AttachmentKind::GenericFile);
     }
-    if crate::chat::is_video_file_extension(&ext) {
-        return Some(AttachmentKind::Video);
-    }
-    Some(match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "jfif" | "tif" | "tiff"
-        | "tga" | "qoi" | "pnm" | "avif" | "heic" | "heif" | "jxl" => AttachmentKind::Image,
-        "amr" | "awb" | "opus" => AttachmentKind::Voice,
-        "mp3" | "m4a" | "wav" | "ogg" | "flac" | "aac" => AttachmentKind::Audio,
-        "pdf" => AttachmentKind::Pdf,
-        "doc" | "docx" | "odt" | "rtf" => AttachmentKind::Word,
-        "xls" | "xlsx" | "csv" | "ods" => AttachmentKind::Excel,
-        "ppt" | "pptx" | "odp" | "key" => AttachmentKind::PowerPoint,
-        "zip" | "rar" | "7z" | "tar" | "gz" => AttachmentKind::Archive,
-        "txt" | "md" | "log" => AttachmentKind::Text,
-        _ => AttachmentKind::GenericFile,
+    Some(match crate::chat::attachment_family(&ext) {
+        crate::chat::AttachmentFamily::Image => AttachmentKind::Image,
+        crate::chat::AttachmentFamily::Video => AttachmentKind::Video,
+        crate::chat::AttachmentFamily::Voice => AttachmentKind::Voice,
+        crate::chat::AttachmentFamily::Audio => AttachmentKind::Audio,
+        crate::chat::AttachmentFamily::Document => match ext.as_str() {
+            "pdf" => AttachmentKind::Pdf,
+            "doc" | "docx" | "odt" | "rtf" => AttachmentKind::Word,
+            "xls" | "xlsx" | "csv" | "ods" => AttachmentKind::Excel,
+            "ppt" | "pptx" | "odp" | "key" => AttachmentKind::PowerPoint,
+            "zip" | "rar" | "7z" | "tar" | "gz" => AttachmentKind::Archive,
+            "txt" | "md" | "log" => AttachmentKind::Text,
+            _ => AttachmentKind::GenericFile,
+        },
     })
 }
 
@@ -4457,7 +4724,7 @@ fn render_attachment_card(
             if kind == AttachmentKind::Video {
                 return BubbleAction::SaveMedia {
                     url: url.clone(),
-                    file_name: file_name.to_string(),
+                    file_name: clean_photo_file_name(file_name).to_string(),
                 };
             }
             BubbleAction::DownloadFile {
@@ -4683,7 +4950,7 @@ fn render_image_file_card(
                         if let Some(dl_url) = attachment_download_target(msg) {
                             action = Some(BubbleAction::SaveMedia {
                                 url: dl_url.to_string(),
-                                file_name: file_name.to_string(),
+                                file_name: clean_photo_file_name(file_name).to_string(),
                             });
                         }
                     }
@@ -4804,6 +5071,36 @@ pub(super) fn render_video_thumb_block(
         20.0,
         Color32::WHITE,
     );
+    if let Some(label) = video_duration_label(msg) {
+        let text_size = ui.fonts(|f| {
+            f.layout_no_wrap(
+                label.clone(),
+                FontId::proportional(10.5),
+                Color32::WHITE,
+            )
+            .size()
+        });
+        let badge_size = Vec2::new(text_size.x + 12.0, (text_size.y + 4.0).max(18.0));
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(
+                img_resp.rect.right() - badge_size.x - 6.0,
+                img_resp.rect.bottom() - badge_size.y - 6.0,
+            ),
+            badge_size,
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            Rounding::same(4.0),
+            Color32::from_black_alpha(170),
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+    }
     let save_clicked =
         media_save_overlay(ui, img_resp.rect, Id::new(("video_save", &msg.id, msg.ts)));
     ui.add_space(4.0);
@@ -4953,14 +5250,14 @@ fn render_video_fallback_card(
             .strong(),
     );
     ui.add_space(2.0);
+    let sub_label = match video_duration_label(msg) {
+        Some(label) => format!("{kind_label} · {label} · Bấm để xem"),
+        None => format!("{kind_label} · Bấm để xem"),
+    };
     let sub_resp = ui
         .add(
-            egui::Label::new(
-                RichText::new(format!("{kind_label} · Bấm để xem"))
-                    .size(12.5)
-                    .color(link_col),
-            )
-            .sense(Sense::click()),
+            egui::Label::new(RichText::new(sub_label).size(12.5).color(link_col))
+                .sense(Sense::click()),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
     if sub_resp.clicked() {
@@ -5136,6 +5433,7 @@ fn render_doc_card(
         && preview_page.is_none()
         && !preview_loading
         && preview_error.is_none()
+        && attachment_download_target(msg).is_some()
         && previewable_ext(file_name);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -5196,7 +5494,7 @@ fn render_doc_card(
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("Xem trước trang tài liệu ngay trong app");
             if prev_resp.clicked() {
-                if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                if let Some(url) = attachment_download_target(msg) {
                     action = Some(BubbleAction::FetchDocPreview {
                         url: url.to_string(),
                         file_name: file_name.to_string(),
@@ -5391,6 +5689,20 @@ fn format_duration_mmss(secs: Option<u64>) -> String {
     }
 }
 
+/// `mm:ss` (`h:mm:ss` past one hour) badge text for a video bubble, from the
+/// duration parsed on the incoming wire or probed on send. `None` when unknown,
+/// so no badge is drawn rather than a fabricated `00:00`.
+fn video_duration_label(msg: &ChatMessage) -> Option<String> {
+    let ms = msg.media_duration_ms.filter(|&ms| ms > 0)?;
+    let total = ms / 1000;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    Some(if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    })
+}
+
 
 pub(super) fn is_zalo_file_or_video_message(msg: &ChatMessage) -> bool {
     let trimmed = strip_recall_prefix(&msg.text);
@@ -5413,6 +5725,31 @@ pub(super) fn attachment_download_target(msg: &ChatMessage) -> Option<&str> {
         .into_iter()
         .flatten()
         .find(|url| !url.is_empty())
+}
+
+/// Strip the legacy non-HD compression suffix (` · nén <before> → <after>`)
+/// older builds baked into `link_title`, returning the clean file name so
+/// saves never inherit size text.
+pub(super) fn clean_photo_file_name(title: &str) -> &str {
+    match title.split_once(" · nén ") {
+        Some((before, _)) => before.trim_end(),
+        None => title,
+    }
+}
+
+/// User-facing compression summary for a non-HD photo ("nén <before> →
+/// <after>"): the `link_desc` sidecar written by the send path, or the
+/// legacy suffix older builds baked into `link_title`.
+pub(super) fn photo_compression_summary(msg: &ChatMessage) -> Option<String> {
+    if let Some(desc) = msg.link_desc.as_deref().map(str::trim) {
+        if desc.starts_with("nén ") {
+            return Some(desc.to_string());
+        }
+    }
+    let title = msg.link_title.as_deref()?;
+    title
+        .split_once(" · nén ")
+        .map(|(_, after)| format!("nén {after}"))
 }
 
 /// Full-size URL the image viewer opens for a photo message (falls back to the thumb).
@@ -5604,6 +5941,84 @@ pub(super) fn album_rendered_width(count: usize, max_text_width: f32) -> f32 {
     (tile * actual_cols as f32 + gap * (actual_cols.saturating_sub(1) as f32)).min(grid_w)
 }
 
+/// One animated bubble image: the worker sent `frame_keys` textures and their delays.
+pub(crate) struct AnimationMeta {
+    frame_keys: Vec<String>,
+    delays_ms: Vec<u32>,
+    total_ms: u32,
+    started: std::time::Instant,
+}
+
+/// Bounded registry of decoded animations, oldest entry dropped past the cap.
+static ANIMATION_META: std::sync::Mutex<Vec<(String, AnimationMeta)>> =
+    std::sync::Mutex::new(Vec::new());
+const MAX_ANIMATION_ENTRIES: usize = 64;
+
+/// Record the frame textures and delays of one animated image; called from the worker.
+pub(crate) fn register_animation(key: String, delays_ms: &[u32]) {
+    let delays: Vec<u32> = delays_ms
+        .iter()
+        .map(|&d| if d == 0 { 100 } else { d.clamp(20, 1000) })
+        .collect();
+    if delays.len() < 2 {
+        return;
+    }
+    let total_ms = delays.iter().copied().sum::<u32>().max(1);
+    let meta = AnimationMeta {
+        frame_keys: (1..=delays.len())
+            .map(|i| format!("{key}#a{i}"))
+            .collect(),
+        delays_ms: delays,
+        total_ms,
+        started: std::time::Instant::now(),
+    };
+    let Ok(mut list) = ANIMATION_META.lock() else {
+        return;
+    };
+    if let Some(slot) = list.iter_mut().find(|(k, _)| k == &key) {
+        *slot = (key, meta);
+        return;
+    }
+    if list.len() >= MAX_ANIMATION_ENTRIES {
+        list.remove(0);
+    }
+    list.push((key, meta));
+}
+
+/// Frame index due at `elapsed_ms` plus the wait until the next frame, both bounded.
+fn anim_frame_index(delays_ms: &[u32], elapsed_ms: u32) -> (usize, u32) {
+    let total = delays_ms.iter().copied().sum::<u32>().max(1);
+    let elapsed = elapsed_ms % total;
+    let mut acc = 0u32;
+    for (i, delay) in delays_ms.iter().enumerate() {
+        acc = acc.saturating_add(*delay);
+        if elapsed < acc {
+            return (i, (acc - elapsed).max(16));
+        }
+    }
+    (delays_ms.len().saturating_sub(1), 16)
+}
+
+/// Texture of the animation frame due now, requesting one bounded repaint for the next frame.
+fn animated_frame<'a>(
+    ui: &egui::Ui,
+    key: &str,
+    textures: &'a HashMap<String, TextureHandle>,
+) -> Option<&'a TextureHandle> {
+    let guard = ANIMATION_META.lock().ok()?;
+    let (_, meta) = guard.iter().find(|(k, _)| k == key)?;
+    let elapsed = meta.started.elapsed().as_millis() as u32 % meta.total_ms;
+    let (index, wait_ms) = anim_frame_index(&meta.delays_ms, elapsed);
+    let frame_key = meta.frame_keys.get(index)?;
+    let tex = textures.get(frame_key);
+    if tex.is_some() {
+        crate::gui::mark_texture_used(frame_key);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(wait_ms as u64));
+    }
+    tex
+}
+
 /// Columns for an album grid: pairs and quads read best two-wide, everything else three-wide.
 fn album_columns(count: usize) -> usize {
     match count {
@@ -5689,8 +6104,14 @@ fn render_photo_album_grid(
                 let is_exhausted = !sticker_textures.contains_key(&key)
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
                 let resp = match sticker_textures.get(&key) {
-                    Some(tex) => {
+                    Some(base_tex) => {
                         crate::gui::mark_texture_used(&key);
+                        let tile_rect = Rect::from_min_size(ui.cursor().min, size);
+                        let tex = if ui.is_rect_visible(tile_rect) {
+                            animated_frame(ui, &key, sticker_textures).unwrap_or(base_tex)
+                        } else {
+                            base_tex
+                        };
                         let [tw, th] = tex.size();
                         ui.add(
                             egui::Image::new(tex)
@@ -5764,7 +6185,10 @@ fn render_photo_album_grid(
                 if save_clicked {
                     action = Some(BubbleAction::SaveMedia {
                         url: open_target,
-                        file_name: m.link_title.clone().unwrap_or_else(|| "Hình ảnh".into()),
+                        file_name: clean_photo_file_name(
+                            m.link_title.as_deref().unwrap_or("Hình ảnh"),
+                        )
+                        .to_string(),
                     });
                 } else if open_clicked {
                     if is_exhausted {
@@ -5847,16 +6271,14 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
             return false;
         }
         let lower = t.to_ascii_lowercase();
-        if [
-            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".jfif", ".tiff",
-        ]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+        if crate::chat::attachment_family(&crate::chat::attachment_file_extension(&lower))
+            == crate::chat::AttachmentFamily::Image
         {
             return false;
         }
         !t.starts_with("http://")
             && !t.starts_with("https://")
+            && !t.starts_with("nén ")
             && !t.ends_with(".zdn.vn")
             && !t.ends_with(".zadn.vn")
             && !t.ends_with(".dlfl.vn")
@@ -7459,13 +7881,15 @@ pub(super) fn bubble_context_menu(
                         if let Some(thumb_url) = photo_primary_url(msg) {
                             let photo_title = msg
                                 .link_title
-                                .clone()
+                                .as_deref()
+                                .map(|t| clean_photo_file_name(t.trim()))
                                 .filter(|t| {
                                     !t.is_empty()
                                         && !t.starts_with("http://")
                                         && !t.starts_with("https://")
                                 })
-                                .unwrap_or_else(|| "Hình ảnh".to_string());
+                                .unwrap_or("Hình ảnh")
+                                .to_string();
                             if menu_item(ui, lucide::SEARCH, "Xem ảnh phóng to", pal.text_primary)
                                 .clicked()
                             {
@@ -7497,7 +7921,10 @@ pub(super) fn bubble_context_menu(
                             {
                                 action = Some(BubbleAction::SaveMedia {
                                     url: photo_open_target(msg, thumb_url),
-                                    file_name: msg.link_title.clone().unwrap_or_default(),
+                                    file_name: clean_photo_file_name(
+                                        msg.link_title.as_deref().unwrap_or_default(),
+                                    )
+                                    .to_string(),
                                 });
                                 close_menu = true;
                             }
@@ -7556,7 +7983,8 @@ pub(super) fn bubble_context_menu(
                                 {
                                     action = Some(BubbleAction::SaveMedia {
                                         url: url.to_string(),
-                                        file_name: resolved_name,
+                                        file_name: clean_photo_file_name(&resolved_name)
+                                            .to_string(),
                                     });
                                     close_menu = true;
                                 }
@@ -8756,5 +9184,118 @@ mod preview_tests {
             !texts.iter().any(|t| t.contains("4 MB)")),
             "must not leak truncated size as extension, got {texts:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod annotate_tests {
+    use super::*;
+
+    fn white(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]))
+    }
+
+    #[test]
+    fn compose_draws_pen_stroke_and_leaves_far_pixels_untouched() {
+        let base = white(24, 24);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Stroke {
+                points: vec![[2.0, 12.0], [22.0, 12.0]],
+                color: [255, 0, 0, 255],
+                width: 4.0,
+            }],
+        );
+        assert_eq!(out.get_pixel(12, 12), &image::Rgba([255, 0, 0, 255]));
+        assert_eq!(out.get_pixel(12, 22), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn compose_draws_rect_outline_only() {
+        let base = white(40, 40);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Rect {
+                from: [5.0, 5.0],
+                to: [35.0, 35.0],
+                color: [0, 128, 0, 255],
+                width: 3.0,
+            }],
+        );
+        assert_eq!(out.get_pixel(20, 5)[1], 128);
+        assert_eq!(out.get_pixel(20, 20), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn compose_blur_smooths_a_hard_edge_inside_the_rect() {
+        let mut base = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
+        for y in 0..40 {
+            for x in 0..20 {
+                base.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Blur {
+                from: [0.0, 0.0],
+                to: [40.0, 40.0],
+            }],
+        );
+        let edge = out.get_pixel(19, 20)[0];
+        assert!(edge > 0 && edge < 255, "expected a smoothed edge, got {edge}");
+    }
+
+    #[test]
+    fn compose_clamps_ops_outside_the_image() {
+        let base = white(16, 16);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Line {
+                from: [-50.0, -50.0],
+                to: [80.0, 80.0],
+                color: [0, 0, 0, 255],
+                width: 3.0,
+                arrow: true,
+            }],
+        );
+        assert_eq!(out.dimensions(), (16, 16));
+    }
+}
+
+#[cfg(test)]
+mod media_format_tests {
+    use super::*;
+
+    fn file_msg(title: &str) -> ChatMessage {
+        ChatMessage {
+            link_title: Some(title.to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn receive_classifier_uses_the_shared_family() {
+        assert_eq!(
+            classify_attachment(&file_msg("photo.heic")),
+            Some(AttachmentKind::Image)
+        );
+        assert_eq!(
+            classify_attachment(&file_msg("clip.m4v")),
+            Some(AttachmentKind::Video)
+        );
+        assert_eq!(
+            classify_attachment(&file_msg("note.pdf")),
+            Some(AttachmentKind::Pdf)
+        );
+    }
+
+    #[test]
+    fn animation_frame_index_is_bounded_and_wraps() {
+        let delays = [100u32, 100, 100];
+        assert_eq!(anim_frame_index(&delays, 0), (0, 100));
+        assert_eq!(anim_frame_index(&delays, 150), (1, 50));
+        assert_eq!(anim_frame_index(&delays, 320), (0, 80));
+        assert_eq!(anim_frame_index(&[], 999).0, 0);
     }
 }
