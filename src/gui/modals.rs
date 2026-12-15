@@ -1411,7 +1411,6 @@ impl ZaloGuiApp {
         }
         let screen = ctx.screen_rect();
 
-        // 1. Native desktop corner mini popup (`show_viewport_immediate`, zero PowerShell latency)
         let mut jump_to_tid: Option<String> = None;
         let mut quick_reply_send: Option<(String, bool, String)> = None;
         let mut close_popup = false;
@@ -1545,7 +1544,6 @@ impl ZaloGuiApp {
                 const POPUP_TITLE: &str = "ctdozlite — Tin nhắn mới";
                 ctx.request_repaint_after(Duration::from_millis(40));
                 let popup_w = 376.0_f32;
-                // Header + one-line name + two-line preview + quick reply; the preview cap keeps the reply bar visible.
                 let popup_h = popup_layout_height(allow_interact);
                 let corner_pos = get_desktop_bottom_right_pos(ctx, popup_w, popup_h);
                 let vp_id = egui::ViewportId::from_hash_of("zalo_corner_notification_popup");
@@ -1685,7 +1683,6 @@ impl ZaloGuiApp {
 
                             ui.add_space(6.0);
 
-                            // Body row: Avatar + Sender + Message Preview (clickable to jump to chat)
                             let body_resp = ui
                                 .horizontal(|ui| {
                                     let (av_rect, _) =
@@ -1774,7 +1771,6 @@ impl ZaloGuiApp {
                                             .truncate(),
                                         );
                                         ui.add_space(2.0);
-                                        // At most two lines, ending in "…" when longer.
                                         let mut job = egui::text::LayoutJob::simple(
                                             p_text.clone(),
                                             FontId::proportional(12.0),
@@ -1803,7 +1799,6 @@ impl ZaloGuiApp {
 
                                 ui.add_space(6.0);
 
-                                // Quick Reply bar right inside the corner popup
                                 ui.horizontal(|ui| {
                                     let input_w = (ui.available_width() - 58.0).max(160.0);
                                     let te_resp = ui.add_sized(
@@ -2142,7 +2137,6 @@ impl ZaloGuiApp {
                         });
                     });
 
-                // Quiet 2px auto-dismiss hairline tucked neatly along the bottom edge.
                 let r = frame_resp.response.rect;
                 let bar_w = (r.width() - 24.0).max(20.0);
                 let bar_track = Rect::from_min_size(
@@ -2567,7 +2561,6 @@ impl ZaloGuiApp {
         let content_pad_x = if win_w < 560.0 { 12.0 } else { 24.0 };
         let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(win_w, win_h));
 
-        // Full-screen translucent scrim behind the Settings modal (blocks background clicks)
         egui::Area::new(Id::new("settings_modal_frosted_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
@@ -3676,7 +3669,6 @@ impl ZaloGuiApp {
                                             let zalo_blue = Color32::from_rgb(37, 115, 255);
                                             let other_cyan = Color32::from_rgb(18, 184, 236);
 
-                                            // Header: Dữ liệu Zalo + Big Total Size
                                             ui.label(
                                                 RichText::new("Dữ liệu Zalo")
                                                     .color(pal.text_primary)
@@ -3799,7 +3791,6 @@ impl ZaloGuiApp {
                                             }
                                             ui.add_space(4.0);
 
-                                            // Legend: Zalo | Ứng dụng khác | XX GB trống
                                             ui.horizontal(|ui| {
                                                 let (sq1, _) = ui.allocate_exact_size(
                                                     Vec2::splat(10.0),
@@ -3870,7 +3861,6 @@ impl ZaloGuiApp {
                                                     })
                                                     .collect();
                                                 painter.add(egui::Shape::line(pts_top, stroke));
-                                                // Left & right walls
                                                 painter.line_segment(
                                                     [
                                                         Pos2::new(center.x - rx, top_y),
@@ -3885,7 +3875,6 @@ impl ZaloGuiApp {
                                                     ],
                                                     stroke,
                                                 );
-                                                // Mid & bottom front arcs
                                                 for y in [center.y, bot_y] {
                                                     let arc: Vec<Pos2> = (0..=12)
                                                         .map(|i| {
@@ -4221,7 +4210,6 @@ impl ZaloGuiApp {
                                                 });
                                             ui.add_space(12.0);
 
-                                            // Footer: Cập nhật lần cuối lúc ... Làm mới
                                             ui.horizontal(|ui| {
                                                 let ts_text = if scanning {
                                                     "Đang tính toán dung lượng dữ liệu…".to_string()
@@ -5603,7 +5591,6 @@ impl ZaloGuiApp {
                                                     ui.set_min_width(card_avail_w);
                                                     ui.set_max_width(card_avail_w);
 
-                                                    // 1) Header Row: App Icon + Title/Status + Action Button on the right
                                                     ui.horizontal(|ui| {
                                                         let (icon_r, _) = ui.allocate_exact_size(
                                                             Vec2::splat(44.0),
@@ -5897,7 +5884,6 @@ impl ZaloGuiApp {
                                                         );
                                                     }
 
-                                                    // 3) Concise Changelog Summary (bullet items only, no images/tables)
                                                     if let Some(ref info) = info_opt {
                                                         let bullets = extract_concise_changelog(
                                                             &info.release_notes,
@@ -6800,7 +6786,6 @@ impl ZaloGuiApp {
                         ui.separator();
                         ui.add_space(10.0);
 
-                        // 2. App Logo + Release Title + Version Transition Pill + Metadata
                         ui.horizontal(|ui| {
                             let (icon_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
@@ -6882,7 +6867,6 @@ impl ZaloGuiApp {
                             });
                         });
 
-                        // 3. Scrollable Release Notes Box (padded top & bottom so text is never clipped)
                         let bullets = extract_concise_changelog(&info.release_notes);
                         if !bullets.is_empty() {
                             ui.add_space(12.0);
@@ -6965,7 +6949,6 @@ impl ZaloGuiApp {
                             );
                         }
 
-                        // 4. Bottom Action Bar (Crisp high-contrast emerald primary button)
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             if info.download_url.is_some() && info.asset_name.is_some() {
@@ -7605,9 +7588,7 @@ impl ZaloGuiApp {
                         .color(pal.text_secondary),
                 );
                 ui.add_space(6.0);
-                // Thêm folder mới.
                 ui.horizontal(|ui| {
-                    // Dùng buffer cục bộ qua egui memory để giữ text giữa các frame.
                     let mut name = ui
                         .ctx()
                         .data_mut(|d| d.get_temp::<String>("folder_new_name".into()))
@@ -7677,7 +7658,6 @@ impl ZaloGuiApp {
                                     );
                                 });
                                 ui.add_space(2.0);
-                                // Rule editors.
                                 let mut fo = f.clone();
                                 let mut fo_changed = false;
                                 ui.horizontal(|ui| {
@@ -7691,7 +7671,6 @@ impl ZaloGuiApp {
                                         fo_changed = true;
                                     }
                                 });
-                                // Nhãn (cách nhau bởi dấu phẩy).
                                 let mut labels_str = fo.labels.join(", ");
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -7852,7 +7831,6 @@ impl ZaloGuiApp {
             if let Ok(mut st) = crate::store::MessageStore::open(&db) {
                 let _ = st.unsave_message_item(&mid);
             }
-            // Đồng bộ star RAM: bỏ star tin tương ứng.
             for t in self.threads.iter_mut() {
                 if let Some(m) = t.messages.iter_mut().find(|m| m.id == mid) {
                     m.is_starred = false;
@@ -8036,7 +8014,6 @@ impl ZaloGuiApp {
 
             let vp_w = vp_ctx.screen_rect().width();
 
-            // 1. TOP TOOLBAR PANEL: Badge · Mic · Camera · Refresh (vertically centered, responsive width)
             egui::TopBottomPanel::top("call_vp_top_panel")
                 .resizable(false)
                 .exact_height(60.0)
@@ -8408,7 +8385,6 @@ impl ZaloGuiApp {
                     });
                 });
 
-            // 2. BOTTOM STATUS PILL + ACTION DOCK PANEL (never clipped at bottom edge)
             let bottom_panel_h = call_bottom_panel_height(has_err, call.is_incoming_ringing);
             let can_quick_reply = call.is_incoming_ringing
                 && !has_err
@@ -9425,7 +9401,6 @@ impl ZaloGuiApp {
                 }
             }
 
-            // 3. CENTRAL VIDEO / AVATAR STAGE PANEL (uses exact remaining height between top & bottom panels)
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::none()

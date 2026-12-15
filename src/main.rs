@@ -303,7 +303,6 @@ fn main() -> Result<()> {
 
     // Held until exit; the kernel releases the lock when this process ends.
     let mut instance_guard = None;
-    // `--logout` probes the lock too, so it never deletes a running GUI's session.
     if (launches_gui || force_logout) && !remote {
         let here = std::path::Path::new(".");
         match single_instance::acquire(here) {

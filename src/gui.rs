@@ -1994,7 +1994,6 @@ pub(crate) struct AppSettings {
     selected_mic_device: String,
     selected_camera_device: String,
     mic_gain_percent: u32,
-    // 8. Quản lý hội thoại (Context menu: Ghim, Phân loại, Tắt thông báo, Ẩn)
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
@@ -2759,7 +2758,6 @@ pub struct ZaloGuiApp {
     in_chat_search_focus_pending: bool,
     /// Picker chọn thời gian tin nhắn tự xoá ở thread header (local-only).
     vanish_picker_open: bool,
-    // Sticker picker & image cache state
     sticker_picker_open: bool,
     sticker_tab: StickerTab,
     sticker_textures: HashMap<String, TextureHandle>,
@@ -3629,7 +3627,6 @@ impl ZaloGuiApp {
         }
         let _ = app.reload_custom_sticker_packs();
 
-        // Clean up any leftover `.old` executable from a previous in-place self-update
         if let Ok(exe_path) = std::env::current_exe() {
             let old_path = exe_path.with_extension("exe.old");
             let _ = std::fs::remove_file(&old_path);
@@ -4808,7 +4805,6 @@ impl ZaloGuiApp {
                     Ok(out) => {
                         for o in out.outbox {
                             if let Some(wtx) = WORKER_TX.get() {
-                                // Tái dùng SendMessage có sẵn; is_group suy từ snapshot.
                                 let is_group = snapshot
                                     .iter()
                                     .find(|t| t.id == o.thread_id)
@@ -5255,7 +5251,6 @@ impl ZaloGuiApp {
         self.reset_archived_chat_state(None);
         self.reset_qr_loading("Đang xin mã QR mới…");
         self.status_msg = "Đã đăng xuất".into();
-        // Đăng xuất → cache nhóm không còn giá trị.
         self.clear_workspace_caches();
         self.saved_items.clear();
         self.scheduled_items.clear();
@@ -6411,7 +6406,6 @@ impl ZaloGuiApp {
                     if let Ok(mut watch) = VANISH_THREADS.lock() {
                         *watch = (String::new(), 0, Vec::new());
                     }
-                    // Group Workspace cache theo DB cũ → xoá cùng.
                     self.clear_workspace_caches();
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
@@ -6547,7 +6541,6 @@ impl ZaloGuiApp {
                         );
                         self.persist_threads_async();
                     }
-                    // Gửi xong → xoá nháp thread này (RAM + SQLite).
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
@@ -7400,7 +7393,6 @@ impl ZaloGuiApp {
                     generation,
                 } => {
                     let key = crate::chat::translate_request_key(&thread_id, &msg_id);
-                    // Bỏ completion cũ (user đã bấm Dịch lại với target khác).
                     if self.translate_generation.get(&key).copied().unwrap_or(0) != generation {
                         return;
                     }

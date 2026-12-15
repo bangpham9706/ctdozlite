@@ -135,7 +135,6 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                     bridge.clear_pending_show(&probe_show);
                     probe_intent = None;
                 } else {
-                    // Clear only if no newer request replaced the target.
                     let mut slot = open_thread
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -372,7 +371,6 @@ impl Notifier {
                 }
                 continue;
             }
-            // Outgoing echoes carry the local clock: never raise the floor.
             if last.is_outgoing {
                 continue;
             }

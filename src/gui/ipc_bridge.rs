@@ -166,7 +166,6 @@ pub(crate) fn start(
     initial_account: Option<AccountInfo>,
 ) -> BridgeHandle {
     let epoch_floor = initial_account.as_ref().map_or(0, |a| a.epoch);
-    // Snapshotted before `notifier` moves: detach resumes the ring.
     let ring_enabled = notifier.ring_enabled();
     let shared = Arc::new(BridgeShared {
         cache: Mutex::new(SnapshotCache {
@@ -1117,7 +1116,6 @@ impl WriterQueue {
                     .collect(),
                 _ => HashSet::new(),
             };
-            // Newest superseded copy per id (walking newest-first).
             let mut seen: HashSet<String> = HashSet::new();
             let mut carried_rev: Vec<Thread> = Vec::new();
             for frame in drained.iter().rev() {
@@ -1374,7 +1372,6 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         return;
     }
     if current_client(&shared).is_some() {
-        // Second viewer: raise the first window, refuse the snapshot.
         if want_show
             || open_thread.as_deref().is_some_and(valid_thread_id)
         {

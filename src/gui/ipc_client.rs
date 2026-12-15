@@ -213,7 +213,6 @@ pub fn install(gui_tx: GuiTx, ctx: egui::Context) {
         return;
     }
 
-    // Pump onto a blocking std channel for `recv_timeout` polling.
     let (pump_tx, pump_rx) = std::sync::mpsc::channel::<WorkerCmd>();
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-ipc-pump".into())
@@ -273,7 +272,6 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
         CONNECTED.store(false, Ordering::Release);
         let generation = CONNECTION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         if stopped {
-            // Terminal stop: drain and drop, never reconnect-hammer.
             match rx.recv() {
                 Ok(cmd) => drop_cmd(&gui_tx, &cmd),
                 Err(_) => return,
@@ -489,13 +487,11 @@ fn reader_loop(
 ) {
     let mut pending_account: Option<ipc::AccountInfo> = None;
     let mut pending_threads: Vec<crate::chat::Thread> = Vec::new();
-    // Threads accumulate only between SnapshotBegin/SnapshotEnd, capped.
     let mut in_snapshot = false;
     let mut pending_total_threads: Option<usize> = None;
     let mut pending_received: usize = 0;
     let mut logged_overflow = false;
     let mut pending_last_snapshot_seq: Option<u64> = None;
-    // `Ready` (backoff reset) fires once per connection.
     let mut snapshot_done = false;
     let mut ready_sent = false;
 
@@ -563,7 +559,6 @@ fn reader_loop(
                     ServerMsg::SnapshotEnd { seq } => {
                         in_snapshot = false;
                         snapshot_done = true;
-                        // Log (never act on) snapshot count/seq mismatches.
                         if let Some(total) = pending_total_threads.take() {
                             if pending_received != total {
                                 crate::logger::log_error(

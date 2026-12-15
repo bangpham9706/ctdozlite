@@ -744,7 +744,6 @@ impl WireEvent {
                         epoch,
                         threads,
                     },
-                    // Relayed Startup events carry the full worker identity.
                     SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
                         account,
                         epoch,
@@ -1382,7 +1381,6 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
     if write_envelope(&mut stream, &hello).is_err() {
         return ProbeResult::Absent;
     }
-    // Refresh both timeouts from the absolute deadline before each read.
     let reply: Envelope<ServerMsg> = loop {
         #[cfg(unix)]
         {
