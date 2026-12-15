@@ -18,7 +18,14 @@
   `CMAKE_POLICY_VERSION_MINIMUM=3.5` before `cargo build`.
 - `cpal` works on Windows (WASAPI) with default features.
 
+## Call APM (AEC / AGC / NS / HPF)
+- Each media slot runs a pure-Rust `sonora` 0.3 WebRTC APM (`CallApm` in `src/media.rs`) on the 16 kHz mono capture path: AEC3, NS, AGC2 and the high-pass filter, processing each 20 ms mic frame as 2 x 10 ms APM frames.
+- Render reference: decoded inbound Opus PCM (the same PCM queued for playback) plus peer-bridge PCM that is played on the shared speaker.
+- Toggles: AEC and AGC default on, NS keeps its default off and now uses APM NS instead of the custom `NoiseSuppressor`. They travel in `SetCallDevices`; on the wire AEC/AGC absent means on, NS/adaptation absent means off (`PROTOCOL_V` stays 1).
+- Numeric tuning uses WebRTC APM defaults: the official `zrtcConfig` values are built at runtime and are not recoverable from static artifacts.
+
 ## Files
 - `src/audio.rs` — AudioHandle, device enumeration, pass-through.
 - `src/call.rs` — PureRustCallState.audio field; audio started on connect.
+- `src/media.rs` — call media loop, APM, Opus/RTP.
 - `src/bin/probe_audio.rs`, `src/bin/probe_call.rs` — dev diagnostics.

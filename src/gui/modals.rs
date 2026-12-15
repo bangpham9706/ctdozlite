@@ -685,15 +685,15 @@ pub fn compute_call_top_bar_layout(vp_w: f32, badge_w: f32) -> (f32, f32) {
 /// GUI-side file for device choices that have no `AppSettings` field (speaker output).
 const CALL_DEVICES_FILE: &str = "call_devices.json";
 
-/// `(mic, camera, speaker, gain, ns_enabled, adapt_enabled)` device tuple
-/// shared by the last-pushed worker state and its producer below.
-type CallDevicesTuple = (String, String, String, u32, bool, bool);
+/// `(mic, camera, speaker, gain, ns_enabled, adapt_enabled, aec_enabled, agc_enabled)`
+/// device tuple shared by the last-pushed worker state and its producer below.
+type CallDevicesTuple = (String, String, String, u32, bool, bool, bool, bool);
 
 /// Last device tuple forwarded to the worker, so pushes happen on change or call start only.
 static LAST_PUSHED_CALL_DEVICES: std::sync::Mutex<Option<CallDevicesTuple>> =
     std::sync::Mutex::new(None);
 
-/// Current `(mic, camera, speaker, gain, ns_enabled, adapt_enabled)` tuple from GUI settings and media globals.
+/// Current `(mic, camera, speaker, gain, ns, adapt, aec, agc)` tuple from GUI settings and media globals.
 fn call_devices_tuple(settings: &AppSettings) -> CallDevicesTuple {
     (
         settings.selected_mic_device.clone(),
@@ -702,6 +702,8 @@ fn call_devices_tuple(settings: &AppSettings) -> CallDevicesTuple {
         settings.mic_gain_percent,
         settings.call_noise_suppression_enabled,
         settings.call_adaptation_enabled,
+        settings.call_aec_enabled,
+        settings.call_agc_enabled,
     )
 }
 
@@ -733,6 +735,8 @@ fn push_call_devices(settings: &AppSettings) {
             gain: tuple.3,
             ns_enabled: tuple.4,
             adapt_enabled: tuple.5,
+            aec_enabled: tuple.6,
+            agc_enabled: tuple.7,
         });
     }
 }
@@ -4431,7 +4435,35 @@ impl ZaloGuiApp {
                                                                         }
                                                                     });
                                                                 });
-                                                                ui.label(RichText::new("Lọc nhiễu nền trước khi mã hoá giọng nói (RNNoise-style).").color(pal.text_secondary).size(11.8));
+                                                                ui.label(RichText::new("Lọc nhiễu nền trước khi mã hoá giọng nói (WebRTC NS).").color(pal.text_secondary).size(11.8));
+                                                                let mut aec_on = self.settings.call_aec_enabled;
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(RichText::new("Khử vọng âm thanh (Echo cancellation)").color(pal.text_primary).size(13.2));
+                                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                        if render_toggle_switch(ui, &mut aec_on, pal).changed() {
+                                                                            self.settings.call_aec_enabled = aec_on;
+                                                                            crate::media::set_call_aec_enabled(aec_on);
+                                                                            self.settings.save();
+                                                                            push_call_devices(&self.settings);
+                                                                        }
+                                                                    });
+                                                                });
+                                                                ui.label(RichText::new("Loại bỏ tiếng vọng từ loa trước khi mã hoá (WebRTC AEC3).").color(pal.text_secondary).size(11.8));
+                                                                ui.add_space(4.0);
+                                                                let mut agc_on = self.settings.call_agc_enabled;
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(RichText::new("Tự động điều chỉnh âm lượng (Auto gain)").color(pal.text_primary).size(13.2));
+                                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                        if render_toggle_switch(ui, &mut agc_on, pal).changed() {
+                                                                            self.settings.call_agc_enabled = agc_on;
+                                                                            crate::media::set_call_agc_enabled(agc_on);
+                                                                            self.settings.save();
+                                                                            push_call_devices(&self.settings);
+                                                                        }
+                                                                    });
+                                                                });
+                                                                ui.label(RichText::new("Ổn định âm lượng giọng nói trước khi mã hoá (WebRTC AGC2).").color(pal.text_secondary).size(11.8));
+                                                                ui.add_space(4.0);
                                                                 ui.add_space(4.0);
                                                                 let mut adapt_on = self.settings.call_adaptation_enabled;
                                                                 ui.horizontal(|ui| {

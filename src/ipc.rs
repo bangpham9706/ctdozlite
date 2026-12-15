@@ -310,6 +310,11 @@ impl DaemonPrefs {
     }
 }
 
+/// Legacy `SetCallDevices` frames carry no APM toggles; the on-by-default stages stay on.
+fn call_apm_default_enabled() -> bool {
+    true
+}
+
 /// Commands the GUI viewer may send to the daemon (M1 allowlist).
 ///
 /// Tagged with `"type"` rather than `"t"` because it nests inside the
@@ -431,6 +436,12 @@ pub enum WireCmd {
         /// Call adaptation ladder toggle pushed from the GUI viewer (absent = off).
         #[serde(default)]
         adapt_enabled: bool,
+        /// Acoustic echo cancellation toggle pushed from the GUI viewer (absent = on).
+        #[serde(default = "call_apm_default_enabled")]
+        aec_enabled: bool,
+        /// Automatic gain control toggle pushed from the GUI viewer (absent = on).
+        #[serde(default = "call_apm_default_enabled")]
+        agc_enabled: bool,
     },
     CancelDownload {
         id: u64,
@@ -708,6 +719,8 @@ impl std::fmt::Debug for WireCmd {
                 gain,
                 ns_enabled,
                 adapt_enabled,
+                aec_enabled,
+                agc_enabled,
             } => f
                 .debug_struct("SetCallDevices")
                 .field("mic", mic)
@@ -716,6 +729,8 @@ impl std::fmt::Debug for WireCmd {
                 .field("gain", gain)
                 .field("ns_enabled", ns_enabled)
                 .field("adapt_enabled", adapt_enabled)
+                .field("aec_enabled", aec_enabled)
+                .field("agc_enabled", agc_enabled)
                 .finish(),
             WireCmd::CancelDownload { id } => f
                 .debug_struct("CancelDownload")
@@ -3021,6 +3036,8 @@ mod tests {
                 gain: 120,
                 ns_enabled: true,
                 adapt_enabled: false,
+                aec_enabled: true,
+                agc_enabled: true,
             },
             WireCmd::CancelDownload { id: 7 },
             WireCmd::FetchDocPreview {
@@ -3563,7 +3580,8 @@ mod tests {
         assert_eq!(shell.time, "11:00");
         assert_eq!(shell.unread.last_seen_id.as_deref(), Some("7"));
 }
-    /// Legacy `SetCallDevices` frames without the toggle fields decode as off.
+    /// Legacy `SetCallDevices` frames without the toggle fields decode as off
+    /// for NS/adaptation and on for the APM stages.
     #[test]
     fn set_call_devices_toggles_default_off_when_absent() {
         let legacy: WireCmd = serde_json::from_str(
@@ -3575,6 +3593,8 @@ mod tests {
             WireCmd::SetCallDevices {
                 ns_enabled: false,
                 adapt_enabled: false,
+                aec_enabled: true,
+                agc_enabled: true,
                 ..
             }
         ));

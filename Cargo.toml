@@ -43,6 +43,8 @@ rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
+# WebRTC AudioProcessing port (AEC3, NS, AGC2, HPF) for the call capture path.
+sonora = "0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 rsa = "0.9.10"
 lzma-rs = "0.3.0"

@@ -1055,6 +1055,10 @@ pub enum WorkerCmd {
         ns_enabled: bool,
         /// Call adaptation ladder toggle from the GUI (default off).
         adapt_enabled: bool,
+        /// Acoustic echo cancellation toggle from the GUI (default on).
+        aec_enabled: bool,
+        /// Automatic gain control toggle from the GUI (default on).
+        agc_enabled: bool,
     },
     InviteGroupCallMembers {
         user_ids: Vec<String>,
@@ -9763,6 +9767,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             gain,
                             ns_enabled,
                             adapt_enabled,
+                            aec_enabled,
+                            agc_enabled,
                         } => {
                             crate::media::apply_call_devices(crate::media::CallDeviceSelection {
                                 mic,
@@ -9772,6 +9778,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                             crate::media::set_noise_suppression_enabled(ns_enabled);
                             crate::media::set_call_adaptation_enabled(adapt_enabled);
+                            crate::media::set_call_aec_enabled(aec_enabled);
+                            crate::media::set_call_agc_enabled(agc_enabled);
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::InviteGroupCallMembers { user_ids } => {

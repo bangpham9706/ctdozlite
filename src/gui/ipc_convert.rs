@@ -1146,6 +1146,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             gain,
             ns_enabled,
             adapt_enabled,
+            aec_enabled,
+            agc_enabled,
         } => WireCmd::SetCallDevices {
             mic: mic.clone(),
             camera: camera.clone(),
@@ -1153,6 +1155,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             gain: *gain,
             ns_enabled: *ns_enabled,
             adapt_enabled: *adapt_enabled,
+            aec_enabled: *aec_enabled,
+            agc_enabled: *agc_enabled,
         },
         WorkerCmd::CancelDownload { id } => WireCmd::CancelDownload { id: *id },
         WorkerCmd::FetchDocPreview {
@@ -1381,6 +1385,8 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             gain,
             ns_enabled,
             adapt_enabled,
+            aec_enabled,
+            agc_enabled,
         } => WorkerCmd::SetCallDevices {
             mic,
             camera,
@@ -1388,6 +1394,8 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             gain,
             ns_enabled,
             adapt_enabled,
+            aec_enabled,
+            agc_enabled,
         },
         WireCmd::CancelDownload { id } => WorkerCmd::CancelDownload { id },
         WireCmd::FetchDocPreview {
