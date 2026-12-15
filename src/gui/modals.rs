@@ -408,6 +408,52 @@ pub fn image_viewer_fetch_exhausted(
     has_any && thumb_done && hd_done
 }
 
+/// Zoom change per wheel notch in the image viewer, the same step as the toolbar buttons.
+pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
+
+/// Applies one frame of wheel input to the image viewer zoom.
+///
+/// `scroll_y` is the raw wheel delta in points and `notch` the points one wheel notch
+/// produces (`line_scroll_speed`). Each full notch moves the zoom by
+/// [`IMAGE_VIEWER_WHEEL_ZOOM_STEP`] within 25%..800%; partial trackpad deltas are carried in
+/// the returned accumulator until they add up to a notch.
+pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32) -> (f32, f32) {
+    let total = accum + scroll_y / notch.max(1.0);
+    let steps = total.trunc();
+    let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
+    (new_zoom, total - steps)
+}
+
+fn paint_rotated_texture(
+    painter: &egui::Painter,
+    tex: &egui::TextureHandle,
+    center: Pos2,
+    size: Vec2,
+    quarter_turns: u8,
+    tint: Color32,
+) {
+    let angle = (quarter_turns % 4) as f32 * std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = angle.sin_cos();
+    let half = size * 0.5;
+    let corners = [
+        (Vec2::new(-half.x, -half.y), Pos2::new(0.0, 0.0)),
+        (Vec2::new(half.x, -half.y), Pos2::new(1.0, 0.0)),
+        (Vec2::new(half.x, half.y), Pos2::new(1.0, 1.0)),
+        (Vec2::new(-half.x, half.y), Pos2::new(0.0, 1.0)),
+    ];
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    for (offset, uv) in corners {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center + Vec2::new(offset.x * cos - offset.y * sin, offset.x * sin + offset.y * cos),
+            uv,
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhoneSyncUiAction {
     None,
@@ -12447,17 +12493,47 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_image_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let rot_id = Id::new("image_viewer_rotation");
+        let fs_id = Id::new("image_viewer_fullscreen");
+        let accum_id = Id::new("image_viewer_wheel_zoom_accum");
         let Some(mut viewer) = self.image_viewer.clone() else {
+            if ctx.data(|d| d.get_temp::<bool>(fs_id).unwrap_or(false)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            ctx.data_mut(|d| {
+                d.remove_temp::<u8>(rot_id);
+                d.remove_temp::<bool>(fs_id);
+                d.remove_temp::<f32>(accum_id);
+            });
             return;
         };
 
+        let mut rotation = ctx.data(|d| d.get_temp::<u8>(rot_id).unwrap_or(0)) % 4;
+        let mut fullscreen = ctx
+            .input(|i| i.viewport().fullscreen)
+            .unwrap_or_else(|| ctx.data(|d| d.get_temp::<bool>(fs_id).unwrap_or(false)));
+        let set_fullscreen = |ctx: &egui::Context, on: bool| {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            ctx.data_mut(|d| d.insert_temp(fs_id, on));
+        };
+
+        if ctx.input(|i| i.key_pressed(Key::F)) {
+            fullscreen = !fullscreen;
+            set_fullscreen(ctx, fullscreen);
+        }
+
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if let Some(ref hk) = viewer.hd_tex_key {
-                self.sticker_textures.remove(hk);
-                self.texture_lru.remove(hk);
+            if fullscreen {
+                fullscreen = false;
+                set_fullscreen(ctx, false);
+            } else {
+                if let Some(ref hk) = viewer.hd_tex_key {
+                    self.sticker_textures.remove(hk);
+                    self.texture_lru.remove(hk);
+                }
+                self.image_viewer = None;
+                return;
             }
-            self.image_viewer = None;
-            return;
         }
         let mut open_print_from_shortcut =
             !viewer.full_url.is_empty() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
@@ -12565,18 +12641,13 @@ impl ZaloGuiApp {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
 
-        // Mouse-wheel zoom (zooms smoothly around cursor without clamping disp_w/disp_h to max_stage)
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
-        });
-        if scroll_y.abs() > 0.1 {
+        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+        let notch = ctx.options(|o| o.line_scroll_speed);
+        let accum = ctx.data(|d| d.get_temp::<f32>(accum_id).unwrap_or(0.0));
+        let (new_zoom, accum) = image_viewer_wheel_zoom(viewer.zoom, accum, scroll_y, notch);
+        ctx.data_mut(|d| d.insert_temp(accum_id, accum));
+        if new_zoom != viewer.zoom {
             let old_zoom = viewer.zoom;
-            let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if stage_area_rect.contains(ptr) {
                     let rel = ptr - (stage_area_rect.center() + viewer.pan);
@@ -12588,10 +12659,15 @@ impl ZaloGuiApp {
 
         let disp_w = (base_w * viewer.zoom).max(48.0);
         let disp_h = (base_h * viewer.zoom).max(48.0);
+        let (view_w, view_h) = if rotation % 2 == 1 {
+            (disp_h, disp_w)
+        } else {
+            (disp_w, disp_h)
+        };
 
         // Clamp pan so the image stays centered when <= stage size, and pans within bounds when enlarged
-        let max_pan_x = ((disp_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);
-        let max_pan_y = ((disp_h - stage_area_rect.height() + 40.0) * 0.5).max(0.0);
+        let max_pan_x = ((view_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);
+        let max_pan_y = ((view_h - stage_area_rect.height() + 40.0) * 0.5).max(0.0);
         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
         viewer.pan.y = viewer.pan.y.clamp(-max_pan_y, max_pan_y);
 
@@ -12612,13 +12688,15 @@ impl ZaloGuiApp {
                 painter.rect_filled(bg_rect, Rounding::ZERO, bg_col);
 
                 let img_center = bg_rect.center() + viewer.pan;
-                let img_rect = Rect::from_center_size(img_center, Vec2::new(disp_w, disp_h));
+                let img_rect = Rect::from_center_size(img_center, Vec2::new(view_w, view_h));
 
                 if let Some(ref tex) = active_tex {
-                    painter.image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    paint_rotated_texture(
+                        &painter,
+                        tex,
+                        img_center,
+                        Vec2::new(disp_w, disp_h),
+                        rotation,
                         Color32::WHITE,
                     );
                     painter.rect_stroke(img_rect, Rounding::ZERO, Stroke::new(1.0_f32, pal.border));
@@ -13105,14 +13183,62 @@ impl ZaloGuiApp {
                                         viewer.pan = Vec2::ZERO;
                                     }
                                 }
+
+                                for (icon, tip, delta) in [
+                                    (lucide::ROTATE_CCW, "Xoay trái 90°", 3u8),
+                                    (lucide::ROTATE_CW, "Xoay phải 90°", 1u8),
+                                ] {
+                                    let rot_btn = egui::Button::new(
+                                        RichText::new(icon).size(12.5).color(pal.text_secondary),
+                                    )
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(28.0, 28.0));
+                                    if ui
+                                        .add(rot_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        rotation = (rotation + delta) % 4;
+                                    }
+                                }
+
+                                let fs_btn = egui::Button::new(
+                                    RichText::new(lucide::FRAME).size(12.5).color(if fullscreen {
+                                        pal.primary_hover
+                                    } else {
+                                        pal.text_secondary
+                                    }),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(28.0, 28.0));
+                                if ui
+                                    .add(fs_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(if fullscreen {
+                                        "Thoát toàn màn hình (F)"
+                                    } else {
+                                        "Toàn màn hình (F)"
+                                    })
+                                    .clicked()
+                                {
+                                    fullscreen = !fullscreen;
+                                    set_fullscreen(ctx, fullscreen);
+                                }
                             });
                         });
                     });
             });
 
         if let Some(idx) = go_to.filter(|_| !should_close) {
+            rotation = 0;
             self.show_gallery_photo(&mut viewer, idx);
         }
+        ctx.data_mut(|d| d.insert_temp(rot_id, rotation));
         if open_print_from_shortcut && !should_close {
             let fallback = viewer
                 .gallery
@@ -13122,6 +13248,9 @@ impl ZaloGuiApp {
             self.open_image_print_modal(viewer.full_url.clone(), fallback, viewer.title.clone());
         }
         if should_close {
+            if fullscreen {
+                set_fullscreen(ctx, false);
+            }
             if let Some(ref hk) = viewer.hd_tex_key {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
@@ -18252,4 +18381,33 @@ fn render_image_print_settings_pane(
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_viewer_wheel_zooms_one_quarter_step_per_notch() {
+        let notch = 40.0;
+        assert_eq!(IMAGE_VIEWER_WHEEL_ZOOM_STEP, 0.25);
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, notch, notch);
+        assert_eq!((zoom, accum), (1.25, 0.0));
+        let (zoom, _) = image_viewer_wheel_zoom(zoom, accum, -notch, notch);
+        assert_eq!(zoom, 1.0);
+
+        assert_eq!(image_viewer_wheel_zoom(1.5, 0.0, 0.0, notch), (1.5, 0.0));
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, 15.0, notch);
+        assert_eq!(zoom, 1.0);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+        assert_eq!(zoom, 1.0);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+        assert_eq!(zoom, 1.25);
+        assert!((accum - 0.125).abs() < 1e-6);
+
+        assert_eq!(image_viewer_wheel_zoom(0.25, 0.0, -notch, notch).0, 0.25);
+        assert_eq!(image_viewer_wheel_zoom(8.0, 0.0, notch * 3.0, notch).0, 8.0);
+    }
 }
