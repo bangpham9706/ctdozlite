@@ -2683,6 +2683,12 @@ pub(super) fn render_message_body(
                 } else {
                     let src = media_source_size(msg, Some([tw, th])).unwrap_or(Vec2::splat(1.0));
                     let disp = photo_display_size(src, max_text_width);
+                    let photo_rect = Rect::from_min_size(ui.cursor().min, disp);
+                    let tex = if ui.is_rect_visible(photo_rect) {
+                        animated_frame(ui, &key, sticker_textures).unwrap_or(tex)
+                    } else {
+                        tex
+                    };
                     let img = egui::Image::new(tex)
                         .fit_to_exact_size(disp)
                         .maintain_aspect_ratio(false)
@@ -4384,21 +4390,20 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
     if ext.is_empty() {
         return Some(AttachmentKind::GenericFile);
     }
-    if crate::chat::is_video_file_extension(&ext) {
-        return Some(AttachmentKind::Video);
-    }
-    Some(match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "jfif" | "tif" | "tiff"
-        | "tga" | "qoi" | "pnm" | "avif" | "heic" | "heif" | "jxl" => AttachmentKind::Image,
-        "amr" | "awb" | "opus" => AttachmentKind::Voice,
-        "mp3" | "m4a" | "wav" | "ogg" | "flac" | "aac" => AttachmentKind::Audio,
-        "pdf" => AttachmentKind::Pdf,
-        "doc" | "docx" | "odt" | "rtf" => AttachmentKind::Word,
-        "xls" | "xlsx" | "csv" | "ods" => AttachmentKind::Excel,
-        "ppt" | "pptx" | "odp" | "key" => AttachmentKind::PowerPoint,
-        "zip" | "rar" | "7z" | "tar" | "gz" => AttachmentKind::Archive,
-        "txt" | "md" | "log" => AttachmentKind::Text,
-        _ => AttachmentKind::GenericFile,
+    Some(match crate::chat::attachment_family(&ext) {
+        crate::chat::AttachmentFamily::Image => AttachmentKind::Image,
+        crate::chat::AttachmentFamily::Video => AttachmentKind::Video,
+        crate::chat::AttachmentFamily::Voice => AttachmentKind::Voice,
+        crate::chat::AttachmentFamily::Audio => AttachmentKind::Audio,
+        crate::chat::AttachmentFamily::Document => match ext.as_str() {
+            "pdf" => AttachmentKind::Pdf,
+            "doc" | "docx" | "odt" | "rtf" => AttachmentKind::Word,
+            "xls" | "xlsx" | "csv" | "ods" => AttachmentKind::Excel,
+            "ppt" | "pptx" | "odp" | "key" => AttachmentKind::PowerPoint,
+            "zip" | "rar" | "7z" | "tar" | "gz" => AttachmentKind::Archive,
+            "txt" | "md" | "log" => AttachmentKind::Text,
+            _ => AttachmentKind::GenericFile,
+        },
     })
 }
 
@@ -5609,6 +5614,84 @@ pub(super) fn album_rendered_width(count: usize, max_text_width: f32) -> f32 {
     (tile * actual_cols as f32 + gap * (actual_cols.saturating_sub(1) as f32)).min(grid_w)
 }
 
+/// One animated bubble image: the worker sent `frame_keys` textures and their delays.
+pub(crate) struct AnimationMeta {
+    frame_keys: Vec<String>,
+    delays_ms: Vec<u32>,
+    total_ms: u32,
+    started: std::time::Instant,
+}
+
+/// Bounded registry of decoded animations, oldest entry dropped past the cap.
+static ANIMATION_META: std::sync::Mutex<Vec<(String, AnimationMeta)>> =
+    std::sync::Mutex::new(Vec::new());
+const MAX_ANIMATION_ENTRIES: usize = 64;
+
+/// Record the frame textures and delays of one animated image; called from the worker.
+pub(crate) fn register_animation(key: String, delays_ms: &[u32]) {
+    let delays: Vec<u32> = delays_ms
+        .iter()
+        .map(|&d| if d == 0 { 100 } else { d.clamp(20, 1000) })
+        .collect();
+    if delays.len() < 2 {
+        return;
+    }
+    let total_ms = delays.iter().copied().sum::<u32>().max(1);
+    let meta = AnimationMeta {
+        frame_keys: (1..=delays.len())
+            .map(|i| format!("{key}#a{i}"))
+            .collect(),
+        delays_ms: delays,
+        total_ms,
+        started: std::time::Instant::now(),
+    };
+    let Ok(mut list) = ANIMATION_META.lock() else {
+        return;
+    };
+    if let Some(slot) = list.iter_mut().find(|(k, _)| k == &key) {
+        *slot = (key, meta);
+        return;
+    }
+    if list.len() >= MAX_ANIMATION_ENTRIES {
+        list.remove(0);
+    }
+    list.push((key, meta));
+}
+
+/// Frame index due at `elapsed_ms` plus the wait until the next frame, both bounded.
+fn anim_frame_index(delays_ms: &[u32], elapsed_ms: u32) -> (usize, u32) {
+    let total = delays_ms.iter().copied().sum::<u32>().max(1);
+    let elapsed = elapsed_ms % total;
+    let mut acc = 0u32;
+    for (i, delay) in delays_ms.iter().enumerate() {
+        acc = acc.saturating_add(*delay);
+        if elapsed < acc {
+            return (i, (acc - elapsed).max(16));
+        }
+    }
+    (delays_ms.len().saturating_sub(1), 16)
+}
+
+/// Texture of the animation frame due now, requesting one bounded repaint for the next frame.
+fn animated_frame<'a>(
+    ui: &egui::Ui,
+    key: &str,
+    textures: &'a HashMap<String, TextureHandle>,
+) -> Option<&'a TextureHandle> {
+    let guard = ANIMATION_META.lock().ok()?;
+    let (_, meta) = guard.iter().find(|(k, _)| k == key)?;
+    let elapsed = meta.started.elapsed().as_millis() as u32 % meta.total_ms;
+    let (index, wait_ms) = anim_frame_index(&meta.delays_ms, elapsed);
+    let frame_key = meta.frame_keys.get(index)?;
+    let tex = textures.get(frame_key);
+    if tex.is_some() {
+        crate::gui::mark_texture_used(frame_key);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(wait_ms as u64));
+    }
+    tex
+}
+
 /// Columns for an album grid: pairs and quads read best two-wide, everything else three-wide.
 fn album_columns(count: usize) -> usize {
     match count {
@@ -5694,8 +5777,14 @@ fn render_photo_album_grid(
                 let is_exhausted = !sticker_textures.contains_key(&key)
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
                 let resp = match sticker_textures.get(&key) {
-                    Some(tex) => {
+                    Some(base_tex) => {
                         crate::gui::mark_texture_used(&key);
+                        let tile_rect = Rect::from_min_size(ui.cursor().min, size);
+                        let tex = if ui.is_rect_visible(tile_rect) {
+                            animated_frame(ui, &key, sticker_textures).unwrap_or(base_tex)
+                        } else {
+                            base_tex
+                        };
                         let [tw, th] = tex.size();
                         ui.add(
                             egui::Image::new(tex)
@@ -5852,11 +5941,8 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
             return false;
         }
         let lower = t.to_ascii_lowercase();
-        if [
-            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".jfif", ".tiff",
-        ]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+        if crate::chat::attachment_family(&crate::chat::attachment_file_extension(&lower))
+            == crate::chat::AttachmentFamily::Image
         {
             return false;
         }
@@ -8658,5 +8744,43 @@ mod preview_tests {
             !texts.iter().any(|t| t.contains("4 MB)")),
             "must not leak truncated size as extension, got {texts:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod media_format_tests {
+    use super::*;
+
+    fn file_msg(title: &str) -> ChatMessage {
+        ChatMessage {
+            link_title: Some(title.to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn receive_classifier_uses_the_shared_family() {
+        assert_eq!(
+            classify_attachment(&file_msg("photo.heic")),
+            Some(AttachmentKind::Image)
+        );
+        assert_eq!(
+            classify_attachment(&file_msg("clip.m4v")),
+            Some(AttachmentKind::Video)
+        );
+        assert_eq!(
+            classify_attachment(&file_msg("note.pdf")),
+            Some(AttachmentKind::Pdf)
+        );
+    }
+
+    #[test]
+    fn animation_frame_index_is_bounded_and_wraps() {
+        let delays = [100u32, 100, 100];
+        assert_eq!(anim_frame_index(&delays, 0), (0, 100));
+        assert_eq!(anim_frame_index(&delays, 150), (1, 50));
+        assert_eq!(anim_frame_index(&delays, 320), (0, 80));
+        assert_eq!(anim_frame_index(&[], 999).0, 0);
     }
 }

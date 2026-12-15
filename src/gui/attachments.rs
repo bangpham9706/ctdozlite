@@ -44,19 +44,17 @@ pub struct PreparedBatch {
     pub truncated: usize,
 }
 
-/// Lowercase extensions sent as photos rather than generic files.
+/// Extensions the receive path treats as images are sent as photos too.
 pub fn is_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"))
+        .is_some_and(|e| crate::chat::attachment_family(e) == crate::chat::AttachmentFamily::Image)
 }
 
 pub fn is_video_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .is_some_and(|e| matches!(e.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v"))
+        .is_some_and(|e| crate::chat::attachment_family(e) == crate::chat::AttachmentFamily::Video)
 }
 
 /// Still-photo types Zalo groups into an album; GIFs are sent standalone like Zalo Web.
@@ -755,5 +753,20 @@ pub(super) mod win {
             CloseClipboard();
             paths
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_family_classifies_send_paths() {
+        assert!(is_image_path(Path::new("a.heic")));
+        assert!(is_image_path(Path::new("a.JXL")));
+        assert!(is_image_path(Path::new("a.tiff")));
+        assert!(!is_image_path(Path::new("a.pdf")));
+        assert!(is_video_path(Path::new("a.m4v")));
+        assert!(!is_video_path(Path::new("a.gif")));
     }
 }
