@@ -1881,7 +1881,7 @@ pub(crate) struct EditingMessage {
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TrayBubbleMode {
+pub enum TrayBubbleMode {
     /// Rich corner chat bubble with sender name, message preview, and quick reply.
     #[default]
     Full,
@@ -1921,6 +1921,100 @@ impl TrayBubbleMode {
 pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
     let count = unread_total.max(1);
     format!("Có {count} tin nhắn mới")
+}
+
+/// Generic body shown instead of message text for preview-hidden threads (and
+/// fully masked banners): the thread name may show, message text never does.
+pub(crate) const PREVIEW_HIDDEN_BODY: &str = "Bạn có thông báo mới";
+
+/// Do-not-disturb duration presets, offered in Settings and the tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DndPreset {
+    /// DND off (`dnd_until == 0`).
+    None,
+    /// Suppress notifications for one hour from now.
+    OneHour,
+    /// Suppress notifications for four hours from now.
+    FourHours,
+    /// Suppress notifications until the next local 08:00.
+    Until8Am,
+}
+
+impl DndPreset {
+    /// Vietnamese button label for this preset.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "Tắt DND",
+            Self::OneHour => "1 giờ",
+            Self::FourHours => "4 giờ",
+            Self::Until8Am => "Đến 8:00 sáng",
+        }
+    }
+
+    /// Vietnamese toast shown after applying this preset.
+    pub(crate) fn toast(self) -> &'static str {
+        match self {
+            Self::None => "🔔 Đã tắt chế độ không làm phiền (DND)",
+            Self::OneHour => "🔕 Đã bật chế độ không làm phiền (DND) trong 1 giờ",
+            Self::FourHours => "🔕 Đã bật chế độ không làm phiền (DND) trong 4 giờ",
+            Self::Until8Am => "🔕 Đã bật chế độ không làm phiền (DND) đến 8:00 sáng",
+        }
+    }
+}
+
+/// Compute the `dnd_until` unix-seconds value for `preset` at `now_unix`.
+pub(crate) fn compute_dnd_until(preset: DndPreset, now_unix: i64) -> i64 {
+    match preset {
+        DndPreset::None => 0,
+        DndPreset::OneHour => now_unix + 3600,
+        DndPreset::FourHours => now_unix + 4 * 3600,
+        DndPreset::Until8Am => next_local_8am_unix(now_unix),
+    }
+}
+
+/// Unix seconds of the next local 08:00 strictly after `now_unix`.
+///
+/// Falls back to `now + 8h` when the local calendar cannot resolve the
+/// target (rare DST gaps), so a preset never silently becomes "no DND".
+pub(crate) fn next_local_8am_unix(now_unix: i64) -> i64 {
+    use chrono::TimeZone;
+    if let Some(dt) = chrono::Local.timestamp_opt(now_unix, 0).single() {
+        let today = dt.date_naive();
+        for date in [today, today.succ_opt().unwrap_or(today)] {
+            if let Some(naive) = date.and_hms_opt(8, 0, 0) {
+                if let Some(target) = chrono::Local.from_local_datetime(&naive).earliest() {
+                    let ts = target.timestamp();
+                    if ts > now_unix {
+                        return ts;
+                    }
+                }
+            }
+        }
+    }
+    now_unix + 8 * 3600
+}
+
+/// Banner payload `(title, body, tag)` for one conversation notification.
+///
+/// The tag is the thread id and is kept in every mode, so activating the
+/// banner opens the right conversation. `masked` (app locked or a locked
+/// hidden thread) hides name and text; `preview_hidden` shows the thread name
+/// with a generic body and no message text; otherwise title/body pass through.
+pub(crate) fn chat_banner_payload(
+    thread_name: &str,
+    body: &str,
+    thread_id: &str,
+    masked: bool,
+    preview_hidden: bool,
+) -> (String, String, Option<String>) {
+    let tag = Some(thread_id.to_owned());
+    if masked {
+        ("ctdozlite".to_owned(), PREVIEW_HIDDEN_BODY.to_owned(), tag)
+    } else if preview_hidden {
+        (thread_name.to_owned(), PREVIEW_HIDDEN_BODY.to_owned(), tag)
+    } else {
+        (thread_name.to_owned(), body.to_owned(), tag)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1966,6 +2060,10 @@ pub(crate) struct AppSettings {
     play_notification_sound: bool,
     #[serde(default)]
     pub(crate) tray_bubble_mode: TrayBubbleMode,
+    /// Global do-not-disturb expiry in unix seconds; 0 = off. Checked first in
+    /// every notification path, so banners, sound and bubbles stop together.
+    #[serde(default)]
+    pub(crate) dnd_until: i64,
     quick_messages_enabled: bool,
     quick_reply_enabled: bool,
     quick_reply_items: Vec<String>,
@@ -1997,6 +2095,9 @@ pub(crate) struct AppSettings {
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
+    /// Conversations whose banners show the thread name but never message text.
+    #[serde(default)]
+    pub(crate) preview_hidden_threads: HashSet<String>,
     /// Nhãn phân loại thread (WaveA3 gán tay chuột phải). Sibling đang dùng nhưng thiếu khai báo.
     #[serde(default)]
     thread_labels: HashMap<String, String>,
@@ -2011,6 +2112,8 @@ pub(crate) struct AppSettings {
     muted_threads_by_uin: HashMap<String, HashMap<String, i64>>,
     #[serde(default)]
     hidden_threads_by_uin: HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    preview_hidden_threads_by_uin: HashMap<String, HashSet<String>>,
     #[serde(default)]
     thread_labels_by_uin: HashMap<String, HashMap<String, String>>,
     #[serde(default)]
@@ -2081,6 +2184,7 @@ impl Default for AppSettings {
             enable_notifications: true,
             play_notification_sound: true,
             tray_bubble_mode: TrayBubbleMode::Full,
+            dnd_until: 0,
             quick_messages_enabled: true,
             quick_reply_enabled: true,
             quick_reply_items: default_quick_reply_items(),
@@ -2106,12 +2210,14 @@ impl Default for AppSettings {
             pinned_threads: Vec::new(),
             muted_threads: HashMap::new(),
             hidden_threads: HashSet::new(),
+            preview_hidden_threads: HashSet::new(),
             thread_labels: HashMap::new(),
             chat_folders: Vec::new(),
             active_chat_folder: String::new(),
             pinned_threads_by_uin: HashMap::new(),
             muted_threads_by_uin: HashMap::new(),
             hidden_threads_by_uin: HashMap::new(),
+            preview_hidden_threads_by_uin: HashMap::new(),
             thread_labels_by_uin: HashMap::new(),
             chat_folders_by_uin: HashMap::new(),
             active_chat_folder_by_uin: HashMap::new(),
@@ -2166,6 +2272,22 @@ impl AppSettings {
         crate::unread::normalize_muted_threads(&mut self.muted_threads, now_unix);
     }
 
+    /// Whether do-not-disturb is active at `now_unix`. An expired or zero
+    /// `dnd_until` is off and never suppresses anything.
+    pub(crate) fn dnd_active_at(&self, now_unix: i64) -> bool {
+        self.dnd_until > now_unix
+    }
+
+    /// Clear an expired `dnd_until` back to 0; returns whether it cleared.
+    pub(crate) fn normalize_dnd_at(&mut self, now_unix: i64) -> bool {
+        if self.dnd_until != 0 && self.dnd_until <= now_unix {
+            self.dnd_until = 0;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn load() -> Self {
         let mut settings = std::fs::read_to_string("app_settings.json")
             .ok()
@@ -2174,6 +2296,7 @@ impl AppSettings {
         settings.pinned_threads =
             crate::chat::sanitize_pinned_thread_ids(&settings.pinned_threads);
         settings.normalize_muted_threads_at(crate::login::unix_now() as i64);
+        settings.normalize_dnd_at(crate::login::unix_now() as i64);
         crate::storage_manager::set_storage_root(&settings.storage_root);
         settings
     }
@@ -2198,6 +2321,8 @@ impl AppSettings {
             .insert(uin_key.clone(), self.muted_threads.clone());
         self.hidden_threads_by_uin
             .insert(uin_key.clone(), self.hidden_threads.clone());
+        self.preview_hidden_threads_by_uin
+            .insert(uin_key.clone(), self.preview_hidden_threads.clone());
         self.thread_labels_by_uin
             .insert(uin_key.clone(), self.thread_labels.clone());
         self.chat_folders_by_uin
@@ -2219,12 +2344,14 @@ impl AppSettings {
             let has_saved = self.pinned_threads_by_uin.contains_key(next_uin)
                 || self.muted_threads_by_uin.contains_key(next_uin)
                 || self.hidden_threads_by_uin.contains_key(next_uin)
+                || self.preview_hidden_threads_by_uin.contains_key(next_uin)
                 || self.thread_labels_by_uin.contains_key(next_uin)
                 || self.chat_folders_by_uin.contains_key(next_uin)
                 || self.active_chat_folder_by_uin.contains_key(next_uin);
             let all_maps_empty = self.pinned_threads_by_uin.is_empty()
                 && self.muted_threads_by_uin.is_empty()
                 && self.hidden_threads_by_uin.is_empty()
+                && self.preview_hidden_threads_by_uin.is_empty()
                 && self.thread_labels_by_uin.is_empty()
                 && self.chat_folders_by_uin.is_empty()
                 && self.active_chat_folder_by_uin.is_empty();
@@ -2241,6 +2368,11 @@ impl AppSettings {
                     .unwrap_or_default();
                 self.hidden_threads = self
                     .hidden_threads_by_uin
+                    .get(next_uin)
+                    .cloned()
+                    .unwrap_or_default();
+                self.preview_hidden_threads = self
+                    .preview_hidden_threads_by_uin
                     .get(next_uin)
                     .cloned()
                     .unwrap_or_default();
@@ -2265,6 +2397,7 @@ impl AppSettings {
                 self.pinned_threads.clear();
                 self.muted_threads.clear();
                 self.hidden_threads.clear();
+                self.preview_hidden_threads.clear();
                 self.thread_labels.clear();
                 self.chat_folders.clear();
                 self.active_chat_folder.clear();
@@ -2274,12 +2407,14 @@ impl AppSettings {
             self.pinned_threads.clear();
             self.muted_threads.clear();
             self.hidden_threads.clear();
+            self.preview_hidden_threads.clear();
             self.thread_labels.clear();
             self.chat_folders.clear();
             self.active_chat_folder.clear();
         }
         self.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&self.pinned_threads);
         self.normalize_muted_threads_at(now_unix);
+        self.normalize_dnd_at(now_unix);
     }
 
     fn save(&self) {
@@ -4137,13 +4272,15 @@ fn push_thread_chat_notification(
     text_raw: &str,
     unread_count: usize,
     should_mask: bool,
+    preview_hidden: bool,
     tray_bubble_mode: TrayBubbleMode,
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     incoming_popup: &mut Option<IncomingPopupState>,
-    chat_banners: &mut Vec<(String, String)>,
+    chat_banners: &mut Vec<(String, String, Option<String>)>,
 ) {
+    let tag = Some(thread.id.clone());
     match tray_bubble_mode {
         TrayBubbleMode::Off => {
             *incoming_popup = None;
@@ -4158,7 +4295,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push(("ctdozlite".to_string(), simple_body));
+            chat_banners.push(("ctdozlite".to_string(), simple_body, tag));
         }
         TrayBubbleMode::Full => {
             let (sender_label, preview_short) = format_incoming_notification_text(
@@ -4168,13 +4305,25 @@ fn push_thread_chat_notification(
                 text_raw,
             );
             let raw_avt = thread.avatar.clone().filter(|u| !u.trim().is_empty());
-            let (title, body, avt_url) = mask_chat_notification_payload(
-                should_mask,
-                &sender_label,
-                &preview_short,
-                raw_avt,
-                unread_count,
-            );
+            let (title, body, avt_url) = if should_mask {
+                mask_chat_notification_payload(
+                    true,
+                    &sender_label,
+                    &preview_short,
+                    raw_avt,
+                    unread_count,
+                )
+            } else if preview_hidden {
+                (thread.name.clone(), PREVIEW_HIDDEN_BODY.to_owned(), raw_avt)
+            } else {
+                mask_chat_notification_payload(
+                    false,
+                    &sender_label,
+                    &preview_short,
+                    raw_avt,
+                    unread_count,
+                )
+            };
             if let Some(ref url) = avt_url {
                 let tex_key = thumb_cache_key(url);
                 queue_sticker_fetch(
@@ -4193,7 +4342,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push((title, body));
+            chat_banners.push((title, body, tag));
         }
     }
 }
@@ -5101,6 +5250,61 @@ impl ZaloGuiApp {
         self.app_locked && self.app_lock_config.hide_notifications_when_locked
     }
 
+    /// Push the daemon-relevant prefs to the daemon as one `SyncDaemonPrefs`.
+    ///
+    /// SHELL-STUB: the daemon-prefs-sync slice owns `WorkerCmd::SyncDaemonPrefs`
+    /// in `src/gui/worker.rs`, its `worker_cmd_to_wire` mapping and the bridge
+    /// handling. Until that lands there is no worker command to send here, so
+    /// the payload is built and dropped: the integrator replaces the tail with
+    /// `tx.send(WorkerCmd::SyncDaemonPrefs { ..payload })`. Callers persist the
+    /// settings first, so a daemon restart still picks the values up.
+    pub(super) fn sync_daemon_prefs(&self) {
+        let now = crate::login::unix_now() as i64;
+        let _wire = crate::ipc::WireCmd::SyncDaemonPrefs {
+            epoch: crate::account_manager::account_epoch(),
+            enable_notifications: self.settings.enable_notifications,
+            sound: self.settings.play_notification_sound,
+            tray_bubble_mode: self.settings.tray_bubble_mode,
+            muted_threads: self.settings.muted_threads.clone(),
+            hidden_threads: self.settings.hidden_threads.clone(),
+            preview_hidden_threads: self.settings.preview_hidden_threads.clone(),
+            privacy_blockers: crate::ipc::PrivacyBlockers {
+                typing: self.settings.block_typing,
+                delivered: self.settings.block_delivered,
+                seen: self.settings.block_seen,
+            },
+            app_locked: self.app_locked,
+            hide_when_locked: self.app_lock_config.hide_notifications_when_locked,
+            dnd_until: if self.settings.dnd_active_at(now) {
+                self.settings.dnd_until
+            } else {
+                0
+            },
+        };
+    }
+
+    /// Apply a DND preset, persist it like sibling settings, and sync it.
+    pub(super) fn apply_dnd_preset(&mut self, preset: DndPreset) {
+        let now = crate::login::unix_now() as i64;
+        self.settings.dnd_until = compute_dnd_until(preset, now);
+        self.settings.save();
+        self.sync_daemon_prefs();
+    }
+
+    /// Toggle DND from the tray menu: clear it when active, else one hour.
+    pub(super) fn toggle_dnd_from_tray(&mut self) {
+        let preset = if self
+            .settings
+            .dnd_active_at(crate::login::unix_now() as i64)
+        {
+            DndPreset::None
+        } else {
+            DndPreset::OneHour
+        };
+        self.apply_dnd_preset(preset);
+        self.show_toast(preset.toast());
+    }
+
     /// Return `(title, body, avatar_url)` masked according to `self.should_mask_notifications()`.
     fn mask_notification_payload(
         &self,
@@ -5928,10 +6132,16 @@ impl ZaloGuiApp {
                         let mask_notifications = self.should_mask_notifications();
                         let mut new_incoming_alert = false;
                         let mut unread_changed = false;
-                        let mut chat_banners: Vec<(String, String)> = Vec::new();
+                        let mut chat_banners: Vec<(String, String, Option<String>)> =
+                            Vec::new();
                         let mut watch_toasts: Vec<String> = Vec::new();
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
                         let now_ts = crate::login::unix_now() as i64;
+                        if self.settings.normalize_dnd_at(now_ts) {
+                            self.settings.save();
+                            self.sync_daemon_prefs();
+                        }
+                        let dnd_active = self.settings.dnd_active_at(now_ts);
                         for mut nt in updates {
                             let settings_muted_until = crate::unread::active_mute_until(
                                 &self.settings.muted_threads,
@@ -5974,6 +6184,7 @@ impl ZaloGuiApp {
                                 #[cfg(windows)]
                                 if parked_live
                                     && !is_thread_muted
+                                    && !dnd_active
                                     && self.settings.enable_notifications
                                 {
                                     if let Some(tray) = &mut self.windows_tray {
@@ -6065,6 +6276,7 @@ impl ZaloGuiApp {
                                                     .entry(existing.id.clone())
                                                     .or_insert(0) += inc_cnt;
                                                 if !is_thread_muted
+                                                    && !dnd_active
                                                     && !parked
                                                     && !is_history_delivery
                                                 {
@@ -6092,6 +6304,9 @@ impl ZaloGuiApp {
                                                             unread_for_thread,
                                                             mask_notifications
                                                                 || existing_hidden_locked,
+                                                            self.settings
+                                                                .preview_hidden_threads
+                                                                .contains(&existing.id),
                                                             self.settings.tray_bubble_mode,
                                                             &self.sticker_textures,
                                                             &mut self.loading_stickers,
@@ -6189,6 +6404,7 @@ impl ZaloGuiApp {
                                 #[cfg(windows)]
                                 if parked_live
                                     && !is_thread_muted
+                                    && !dnd_active
                                     && self.settings.enable_notifications
                                 {
                                     if let Some(tray) = &mut self.windows_tray {
@@ -6231,6 +6447,7 @@ impl ZaloGuiApp {
                                 }
                                 if !parked
                                     && !is_thread_muted
+                                    && !dnd_active
                                     && inc_cnt > 0
                                     && (nt.id != active_tid || !is_focused)
                                 {
@@ -6248,6 +6465,9 @@ impl ZaloGuiApp {
                                             text_raw,
                                             inc_cnt,
                                             mask_notifications || nt_hidden_locked,
+                                            self.settings
+                                                .preview_hidden_threads
+                                                .contains(&nt.id),
                                             self.settings.tray_bubble_mode,
                                             &self.sticker_textures,
                                             &mut self.loading_stickers,
@@ -6272,14 +6492,16 @@ impl ZaloGuiApp {
                                 self.show_toast(toast);
                             }
                         }
-                        let notify = new_incoming_alert && self.settings.enable_notifications;
+                        let notify = new_incoming_alert
+                            && !dnd_active
+                            && self.settings.enable_notifications;
                         if notify {
                             // Remote: the daemon owns notification sound.
                             if !self.remote && self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
                             }
                             #[cfg(not(target_os = "windows"))]
-                            crate::os_notify::notify_chat_batch(&chat_banners);
+                            crate::os_notify::notify_chat_batch_tagged(&chat_banners);
                             #[cfg(target_os = "windows")]
                             self.notify_windows_tray();
                             ctx.request_repaint();
@@ -6883,7 +7105,12 @@ impl ZaloGuiApp {
                             crate::reactions::save_banner_mark(&uin, &next_state, generation)
                         });
                     }
-                    if !reaction_banners.is_empty() && reactions_notify_on {
+                    if !reaction_banners.is_empty()
+                        && reactions_notify_on
+                        && !self
+                            .settings
+                            .dnd_active_at(crate::login::unix_now() as i64)
+                    {
                         #[cfg(windows)]
                         if self.is_parked_in_windows_tray() {
                             if reactions_sound_on {
@@ -6896,8 +7123,13 @@ impl ZaloGuiApp {
                             reaction_banners
                                 .into_iter()
                                 .map(|(tid, title, avt, is_grp, body)| {
-                                    let (m_title, m_body, m_avt) =
+                                    let (m_title, mut m_body, m_avt) =
                                         self.mask_notification_payload(&title, &body, avt, 1);
+                                    if self.settings.preview_hidden_threads.contains(&tid)
+                                        && !self.should_mask_notifications()
+                                    {
+                                        m_body = PREVIEW_HIDDEN_BODY.to_owned();
+                                    }
                                     (tid, m_title, m_avt, is_grp, m_body)
                                 })
                                 .collect();
@@ -8730,8 +8962,23 @@ impl ZaloGuiApp {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(tray) = self.tray.as_mut() {
-            tray.set_state(self.unread_counts.values().sum(), in_background_mode());
+        {
+            if tray::take_dnd_toggle_request() {
+                let now = crate::login::unix_now() as i64;
+                if self.settings.normalize_dnd_at(now) {
+                    self.settings.save();
+                    self.sync_daemon_prefs();
+                }
+                self.toggle_dnd_from_tray();
+            }
+            if let Some(tray) = self.tray.as_mut() {
+                tray.set_state(
+                    self.unread_counts.values().sum(),
+                    in_background_mode(),
+                    self.settings
+                        .dnd_active_at(crate::login::unix_now() as i64),
+                );
+            }
         }
         if !self.app_locked
             && self.app_lock_config.enabled
@@ -10997,7 +11244,11 @@ impl ZaloGuiApp {
             .background_unread
             .entry(activity.uin.clone())
             .or_insert(0) += unread;
-        if self.settings.enable_notifications {
+        if self.settings.enable_notifications
+            && !self
+                .settings
+                .dnd_active_at(crate::login::unix_now() as i64)
+        {
             if !self.remote && self.settings.play_notification_sound {
                 crate::media::play_notification_chime();
             }
@@ -11795,6 +12046,7 @@ mod tray_bubble_tests {
             "Secret text",
             3,
             false,
+            false,
             TrayBubbleMode::Off,
             &textures,
             &mut loading,
@@ -11814,6 +12066,7 @@ mod tray_bubble_tests {
             "Secret text",
             3,
             false,
+            false,
             TrayBubbleMode::Simple,
             &textures,
             &mut loading,
@@ -11826,7 +12079,11 @@ mod tray_bubble_tests {
         assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
         assert_eq!(
             banners,
-            vec![("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string())]
+            vec![(
+                "ctdozlite".to_string(),
+                "Có 3 tin nhắn mới".to_string(),
+                Some("thread-1".to_string())
+            )]
         );
 
         // Full mode preserves sender and preview text.
@@ -11837,6 +12094,7 @@ mod tray_bubble_tests {
             "Alice",
             "Xin chào",
             2,
+            false,
             false,
             TrayBubbleMode::Full,
             &textures,
@@ -11849,5 +12107,98 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].2, Some("thread-1".to_string()));
+    }
+
+    #[test]
+    fn preview_hidden_banner_shows_name_hides_text_keeps_tag() {
+        let thread = Thread {
+            id: "thread-9".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        };
+        let textures = HashMap::new();
+        let mut loading = HashSet::new();
+        let failed = HashMap::new();
+
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Secret text",
+            1,
+            false,
+            true,
+            TrayBubbleMode::Full,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        let p = popup.expect("preview-hidden popup");
+        assert_eq!(p.thread_id, "thread-9");
+        assert_eq!(p.sender_name, "Alice");
+        assert_eq!(p.preview_text, PREVIEW_HIDDEN_BODY);
+        assert!(!p.preview_text.contains("Secret"));
+        assert_eq!(
+            banners,
+            vec![(
+                "Alice".to_string(),
+                PREVIEW_HIDDEN_BODY.to_string(),
+                Some("thread-9".to_string())
+            )]
+        );
+
+        let (title, body, tag) =
+            chat_banner_payload("Alice", "Secret text", "thread-9", true, true);
+        assert_eq!(title, "ctdozlite");
+        assert_eq!(body, PREVIEW_HIDDEN_BODY);
+        assert_eq!(tag, Some("thread-9".to_string()));
+    }
+
+    #[test]
+    fn dnd_presets_and_expiry() {
+        let now = 1_800_000_000;
+        assert_eq!(compute_dnd_until(DndPreset::None, now), 0);
+        assert_eq!(compute_dnd_until(DndPreset::OneHour, now), now + 3600);
+        assert_eq!(compute_dnd_until(DndPreset::FourHours, now), now + 14_400);
+
+        let until_8am = compute_dnd_until(DndPreset::Until8Am, now);
+        assert!(until_8am > now && until_8am <= now + 90_000);
+        {
+            use chrono::{Timelike, TimeZone};
+            let dt = chrono::Local
+                .timestamp_opt(until_8am, 0)
+                .single()
+                .expect("8AM target resolves locally");
+            assert_eq!(dt.hour(), 8);
+            assert_eq!(dt.minute(), 0);
+            assert_eq!(dt.second(), 0);
+        }
+
+        let mut settings = AppSettings::default();
+        assert!(!settings.dnd_active_at(now));
+        settings.dnd_until = now + 60;
+        assert!(settings.dnd_active_at(now));
+        assert!(!settings.normalize_dnd_at(now));
+        assert!(settings.normalize_dnd_at(now + 60));
+        assert_eq!(settings.dnd_until, 0);
+    }
+
+    #[test]
+    fn preview_hidden_and_dnd_settings_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.preview_hidden_threads.is_empty());
+        assert_eq!(legacy.dnd_until, 0);
+
+        let mut custom = AppSettings::default();
+        custom.preview_hidden_threads.insert("thread-1".to_string());
+        custom.dnd_until = 1_900_000_000;
+        let raw = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.preview_hidden_threads.contains("thread-1"));
+        assert_eq!(parsed.dnd_until, 1_900_000_000);
     }
 }

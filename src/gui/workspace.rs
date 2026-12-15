@@ -1936,6 +1936,7 @@ impl ZaloGuiApp {
                     ToggleUnread(String, bool, bool),
                     SetMute(String, bool, Option<i64>, String),
                     ToggleHide(String, bool, bool),
+                    TogglePreviewHidden(String, bool),
                     OpenSchedule(usize),
                     DeleteConv(usize, String, String, bool, String),
                     LeaveGroup(usize, String, String),
@@ -2031,6 +2032,8 @@ impl ZaloGuiApp {
                             );
                             let is_hidden = self.settings.hidden_threads.contains(&t.id)
                                 || t.presentation.hidden;
+                            let is_preview_hidden =
+                                self.settings.preview_hidden_threads.contains(&t.id);
                             let is_archived_now = self.is_thread_archived(&t.id, t.is_group);
                             let cur_label = self.settings.thread_labels.get(&t.id).cloned();
 
@@ -2720,6 +2723,28 @@ impl ZaloGuiApp {
                                     ui.close_menu();
                                 }
 
+                                let preview_hidden_label = if is_preview_hidden {
+                                    "Hiện xem trước tin nhắn"
+                                } else {
+                                    "Ẩn xem trước tin nhắn"
+                                };
+                                if context_menu_item(
+                                    ui,
+                                    Some(lucide::BELL),
+                                    preview_hidden_label,
+                                    pal,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    pending_ctx_action =
+                                        Some(ThreadCtxAction::TogglePreviewHidden(
+                                            tid_cl.clone(),
+                                            !is_preview_hidden,
+                                        ));
+                                    ui.close_menu();
+                                }
+
                                 if context_menu_item(
                                     ui,
                                     Some(lucide::CLOCK),
@@ -3179,6 +3204,19 @@ impl ZaloGuiApp {
                             } else {
                                 self.apply_hide_thread(tid, is_group, hide);
                             }
+                        }
+                        ThreadCtxAction::TogglePreviewHidden(tid, hidden) => {
+                            if hidden {
+                                self.settings.preview_hidden_threads.insert(tid);
+                                self.show_toast(
+                                    "🙈 Đã ẩn xem trước tin nhắn của hội thoại này",
+                                );
+                            } else {
+                                self.settings.preview_hidden_threads.remove(&tid);
+                                self.show_toast("👁 Đã hiện lại xem trước tin nhắn hội thoại");
+                            }
+                            self.settings.save();
+                            self.sync_daemon_prefs();
                         }
                         ThreadCtxAction::OpenSchedule(idx) => {
                             self.selected_thread_index = idx;

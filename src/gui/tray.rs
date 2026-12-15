@@ -15,6 +15,9 @@ const ICON_SIZES: [u32; 3] = [22, 32, 64];
 
 /// Set by the tray's "Thoát" item; the UI then quits instead of hiding to the tray.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Set by the tray's DND item; the owning loop (GUI update or daemon tick)
+/// toggles do-not-disturb and persists it.
+static DND_TOGGLE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Whether a tray host (StatusNotifierWatcher) currently shows our icon. Closing the
 /// window only hides it while this is true, so the user can always get it back.
 static HOST_ONLINE: AtomicBool = AtomicBool::new(false);
@@ -22,6 +25,11 @@ static HOST_ONLINE: AtomicBool = AtomicBool::new(false);
 /// Take (and clear) a pending "Thoát" request from the tray menu.
 pub fn take_quit_request() -> bool {
     QUIT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// Take (and clear) a pending DND toggle request from the tray menu.
+pub fn take_dnd_toggle_request() -> bool {
+    DND_TOGGLE_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
 /// `true` while the tray icon is shown by a host.
@@ -35,6 +43,8 @@ pub fn host_online() -> bool {
 pub struct TrayState {
     pub unread: usize,
     pub hidden: bool,
+    /// Whether do-not-disturb is currently active (reflected in the menu).
+    pub dnd_active: bool,
 }
 
 /// What "show the app" means for this process.
@@ -70,8 +80,12 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     /// Forward the state to the tray when it changed since the last call. Never blocks.
-    pub fn set_state(&mut self, unread: usize, hidden: bool) {
-        let state = TrayState { unread, hidden };
+    pub fn set_state(&mut self, unread: usize, hidden: bool, dnd_active: bool) {
+        let state = TrayState {
+            unread,
+            hidden,
+            dnd_active,
+        };
         if self.last_sent == Some(state) {
             return;
         }
@@ -111,6 +125,7 @@ fn spawn_with(target: ShowTarget) -> Option<TrayHandle> {
                     state: TrayState {
                         unread: 0,
                         hidden,
+                        dnd_active: false,
                     },
                     icons: render_icons(),
                     target,
@@ -157,10 +172,11 @@ struct AppTray {
 
 /// Tray title: the window is either on screen or hidden while the app runs on.
 fn title(state: TrayState) -> String {
-    if state.hidden {
-        "ctdozlite — đang chạy nền".into()
-    } else {
-        "ctdozlite".into()
+    match (state.hidden, state.dnd_active) {
+        (true, true) => "ctdozlite — đang chạy nền · DND".into(),
+        (true, false) => "ctdozlite — đang chạy nền".into(),
+        (false, true) => "ctdozlite · DND".into(),
+        (false, false) => "ctdozlite".into(),
     }
 }
 
@@ -171,10 +187,15 @@ fn status_line(state: TrayState) -> String {
     } else {
         "Đang mở"
     };
-    if state.unread > 0 {
+    let base = if state.unread > 0 {
         format!("{running} · {} tin nhắn chưa đọc", state.unread)
     } else {
         format!("{running} · không có tin nhắn mới")
+    };
+    if state.dnd_active {
+        format!("{base} · DND đang bật")
+    } else {
+        base
     }
 }
 
@@ -236,6 +257,19 @@ impl ksni::Tray for AppTray {
             }
             .into(),
             StandardItem {
+                label: if self.state.dnd_active {
+                    "Tắt không làm phiền (DND)".into()
+                } else {
+                    "Bật không làm phiền (DND) — 1 giờ".into()
+                },
+                activate: Box::new(|t: &mut Self| {
+                    DND_TOGGLE_REQUESTED.store(true, Ordering::Release);
+                    t.target.wake();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Thoát".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|t: &mut Self| {
@@ -265,6 +299,28 @@ impl ksni::Tray for AppTray {
         }
         // Keep running: the host may come back (extension reload, shell restart).
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dnd_state_is_reflected_in_title_and_status() {
+        let base = TrayState {
+            unread: 2,
+            hidden: false,
+            dnd_active: false,
+        };
+        let dnd = TrayState {
+            dnd_active: true,
+            ..base
+        };
+        assert!(!title(base).contains("DND"));
+        assert!(!status_line(base).contains("DND"));
+        assert!(title(dnd).contains("DND"));
+        assert!(status_line(dnd).contains("DND"));
     }
 }
 

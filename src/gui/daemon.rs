@@ -11,8 +11,8 @@ use super::{GuiEvent, GuiTx};
 use crate::session::Session;
 use crate::single_instance::InstanceGuard;
 use eframe::egui;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,16 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// A show intent is dropped after this many failed spawns, so a permanently
 /// failing request cannot block newer ones behind it.
 const MAX_SHOW_ATTEMPTS: u32 = 3;
+
+/// DND expiry shared by the daemon loop, the tray thread and the bridge
+/// consumer thread that owns [`Notifier`], so a tray toggle or a synced pref
+/// applies to the very next notification decision.
+static SHARED_DND_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+/// Whether a DND expiry suppresses notifications at `now_unix`.
+fn dnd_expiry_active(dnd_until: i64, now_unix: i64) -> bool {
+    dnd_until > now_unix
+}
 
 /// Run the app without a window until the tray (or a second launch) asks for it.
 ///
@@ -39,11 +49,22 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let _runtime = runtime.enter();
 
     let settings = super::AppSettings::load();
+    let now_s = crate::login::unix_now();
+    let initial_dnd = if settings.dnd_active_at(now_s) {
+        settings.dnd_until
+    } else {
+        0
+    };
+    SHARED_DND_UNTIL.store(initial_dnd, Ordering::Release);
     let notifier = Notifier {
         enabled: settings.enable_notifications,
         sound: settings.play_notification_sound,
         muted: settings.muted_threads,
         hidden: settings.hidden_threads,
+        preview_hidden: settings.preview_hidden_threads.clone(),
+        dnd_until: initial_dnd,
+        prefs_epoch: 0,
+        locked_mask: false,
         seen: HashMap::new(),
         primed: false,
         baseline_ts: 0,
@@ -186,8 +207,30 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             break;
         }
         #[cfg(target_os = "linux")]
-        if let Some(tray) = tray_handle.as_mut() {
-            tray.set_state(bridge.unread_total(), !bridge.client_attached());
+        {
+            let now_s = crate::login::unix_now();
+            let mut dnd_until = SHARED_DND_UNTIL.load(Ordering::Acquire);
+            if super::tray::take_dnd_toggle_request() {
+                dnd_until = if dnd_expiry_active(dnd_until, now_s) {
+                    0
+                } else {
+                    now_s + 3600
+                };
+                SHARED_DND_UNTIL.store(dnd_until, Ordering::Release);
+                persist_dnd_until(dnd_until);
+            }
+            if dnd_until != 0 && !dnd_expiry_active(dnd_until, now_s) {
+                dnd_until = 0;
+                SHARED_DND_UNTIL.store(0, Ordering::Release);
+                persist_dnd_until(0);
+            }
+            if let Some(tray) = tray_handle.as_mut() {
+                tray.set_state(
+                    bridge.unread_total(),
+                    !bridge.client_attached(),
+                    dnd_expiry_active(dnd_until, now_s),
+                );
+            }
         }
         std::thread::sleep(IDLE_WAIT);
         crate::mem_compact::trim_process_memory(false);
@@ -209,6 +252,15 @@ fn initial_account_info(session: &Session) -> Option<crate::ipc::AccountInfo> {
         expired: session.expired_at.is_some(),
         epoch: crate::account_manager::account_epoch(),
     })
+}
+
+/// Persist a tray-toggled DND expiry into `app_settings.json` (load, set,
+/// save) so other processes and daemon restarts see the same value.
+#[cfg(target_os = "linux")]
+fn persist_dnd_until(dnd_until: i64) {
+    let mut settings = super::AppSettings::load();
+    settings.dnd_until = dnd_until;
+    settings.save();
 }
 
 /// Normalize a pending open-thread target: empty/`"0"` ids name nothing.
@@ -283,8 +335,20 @@ pub(super) struct Notifier {
     sound: bool,
     /// Thread mutes saved in the settings, by thread id, as an expiry time.
     muted: HashMap<String, i64>,
-    /// Hidden conversations: their banners never show name or content.
-    hidden: std::collections::HashSet<String>,
+    /// Hidden conversations: their banners never show name or content, but
+    /// keep the thread-id tag so a click opens the right conversation.
+    hidden: HashSet<String>,
+    /// Preview-hidden conversations: banners show the thread name with a
+    /// generic body (no message text) and keep the thread-id tag.
+    preview_hidden: HashSet<String>,
+    /// Global DND expiry in unix seconds; 0 = off. Checked before every other
+    /// banner/sound decision in this notifier.
+    dnd_until: i64,
+    /// Highest `SyncDaemonPrefs` epoch applied; older syncs are ignored.
+    prefs_epoch: u64,
+    /// App locked with notification hiding on: banners keep the tag but mask
+    /// name and text.
+    locked_mask: bool,
     /// Last message timestamp seen per thread, to notify once per new message.
     ///
     /// A timestamp, not a message id: the same message can appear under a local
@@ -315,7 +379,46 @@ impl Notifier {
     /// both on). The IPC bridge snapshots this at startup to resume a daemon
     /// ring when the last viewer detaches mid-call.
     pub(super) fn ring_enabled(&self) -> bool {
-        self.enabled && self.sound
+        self.enabled
+            && self.sound
+            && !dnd_expiry_active(
+                SHARED_DND_UNTIL.load(Ordering::Acquire),
+                crate::login::unix_now(),
+            )
+    }
+
+    /// Apply one `SyncDaemonPrefs` payload. Returns false for a stale epoch,
+    /// which is dropped so an old snapshot cannot undo newer prefs.
+    pub(super) fn apply_prefs(&mut self, prefs: DaemonPrefs) -> bool {
+        if prefs.epoch < self.prefs_epoch {
+            return false;
+        }
+        self.prefs_epoch = prefs.epoch;
+        self.enabled = prefs.enable_notifications;
+        self.sound = prefs.sound;
+        self.muted = prefs.muted_threads;
+        self.hidden = prefs.hidden_threads;
+        self.preview_hidden = prefs.preview_hidden_threads;
+        self.locked_mask = prefs.app_locked && prefs.hide_when_locked;
+        self.dnd_until = prefs.dnd_until;
+        SHARED_DND_UNTIL.store(self.dnd_until, Ordering::Release);
+        let _ = self.dnd_active_at(crate::login::unix_now());
+        true
+    }
+
+    /// Whether DND is active at `now_unix`. The shared expiry wins, so a tray
+    /// toggle or synced pref applies immediately; an expired value clears
+    /// itself instead of suppressing forever.
+    fn dnd_active_at(&mut self, now_unix: i64) -> bool {
+        let shared = SHARED_DND_UNTIL.load(Ordering::Acquire);
+        if shared != self.dnd_until {
+            self.dnd_until = shared;
+        }
+        if self.dnd_until != 0 && !dnd_expiry_active(self.dnd_until, now_unix) {
+            self.dnd_until = 0;
+            SHARED_DND_UNTIL.store(0, Ordering::Release);
+        }
+        dnd_expiry_active(self.dnd_until, now_unix)
     }
 
     pub(super) fn handle(&mut self, event: &GuiEvent) {
@@ -329,7 +432,7 @@ impl Notifier {
                 is_video,
                 ..
             } => {
-                if self.enabled {
+                if self.enabled && !self.dnd_active_at(crate::login::unix_now()) {
                     // Ring unless a viewer is attached and rings in-app; the
                     // OS call banner still sends (ADR 0005, D7).
                     if self.sound && !super::ipc_bridge::gui_attached() {
@@ -353,7 +456,23 @@ impl Notifier {
     }
 
     fn on_snapshot(&mut self, threads: &[crate::chat::Thread]) {
-        let now = crate::login::unix_now();
+        let banners = self.collect_banners(threads, crate::login::unix_now());
+        if self.enabled && !banners.is_empty() {
+            if self.sound {
+                crate::media::play_notification_chime();
+            }
+            crate::os_notify::notify_chat_batch_tagged(&banners);
+        }
+    }
+
+    /// Build the chat banners for one snapshot, applying every suppression in
+    /// order (DND first) while still advancing the seen/baseline bookkeeping.
+    fn collect_banners(
+        &mut self,
+        threads: &[crate::chat::Thread],
+        now: i64,
+    ) -> Vec<(String, String, Option<String>)> {
+        let dnd_active = self.dnd_active_at(now);
         let mut banners: Vec<(String, String, Option<String>)> = Vec::new();
         for thread in threads {
             let Some(last) = thread.messages.last() else {
@@ -393,14 +512,17 @@ impl Notifier {
             {
                 continue;
             }
+            if dnd_active {
+                continue;
+            }
             if crate::unread::is_thread_muted(&self.muted, thread, now) {
                 continue;
             }
             if self.hidden.contains(&thread.id) {
                 banners.push((
                     "ctdozlite".to_owned(),
-                    "Bạn có thông báo mới".to_owned(),
-                    None,
+                    super::PREVIEW_HIDDEN_BODY.to_owned(),
+                    Some(thread.id.clone()),
                 ));
                 continue;
             }
@@ -409,16 +531,245 @@ impl Notifier {
             } else {
                 crate::os_notify::compact_text(&last.text, 120)
             };
-            banners.push((thread.name.clone(), body, Some(thread.id.clone())));
+            banners.push(super::chat_banner_payload(
+                &thread.name,
+                &body,
+                &thread.id,
+                self.locked_mask,
+                self.preview_hidden.contains(&thread.id),
+            ));
         }
         if self.baselined {
             self.primed = true;
         }
-        if self.enabled && !banners.is_empty() {
-            if self.sound {
-                crate::media::play_notification_chime();
-            }
-            crate::os_notify::notify_chat_batch_tagged(&banners);
+        banners
+    }
+}
+
+/// The subset of a `SyncDaemonPrefs` payload that the daemon notifier applies.
+///
+/// Field-for-field with the wire spec for these entries so the bridge can fill
+/// it straight from `WireCmd::SyncDaemonPrefs`; the tray bubble mode and
+/// privacy blockers stay with the bridge/worker, which own those behaviors.
+#[derive(Debug, Clone)]
+pub(super) struct DaemonPrefs {
+    epoch: u64,
+    enable_notifications: bool,
+    sound: bool,
+    muted_threads: HashMap<String, i64>,
+    hidden_threads: HashSet<String>,
+    preview_hidden_threads: HashSet<String>,
+    app_locked: bool,
+    hide_when_locked: bool,
+    dnd_until: i64,
+}
+
+impl DaemonPrefs {
+    fn from_wire(cmd: &crate::ipc::WireCmd) -> Option<Self> {
+        let crate::ipc::WireCmd::SyncDaemonPrefs {
+            epoch,
+            enable_notifications,
+            sound,
+            muted_threads,
+            hidden_threads,
+            preview_hidden_threads,
+            app_locked,
+            hide_when_locked,
+            dnd_until,
+            ..
+        } = cmd
+        else {
+            return None;
+        };
+        Some(Self {
+            epoch: *epoch,
+            enable_notifications: *enable_notifications,
+            sound: *sound,
+            muted_threads: muted_threads.clone(),
+            hidden_threads: hidden_threads.clone(),
+            preview_hidden_threads: preview_hidden_threads.clone(),
+            app_locked: *app_locked,
+            hide_when_locked: *hide_when_locked,
+            dnd_until: *dnd_until,
+        })
+    }
+}
+
+/// Apply a `SyncDaemonPrefs` wire command to the daemon notifier.
+///
+/// Returns `false` for any other command, so the bridge can fall through to
+/// the worker dispatch; a prefs command is consumed here and never forwarded.
+/// The IPC bridge calls this once the daemon-prefs-sync slice lands, hence the
+/// dead-code allowance on this branch alone.
+#[allow(dead_code)]
+pub(super) fn apply_wire_prefs(notifier: &mut Notifier, cmd: &crate::ipc::WireCmd) -> bool {
+    match DaemonPrefs::from_wire(cmd) {
+        Some(prefs) => {
+            notifier.apply_prefs(prefs);
+            true
         }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{ChatMessage, Thread};
+
+    /// Serializes tests that share `SHARED_DND_UNTIL` (tests run in parallel),
+    /// and starts each one from a clean expiry.
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        SHARED_DND_UNTIL.store(0, Ordering::Release);
+        guard
+    }
+
+    fn notifier() -> Notifier {
+        Notifier {
+            enabled: true,
+            sound: true,
+            muted: HashMap::new(),
+            hidden: HashSet::new(),
+            preview_hidden: HashSet::new(),
+            dnd_until: 0,
+            prefs_epoch: 0,
+            locked_mask: false,
+            seen: HashMap::new(),
+            primed: true,
+            baseline_ts: 0,
+            baselined: true,
+            since_ms: 0,
+        }
+    }
+
+    fn prefs(epoch: u64, dnd_until: i64) -> DaemonPrefs {
+        DaemonPrefs {
+            epoch,
+            enable_notifications: true,
+            sound: false,
+            muted_threads: HashMap::from([("muted".to_string(), i64::MAX)]),
+            hidden_threads: HashSet::from(["hidden".to_string()]),
+            preview_hidden_threads: HashSet::from(["preview".to_string()]),
+            app_locked: false,
+            hide_when_locked: false,
+            dnd_until,
+        }
+    }
+
+    fn incoming(text: &str) -> Thread {
+        Thread {
+            id: "t1".into(),
+            name: "Alice".into(),
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                sender: "Alice".into(),
+                text: text.into(),
+                ts: crate::login::unix_now() * 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn apply_prefs_sets_fields_and_ignores_stale_epoch() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier();
+        assert!(n.apply_prefs(prefs(7, now + 3600)));
+        assert!(!n.sound);
+        assert!(n.preview_hidden.contains("preview"));
+        assert!(n.hidden.contains("hidden"));
+        assert!(n.apply_prefs(prefs(7, now + 7200)));
+        assert!(!n.apply_prefs(prefs(6, 0)));
+        assert_eq!(n.prefs_epoch, 7);
+        assert!(n.dnd_until > now);
+    }
+
+    #[test]
+    fn wire_prefs_reach_the_notifier() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier();
+        let cmd = crate::ipc::WireCmd::SyncDaemonPrefs {
+            epoch: 3,
+            enable_notifications: false,
+            sound: false,
+            tray_bubble_mode: crate::gui::TrayBubbleMode::Off,
+            muted_threads: HashMap::new(),
+            hidden_threads: HashSet::new(),
+            preview_hidden_threads: HashSet::from(["t1".to_string()]),
+            privacy_blockers: crate::ipc::PrivacyBlockers::default(),
+            app_locked: true,
+            hide_when_locked: true,
+            dnd_until: now + 60,
+        };
+        assert!(apply_wire_prefs(&mut n, &cmd));
+        assert!(!n.enabled);
+        assert!(n.preview_hidden.contains("t1"));
+        assert!(n.locked_mask);
+        assert!(n.dnd_until > now);
+        assert!(!apply_wire_prefs(&mut n, &crate::ipc::WireCmd::EndCall));
+    }
+
+    #[test]
+    fn dnd_suppresses_banners_then_expires() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier();
+        n.dnd_until = now + 60;
+        SHARED_DND_UNTIL.store(n.dnd_until, Ordering::Release);
+        assert!(n.collect_banners(&[incoming("xin chào")], now).is_empty());
+
+        n.dnd_until = now - 1;
+        SHARED_DND_UNTIL.store(n.dnd_until, Ordering::Release);
+        let mut second = incoming("tin mới");
+        second.messages[0].ts += 1000;
+        let banners = n.collect_banners(&[second], now);
+        assert_eq!(banners.len(), 1);
+        assert_eq!(n.dnd_until, 0);
+    }
+
+    #[test]
+    fn preview_hidden_keeps_name_and_tag_without_text() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier();
+        n.preview_hidden.insert("t1".to_string());
+        let banners = n.collect_banners(&[incoming("bí mật")], now);
+        assert_eq!(
+            banners,
+            vec![(
+                "Alice".to_string(),
+                super::super::PREVIEW_HIDDEN_BODY.to_string(),
+                Some("t1".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn hidden_banner_keeps_thread_tag() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier();
+        n.hidden.insert("t1".to_string());
+        let banners = n.collect_banners(&[incoming("bí mật")], now);
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].2, Some("t1".to_string()));
+        assert!(!banners[0].1.contains("bí mật"));
+    }
+
+    #[test]
+    fn locked_mask_hides_text_but_keeps_tag() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier();
+        n.locked_mask = true;
+        let banners = n.collect_banners(&[incoming("bí mật")], now);
+        assert_eq!(banners[0].0, "ctdozlite");
+        assert!(!banners[0].1.contains("bí mật"));
+        assert_eq!(banners[0].2, Some("t1".to_string()));
     }
 }

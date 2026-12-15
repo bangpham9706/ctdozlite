@@ -117,6 +117,14 @@ pub struct AccountInfo {
     pub epoch: u64,
 }
 
+/// Privacy blockers mirrored to the daemon with the rest of its prefs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyBlockers {
+    pub typing: bool,
+    pub delivered: bool,
+    pub seen: bool,
+}
+
 /// Commands the GUI viewer may send to the daemon (M1 allowlist).
 ///
 /// Tagged with `"type"` rather than `"t"` because it nests inside the
@@ -169,6 +177,22 @@ pub enum WireCmd {
     SetCallMediaState {
         is_on_mic: bool,
         is_on_cam: bool,
+    },
+    /// Daemon-owner prefs sync: replaces the daemon Notifier's notification
+    /// inputs (and the worker-side privacy flags) so daemon banners match the
+    /// GUI settings live. `dnd_until` is unix seconds, 0 = off.
+    SyncDaemonPrefs {
+        epoch: u64,
+        enable_notifications: bool,
+        sound: bool,
+        tray_bubble_mode: crate::gui::TrayBubbleMode,
+        muted_threads: HashMap<String, i64>,
+        hidden_threads: HashSet<String>,
+        preview_hidden_threads: HashSet<String>,
+        privacy_blockers: PrivacyBlockers,
+        app_locked: bool,
+        hide_when_locked: bool,
+        dnd_until: i64,
     },
 }
 
@@ -245,6 +269,21 @@ impl std::fmt::Debug for WireCmd {
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
                 .finish(),
+            WireCmd::SyncDaemonPrefs {
+                epoch,
+                dnd_until,
+                muted_threads,
+                hidden_threads,
+                preview_hidden_threads,
+                ..
+            } => f
+                .debug_struct("SyncDaemonPrefs")
+                .field("epoch", epoch)
+                .field("dnd_until", dnd_until)
+                .field("muted", &muted_threads.len())
+                .field("hidden", &hidden_threads.len())
+                .field("preview_hidden", &preview_hidden_threads.len())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -1157,6 +1196,8 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_mic,
             is_on_cam,
         },
+        // SHELL-STUB: the bridge intercepts this one (daemon::apply_wire_prefs).
+        WireCmd::SyncDaemonPrefs { .. } => WorkerCmd::RefreshThreads,
     }
 }
 
@@ -2001,6 +2042,23 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::SyncDaemonPrefs {
+                epoch: 7,
+                enable_notifications: true,
+                sound: false,
+                tray_bubble_mode: crate::gui::TrayBubbleMode::Simple,
+                muted_threads: HashMap::from([("t1".to_string(), 1_900_000_000)]),
+                hidden_threads: HashSet::from(["t2".to_string()]),
+                preview_hidden_threads: HashSet::from(["t3".to_string()]),
+                privacy_blockers: PrivacyBlockers {
+                    typing: true,
+                    delivered: false,
+                    seen: true,
+                },
+                app_locked: false,
+                hide_when_locked: true,
+                dnd_until: 1_900_000_000,
+            },
         ]
     }
 
@@ -2050,7 +2108,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
