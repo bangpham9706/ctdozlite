@@ -13,7 +13,7 @@ use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -1512,8 +1512,10 @@ fn drain_stale_udp_packets(sock: Option<&tokio::net::UdpSocket>) -> (usize, Vec<
 /// leftovers, and carry the media slot that owns the socket they arrived on.
 struct InboxEntry {
     at: std::time::Instant,
-    /// Media slot owning the source socket; `None` when the producer cannot name it.
-    owner: Option<u16>,
+    /// Cell naming the media slot that owns the source socket; `None` when the producer
+    /// cannot name it. A group leg learns its slot only after the successful dials are
+    /// ranked, so the owner is resolved when the entry is drained, not when it arrives.
+    owner: Option<Arc<AtomicU16>>,
     pkt: Vec<u8>,
 }
 
@@ -1532,10 +1534,17 @@ pub fn push_rtcp_inbox(pkt: &[u8]) {
 /// Queue a datagram read from `slot`'s sockets. Prefer this over [`push_rtcp_inbox`] so group
 /// legs never drain each other's media.
 pub fn push_rtcp_inbox_for_slot(slot: u16, pkt: &[u8]) {
-    push_rtcp_inbox_entry(Some(slot), pkt);
+    push_rtcp_inbox_entry(Some(Arc::new(AtomicU16::new(slot))), pkt);
 }
 
-fn push_rtcp_inbox_entry(owner: Option<u16>, pkt: &[u8]) {
+/// Queue a datagram read from a socket whose media slot is assigned later. The entry is
+/// routed by the cell's value at drain time, so a leg promoted to another slot (or ranked
+/// after a failed earlier dial) still reaches its own media loop.
+pub fn push_rtcp_inbox_for_slot_cell(cell: &Arc<AtomicU16>, pkt: &[u8]) {
+    push_rtcp_inbox_entry(Some(cell.clone()), pkt);
+}
+
+fn push_rtcp_inbox_entry(owner: Option<Arc<AtomicU16>>, pkt: &[u8]) {
     if let Ok(mut q) = RTCP_INBOX.lock() {
         if q.len() >= RTCP_INBOX_MAX {
             q.pop_front();
@@ -1605,7 +1614,11 @@ fn drain_rtcp_inbox(slot: u16) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut kept = VecDeque::with_capacity(q.len());
     while let Some(entry) = q.pop_front() {
-        if entry.owner.map_or(slot == 0, |owner| owner == slot) {
+        if entry
+            .owner
+            .as_ref()
+            .map_or(slot == 0, |owner| owner.load(Ordering::Relaxed) == slot)
+        {
             out.push(entry.pkt);
         } else {
             kept.push_back(entry);
@@ -6300,11 +6313,12 @@ impl UploadBatchProgress {
 mod ingress_routing_tests {
     use super::{
         build_video_rtcp_report, discard_rtcp_inbox_older_than, drain_rtcp_inbox,
-        pli_target_ssrc, push_rtcp_inbox, push_rtcp_inbox_for_slot, relay_header_token,
-        relay_token_decision, slot_generation_is_current, video_report_block, video_report_target,
-        CamAuSender, RelayTokenAction, RxStats, CAM_AU_QUEUE_DEPTH, RTCP_INBOX,
+        pli_target_ssrc, push_rtcp_inbox, push_rtcp_inbox_for_slot,
+        push_rtcp_inbox_for_slot_cell, relay_header_token, relay_token_decision,
+        slot_generation_is_current, video_report_block, video_report_target, CamAuSender,
+        RelayTokenAction, RxStats, CAM_AU_QUEUE_DEPTH, RTCP_INBOX,
     };
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
 
     static INBOX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -6365,7 +6379,6 @@ mod ingress_routing_tests {
     #[test]
     fn inbox_entries_are_drained_only_by_their_owning_slot() {
         let _guard = locked_inbox();
-        // call.rs tags the primary leg 0 and extra legs idx + 1.
         push_rtcp_inbox_for_slot(0, b"primary");
         push_rtcp_inbox_for_slot(1, b"leg-1");
         push_rtcp_inbox_for_slot(2, b"leg-2");
@@ -6373,6 +6386,16 @@ mod ingress_routing_tests {
         assert_eq!(drain_rtcp_inbox(2), vec![b"leg-2".to_vec()]);
         assert_eq!(drain_rtcp_inbox(0), vec![b"primary".to_vec()]);
         assert!(drain_rtcp_inbox(1).is_empty());
+    }
+
+    #[test]
+    fn inbox_tag_resolves_to_the_slot_assigned_after_the_probe() {
+        let _guard = locked_inbox();
+        let leg = Arc::new(AtomicU16::new(u16::MAX));
+        push_rtcp_inbox_for_slot_cell(&leg, b"candidate-1");
+        leg.store(0, Ordering::Relaxed);
+        assert!(drain_rtcp_inbox(1).is_empty());
+        assert_eq!(drain_rtcp_inbox(0), vec![b"candidate-1".to_vec()]);
     }
 
     #[test]

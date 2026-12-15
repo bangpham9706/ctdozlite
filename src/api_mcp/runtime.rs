@@ -49,10 +49,11 @@ const VOIP_LOG_TAIL_MAX_BYTES: u64 = 256 * 1024;
 const VOIP_LOG_LINE_MAX_CHARS: usize = 400;
 /// Newest RTCP report blocks kept by `zalo_call_media_stats`.
 const VOIP_LOG_RTCP_BLOCKS_MAX: usize = 20;
-/// VoIP log tags an MCP caller may request.
+/// VoIP log tags an MCP caller may request. Tags match exactly, so `SIG` does not
+/// cover the directional `SIG<`/`SIG>` lines.
 const VOIP_LOG_KNOWN_TAGS: &[&str] = &[
-    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "CALL", "ADAPT", "CODEC", "LPDEC",
-    "PLI", "TXST", "VAUD", "VCAM", "VDEC", "VSR",
+    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "SIG<", "SIG>", "CALL", "ADAPT",
+    "CODEC", "LPDEC", "PLI", "TXST", "VAUD", "VCAM", "VDEC", "VSR", "EVT", "VCALL", "ZRTP",
 ];
 /// VoIP log tags returned when the caller does not choose any.
 const VOIP_LOG_DEFAULT_TAGS: &[&str] = &["SIG", "STAT", "CALL"];

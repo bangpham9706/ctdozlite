@@ -3880,9 +3880,10 @@ enum IncomingCallAbsorb {
 
 /// Absorbs a repeated or voice→video `IncomingCall` for the overlay already on screen:
 /// one window keeps its lifecycle state and only the media kind is upgraded. The engine
-/// reports the real call id, so a connected outgoing overlay created with id 0 adopts it
-/// here and later matches work; an unconnected id-0 overlay is a different invite and
-/// still rings. A connected overlay is never replaced by a ringing one.
+/// reports the real call id, so a connected overlay adopts it even when it was created
+/// with id 0 or kept an id from before a leg swap; an unconnected overlay with another id
+/// is a different invite and still rings. A connected overlay is never replaced by a
+/// ringing one.
 fn absorb_incoming_call_replay(
     call: &mut ActiveCallOverlay,
     call_id: i64,
@@ -3893,9 +3894,8 @@ fn absorb_incoming_call_replay(
         return IncomingCallAbsorb::None;
     }
     let same_call = call_id != 0 && call.call_id == call_id;
-    let unknown_id_connected_peer =
-        call.call_id == 0 && call_id != 0 && call.connected && call.partner_id == caller_id;
-    if !same_call && !unknown_id_connected_peer {
+    let connected_peer = call.connected && call_id != 0 && call.partner_id == caller_id;
+    if !same_call && !connected_peer {
         return IncomingCallAbsorb::None;
     }
     call.call_id = call_id;
@@ -3923,17 +3923,15 @@ fn video_upgrade_answer(call_id: i64) -> WorkerCmd {
 
 /// Pre-connect watchdog: a ringing/connecting call older than this is closed.
 const CALL_CONNECT_WATCHDOG: Duration = Duration::from_secs(120);
-/// Hard cap for a connected call whose terminal event was missed.
-const CALL_MAX_WATCHDOG: Duration = Duration::from_secs(6 * 60 * 60);
 /// Post-error linger: the rejection dialog stays readable but never hangs.
 const CALL_ERROR_WATCHDOG: Duration = Duration::from_secs(30);
 
-/// Watchdog deadline for an overlay phase, measured from its anchor.
-fn call_watchdog_timeout(has_error: bool, connected: bool) -> Duration {
+/// Watchdog deadline for an overlay phase, measured from its anchor. A live connected
+/// call is never on the watchdog (see [`call_watchdog_keeps_live_call`]), so only the
+/// pre-connect and post-error phases need a deadline.
+fn call_watchdog_timeout(has_error: bool) -> Duration {
     if has_error {
         CALL_ERROR_WATCHDOG
-    } else if connected {
-        CALL_MAX_WATCHDOG
     } else {
         CALL_CONNECT_WATCHDOG
     }
@@ -6078,7 +6076,7 @@ impl ZaloGuiApp {
         if call_watchdog_keeps_live_call(has_error, connected) {
             return;
         }
-        if call.watchdog_elapsed() < call_watchdog_timeout(has_error, connected) {
+        if call.watchdog_elapsed() < call_watchdog_timeout(has_error) {
             return;
         }
         if !has_error {
@@ -6094,11 +6092,7 @@ impl ZaloGuiApp {
             true,
         );
         if !has_error {
-            self.show_toast(if connected {
-                "Đã kết thúc cuộc gọi do quá thời lượng tối đa"
-            } else {
-                "Cuộc gọi không phản hồi"
-            });
+            self.show_toast("Cuộc gọi không phản hồi");
         }
         ctx.request_repaint();
     }
@@ -10635,15 +10629,26 @@ impl ZaloGuiApp {
                         .unwrap_or(IncomingCallAbsorb::None);
                     match absorb {
                         IncomingCallAbsorb::VideoUpgrade => {
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(video_upgrade_answer(call_id));
+                            let sent = WORKER_TX
+                                .get()
+                                .is_some_and(|tx| tx.send(video_upgrade_answer(call_id)).is_ok());
+                            if sent {
+                                crate::call::trace_line(
+                                    "VIDEO_UPGRADE",
+                                    format!("auto-ack call_id={call_id} camera=off"),
+                                );
+                                self.status_msg =
+                                    "Đã nhận luồng video từ đối phương (camera vẫn tắt)".into();
+                            } else {
+                                crate::call::trace_line(
+                                    "VIDEO_UPGRADE",
+                                    format!(
+                                        "auto-ack call_id={call_id} failed: worker channel unavailable"
+                                    ),
+                                );
+                                self.status_msg =
+                                    "⚠️ Không gửi được xác nhận video tới cuộc gọi".into();
                             }
-                            crate::call::trace_line(
-                                "VIDEO_UPGRADE",
-                                format!("auto-ack call_id={call_id} camera=off"),
-                            );
-                            self.status_msg =
-                                "Đã nhận luồng video từ đối phương (camera vẫn tắt)".into();
                             ctx.request_repaint();
                             continue;
                         }
@@ -16389,10 +16394,8 @@ mod call_lifecycle_tests {
 
     #[test]
     fn watchdog_is_bounded_per_phase() {
-        assert_eq!(call_watchdog_timeout(false, false), CALL_CONNECT_WATCHDOG);
-        assert_eq!(call_watchdog_timeout(false, true), CALL_MAX_WATCHDOG);
-        assert_eq!(call_watchdog_timeout(true, true), CALL_ERROR_WATCHDOG);
-        assert!(CALL_CONNECT_WATCHDOG < CALL_MAX_WATCHDOG);
+        assert_eq!(call_watchdog_timeout(false), CALL_CONNECT_WATCHDOG);
+        assert_eq!(call_watchdog_timeout(true), CALL_ERROR_WATCHDOG);
         assert!(CALL_CONNECT_WATCHDOG <= Duration::from_secs(180));
         assert!(CALL_ERROR_WATCHDOG <= Duration::from_secs(60));
     }
@@ -16448,6 +16451,23 @@ mod call_lifecycle_tests {
             IncomingCallAbsorb::Replay
         );
         assert_eq!(dial.call_id, 7);
+    }
+
+    #[test]
+    fn connected_overlay_adopts_the_call_id_after_a_leg_swap() {
+        let mut call = overlay(7, false);
+        call.is_incoming_ringing = false;
+        call.connected = true;
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 9, "u1", true),
+            IncomingCallAbsorb::VideoUpgrade
+        );
+        assert_eq!(call.call_id, 9);
+        assert!(call.is_video);
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 9, "u1", true),
+            IncomingCallAbsorb::Replay
+        );
     }
 
     #[test]
