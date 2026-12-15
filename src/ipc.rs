@@ -170,6 +170,9 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    CancelDownload {
+        id: u64,
+    },
 }
 
 impl std::fmt::Debug for WireCmd {
@@ -244,6 +247,10 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("SetCallMediaState")
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
+                .finish(),
+            WireCmd::CancelDownload { id } => f
+                .debug_struct("CancelDownload")
+                .field("id", id)
                 .finish(),
         }
     }
@@ -387,6 +394,51 @@ pub enum WireEvent {
         code: i64,
         reason: String,
     },
+    DownloadProgress {
+        id: u64,
+        name: String,
+        downloaded: u64,
+        total: Option<u64>,
+        percent: Option<u8>,
+    },
+    DownloadFinished {
+        id: u64,
+        outcome: WireDownloadOutcome,
+    },
+}
+
+/// Wire form of [`crate::gui::DownloadOutcome`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireDownloadOutcome {
+    Saved { file_name: String, path: String },
+    Cancelled,
+    Failed { error: String },
+}
+
+impl From<&crate::gui::DownloadOutcome> for WireDownloadOutcome {
+    fn from(outcome: &crate::gui::DownloadOutcome) -> Self {
+        match outcome {
+            crate::gui::DownloadOutcome::Saved { file_name, path } => Self::Saved {
+                file_name: file_name.clone(),
+                path: path.clone(),
+            },
+            crate::gui::DownloadOutcome::Cancelled => Self::Cancelled,
+            crate::gui::DownloadOutcome::Failed(error) => Self::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+}
+
+impl From<WireDownloadOutcome> for crate::gui::DownloadOutcome {
+    fn from(outcome: WireDownloadOutcome) -> Self {
+        match outcome {
+            WireDownloadOutcome::Saved { file_name, path } => Self::Saved { file_name, path },
+            WireDownloadOutcome::Cancelled => Self::Cancelled,
+            WireDownloadOutcome::Failed { error } => Self::Failed(error),
+        }
+    }
 }
 
 impl WireEvent {
@@ -610,6 +662,23 @@ impl WireEvent {
             GuiEvent::CallRejected { code, reason } => WireEvent::CallRejected {
                 code: *code,
                 reason: reason.clone(),
+            },
+            GuiEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            } => WireEvent::DownloadProgress {
+                id: *id,
+                name: name.clone(),
+                downloaded: *downloaded,
+                total: *total,
+                percent: *percent,
+            },
+            GuiEvent::DownloadFinished { id, outcome } => WireEvent::DownloadFinished {
+                id: *id,
+                outcome: outcome.into(),
             },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
@@ -897,6 +966,23 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            } => GuiEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            },
+            WireEvent::DownloadFinished { id, outcome } => GuiEvent::DownloadFinished {
+                id,
+                outcome: outcome.into(),
+            },
         }
     }
 
@@ -934,7 +1020,9 @@ impl WireEvent {
             | WireEvent::HistoryStatusUpdate { .. }
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
-            | WireEvent::CallRejected { .. } => None,
+            | WireEvent::CallRejected { .. }
+            | WireEvent::DownloadProgress { .. }
+            | WireEvent::DownloadFinished { .. } => None,
         }
     }
 }
@@ -1013,6 +1101,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::CancelDownload { id } => WireCmd::CancelDownload { id: *id },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1157,6 +1246,7 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_mic,
             is_on_cam,
         },
+        WireCmd::CancelDownload { id } => WorkerCmd::CancelDownload { id },
     }
 }
 
@@ -1956,6 +2046,20 @@ mod tests {
                 code: 486,
                 reason: "bận".to_string(),
             },
+            WireEvent::DownloadProgress {
+                id: 7,
+                name: "video.mp4".to_string(),
+                downloaded: 2048,
+                total: Some(4096),
+                percent: Some(50),
+            },
+            WireEvent::DownloadFinished {
+                id: 7,
+                outcome: WireDownloadOutcome::Saved {
+                    file_name: "video.mp4".to_string(),
+                    path: "/home/user/Downloads/video.mp4".to_string(),
+                },
+            },
         ]
     }
 
@@ -2001,6 +2105,7 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::CancelDownload { id: 7 },
         ]
     }
 
@@ -2041,7 +2146,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2050,7 +2155,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
