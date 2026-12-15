@@ -518,6 +518,16 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
+        // Restore saved bounds before mapping; the first frame clamps them.
+        if !hidden {
+            if let Some(geometry) = background::persisted_window_geometry() {
+                if geometry.is_sane() {
+                    viewport = viewport
+                        .with_inner_size([geometry.width, geometry.height])
+                        .with_position([geometry.x, geometry.y]);
+                }
+            }
+        }
         // A hidden launch starts 1x1: eframe maps the window for one frame
         // before hiding it. Without a session it stays visible for QR login,
         // and a visible remote viewer keeps the normal restore size.
