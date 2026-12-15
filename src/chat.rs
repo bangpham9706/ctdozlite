@@ -217,6 +217,10 @@ pub struct ChatMessage {
     /// reserve the final size before the thumbnail loads, so the list does not jump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_size: Option<[u32; 2]>,
+    /// Video length in milliseconds, parsed from the incoming `content.params.duration`
+    /// or the outgoing ffmpeg/MP4 probe. One shape for both directions; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_duration_ms: Option<u64>,
     /// Bản dịch hiển thị dưới tin gốc (session-only, không persist).
     #[serde(skip)]
     pub translation: Option<String>,
@@ -369,11 +373,18 @@ impl ChatMessage {
         if gained_media_size {
             self.media_size = incoming.media_size;
         }
+        let gained_media_duration = allows_media
+            && self.media_duration_ms.is_none()
+            && incoming.media_duration_ms.is_some();
+        if gained_media_duration {
+            self.media_duration_ms = incoming.media_duration_ms;
+        }
         self.delivery = self.delivery.merge(incoming.delivery);
         gained_media_group
             || notice_text_changed
             || gained_oa_card
             || gained_media_size
+            || gained_media_duration
             || previous_mentions != self.resolved_mention_uids
             || before
                 != (
@@ -1896,6 +1907,9 @@ pub fn merge_thread_into(
                 if existing_msg.media_size.is_none() && msg.media_size.is_some() {
                     existing_msg.media_size = msg.media_size;
                 }
+                if existing_msg.media_duration_ms.is_none() && msg.media_duration_ms.is_some() {
+                    existing_msg.media_duration_ms = msg.media_duration_ms;
+                }
                 if existing_msg.media_group.is_none() && msg.media_group.is_some() {
                     existing_msg.media_group = msg.media_group;
                 }
@@ -3074,6 +3088,30 @@ pub fn video_size_from_content(content: &Value) -> Option<[u32; 2]> {
     params_size(content, "video_width", "video_height")
 }
 
+/// Read a video's declared length from message content (`duration`/`dur`, milliseconds -
+/// the unit Zalo's web client and our own video forward params use). Accepts both shapes seen
+/// in the tree: `content.params.duration` on the live wire and a top-level `content.duration`
+/// from Sync V2 normalization. Returns `None` unless positive.
+pub fn video_duration_ms_from_content(content: &Value) -> Option<u64> {
+    let pick = |v: &Value| -> Option<u64> {
+        v.as_u64()
+            .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+            .or_else(|| v.as_f64().map(|f| f.round() as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    };
+    let params = content_params(content);
+    let root = parse_embedded_json(content);
+    params
+        .as_ref()
+        .and_then(|p| p.get("duration").or_else(|| p.get("dur")).and_then(pick))
+        .or_else(|| {
+            root.as_ref()
+                .and_then(|r| r.get("duration").or_else(|| r.get("dur")))
+                .and_then(pick)
+        })
+        .filter(|&n| n > 0)
+}
+
 fn params_size(content: &Value, width_key: &str, height_key: &str) -> Option<[u32; 2]> {
     let params = content_params(content)?;
     let dim = |key: &str| -> Option<u32> {
@@ -3276,7 +3314,7 @@ fn probe_mp4_metadata_from_file(path: &std::path::Path) -> Option<(u64, u32, u32
     None
 }
 
-fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
+pub(crate) fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
     if let Some((dur, w, h)) = probe_mp4_metadata_from_file(path) {
         return (
             dur,
@@ -4146,8 +4184,10 @@ pub async fn send_attachment_item(
         }
     }
 
+    let mut sent_video_meta: (u64, u32, u32) = (0, 0, 0);
     if is_video && !file_url.is_empty() {
         let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path);
+        sent_video_meta = (duration_ms, vid_w, vid_h);
         let thumb_url = match generate_video_thumbnail_jpeg(file_path, vid_w, vid_h) {
             Some(jpeg) => upload_video_thumbnail(
                 s,
@@ -4216,6 +4256,7 @@ pub async fn send_attachment_item(
                                 .then(|| caption.trim().to_string()),
                             link_src: Some("Video Zalo".into()),
                             media_size: Some([vid_w, vid_h]).filter(|&[w, h]| w > 0 && h > 0),
+                            media_duration_ms: Some(duration_ms).filter(|&d| d > 0),
                             ..Default::default()
                         };
                         return Ok((fwd_resp, cm));
@@ -4333,6 +4374,7 @@ pub async fn send_attachment_item(
             Some(caption.trim().to_string())
         },
         link_src: Some(format!("{kind_label} Zalo")),
+        media_duration_ms: Some(sent_video_meta.0).filter(|&d| d > 0),
         ..Default::default()
     };
     Ok((send_resp, cm))
@@ -10817,6 +10859,11 @@ pub(crate) fn parse_chat_message_for_account(
         } else {
             None
         },
+        media_duration_ms: if is_video_msg {
+            raw_content_val.and_then(video_duration_ms_from_content)
+        } else {
+            None
+        },
         history_source,
 
         ..Default::default()
@@ -15854,5 +15901,43 @@ mod attachment_tests {
         assert_eq!(resolve_send_branch(SendKind::File, "png"), (false, false));
         assert_eq!(resolve_send_branch(SendKind::Photo, "pdf"), (true, false));
         assert_eq!(resolve_send_branch(SendKind::Video, "png"), (false, true));
+    }
+
+    #[test]
+    fn video_duration_from_content_reads_params_in_both_shapes() {
+        // `content.params` may arrive as an object or as a JSON string.
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({
+                "params": {"duration": 34567, "video_width": 640}
+            })),
+            Some(34567)
+        );
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({
+                "params": "{\"duration\": \"12000\"}"
+            })),
+            Some(12000)
+        );
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({"params": {"dur": 8000.4}})),
+            Some(8000)
+        );
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({"duration": 9000})),
+            Some(9000)
+        );
+        // Missing, zero or negative durations never produce a badge value.
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({"params": {}})),
+            None
+        );
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({"params": {"duration": 0}})),
+            None
+        );
+        assert_eq!(
+            video_duration_ms_from_content(&serde_json::json!({"params": {"duration": -1}})),
+            None
+        );
     }
 }
