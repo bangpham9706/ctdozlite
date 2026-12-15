@@ -349,20 +349,37 @@ impl Notifier {
             ),
             GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => stop_ringing(),
             GuiEvent::ReminderDue(items) if self.enabled && !items.is_empty() => {
-                if self.sound {
+                let first = &items[0];
+                let now = crate::login::unix_now() as i64;
+                let muted = crate::unread::active_mute_until(
+                    &self.muted,
+                    &first.thread_id,
+                    true,
+                    now,
+                )
+                .is_some()
+                    || crate::unread::active_mute_until(
+                        &self.muted,
+                        &first.thread_id,
+                        false,
+                        now,
+                    )
+                    .is_some();
+                if self.sound && !muted {
                     crate::media::play_notification_chime();
                 }
-                let first = &items[0];
-                let preview: String = first.text_preview.chars().take(80).collect();
                 let extra = if items.len() > 1 {
                     format!(" (+{} nhắc khác)", items.len() - 1)
                 } else {
                     String::new()
                 };
-                crate::os_notify::notify(
-                    "⏰ Bạn có nhắc hẹn đến hạn",
-                    &format!("{preview}{extra}"),
-                );
+                let body = if self.hidden.contains(&first.thread_id) {
+                    format!("Bạn có nhắc hẹn đến hạn{extra}")
+                } else {
+                    let preview: String = first.text_preview.chars().take(80).collect();
+                    format!("{preview}{extra}")
+                };
+                crate::os_notify::notify("⏰ Bạn có nhắc hẹn đến hạn", &body);
             }
             _ => {}
         }

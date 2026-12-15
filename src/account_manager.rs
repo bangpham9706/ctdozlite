@@ -132,6 +132,10 @@ static LOCAL_DATA_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 const LOCAL_DATA_LIFECYCLE_LOCK_FILE: &str = "_history.lifecycle.lock";
 const LOCAL_DATA_WIPE_EPOCH_FILE: &str = "_history.lifecycle";
 
+/// Serializes unit tests that mutate the process-global active account pair.
+#[cfg(test)]
+pub(crate) static ACTIVE_ACCOUNT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Lock account-owned SQLite access against a local history wipe in this and other processes.
 pub struct LocalDataLifecycleGuard {
     _thread_guard: std::sync::MutexGuard<'static, ()>,
@@ -240,6 +244,44 @@ impl Drop for LocalDataWipeGuard {
             );
         }
     }
+}
+
+/// Finish a local-data wipe that a crash interrupted.
+///
+/// A wipe stores an odd generation before deleting files and an even one after.
+/// An odd generation at startup therefore means the previous process died
+/// mid-wipe: under the lifecycle lock (so nothing can recreate the files) the
+/// remaining account data files are removed and the generation is settled back
+/// to even. Returns whether an interrupted wipe was completed.
+///
+/// # Errors
+/// Returns an error when the lifecycle lock or a file removal fails; the
+/// generation stays odd so the next startup retries instead of resurrecting data.
+pub fn finalize_interrupted_local_data_wipe(uin: &str) -> Result<bool> {
+    finalize_interrupted_local_data_wipe_in(Path::new("."), uin)
+}
+
+fn finalize_interrupted_local_data_wipe_in(data_dir: &Path, uin: &str) -> Result<bool> {
+    if !is_safe_uin(uin) {
+        return Ok(false);
+    }
+    let _guard = lock_local_data_lifecycle_in(data_dir, uin)?;
+    if local_data_wipe_epoch_in(data_dir, uin) & 1 == 0 {
+        return Ok(false);
+    }
+    let db = accounts_dir_in(data_dir).join(format!("{uin}_history.db"));
+    let mut paths = vec![
+        threads_snapshot_path_in(data_dir, uin),
+        threads_snapshot_path_in(data_dir, uin).with_extension(STARTUP_SNAPSHOT_EXTENSION),
+    ];
+    for suffix in ["", "-wal", "-shm"] {
+        paths.push(PathBuf::from(format!("{}{suffix}", db.display())));
+    }
+    for path in paths {
+        remove_file_if_exists(&path)?;
+    }
+    bump_local_data_wipe_epoch(data_dir, uin, false)?;
+    Ok(true)
 }
 
 /// Acquire the cross-thread lock serializing credential snapshot writes against wipes.
@@ -741,6 +783,9 @@ pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
     if !is_safe_uin(target_uin) {
         anyhow::bail!("Target UIN không hợp lệ");
     }
+    if let Err(error) = finalize_interrupted_local_data_wipe_in(Path::new("."), target_uin) {
+        crate::logger::log_error("account::switch_finalize_wipe", &error.to_string());
+    }
     if is_safe_uin(current_uin) {
         let _ = save_current_account_snapshot(current_uin);
     }
@@ -830,14 +875,11 @@ mod tests {
     use super::*;
 
     // The active account statics are process-global, so the adopt tests
-    // serialize against each other on this lock and restore the previous
-    // values on drop, even when a test panics. Only the adopt tests take
-    // this lock: other tests/code that read the statics indirectly (via
-    // `active_uin()` / `account_epoch()` callers) are not serialized by
-    // it, so adopt tests must not assume a quiescent global beyond their
-    // fellow adopt tests.
-    static ADOPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    // serialize against each other on the shared lock and restore the previous
+    // values on drop, even when a test panics. Scheduler scope tests take the
+    // same lock: other tests/code that read the statics indirectly (via
+    // `active_uin()` / `account_epoch()` callers) are not serialized by it, so
+    // adopt tests must not assume a quiescent global beyond their fellow tests.
     /// Restores the previous active uin/epoch when dropped.
     struct ActiveAccountGuard {
         uin: String,
@@ -851,7 +893,7 @@ mod tests {
     }
 
     fn lock_adopt_tests() -> std::sync::MutexGuard<'static, ()> {
-        ADOPT_TEST_LOCK
+        ACTIVE_ACCOUNT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -910,5 +952,73 @@ mod tests {
         adopt_active_account("abc-123_XYZ", 5);
         assert_eq!(active_uin(), "abc-123_XYZ");
         assert_eq!(account_epoch(), 5);
+    }
+
+    fn wipe_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite-wipe-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn local_data_wipe_epoch_is_odd_while_wiping_and_even_after() {
+        let dir = wipe_test_dir("epoch");
+        let uin = "123456789";
+        assert_eq!(local_data_wipe_epoch_in(&dir, uin), 0);
+        {
+            let _guard = begin_local_data_wipe_in(&dir, uin).unwrap();
+            assert_eq!(local_data_wipe_epoch_in(&dir, uin) & 1, 1);
+        }
+        let settled = local_data_wipe_epoch_in(&dir, uin);
+        assert_eq!(settled & 1, 0);
+        assert!(settled >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_interrupted_local_data_wipe_removes_files_and_settles_even() {
+        let dir = wipe_test_dir("finalize");
+        let uin = "123456789";
+        let accounts = accounts_dir_in(&dir);
+        std::fs::create_dir_all(&accounts).unwrap();
+        let db = accounts.join(format!("{uin}_history.db"));
+        let mut files = vec![
+            db.clone(),
+            PathBuf::from(format!("{}-wal", db.display())),
+            PathBuf::from(format!("{}-shm", db.display())),
+            threads_snapshot_path_in(&dir, uin),
+            threads_snapshot_path_in(&dir, uin).with_extension(STARTUP_SNAPSHOT_EXTENSION),
+        ];
+        for file in &files {
+            std::fs::write(file, b"data").unwrap();
+        }
+        bump_local_data_wipe_epoch(&dir, uin, true).unwrap();
+        assert_eq!(local_data_wipe_epoch_in(&dir, uin) & 1, 1);
+
+        assert!(finalize_interrupted_local_data_wipe_in(&dir, uin).unwrap());
+        assert_eq!(local_data_wipe_epoch_in(&dir, uin) & 1, 0);
+        for file in files.drain(..) {
+            assert!(!file.exists(), "{} must be removed", file.display());
+        }
+        assert!(!finalize_interrupted_local_data_wipe_in(&dir, uin).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_interrupted_local_data_wipe_keeps_settled_data() {
+        let dir = wipe_test_dir("settled");
+        let uin = "123456789";
+        let accounts = accounts_dir_in(&dir);
+        std::fs::create_dir_all(&accounts).unwrap();
+        let db = accounts.join(format!("{uin}_history.db"));
+        std::fs::write(&db, b"data").unwrap();
+
+        assert!(!finalize_interrupted_local_data_wipe_in(&dir, uin).unwrap());
+        assert!(db.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
