@@ -507,6 +507,10 @@ fn resolve_native_camera_id(
 
 static VERIFIED_FFMPEG_EXE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
+/// Last result of [`is_ffmpeg_available`], readable without any subprocess or filesystem scan.
+static FFMPEG_AVAILABLE_CACHE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "windows")]
 const FFMPEG_BIN_NAME: &str = "ffmpeg.exe";
 #[cfg(not(target_os = "windows"))]
@@ -785,10 +789,12 @@ pub fn run_bounded_pipe_command(
 /// Check whether `ffmpeg` is available and passes `-version` (caches only verified path, never poisons missing).
 pub fn is_ffmpeg_available() -> bool {
     let Some(exe) = resolve_ffmpeg_exe() else {
+        FFMPEG_AVAILABLE_CACHE.store(false, std::sync::atomic::Ordering::Relaxed);
         return false;
     };
     if let Ok(g) = VERIFIED_FFMPEG_EXE.lock() {
         if g.as_ref() == Some(&exe) {
+            FFMPEG_AVAILABLE_CACHE.store(true, std::sync::atomic::Ordering::Relaxed);
             return true;
         }
     }
@@ -808,7 +814,16 @@ pub fn is_ffmpeg_available() -> bool {
             *g = Some(exe);
         }
     }
+    FFMPEG_AVAILABLE_CACHE.store(ok, std::sync::atomic::Ordering::Relaxed);
     ok
+}
+
+/// Last known [`is_ffmpeg_available`] result without a subprocess or filesystem scan.
+///
+/// The UI thread reads this for cosmetic camera defaults; the probing callers
+/// refresh it from worker threads.
+pub fn is_ffmpeg_available_cached() -> bool {
+    FFMPEG_AVAILABLE_CACHE.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn probe_media_devices_sync() -> (Vec<String>, Vec<String>) {
     let mut mics = Vec::new();
@@ -1123,11 +1138,32 @@ impl MediaHandle {
     }
 }
 
+/// Stops the media threads without waiting for them.
+///
+/// The caller only flips the stop flag and hands the thread handles to a
+/// detached reaper, so dropping a handle from the call engine (which may hold
+/// the active-call lock) never waits on cpal/ALSA stream teardown. The reaper
+/// joins in the background and exits once the threads observe the flag. When
+/// no thread handle is left the drop is a no-op beyond setting the flag.
 impl Drop for MediaHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
+        let threads: Vec<JoinHandle<()>> = self.threads.drain(..).collect();
+        if threads.is_empty() {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("media-handle-reaper".into())
+            .spawn(move || {
+                for t in threads {
+                    let _ = t.join();
+                }
+            });
+        if let Err(e) = spawned {
+            crate::voip_log::line(
+                "VAUD",
+                format!("media reaper spawn failed, threads detached: {e}"),
+            );
         }
     }
 }
@@ -3963,6 +3999,7 @@ fn open_mic_stream(
     device: &cpal::Device,
     input_buf: &Arc<Mutex<BoundedAudioBuffer>>,
 ) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let opened_at = std::time::Instant::now();
     let cfg = device
         .default_input_config()
         .map_err(|e| format!("không đọc được cấu hình micro: {e}"))?;
@@ -3990,6 +4027,13 @@ fn open_mic_stream(
     stream
         .play()
         .map_err(|e| format!("không chạy được micro: {e}"))?;
+    crate::voip_log::line(
+        "VAUD",
+        format!(
+            "mic stream open {} ms (rate={rate} ch={channels})",
+            opened_at.elapsed().as_millis()
+        ),
+    );
     Ok((stream, rate, channels))
 }
 
@@ -3998,6 +4042,7 @@ fn open_speaker_stream(
     device: &cpal::Device,
     output_buf: &Arc<Mutex<BoundedAudioBuffer>>,
 ) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let opened_at = std::time::Instant::now();
     let cfg = device
         .default_output_config()
         .map_err(|e| format!("không đọc được cấu hình loa: {e}"))?;
@@ -4022,6 +4067,13 @@ fn open_speaker_stream(
     stream
         .play()
         .map_err(|e| format!("không chạy được loa: {e}"))?;
+    crate::voip_log::line(
+        "VAUD",
+        format!(
+            "speaker stream open {} ms (rate={rate} ch={channels})",
+            opened_at.elapsed().as_millis()
+        ),
+    );
     Ok((stream, rate, channels))
 }
 

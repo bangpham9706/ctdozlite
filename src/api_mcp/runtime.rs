@@ -1020,7 +1020,7 @@ impl McpRuntime {
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
-        if !bridge.answer_call(accept, cam_start_off) {
+        if !bridge.answer_call(accept, cam_start_off, "") {
             return self.call_bridge_unavailable();
         }
         self.publish_event(

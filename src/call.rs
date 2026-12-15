@@ -1389,6 +1389,77 @@ pub fn extract_voip_controls(data_node: &Value) -> Vec<Value> {
     voip_events
 }
 
+/// Freshness window for replayed VoIP invites, in milliseconds.
+///
+/// Mirrors the `lp_control` initial-cursor rule: events older than this are
+/// historical replay and must not ring or answer a call again.
+pub const VOIP_INVITE_FRESH_MS: i64 = 45_000;
+
+/// True when a VoIP control event is fresh enough to act on.
+///
+/// Only `request`/`group_request` invites are age-checked (other controls are
+/// matched against the active call id by the engine). A missing or zero `ts`
+/// counts as stale, seconds are widened to milliseconds, and the window is
+/// [`VOIP_INVITE_FRESH_MS`].
+pub fn voip_invite_is_fresh(ev: &Value, now_ms: i64) -> bool {
+    let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
+    if !matches!(act, "request" | "group_request") {
+        return true;
+    }
+    let ev_ts = ev
+        .get("data")
+        .and_then(|d| d.get("ts"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(0);
+    let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
+        ev_ts * 1000
+    } else {
+        ev_ts
+    };
+    ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= VOIP_INVITE_FRESH_MS
+}
+
+/// Outcome of filtering a WebSocket VoIP control event for replay freshness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsVoipFreshness {
+    /// Invite has a present timestamp inside the freshness window.
+    Fresh,
+    /// Invite has no timestamp; passed through so the engine stays tolerant.
+    MissingTs,
+    /// Invite has a present timestamp older than the window; drop it.
+    Stale,
+}
+
+/// Classify a WS VoIP control event for replay freshness.
+///
+/// Unlike the `lp_control` initial-cursor filter, an invite without a `ts` is
+/// passed through to the engine; only a present, stale timestamp is dropped.
+pub fn classify_ws_voip_control(ev: &Value, now_ms: i64) -> WsVoipFreshness {
+    let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
+    if !matches!(act, "request" | "group_request") {
+        return WsVoipFreshness::Fresh;
+    }
+    let ev_ts = ev
+        .get("data")
+        .and_then(|d| d.get("ts"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(0);
+    if ev_ts <= 0 {
+        return WsVoipFreshness::MissingTs;
+    }
+    if voip_invite_is_fresh(ev, now_ms) {
+        WsVoipFreshness::Fresh
+    } else {
+        WsVoipFreshness::Stale
+    }
+}
+
 /// Decoded control events returned by a single `lp_control` long-poll cycle.
 #[derive(Debug, Default)]
 pub struct PolledControlEvents {
@@ -1430,23 +1501,8 @@ pub fn decode_polled_control_events(
             .into_iter()
             .filter(|ev| {
                 let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
-                if !matches!(act, "request" | "group_request") {
-                    return false;
-                }
-                let ev_ts = ev
-                    .get("data")
-                    .and_then(|d| d.get("ts"))
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .unwrap_or(0);
-                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
-                    ev_ts * 1000
-                } else {
-                    ev_ts
-                };
-                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
+                matches!(act, "request" | "group_request")
+                    && voip_invite_is_fresh(ev, now_ms)
             })
             .collect();
         return PolledControlEvents {
@@ -2765,6 +2821,8 @@ enum CallEngineCmd {
     AnswerCall {
         accept: bool,
         cam_start_off: bool,
+        /// Call id the GUI overlay is answering; empty skips verification.
+        call_id: String,
     },
     SetMediaState {
         is_on_mic: bool,
@@ -2775,6 +2833,91 @@ enum CallEngineCmd {
     },
     EndCall,
     ControlEvent(Value),
+}
+
+/// Marks a call id as answered/ended on another device or terminated locally.
+///
+/// The engine reads the set before dispatching a 402 so a desktop decline after
+/// the peer already handled the call stays local instead of confusing the server,
+/// and so replayed invites for a locally finished call stay suppressed. A zero
+/// call id is never recorded.
+fn mark_call_dismissed_by_peer(
+    set: &std::sync::Mutex<std::collections::HashSet<i64>>,
+    call_id: i64,
+) {
+    if call_id == 0 {
+        return;
+    }
+    let mut g = set
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    g.insert(call_id);
+}
+
+/// True when another device already answered or ended `call_id`.
+fn call_dismissed_by_peer(
+    set: &std::sync::Mutex<std::collections::HashSet<i64>>,
+    call_id: i64,
+) -> bool {
+    if call_id == 0 {
+        return false;
+    }
+    set.lock()
+        .map(|g| g.contains(&call_id))
+        .unwrap_or(false)
+}
+
+/// How an incoming invite should interact with the installed call state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InviteDecision {
+    /// No state, or the same call: create or refresh it.
+    Keep,
+    /// A different ringing call is installed: replace it after unlocking.
+    ReplaceStale,
+    /// A different answered/ringing-sent call is installed: ignore the invite.
+    Ignore,
+}
+
+/// Decide what a new invite means for `existing` `(call_id, connected, ringing_sent)`.
+fn decide_incoming_invite(
+    existing: Option<(i64, bool, bool)>,
+    call_id: i64,
+) -> InviteDecision {
+    match existing {
+        None => InviteDecision::Keep,
+        Some((id, _, _)) if id == call_id => InviteDecision::Keep,
+        Some((_, connected, ringing_sent)) => {
+            if !connected && !ringing_sent {
+                InviteDecision::ReplaceStale
+            } else {
+                InviteDecision::Ignore
+            }
+        }
+    }
+}
+
+/// True when an `AnswerCall` carrying `requested` may act on `active_call_id`.
+///
+/// An empty id keeps the legacy behaviour (act on whatever is active); a
+/// non-empty id must parse and equal the active call id.
+fn answer_call_id_matches(requested: &str, active_call_id: Option<i64>) -> bool {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return true;
+    }
+    requested.parse::<i64>().ok() == active_call_id
+}
+
+/// True when an inbound end/cancel event must be ignored for the active call.
+///
+/// A zero `callId` is honoured only when the active state has no id installed;
+/// it must not tear down a live ringing or connected call.
+fn end_call_event_ignored(ev_call_id: i64, active_call_id: i64, connected: bool) -> bool {
+    match (ev_call_id, active_call_id, connected) {
+        (0, 0, _) => false,
+        (0, _, _) => true,
+        _ => false,
+    }
 }
 
 pub struct CallBridge {
@@ -2794,8 +2937,8 @@ impl CallBridge {
         // Call đã dismiss vì thiết bị khác xử lý (nghe/từ chối/kết thúc):
         // decline sau đó chỉ đóng UI local, TUYỆT ĐỐI không gửi 402 lên server
         // (server đã chuyển call cho mobile, 402 lúc này gây -101 + chập chờn).
-        let mut dismissed_by_peer: std::collections::HashSet<i64> =
-            std::collections::HashSet::new();
+        let dismissed_by_peer: Arc<std::sync::Mutex<std::collections::HashSet<i64>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
 
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
@@ -3567,36 +3710,70 @@ impl CallBridge {
                     CallEngineCmd::AnswerCall {
                         accept,
                         cam_start_off,
+                        call_id,
                     } => {
                         let s_snap = session.lock().await.clone();
                         let active_clone = active_call.clone();
+                        let dismissed_set = dismissed_by_peer.clone();
                         let gui_tx_clone = gui_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         tokio::spawn(async move {
+                            if !answer_call_id_matches(
+                                &call_id,
+                                active_clone.lock().await.as_ref().map(|s| s.call_id),
+                            ) {
+                                trace_line(
+                                    "ANSWER_IGNORE",
+                                    format!("requested={call_id} active changed"),
+                                );
+                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                    "⚠️ Cuộc gọi đã thay đổi hoặc kết thúc, bỏ qua thao tác trả lời"
+                                        .into(),
+                                ));
+                                ctx_clone.request_repaint();
+                                return;
+                            }
                             if accept {
                                 // Passive ringing: probe + 407 chỉ chạy KHI user bấm Nghe
                                 // (invite tới không chạm gì để khỏi xung đột mobile).
-                                let need_probe = active_clone
-                                    .lock()
-                                    .await
-                                    .as_ref()
-                                    .map(|s| !s.is_caller && !s.ringing_sent)
-                                    .unwrap_or(false);
-                                if need_probe {
-                                    // Gửi 407 ringing trước.
-                                    let (cid, caller, grp, gid, imei) = {
-                                        let g = active_clone.lock().await;
-                                        match g.as_ref() {
-                                            Some(s) => (
-                                                s.call_id,
-                                                s.partner_id.clone(),
-                                                s.is_group,
-                                                s.group_id_u32,
-                                                s_snap.imei.clone(),
-                                            ),
-                                            None => return,
+                                let mut probe_changed = false;
+                                let probe_target = {
+                                    let g = active_clone.lock().await;
+                                    match g.as_ref() {
+                                        Some(s)
+                                            if !answer_call_id_matches(
+                                                &call_id,
+                                                Some(s.call_id),
+                                            ) =>
+                                        {
+                                            probe_changed = true;
+                                            None
                                         }
-                                    };
+                                        Some(s) if !s.is_caller && !s.ringing_sent => Some((
+                                            s.call_id,
+                                            s.partner_id.clone(),
+                                            s.is_group,
+                                            s.group_id_u32,
+                                            s_snap.imei.clone(),
+                                        )),
+                                        _ => None,
+                                    }
+                                };
+                                if probe_changed {
+                                    trace_line(
+                                        "ANSWER_IGNORE",
+                                        format!(
+                                            "requested={call_id} active changed before 407"
+                                        ),
+                                    );
+                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                        "⚠️ Cuộc gọi đã thay đổi hoặc kết thúc, bỏ qua thao tác trả lời"
+                                            .into(),
+                                    ));
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                if let Some((cid, caller, grp, gid, imei)) = probe_target {
                                     if grp && gid != 0 {
                                         let g = active_clone.lock().await;
                                         let host = g
@@ -3725,6 +3902,20 @@ impl CallBridge {
                                 }
                             }
                             let mut guard = active_clone.lock().await;
+                            if !answer_call_id_matches(&call_id, guard.as_ref().map(|s| s.call_id))
+                            {
+                                trace_line(
+                                    "ANSWER_IGNORE",
+                                    format!("requested={call_id} active changed before lock"),
+                                );
+                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                    "⚠️ Cuộc gọi đã thay đổi hoặc kết thúc, bỏ qua thao tác trả lời"
+                                        .into(),
+                                ));
+                                ctx_clone.request_repaint();
+                                return;
+                            }
+                            let mut decline_now = false;
                             trace_line(
                                 "ANSWER_CALL",
                                 format!(
@@ -3754,8 +3945,11 @@ impl CallBridge {
                                 let codec_str = build_answer_codec_list(&st.codecs);
 
                                 if accept {
+                                    let was_connected = st.is_connected;
                                     st.is_connected = true;
-                                    st.started_at = std::time::Instant::now();
+                                    if !was_connected {
+                                        st.started_at = std::time::Instant::now();
+                                    }
                                     if let (Some(rsock), Ok(target)) = (
                                         &st.udp_rtp_sock,
                                         st.rtp_ip.parse::<std::net::SocketAddr>(),
@@ -3808,32 +4002,39 @@ impl CallBridge {
                                     } else {
                                         crate::media::set_group_srtp_key(None, false);
                                     }
-                                    match crate::media::MediaHandle::start_with_sockets(
-                                        st.rtp_ip.clone(),
-                                        st.rtcp_ip.clone(),
-                                        st.from_uid_u32,
-                                        st.partner_uid_u32,
-                                        st.is_caller,
-                                        st.relay_token,
-                                        st.udp_rtp_sock.clone(),
-                                        st.udp_rtcp_sock.clone(),
-                                        0,
-                                        st.is_video,
-                                        Some(gui_tx_clone.clone()),
-                                        Some(ctx_clone.clone()),
-                                        st.codecs.clone(),
-                                    ) {
-                                        Ok(m) => {
-                                            if cam_start_off {
-                                                st.cam_enabled = false;
-                                                m.set_cam_enabled(false);
+                                    if !was_connected
+                                        && st.media.is_none()
+                                        && st.audio.is_none()
+                                    {
+                                        match crate::media::MediaHandle::start_with_sockets(
+                                            st.rtp_ip.clone(),
+                                            st.rtcp_ip.clone(),
+                                            st.from_uid_u32,
+                                            st.partner_uid_u32,
+                                            st.is_caller,
+                                            st.relay_token,
+                                            st.udp_rtp_sock.clone(),
+                                            st.udp_rtcp_sock.clone(),
+                                            0,
+                                            st.is_video,
+                                            Some(gui_tx_clone.clone()),
+                                            Some(ctx_clone.clone()),
+                                            st.codecs.clone(),
+                                        ) {
+                                            Ok(m) => {
+                                                if cam_start_off {
+                                                    st.cam_enabled = false;
+                                                    m.set_cam_enabled(false);
+                                                }
+                                                st.media = Some(m);
                                             }
-                                            st.media = Some(m);
-                                        }
-                                        Err(e) => {
-                                            eprintln!("media start failed: {e}");
-                                            if let Ok(sess) = crate::audio::AudioHandle::start() {
-                                                st.audio = Some(sess);
+                                            Err(e) => {
+                                                eprintln!("media start failed: {e}");
+                                                if let Ok(sess) =
+                                                    crate::audio::AudioHandle::start()
+                                                {
+                                                    st.audio = Some(sess);
+                                                }
                                             }
                                         }
                                     }
@@ -3846,7 +4047,7 @@ impl CallBridge {
                                 } else {
                                     let partner_id = st.thread_id.clone();
                                     let was_video = st.is_video;
-                                    *guard = None;
+                                    decline_now = true;
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("free".into()));
                                     let _ = gui_tx_clone.send(GuiEvent::MessageSent {
@@ -3860,7 +4061,9 @@ impl CallBridge {
                                         msg_id: format!("call_{}", crate::login::unix_now()),
                                     });
                                 }
+                                let taken = if decline_now { guard.take() } else { None };
                                 drop(guard);
+                                drop(taken);
                                 ctx_clone.request_repaint();
 
                                 if is_group {
@@ -3948,7 +4151,17 @@ impl CallBridge {
                                     req_402["extendData"] = json!(ext);
                                     req_402["subCommand"] = json!(3);
                                 }
-                                let _ = dispatch_send_signal(&s_snap, 402, &req_402).await;
+                                if call_dismissed_by_peer(&dismissed_set, call_id) {
+                                    trace_line(
+                                        "402_SKIP",
+                                        format!("call_id={call_id} dismissed by peer"),
+                                    );
+                                } else {
+                                    let _ = dispatch_send_signal(&s_snap, 402, &req_402).await;
+                                }
+                                if decline_now {
+                                    mark_call_dismissed_by_peer(&dismissed_set, call_id);
+                                }
                             }
                         });
                     }
@@ -4159,6 +4372,8 @@ impl CallBridge {
                             let thread_id = st.thread_id.clone();
                             let partner_id = st.partner_id.clone();
                             let call_id = st.call_id;
+                            let dismissed = call_dismissed_by_peer(&dismissed_by_peer, call_id);
+                            mark_call_dismissed_by_peer(&dismissed_by_peer, call_id);
                             let call_type = CallType::from_flags(st.is_video, st.is_group) as u8;
                             let leg_call_type: u8 = if st.is_video { 3 } else { 1 };
                             let rtp_ip = st.rtp_ip.clone();
@@ -4241,16 +4456,24 @@ impl CallBridge {
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 405, &req_405).await;
                                 } else if !is_caller && !is_connected {
-                                    let req_402 = json!({
-                                        "callerId": partner_id,
-                                        "callId": call_id,
-                                        "status": 3,
-                                        "codec": "",
-                                        "rtcpAddress": rtcp_ip,
-                                        "rtpAddress": rtp_ip,
-                                        "session_id": sess_id
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 402, &req_402).await;
+                                    if dismissed {
+                                        trace_line(
+                                            "402_SKIP",
+                                            format!("call_id={call_id} dismissed by peer"),
+                                        );
+                                    } else {
+                                        let req_402 = json!({
+                                            "callerId": partner_id,
+                                            "callId": call_id,
+                                            "status": 3,
+                                            "codec": "",
+                                            "rtcpAddress": rtcp_ip,
+                                            "rtpAddress": rtp_ip,
+                                            "session_id": sess_id
+                                        });
+                                        let _ =
+                                            dispatch_send_signal(&s_snap, 402, &req_402).await;
+                                    }
                                 } else {
                                     let req_409 = json!({
                                         "toId": partner_id,
@@ -4397,6 +4620,13 @@ impl CallBridge {
                                             || (matches!(status, 0 | 3) && has_invite_media))
                                     {
                                         drop(guard);
+                                        if call_dismissed_by_peer(&dismissed_by_peer, ev_call_id) {
+                                            trace_line(
+                                                "ANSWER_IGNORE",
+                                                format!("call_id={ev_call_id} dismissed by peer"),
+                                            );
+                                            continue;
+                                        }
                                         let mut synth = voip_ctrl.clone();
                                         if let Some(obj) = synth.as_object_mut() {
                                             obj.insert(
@@ -4531,8 +4761,10 @@ impl CallBridge {
                                             ev_call_id, eff_status
                                         ),
                                     );
-                                    let _taken = guard.take();
-                                    dismissed_by_peer.insert(ev_call_id);
+                                    let taken = guard.take();
+                                    drop(guard);
+                                    drop(taken);
+                                    mark_call_dismissed_by_peer(&dismissed_by_peer, ev_call_id);
                                     let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                                     let msg = if eff_status == 0 {
                                         if is_group {
@@ -4845,6 +5077,7 @@ impl CallBridge {
                                         }
                                     }
                                     let taken = guard.take();
+                                    drop(guard);
                                     let reason = match status {
                                         1 | 2 | 3 | 4 => {
                                             "Người nhận đang bận hoặc đã từ chối cuộc gọi"
@@ -4930,6 +5163,20 @@ impl CallBridge {
                                 let Some(ref st_check) = *guard else {
                                     continue;
                                 };
+                                if end_call_event_ignored(
+                                    ev_call_id,
+                                    st_check.call_id,
+                                    st_check.is_connected,
+                                ) {
+                                    trace_line(
+                                        "END_IGNORE",
+                                        format!(
+                                            "callId=0 while call {} is active connected={}",
+                                            st_check.call_id, st_check.is_connected
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 let is_primary_leg =
                                     ev_call_id == 0 || ev_call_id == st_check.call_id;
                                 let extra_leg_idx = st_check
@@ -4989,7 +5236,12 @@ impl CallBridge {
                                         }
                                     }
                                 }
-                                if let Some(st) = guard.take() {
+                                let taken = guard.take();
+                                drop(guard);
+                                if let Some(st) = taken.as_ref() {
+                                    mark_call_dismissed_by_peer(&dismissed_by_peer, st.call_id);
+                                }
+                                if let Some(st) = taken {
                                     let duration_sec = if st.is_connected {
                                         st.started_at.elapsed().as_secs()
                                     } else {
@@ -5034,7 +5286,6 @@ impl CallBridge {
                                     .unwrap_or(Value::Null);
                                 let peer_codecs = parse_peer_codecs(&media, &ext_parsed);
                                 // Skip if already handling this call with a full extendData
-                                let mut is_upgrade = false;
                                 {
                                     let mut g = active_call.lock().await;
                                     if let Some(st) = g.as_mut() {
@@ -5043,7 +5294,6 @@ impl CallBridge {
                                             if !st.extend_data.is_empty() || st.is_connected {
                                                 continue;
                                             }
-                                            is_upgrade = true;
                                         }
                                     }
                                 }
@@ -5212,9 +5462,31 @@ impl CallBridge {
                                     .next()
                                     .map(|(r, _)| r)
                                     .unwrap_or_default();
+                                if call_id != 0
+                                    && call_dismissed_by_peer(&dismissed_by_peer, call_id)
+                                {
+                                    trace_line(
+                                        "INCOMING_IGNORE",
+                                        format!("call_id={call_id} already dismissed by peer"),
+                                    );
+                                    continue;
+                                }
+                                let mut stale_state: Option<PureRustCallState> = None;
+                                let mut show_incoming = false;
                                 {
                                     let mut g = active_call.lock().await;
-                                    if g.is_none() {
+                                    let existing = g
+                                        .as_ref()
+                                        .map(|st| (st.call_id, st.is_connected, st.ringing_sent));
+                                    let install = match decide_incoming_invite(existing, call_id) {
+                                        InviteDecision::ReplaceStale => {
+                                            stale_state = g.take();
+                                            true
+                                        }
+                                        InviteDecision::Ignore => false,
+                                        InviteDecision::Keep => true,
+                                    };
+                                    if g.is_none() && install {
                                         if is_group {
                                             let mut uids: Vec<String> =
                                                 serde_json::from_str(&group_partners_str)
@@ -5273,16 +5545,17 @@ impl CallBridge {
                                             invite_payload: relay_source.clone(),
                                             ringing_sent: false,
                                         });
+                                        show_incoming = true;
                                     } else if let Some(st) = g.as_mut() {
-                                        // Invite lặp lại (re-invite): cập nhật payload mới nhất.
-                                        if st.call_id == call_id {
+                                        if install && st.call_id == call_id {
                                             st.invite_payload = relay_source.clone();
                                         }
                                     }
                                 }
+                                drop(stale_state);
 
                                 // Show incoming call window in GUI immediately (before 280ms UDP probe)
-                                if !is_upgrade {
+                                if show_incoming {
                                     let _ = gui_tx_clone.send(GuiEvent::IncomingCall {
                                         call_id,
                                         caller_id: effective_thread_id.clone(),
@@ -5297,29 +5570,33 @@ impl CallBridge {
                                 // có event nào (tránh treo vĩnh viễn khi miss event).
                                 {
                                     let active_timeout = active_call.clone();
+                                    let dismissed_timeout = dismissed_by_peer.clone();
                                     let gui_tx_timeout = gui_tx.clone();
                                     let ctx_timeout = egui_ctx.clone();
                                     tokio::spawn(async move {
                                         tokio::time::sleep(std::time::Duration::from_secs(60))
                                             .await;
                                         let mut g = active_timeout.lock().await;
-                                        if let Some(st) = g.as_ref() {
-                                            if st.call_id == call_id
+                                        let expired = g.as_ref().is_some_and(|st| {
+                                            st.call_id == call_id
                                                 && !st.is_connected
                                                 && !st.is_caller
                                                 && !st.ringing_sent
-                                            {
-                                                *g = None;
-                                                let _ = gui_tx_timeout.send(
-                                                    GuiEvent::CallStateChanged("free".into()),
-                                                );
-                                                let _ =
-                                                    gui_tx_timeout.send(GuiEvent::StatusUpdate(
-                                                        "Cuộc gọi đến đã kết thúc (hết chuông)"
-                                                            .into(),
-                                                    ));
-                                                ctx_timeout.request_repaint();
-                                            }
+                                        });
+                                        if expired {
+                                            let taken = g.take();
+                                            drop(g);
+                                            drop(taken);
+                                            mark_call_dismissed_by_peer(
+                                                &dismissed_timeout,
+                                                call_id,
+                                            );
+                                            let _ = gui_tx_timeout
+                                                .send(GuiEvent::CallStateChanged("free".into()));
+                                            let _ = gui_tx_timeout.send(GuiEvent::StatusUpdate(
+                                                "Cuộc gọi đến đã kết thúc (hết chuông)".into(),
+                                            ));
+                                            ctx_timeout.request_repaint();
                                         }
                                     });
                                 }
@@ -5357,12 +5634,16 @@ impl CallBridge {
 
     /// Accept (`true`) or decline (`false`) an incoming VoIP call.
     ///
+    /// `call_id` is the id shown by the GUI overlay; the engine ignores the
+    /// command when it no longer matches the active call (`""` skips the check).
+    ///
     /// Returns `true` when the command was queued to the call engine.
-    pub fn answer_call(&self, accept: bool, cam_start_off: bool) -> bool {
+    pub fn answer_call(&self, accept: bool, cam_start_off: bool, call_id: &str) -> bool {
         self.cmd_tx
             .send(CallEngineCmd::AnswerCall {
                 accept,
                 cam_start_off,
+                call_id: call_id.to_string(),
             })
             .is_ok()
     }
@@ -5577,5 +5858,131 @@ mod tests {
             find_json_u64(&serde_json::json!({ "a": [ { "b": "c" } ] }), "b", 0),
             None
         );
+    }
+
+    #[test]
+    fn voip_invite_freshness_matches_lp_control_window() {
+        let now_ms = 1_760_000_000_000_i64;
+        let fresh_sec = (now_ms / 1000) - 10;
+        let stale_sec = (now_ms / 1000) - 120;
+        assert!(voip_invite_is_fresh(
+            &json!({"act": "request", "data": {"ts": fresh_sec}}),
+            now_ms
+        ));
+        assert!(!voip_invite_is_fresh(
+            &json!({"act": "request", "data": {"ts": stale_sec}}),
+            now_ms
+        ));
+        assert!(!voip_invite_is_fresh(
+            &json!({"act": "group_request", "data": {}}),
+            now_ms
+        ));
+        assert!(voip_invite_is_fresh(
+            &json!({"act": "request", "data": {"ts": now_ms - 5_000}}),
+            now_ms
+        ));
+        assert!(voip_invite_is_fresh(
+            &json!({"act": "end_call", "data": {"ts": stale_sec}}),
+            now_ms
+        ));
+    }
+
+    #[test]
+    fn incoming_invite_for_other_call_replaces_stale_ringing_state() {
+        assert_eq!(
+            decide_incoming_invite(Some((1, false, false)), 2),
+            InviteDecision::ReplaceStale
+        );
+    }
+
+    #[test]
+    fn incoming_invite_while_answered_call_active_is_ignored() {
+        assert_eq!(
+            decide_incoming_invite(Some((1, true, false)), 2),
+            InviteDecision::Ignore
+        );
+        assert_eq!(
+            decide_incoming_invite(Some((1, false, true)), 2),
+            InviteDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn incoming_invite_for_same_or_no_call_keeps_state() {
+        assert_eq!(decide_incoming_invite(None, 2), InviteDecision::Keep);
+        assert_eq!(
+            decide_incoming_invite(Some((2, false, false)), 2),
+            InviteDecision::Keep
+        );
+    }
+
+    #[test]
+    fn answer_call_with_mismatched_call_id_is_ignored() {
+        assert!(!answer_call_id_matches("42", Some(7)));
+        assert!(!answer_call_id_matches("42", None));
+        assert!(answer_call_id_matches("7", Some(7)));
+        assert!(answer_call_id_matches("", Some(7)));
+        assert!(answer_call_id_matches("", None));
+    }
+
+    #[test]
+    fn ws_invite_freshness_passes_missing_ts_and_drops_present_stale() {
+        let now_ms = 1_760_000_000_000_i64;
+        let fresh_sec = (now_ms / 1000) - 10;
+        let stale_sec = (now_ms / 1000) - 120;
+        assert_eq!(
+            classify_ws_voip_control(&json!({"act": "request", "data": {}}), now_ms),
+            WsVoipFreshness::MissingTs
+        );
+        assert_eq!(
+            classify_ws_voip_control(
+                &json!({"act": "group_request", "data": {"ts": 0}}),
+                now_ms
+            ),
+            WsVoipFreshness::MissingTs
+        );
+        assert_eq!(
+            classify_ws_voip_control(
+                &json!({"act": "request", "data": {"ts": stale_sec}}),
+                now_ms
+            ),
+            WsVoipFreshness::Stale
+        );
+        assert_eq!(
+            classify_ws_voip_control(
+                &json!({"act": "request", "data": {"ts": fresh_sec}}),
+                now_ms
+            ),
+            WsVoipFreshness::Fresh
+        );
+        assert_eq!(
+            classify_ws_voip_control(
+                &json!({"act": "end_call", "data": {"ts": stale_sec}}),
+                now_ms
+            ),
+            WsVoipFreshness::Fresh
+        );
+    }
+
+    #[test]
+    fn zero_id_end_ignored_while_ringing_or_connected() {
+        assert!(end_call_event_ignored(0, 42, false));
+        assert!(end_call_event_ignored(0, 42, true));
+        assert!(!end_call_event_ignored(42, 42, false));
+        assert!(!end_call_event_ignored(42, 42, true));
+        assert!(!end_call_event_ignored(0, 0, false));
+        assert!(!end_call_event_ignored(0, 0, true));
+    }
+
+    #[test]
+    fn dismissed_peer_set_ignores_zero_ids_and_records_live_calls() {
+        let set = std::sync::Mutex::new(std::collections::HashSet::new());
+        mark_call_dismissed_by_peer(&set, 0);
+        assert!(!call_dismissed_by_peer(&set, 0));
+        assert!(set.lock().unwrap().is_empty());
+        mark_call_dismissed_by_peer(&set, 77);
+        assert!(call_dismissed_by_peer(&set, 77));
+        assert!(!call_dismissed_by_peer(&set, 78));
+        assert!(!call_dismissed_by_peer(&set, 0));
     }
 }

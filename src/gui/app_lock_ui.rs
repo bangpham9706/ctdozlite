@@ -1830,10 +1830,10 @@ impl ZaloGuiApp {
                                             ui.add_space(12.0);
                                         }
 
-                                        if let Some(is_ringing) = self
+                                        if let Some((is_ringing, call_id)) = self
                                             .active_call
                                             .as_ref()
-                                            .map(|c| c.is_incoming_ringing)
+                                            .map(|c| (c.is_incoming_ringing, c.call_id))
                                         {
                                             let (strip_txt, action_txt) = if is_ringing {
                                                 (
@@ -1923,6 +1923,8 @@ impl ZaloGuiApp {
                                                                 WorkerCmd::AnswerCall {
                                                                     accept: false,
                                                                     cam_start_off: false,
+                                                                    call_id: call_id
+                                                                        .to_string(),
                                                                 }
                                                             } else {
                                                                 WorkerCmd::EndCall

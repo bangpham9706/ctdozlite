@@ -478,13 +478,15 @@ fn register_banner_actions(
 fn banner_call_command(action: &crate::os_notify::BannerAction) -> Option<super::WorkerCmd> {
     use crate::os_notify::BannerAction;
     match action {
-        BannerAction::AnswerCall { .. } => Some(super::WorkerCmd::AnswerCall {
+        BannerAction::AnswerCall { call_id, .. } => Some(super::WorkerCmd::AnswerCall {
             accept: true,
             cam_start_off: true,
+            call_id: call_id.to_string(),
         }),
-        BannerAction::RejectCall { .. } => Some(super::WorkerCmd::AnswerCall {
+        BannerAction::RejectCall { call_id, .. } => Some(super::WorkerCmd::AnswerCall {
             accept: false,
             cam_start_off: false,
+            call_id: call_id.to_string(),
         }),
         BannerAction::Reply { .. } => None,
     }
@@ -1103,7 +1105,8 @@ mod tests {
             Some(crate::gui::WorkerCmd::AnswerCall {
                 accept: true,
                 cam_start_off: true,
-            }) => {}
+                call_id,
+            }) if call_id == "7" => {}
             _ => panic!("answer must map to AnswerCall{{accept:true, cam_start_off:true}}"),
         }
         match banner_call_command(&BannerAction::RejectCall {
@@ -1113,6 +1116,7 @@ mod tests {
             Some(crate::gui::WorkerCmd::AnswerCall {
                 accept: false,
                 cam_start_off: false,
+                ..
             }) => {}
             _ => panic!("reject must map to AnswerCall{{accept:false, cam_start_off:false}}"),
         }
