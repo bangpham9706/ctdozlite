@@ -2409,10 +2409,8 @@ fn ingest_snapshot_or_quarantine(
                     "chat::load_gui_thread_summaries",
                     &err.to_string(),
                 );
-                if err.is_corrupt_source() {
-                    if quarantine_corrupt_snapshot(source).is_some() {
-                        return Ok(None);
-                    }
+                if err.is_corrupt_source() && quarantine_corrupt_snapshot(source).is_some() {
+                    return Ok(None);
                 }
                 // Store errors keep the file for the next startup; a quarantine
                 // that could not rename is reported to the caller as well.

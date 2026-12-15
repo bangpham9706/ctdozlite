@@ -2134,7 +2134,7 @@ fn append_failed_send_bubbles(store: &crate::store::MessageStore, thread: &mut T
     let Ok(rows) = store.failed_pending_sends_for_thread(&thread.id) else {
         return;
     };
-    let ts = (crate::login::unix_now() * 1000) as i64;
+    let ts = crate::login::unix_now() * 1000;
     for row in rows {
         if row.kind != crate::store::PendingSendKind::Text {
             continue;

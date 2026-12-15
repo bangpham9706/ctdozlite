@@ -7647,7 +7647,7 @@ mod tests {
 
         let corrupt = SnapshotIngestError::Store(
             rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT as i32),
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
                 None,
             )
             .into(),
