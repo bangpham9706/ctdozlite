@@ -2143,6 +2143,7 @@ pub fn import_own_backup<R: Read>(
         for entry in &manifest.media {
             if entry.size > MAX_MEDIA_BYTES
                 || entry.preview_size.is_some_and(|s| s > MAX_MEDIA_BYTES)
+                || entry.extension != own_media_extension(&entry.extension)
                 || !seen_paths.insert(entry.path.clone())
                 || entry.preview_path.as_ref().is_some_and(|p| !seen_paths.insert(p.clone()))
             {
@@ -2565,5 +2566,76 @@ mod tests {
             &cancelled(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn own_backup_import_rejects_unsanitized_media_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_dest, bytes) = export_sample(dir.path());
+        let mut plain = Vec::new();
+        decrypt_own_backup(
+            Cursor::new(bytes.clone()),
+            bytes.len() as u64,
+            PASSWORD,
+            &mut plain,
+            &cancelled(),
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(plain)).unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            entries.push((name, data));
+        }
+        drop(archive);
+        for (name, data) in &mut entries {
+            if name == OWN_MANIFEST_ENTRY {
+                let mut manifest: OwnBackupManifest = serde_json::from_slice(data).unwrap();
+                assert_eq!(manifest.media.len(), 1);
+                manifest.media[0].extension = "JPG!".to_owned();
+                *data = serde_json::to_vec(&manifest).unwrap();
+            }
+        }
+        let mut zip_bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in &entries {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let mut tampered = Vec::new();
+        encrypt_own_backup(
+            Cursor::new(zip_bytes.clone()),
+            zip_bytes.len() as u64,
+            PASSWORD,
+            crate::app_lock::DEFAULT_ITERATIONS,
+            &mut tampered,
+            &cancelled(),
+        )
+        .unwrap();
+        let mut target = crate::store::MessageStore::open(":memory:").unwrap();
+        let result = import_own_backup(
+            Cursor::new(tampered.clone()),
+            tampered.len() as u64,
+            PASSWORD,
+            &mut target,
+            ACCOUNT,
+            dir.path(),
+            &cancelled(),
+            &|_| {},
+        );
+        assert!(result.is_err());
+        let count: i64 = target
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

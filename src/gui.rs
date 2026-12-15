@@ -867,6 +867,11 @@ pub enum GuiEvent {
         operation: std::sync::Arc<BackupOperation>,
         result: Result<(crate::backup::BackupImportSummary, Vec<Thread>, bool), String>,
     },
+    /// Terminal response for restoring an own-format backup.
+    OwnBackupImported {
+        operation: std::sync::Arc<BackupOperation>,
+        result: Result<(crate::backup::OwnBackupImportReport, Vec<Thread>, bool), String>,
+    },
     QrReady {
         qr_login: QrLogin,
         qr_image: egui::ColorImage,
@@ -6252,6 +6257,32 @@ impl ZaloGuiApp {
                     };
                     self.show_toast(self.backup_status.clone());
                 }
+                GuiEvent::OwnBackupImported { operation, result } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
+                    self.backup_status = match result {
+                        Ok((report, updates, refreshed)) => {
+                            for incoming in updates {
+                                if let Some(existing) =
+                                    self.threads.iter_mut().find(|t| t.id == incoming.id)
+                                {
+                                    crate::chat::merge_thread_into(existing, incoming, false);
+                                } else {
+                                    self.threads.push(incoming);
+                                }
+                            }
+                            self.local_history_request = None;
+                            self.local_history_failed = false;
+                            self.hydrated_threads.clear();
+                            self.history_reached_start.clear();
+                            format!("Đã khôi phục bản sao lưu: {} tin nhắn mới · {} hội thoại mới · {} tệp phương tiện{}", report.messages_added, report.threads_added, report.media_added, if refreshed { "" } else { " · Không thể làm mới hội thoại, hãy mở lại ứng dụng" })
+                        }
+                        Err(error) => format!("Không thể khôi phục bản sao lưu: {error}"),
+                    };
+                    self.show_toast(self.backup_status.clone());
+                }
                 GuiEvent::QrReady { qr_login, qr_image } => {
                     let blurred = blur_qr_color_image(&qr_image);
                     self.qr_texture =
@@ -6521,6 +6552,7 @@ impl ZaloGuiApp {
                                             &nt.id,
                                             &nt.messages,
                                             seen,
+                                            self.settings.tray_bubble_mode != TrayBubbleMode::Off,
                                         );
                                     }
                                 }
@@ -6741,6 +6773,7 @@ impl ZaloGuiApp {
                                             &nt.id,
                                             &nt.messages,
                                             seen,
+                                            self.settings.tray_bubble_mode != TrayBubbleMode::Off,
                                         );
                                     }
                                 }
@@ -12308,6 +12341,9 @@ impl ZaloGuiApp {
     #[cfg(windows)]
     fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
         if self.settings.tray_bubble_mode == TrayBubbleMode::Off {
+            if let Some(tray) = &self.windows_tray {
+                tray.clear_alert_thread();
+            }
             return;
         }
         if let Some(tray) = &self.windows_tray {

@@ -518,7 +518,7 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
-        // Restore saved bounds before mapping; the first frame clamps them.
+        // Restore saved bounds before mapping; the first frame clamps them. Wayland compositors may ignore restored position (best effort there; size and maximized still apply).
         if !hidden {
             if let Some(geometry) = background::persisted_window_geometry() {
                 if geometry.is_sane() {
@@ -755,6 +755,15 @@ fn main() -> Result<()> {
 }
 
 /// Conversation named by a `ctdozlite://open/<tid>` link, if `arg` is one.
+///
+/// On macOS this is currently registration-only: `packaging/macos/Info.plist`
+/// declares the `ctdozlite` URL scheme, but no `kAEGetURL` Apple Event
+/// handler is registered yet, so links opened from other apps never reach
+/// this argv parser there (the in-app dispatch below is inert on macOS
+/// until then). Blocked plan: register the Apple Event handler in the
+/// native macOS glue and route the URL through this parser into
+/// `gui::request_open_thread`; do not claim deeplink support on macOS
+/// before that lands.
 fn deeplink_open_thread(arg: &str) -> Option<String> {
     let rest = arg.strip_prefix("ctdozlite://")?;
     let rest = rest.strip_prefix("open/")?;

@@ -36,6 +36,37 @@ fn lock_own_backup_export_state() -> std::sync::MutexGuard<'static, OwnBackupExp
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// In-memory own-backup restore password, kept separate from the export
+/// fields above so a restore password never shares state with an export
+/// destination: it is zeroized whenever the picked file or account changes
+/// and cleared once restore starts. Nothing here is persisted.
+struct OwnBackupRestoreState {
+    password: zeroize::Zeroizing<String>,
+    last_path: Option<std::path::PathBuf>,
+    account: String,
+}
+
+impl Default for OwnBackupRestoreState {
+    fn default() -> Self {
+        Self {
+            password: zeroize::Zeroizing::new(String::new()),
+            last_path: None,
+            account: String::new(),
+        }
+    }
+}
+
+static OWN_BACKUP_RESTORE_STATE: std::sync::OnceLock<
+    std::sync::Mutex<OwnBackupRestoreState>,
+> = std::sync::OnceLock::new();
+
+fn lock_own_backup_restore_state() -> std::sync::MutexGuard<'static, OwnBackupRestoreState> {
+    OWN_BACKUP_RESTORE_STATE
+        .get_or_init(|| std::sync::Mutex::new(OwnBackupRestoreState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     if pal.is_dark {
         pal.bg_hover
@@ -3146,7 +3177,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Khởi động Zalo khi mở máy").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.autostart_on_boot, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.autostart_on_boot, pal, "Khởi động Zalo khi mở máy");
                                                     });
                                                 });
                                                 if self.settings.autostart_on_boot != previous_autostart {
@@ -3161,7 +3192,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Thu nhỏ xuống khay hệ thống khi đóng cửa sổ").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.close_to_tray, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.close_to_tray, pal, "Thu nhỏ xuống khay hệ thống khi đóng cửa sổ");
                                                     });
                                                 });
                                                 let close_to_tray_desc = if cfg!(target_os = "macos") {
@@ -3179,7 +3210,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Ghi nhớ tài khoản đăng nhập lần trước").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.remember_login, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.remember_login, pal, "Ghi nhớ tài khoản đăng nhập lần trước");
                                                     });
                                                 });
                                                 ui.add_space(10.0);
@@ -3619,7 +3650,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Hiển thị trạng thái truy cập").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.show_online_status, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.show_online_status, pal, "Hiển thị trạng thái truy cập");
                                                     });
                                                 });
                                             });
@@ -3638,7 +3669,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Người khác sẽ không thấy khi bạn đang gõ phím (bạn vẫn thấy khi người khác soạn tin; chỉ trên máy này).").color(pal.text_secondary).size(11.5));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.block_typing, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.block_typing, pal, "Không gửi trạng thái \"Đang soạn tin\"").changed() {
                                                             priv_changed = true;
                                                         }
                                                     });
@@ -3653,7 +3684,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Không gửi xác nhận đã nhận tin nhắn về máy chủ (chỉ trên máy này).").color(pal.text_secondary).size(11.5));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.block_delivered, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.block_delivered, pal, "Không gửi trạng thái \"Đã nhận\"").changed() {
                                                             priv_changed = true;
                                                         }
                                                     });
@@ -3668,7 +3699,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Xem tin nhắn mà không gửi thông báo đã xem cho người gửi (chỉ trên máy này).").color(pal.text_secondary).size(11.5));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.block_seen, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.block_seen, pal, "Không gửi trạng thái \"Đã xem\"").changed() {
                                                             priv_changed = true;
                                                         }
                                                     });
@@ -3693,7 +3724,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Hiện trạng thái \"Đã xem\"").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.show_seen_status, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.show_seen_status, pal, "Hiện trạng thái \"Đã xem\"");
                                                     });
                                                 });
                                                 ui.add_space(8.0);
@@ -3737,7 +3768,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Cho phép người lạ tìm thấy và kết bạn qua số điện thoại").color(pal.text_primary).size(13.0));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.allow_search_by_phone, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.allow_search_by_phone, pal, "Cho phép người lạ tìm thấy và kết bạn qua số điện thoại");
                                                     });
                                                 });
                                                 ui.add_space(8.0);
@@ -3895,13 +3926,17 @@ impl ZaloGuiApp {
                                                 ui.label(RichText::new("Định dạng riêng của ctdozlite, không phải tệp .zl.zip của Zalo chính thức: ứng dụng Zalo khác không mở được tệp này. Dữ liệu được mã hóa bằng mật khẩu của bạn (AES-256-GCM, khóa suy ra bằng PBKDF2) gồm ảnh chụp nhất quán lịch sử cục bộ và manifest kiểm tra toàn vẹn cho từng tệp phương tiện.").color(pal.text_secondary).size(12.2));
                                                 ui.add_space(8.0);
                                                 ui.label(RichText::new("Mật khẩu không được lưu ở đâu cả và không gửi đi nơi nào. Quên mật khẩu nghĩa là không khôi phục được bản sao lưu này.").color(pal.text_secondary).size(12.2));
+                                                if self.remote {
+                                                    ui.add_space(6.0);
+                                                    ui.label(RichText::new("Chỉ dùng khi chạy trực tiếp trên máy này: daemon đang quản lý dữ liệu, bản thân GUI từ xa không sao lưu hay khôi phục được.").color(pal.text_secondary).size(12.0));
+                                                }
                                                 ui.add_space(10.0);
                                                 let export_dest = self.backup_file.clone().filter(|path| {
                                                     path.extension().and_then(|ext| ext.to_str())
                                                         == Some(crate::backup::OWN_BACKUP_EXTENSION)
                                                 });
-                                                let export_base_ready = self.is_logged_in && !self.user_uin.is_empty() && self.backup_operation.is_none();
-                                                if ui.add_enabled(export_base_ready, egui::Button::new("Chọn nơi lưu bản sao lưu…")).clicked() {
+                                                let export_base_ready = self.is_logged_in && !self.user_uin.is_empty() && !self.remote && self.backup_operation.is_none();
+                                                if ui.add_enabled(export_base_ready, egui::Button::new("Chọn nơi lưu bản sao lưu…")).on_hover_text(if self.remote { "Chỉ dùng khi chạy trực tiếp trên máy này" } else { "Chọn nơi lưu tệp .ctdozlite-backup" }).clicked() {
                                                     self.start_backup_operation("Đang chọn nơi lưu bản sao lưu…", |operation| WorkerCmd::PickOwnBackupDest { operation });
                                                 }
                                                 if let Some(path) = &export_dest {
@@ -3940,7 +3975,7 @@ impl ZaloGuiApp {
                                                         }
                                                     } else {
                                                         let dest_ready = export_base_ready && export_dest.is_some() && (8..=256).contains(&password_len) && confirm_match;
-                                                        if ui.add_enabled(dest_ready, egui::Button::new("Xuất bản sao lưu…")).clicked() {
+                                                        if ui.add_enabled(dest_ready, egui::Button::new("Xuất bản sao lưu…")).on_hover_text(if self.remote { "Chỉ dùng khi chạy trực tiếp trên máy này" } else { "Xuất bản sao lưu ctdozlite" }).clicked() {
                                                             if let Some(dest) = export_dest.clone() {
                                                                 start_export = Some((dest, zeroize::Zeroizing::new(std::mem::take(&mut *state.password))));
                                                                 state.confirm = zeroize::Zeroizing::new(String::new());
@@ -3950,6 +3985,70 @@ impl ZaloGuiApp {
                                                 }
                                                 if let Some((dest, password)) = start_export {
                                                     self.start_backup_operation("Đang xuất bản sao lưu…", |operation| WorkerCmd::ExportOwnBackup { dest, password, operation });
+                                                }
+                                                if !self.backup_status.is_empty() { ui.label(RichText::new(&self.backup_status).color(pal.text_secondary).size(12.0)); }
+                                            });
+                                            ui.add_space(14.0);
+                                            ui.label(RichText::new("Khôi phục bản sao lưu của ctdozlite (.ctdozlite-backup)").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(6.0);
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ui.set_min_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                ui.label(RichText::new("Khôi phục từ tệp .ctdozlite-backup do ctdozlite tạo. Đăng nhập cùng tài khoản đã tạo bản sao lưu. Dữ liệu hiện có được giữ nguyên; chỉ thêm hội thoại, tin nhắn và tệp phương tiện chưa có.").color(pal.text_secondary).size(12.2));
+                                                ui.add_space(8.0);
+                                                if self.remote {
+                                                    ui.label(RichText::new("Chỉ dùng khi chạy trực tiếp trên máy này: daemon đang quản lý dữ liệu, bản thân GUI từ xa không sao lưu hay khôi phục được.").color(pal.text_secondary).size(12.0));
+                                                    ui.add_space(8.0);
+                                                }
+                                                let restore_source = self.backup_file.clone().filter(|path| {
+                                                    path.extension().and_then(|ext| ext.to_str())
+                                                        == Some(crate::backup::OWN_BACKUP_EXTENSION)
+                                                });
+                                                if self.backup_file.is_some() && restore_source.is_none() {
+                                                    ui.label(RichText::new("Tệp đã chọn không phải bản sao lưu ctdozlite (.ctdozlite-backup).").color(pal.text_secondary).size(12.0));
+                                                    ui.add_space(6.0);
+                                                }
+                                                let restore_base_ready = self.is_logged_in && !self.user_uin.is_empty() && !self.remote && self.backup_operation.is_none();
+                                                if ui.add_enabled(restore_base_ready, egui::Button::new("Chọn bản sao lưu để khôi phục…")).on_hover_text(if self.remote { "Chỉ dùng khi chạy trực tiếp trên máy này" } else { "Chọn tệp .ctdozlite-backup để khôi phục" }).clicked() {
+                                                    self.start_backup_operation("Đang chọn bản sao lưu…", |operation| WorkerCmd::PickOwnBackupSource { operation });
+                                                }
+                                                if let Some(path) = &restore_source {
+                                                    ui.label(RichText::new(format!("Tệp khôi phục: {}", path.display())).color(pal.text_secondary).size(12.0));
+                                                }
+                                                ui.label(RichText::new("Hãy chọn tệp trước, rồi nhập mật khẩu của bản sao lưu (mật khẩu bị xóa khi đổi tệp hoặc tài khoản, và sau khi bắt đầu khôi phục).").color(pal.text_secondary).size(12.0));
+                                                ui.add_space(6.0);
+                                                let mut start_restore: Option<(std::path::PathBuf, zeroize::Zeroizing<String>)> = None;
+                                                {
+                                                    let mut state = lock_own_backup_restore_state();
+                                                    if state.account != self.user_uin {
+                                                        state.account = self.user_uin.clone();
+                                                        state.last_path = None;
+                                                        state.password = zeroize::Zeroizing::new(String::new());
+                                                    }
+                                                    if state.last_path != restore_source {
+                                                        state.last_path = restore_source.clone();
+                                                        state.password = zeroize::Zeroizing::new(String::new());
+                                                    }
+                                                    ui.add(egui::TextEdit::singleline(&mut *state.password).password(true).hint_text("Mật khẩu bản sao lưu"));
+                                                    let password_len = state.password.chars().count();
+                                                    ui.add_space(8.0);
+                                                    if let Some(operation) = &self.backup_operation {
+                                                        ui.spinner();
+                                                        if ui.add_enabled(!operation.is_cancelled(), egui::Button::new("Dừng tác vụ")).clicked() {
+                                                            operation.cancel();
+                                                            self.backup_status = "Đang dừng tác vụ…".into();
+                                                        }
+                                                    } else {
+                                                        let restore_ready = restore_base_ready && restore_source.is_some() && (8..=256).contains(&password_len);
+                                                        if ui.add_enabled(restore_ready, egui::Button::new("Khôi phục bản sao lưu…")).on_hover_text(if self.remote { "Chỉ dùng khi chạy trực tiếp trên máy này" } else { "Khôi phục từ tệp .ctdozlite-backup" }).clicked() {
+                                                            if let Some(path) = restore_source.clone() {
+                                                                start_restore = Some((path, zeroize::Zeroizing::new(std::mem::take(&mut *state.password))));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some((path, password)) = start_restore {
+                                                    self.start_backup_operation("Đang khôi phục bản sao lưu…", |operation| WorkerCmd::ImportOwnBackup { path, password, operation });
                                                 }
                                                 if !self.backup_status.is_empty() { ui.label(RichText::new(&self.backup_status).color(pal.text_secondary).size(12.0)); }
                                             });
@@ -5164,7 +5263,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Dùng ảnh đại diện làm hình nền trò chuyện").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.use_avatar_as_wallpaper, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.use_avatar_as_wallpaper, pal, "Dùng ảnh đại diện làm hình nền trò chuyện");
                                                     });
                                                 });
                                             });
@@ -5346,7 +5445,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Phát âm thanh khi có tin nhắn mới").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.play_notification_sound, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.play_notification_sound, pal, "Phát âm thanh khi có tin nhắn mới");
                                                     });
                                                 });
                                             });
@@ -5472,7 +5571,7 @@ impl ZaloGuiApp {
                                                                     };
                                                                     ui.horizontal(|ui| {
                                                                         ui.label(
-                                                                            RichText::new(name)
+                                                                            RichText::new(name.clone())
                                                                                 .color(pal.text_primary)
                                                                                 .size(13.2),
                                                                         );
@@ -5480,7 +5579,7 @@ impl ZaloGuiApp {
                                                                             Layout::right_to_left(Align::Center),
                                                                             |ui| {
                                                                                 let mut on = self.settings.preview_hidden_threads.contains(&tid);
-                                                                                let resp = render_toggle_switch(ui, &mut on, pal);
+                                                                                let resp = render_toggle_switch_labeled(ui, &mut on, pal, &format!("Ẩn xem trước tin nhắn: {name}"));
                                                                                 if resp.changed() {
                                                                                     if on {
                                                                                         self.settings.preview_hidden_threads.insert(tid);
@@ -5506,7 +5605,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Tin nhắn nhanh").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.quick_messages_enabled, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.quick_messages_enabled, pal, "Tin nhắn nhanh");
                                                     });
                                                 });
                                             });
@@ -5546,10 +5645,11 @@ impl ZaloGuiApp {
                                                             .size(13.0),
                                                     );
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(
+                                                        render_toggle_switch_labeled(
                                                             ui,
                                                             &mut self.settings.quick_reply_enabled,
                                                             pal,
+                                                            "Bật tính năng phản hồi nhanh",
                                                         );
                                                     });
                                                 });
@@ -5740,7 +5840,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Chia mục Ưu tiên").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.split_priority_inbox, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.split_priority_inbox, pal, "Chia mục Ưu tiên").changed() {
                                                             let enabled = self.settings.split_priority_inbox;
                                                             self.on_split_priority_inbox_toggled(enabled, !enabled);
                                                         }
@@ -5796,7 +5896,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Hỗ trợ định dạng văn bản Markdown").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.render_markdown, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.render_markdown, pal, "Hỗ trợ định dạng văn bản Markdown").changed() {
                                                             self.settings.save();
                                                         }
                                                     });
@@ -5805,7 +5905,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Quy tắc Zalo: *văn bản* để in đậm").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.zalo_single_star_bold, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.zalo_single_star_bold, pal, "Quy tắc Zalo: *văn bản* để in đậm").changed() {
                                                             self.settings.save();
                                                         }
                                                     });
@@ -5814,7 +5914,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Nhấp đúp chuột vào tin nhắn để trả lời nhanh").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.double_click_to_reply, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.double_click_to_reply, pal, "Nhấp đúp chuột vào tin nhắn để trả lời nhanh").changed() {
                                                             self.settings.save();
                                                         }
                                                     });
@@ -5823,7 +5923,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Hiển thị khi người khác đang soạn tin nhắn").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(ui, &mut self.settings.show_typing_indicator, pal).changed() {
+                                                        if render_toggle_switch_labeled(ui, &mut self.settings.show_typing_indicator, pal, "Hiển thị khi người khác đang soạn tin nhắn").changed() {
                                                             self.settings.save();
                                                         }
                                                     });
@@ -5855,7 +5955,7 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Gợi ý nhãn dán phù hợp khi soạn tin nhắn").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.suggest_stickers_while_typing, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.suggest_stickers_while_typing, pal, "Gợi ý nhãn dán phù hợp khi soạn tin nhắn");
                                                     });
                                                 });
                                             });
@@ -5877,7 +5977,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Gợi ý thành viên khi gõ @").color(pal.text_secondary).size(11.8));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.suggest_mentions, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.suggest_mentions, pal, "Gợi ý nhắc tên");
                                                     });
                                                 });
                                                 ui.add_space(10.0);
@@ -5891,7 +5991,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Gợi ý và tìm kiếm ảnh động theo từ khóa").color(pal.text_secondary).size(11.8));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.enable_gif_search, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.enable_gif_search, pal, "Tìm kiếm GIF");
                                                     });
                                                 });
                                                 ui.add_space(10.0);
@@ -5905,7 +6005,7 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Gợi ý và tìm kiếm nhãn dán theo từ khóa").color(pal.text_secondary).size(11.8));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.enable_sticker_keyword_search, pal);
+                                                        render_toggle_switch_labeled(ui, &mut self.settings.enable_sticker_keyword_search, pal, "Tìm sticker");
                                                     });
                                                 });
                                             });
@@ -6428,10 +6528,11 @@ impl ZaloGuiApp {
                                                         );
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if render_toggle_switch(
+                                                        if render_toggle_switch_labeled(
                                                             ui,
                                                             &mut self.settings.receive_beta_updates,
                                                             pal,
+                                                            "Nhận bản cập nhật thử nghiệm (Beta)",
                                                         )
                                                         .changed()
                                                         {
@@ -8571,6 +8672,7 @@ impl ZaloGuiApp {
                             .interact(mic_rect, mic_id, Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(format!("Micro: {cur_mic_lbl}"));
+                        a11y_label(&mic_resp, format!("Micro: {cur_mic_lbl}"));
                         if mic_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(mic_id));
                         }
@@ -8672,6 +8774,7 @@ impl ZaloGuiApp {
                             .interact(cam_rect, cam_id, Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(format!("Camera: {cur_cam_lbl}"));
+                        a11y_label(&cam_resp, format!("Camera: {cur_cam_lbl}"));
                         if cam_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(cam_id));
                         }
@@ -11309,6 +11412,7 @@ impl ZaloGuiApp {
                                                     pal.text_muted
                                                 },
                                             );
+                                            a11y_label(&del_resp, "Xóa tài khoản này khỏi thiết bị");
                                             if del_resp
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text("Xóa tài khoản này khỏi thiết bị")

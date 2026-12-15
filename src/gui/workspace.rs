@@ -5318,6 +5318,7 @@ impl ZaloGuiApp {
                                                                 },
                                                             ),
                                                         );
+                                                        a11y_label(&cell_resp, "Xem ảnh phóng to");
                                                         if cell_resp
                                                             .on_hover_cursor(CursorIcon::PointingHand)
                                                             .on_hover_text("Xem ảnh phóng to")
@@ -6776,13 +6777,15 @@ impl ZaloGuiApp {
                                     }
                                     let vanish_pos =
                                         vanish_rect.left_bottom() + Vec2::new(-160.0, 6.0);
+                                    let vanish_tip = if vanish_on {
+                                        "Tin nhắn tự xoá đang BẬT — bấm để tắt/đổi thời gian"
+                                    } else {
+                                        "Bật tin nhắn tự xoá (chỉ ẩn phía bạn)"
+                                    };
+                                    a11y_label(&vanish_resp, vanish_tip);
                                     if vanish_resp
                                         .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(if vanish_on {
-                                            "Tin nhắn tự xoá đang BẬT — bấm để tắt/đổi thời gian"
-                                        } else {
-                                            "Bật tin nhắn tự xoá (chỉ ẩn phía bạn)"
-                                        })
+                                        .on_hover_text(vanish_tip)
                                         .clicked()
                                     {
                                         self.vanish_picker_open = !self.vanish_picker_open;
