@@ -10,7 +10,9 @@
 //! Every event is published after the relevant snapshot is taken and never while the Zalo
 //! session lock is held. Frame payloads and credentials are never logged or put on the bus.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -21,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
-use crate::call::CallBridge;
+use crate::call::{parse_peer_codecs, CallBridge};
 use crate::chat;
 use crate::scheduler;
 use crate::session::Session;
@@ -36,6 +38,55 @@ pub const PROFILE_ACCESS_ERROR: &str = "Hồ sơ dữ liệu thuộc tài khoả
 pub const PROFILE_ACCESS_RPC_CODE: i64 = -32000;
 /// Error returned by headless call tools when the owner process has no call engine handle.
 pub const CALL_BRIDGE_UNAVAILABLE: &str = "Không khả dụng: tiến trình MCP này không có CallBridge. Hãy chạy MCP trong tiến trình GUI đang sở hữu phiên Zalo; chế độ --mcp độc lập không điều khiển được cuộc gọi.";
+
+/// Default number of VoIP log lines returned by `zalo_call_log_tail`.
+const VOIP_LOG_TAIL_DEFAULT_LINES: usize = 50;
+/// Hard cap on VoIP log lines returned by one MCP call.
+const VOIP_LOG_TAIL_MAX_LINES: usize = 200;
+/// Bytes read from the end of the VoIP log for one MCP call (bounded tail).
+const VOIP_LOG_TAIL_MAX_BYTES: u64 = 256 * 1024;
+/// Longest single VoIP log line returned (chars) after redaction.
+const VOIP_LOG_LINE_MAX_CHARS: usize = 400;
+/// Newest RTCP report blocks kept by `zalo_call_media_stats`.
+const VOIP_LOG_RTCP_BLOCKS_MAX: usize = 20;
+/// VoIP log tags an MCP caller may request.
+const VOIP_LOG_KNOWN_TAGS: &[&str] = &[
+    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "CALL", "VDEC", "VCAM", "LPDEC",
+];
+/// VoIP log tags returned when the caller does not choose any.
+const VOIP_LOG_DEFAULT_TAGS: &[&str] = &["SIG", "STAT", "CALL"];
+/// Placeholder replacing a redacted value.
+const VOIP_LOG_REDACTED: &str = "[REDACTED]";
+/// Key names whose values are redacted before a VoIP log line leaves MCP.
+///
+/// Ordered longest-first so a shorter prefix (`session`, `auth`) never shadows a longer key
+/// (`session_key`, `authorization`). Credentials, cookies, keys and session identifiers are
+/// redacted; peer ids and relay addresses that `voip.log` already writes stay for debugging.
+const VOIP_LOG_SENSITIVE_KEYS: &[&str] = &[
+    "authorization",
+    "refresh_token",
+    "access_token",
+    "session_key",
+    "sessionkey",
+    "session_id",
+    "sessionid",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "cookies",
+    "cookie",
+    "secret",
+    "token",
+    "session",
+    "signkey",
+    "zpw_imei",
+    "zpw_sek",
+    "zpw_enk",
+    "imei",
+    "auth",
+    "key",
+];
 
 #[derive(Debug)]
 struct ProfileAccessDenied;
@@ -1188,6 +1239,223 @@ impl McpRuntime {
         )
     }
 
+    /// Read-only live call snapshot: call id, state, direction, peer, camera, codecs, media stats.
+    ///
+    /// The bridge exposes only command senders, so this fails closed instead of guessing the
+    /// active call from MCP events. blocked_on:
+    /// `CallBridge::active_call_snapshot(&self) -> Option<CallSnapshot>`.
+    fn call_state(&self) -> (u16, Value) {
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_state") {
+            return reject;
+        }
+        if self.call_bridge().is_none() {
+            return self.call_bridge_unavailable();
+        }
+        call_snapshot_unavailable("zalo_call_state")
+    }
+
+    /// Read-only negotiated codecs and payload types, reconstructed from the latest `SIG` line.
+    fn call_codecs(&self) -> (u16, Value) {
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_codecs") {
+            return reject;
+        }
+        let Some(path) = voip_log_path() else {
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "exists": false,
+                    "negotiated": false,
+                    "note": "Ghi log VoIP đang tắt (ZALO_VOIP_LOG=off hoặc 0)"
+                }),
+            );
+        };
+        let lines = match read_voip_log_window(&path, VOIP_LOG_TAIL_MAX_BYTES) {
+            Ok((lines, _)) => lines,
+            Err(_) => {
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "exists": false,
+                        "negotiated": false,
+                        "note": "Chưa có tệp voip.log để đọc codec"
+                    }),
+                )
+            }
+        };
+        for line in lines.iter().rev() {
+            if voip_log_tag(line) != Some("SIG") {
+                continue;
+            }
+            if let Some(mut shaped) = codecs_from_sig_line(line) {
+                shaped["exists"] = json!(true);
+                return (200, shaped);
+            }
+        }
+        (
+            200,
+            json!({
+                "ok": true,
+                "exists": true,
+                "negotiated": false,
+                "note": "Chưa thấy dòng SIG có danh sách codec trong voip.log"
+            }),
+        )
+    }
+
+    /// Read-only media statistics from the latest `STAT` and `RTCP` lines in the VoIP log.
+    fn call_media_stats(&self) -> (u16, Value) {
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_media_stats") {
+            return reject;
+        }
+        let Some(path) = voip_log_path() else {
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "exists": false,
+                    "streams": [],
+                    "rtcp_report_blocks": [],
+                    "note": "Ghi log VoIP đang tắt (ZALO_VOIP_LOG=off hoặc 0)"
+                }),
+            );
+        };
+        let (lines, truncated) = match read_voip_log_window(&path, VOIP_LOG_TAIL_MAX_BYTES) {
+            Ok(window) => window,
+            Err(_) => {
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "exists": false,
+                        "streams": [],
+                        "rtcp_report_blocks": [],
+                        "note": "Chưa có tệp voip.log để đọc thống kê media"
+                    }),
+                )
+            }
+        };
+        let mut streams: BTreeMap<String, Value> = BTreeMap::new();
+        let mut mtu_hint = Value::Null;
+        let mut rtcp_blocks: Vec<Value> = Vec::new();
+        for line in &lines {
+            match voip_log_tag(line) {
+                Some("STAT") => parse_stat_line(line, &mut streams, &mut mtu_hint),
+                Some("RTCP<") | Some("RTCP>") => parse_rtcp_report_blocks(line, &mut rtcp_blocks),
+                _ => {}
+            }
+        }
+        if rtcp_blocks.len() > VOIP_LOG_RTCP_BLOCKS_MAX {
+            rtcp_blocks = rtcp_blocks.split_off(rtcp_blocks.len() - VOIP_LOG_RTCP_BLOCKS_MAX);
+        }
+        (
+            200,
+            json!({
+                "ok": true,
+                "exists": true,
+                "source": "voip.log",
+                "streams": streams.into_values().collect::<Vec<_>>(),
+                "mtu_hint": mtu_hint,
+                "rtcp_report_blocks": rtcp_blocks,
+                "truncated": truncated,
+                "note": "Số liệu lấy từ các dòng STAT/RTCP gần nhất trong voip.log, không phải truy vấn trực tiếp engine",
+            }),
+        )
+    }
+
+    /// Read-only bounded tail of the VoIP log, filtered by tag and redacted.
+    fn call_log_tail(&self, args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_log_tail") {
+            return reject;
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|value| (value as usize).clamp(1, VOIP_LOG_TAIL_MAX_LINES))
+            .unwrap_or(VOIP_LOG_TAIL_DEFAULT_LINES);
+        let requested: Vec<String> = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut tags: Vec<&str> = Vec::new();
+        if requested.is_empty() {
+            tags.extend_from_slice(VOIP_LOG_DEFAULT_TAGS);
+        } else {
+            for tag in &requested {
+                let Some(known) = VOIP_LOG_KNOWN_TAGS
+                    .iter()
+                    .find(|known| (**known).eq_ignore_ascii_case(tag))
+                else {
+                    return (
+                        400,
+                        json!({
+                            "error": format!(
+                                "Thẻ log không hợp lệ: '{tag}'. Thẻ cho phép: {}",
+                                VOIP_LOG_KNOWN_TAGS.join(", ")
+                            )
+                        }),
+                    );
+                };
+                if !tags.contains(known) {
+                    tags.push(known);
+                }
+            }
+        }
+        let Some(path) = voip_log_path() else {
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "exists": false,
+                    "returned": 0,
+                    "lines": [],
+                    "note": "Ghi log VoIP đang tắt (ZALO_VOIP_LOG=off hoặc 0)"
+                }),
+            );
+        };
+        let (lines, byte_truncated) = match read_voip_log_window(&path, VOIP_LOG_TAIL_MAX_BYTES) {
+            Ok(window) => window,
+            Err(_) => {
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "exists": false,
+                        "returned": 0,
+                        "lines": [],
+                        "note": "Chưa có tệp voip.log trong tiến trình này"
+                    }),
+                )
+            }
+        };
+        let (selected, line_truncated) = select_voip_log_lines(lines, &tags, limit);
+        let redacted: Vec<String> = selected
+            .iter()
+            .map(|line| redact_voip_log_line(line))
+            .collect();
+        (
+            200,
+            json!({
+                "ok": true,
+                "exists": true,
+                "source": "voip.log",
+                "tags": tags,
+                "returned": redacted.len(),
+                "truncated": byte_truncated || line_truncated,
+                "redaction": "Giá trị của khóa bí mật (token, key, cookie, session, mật khẩu...), JWT và chuỗi mã hóa dài từ 40 ký tự bị thay bằng [REDACTED]",
+                "lines": redacted,
+            }),
+        )
+    }
+
     /// Dispatch one call tool by name, returning `None` for tools outside this slice.
     ///
     /// Mutating tools honor read-only mode. `zalo_call_make` honors the thread allow-list and the
@@ -1206,6 +1474,10 @@ impl McpRuntime {
             "zalo_call_end" => self.call_end(args),
             "zalo_call_audio" => self.call_audio(args),
             "zalo_call_virtual_media" => self.call_virtual_media(args),
+            "zalo_call_state" => self.call_state(),
+            "zalo_call_codecs" => self.call_codecs(),
+            "zalo_call_media_stats" => self.call_media_stats(),
+            "zalo_call_log_tail" => self.call_log_tail(args),
             _ => return None,
         };
         Some(out)
@@ -1223,6 +1495,10 @@ pub fn is_call_tool(name: &str) -> bool {
             | "zalo_call_end"
             | "zalo_call_audio"
             | "zalo_call_virtual_media"
+            | "zalo_call_state"
+            | "zalo_call_codecs"
+            | "zalo_call_media_stats"
+            | "zalo_call_log_tail"
     )
 }
 
@@ -1315,9 +1591,419 @@ pub fn call_tool_definitions() -> Vec<Value> {
                 "required": ["kind", "source"]
             }
         }),
+        json!({
+            "name": "zalo_call_state",
+            "description": "Trạng thái cuộc gọi đang hoạt động: mã cuộc gọi, trạng thái, chiều, người gọi, video/nhóm, camera, codec (chưa hỗ trợ: thiếu API truy vấn CallBridge)",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "zalo_call_codecs",
+            "description": "Codec và payload type đã thương lượng của cuộc gọi gần nhất, đọc từ dòng SIG trong voip.log",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "zalo_call_media_stats",
+            "description": "Thống kê media (gói, byte, mất gói, chuỗi RTP, khối báo cáo RTCP) đọc từ voip.log",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "zalo_call_log_tail",
+            "description": "Phần đuôi nhật ký VoIP đã giới hạn và che thông tin bí mật (SIG/STAT/CALL mặc định)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Số dòng tối đa (mặc định 50)"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Thẻ log cần lấy: RTP>, RTP<, RTCP>, RTCP<, UNK<, STAT, SIG, CALL, VDEC, VCAM, LPDEC"
+                    }
+                }
+            }
+        }),
     ]
 }
 
+/// Fail-closed payload for read-only call-state tools whose engine query API is missing.
+fn call_snapshot_unavailable(tool: &str) -> (u16, Value) {
+    (
+        501,
+        json!({
+            "error": format!(
+                "Chưa hỗ trợ: CallBridge chưa có API truy vấn trạng thái cuộc gọi đang hoạt động cho '{tool}'"
+            ),
+            "requested_api": "CallBridge::active_call_snapshot(&self) -> Option<CallSnapshot>",
+            "requested_fields": [
+                "call_id",
+                "thread_id",
+                "state",
+                "direction",
+                "partner_id",
+                "partner_name",
+                "is_video",
+                "is_group",
+                "cam_enabled",
+                "mic_enabled",
+                "started_at_ms",
+                "codecs",
+                "media_stats"
+            ],
+        }),
+    )
+}
+
+/// Resolve the VoIP log path exactly like [`crate::voip_log`] does (`ZALO_VOIP_LOG`, default
+/// `voip.log`).
+///
+/// The logger keeps its resolver private, so this read-only mirror stays in sync without
+/// editing the logging module.
+fn voip_log_path() -> Option<PathBuf> {
+    match std::env::var("ZALO_VOIP_LOG") {
+        Ok(value) if value.eq_ignore_ascii_case("off") || value == "0" => None,
+        Ok(value) if !value.trim().is_empty() => Some(PathBuf::from(value)),
+        _ => Some(PathBuf::from("voip.log")),
+    }
+}
+
+/// Tag of one VoIP log line (`YYYY-MM-DD HH:MM:SS.mmm<TAB>TAG body`).
+fn voip_log_tag(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once('\t')?;
+    rest.split_whitespace().next()
+}
+
+/// Read at most `max_bytes` from the end of `path` and split it into complete lines.
+///
+/// Returns the lines and whether the read was truncated at the front (the first, partial line
+/// is dropped).
+fn read_voip_log_window(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<String>, bool)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let truncated = start > 0;
+    if truncated && !lines.is_empty() {
+        lines.remove(0);
+    }
+    Ok((lines, truncated))
+}
+
+/// Keep lines whose tag is in `tags`, then the newest `max_lines`; reports whether anything was
+/// cut.
+fn select_voip_log_lines(
+    lines: Vec<String>,
+    tags: &[&str],
+    max_lines: usize,
+) -> (Vec<String>, bool) {
+    let mut selected: Vec<String> = lines
+        .into_iter()
+        .filter(|line| voip_log_tag(line).is_some_and(|tag| tags.contains(&tag)))
+        .collect();
+    let truncated = selected.len() > max_lines;
+    if truncated {
+        selected = selected.split_off(selected.len() - max_lines);
+    }
+    (selected, truncated)
+}
+
+/// Keep at most `max` characters, appending `...` when the text was cut.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("...");
+    out
+}
+
+/// Redact credentials and opaque blobs from one VoIP log line and bound its length.
+fn redact_voip_log_line(line: &str) -> String {
+    let pairs = redact_sensitive_pairs(line);
+    truncate_chars(&redact_opaque_tokens(&pairs), VOIP_LOG_LINE_MAX_CHARS)
+}
+
+/// True for the ASCII bytes that may continue an identifier or key name.
+fn is_key_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Replace the value of every [`VOIP_LOG_SENSITIVE_KEYS`] entry with `[REDACTED]`.
+///
+/// Handles `key=value`, `key: value` and quoted `"key":"value"` forms; the value ends at the
+/// closing quote, whitespace or a JSON delimiter.
+fn redact_sensitive_pairs(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < line.len() {
+        let mut hit: Option<usize> = None;
+        if i == 0 || !is_key_char(bytes[i - 1]) {
+            for key in VOIP_LOG_SENSITIVE_KEYS {
+                if lower[i..].starts_with(*key) {
+                    hit = Some(i + key.len());
+                    break;
+                }
+            }
+        }
+        let Some(mut j) = hit else {
+            let ch = line[i..].chars().next().unwrap_or('\u{fffd}');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
+        while j < line.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let quote = j < line.len() && (bytes[j] == b'"' || bytes[j] == b'\'');
+        let sep_at = if quote { j + 1 } else { j };
+        let mut k = sep_at;
+        while k < line.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k >= line.len() || (bytes[k] != b'=' && bytes[k] != b':') {
+            let ch = line[i..].chars().next().unwrap_or('\u{fffd}');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        out.push_str(&line[i..=k]);
+        let mut value_at = k + 1;
+        while value_at < line.len() && bytes[value_at].is_ascii_whitespace() {
+            value_at += 1;
+        }
+        if value_at < line.len() && (bytes[value_at] == b'"' || bytes[value_at] == b'\'') {
+            let value_quote = bytes[value_at];
+            let mut end = value_at + 1;
+            while end < line.len() && bytes[end] != value_quote {
+                end += 1;
+            }
+            out.push_str(VOIP_LOG_REDACTED);
+            i = (end + 1).min(line.len());
+        } else {
+            let mut end = value_at;
+            while end < line.len() {
+                let byte = bytes[end];
+                if byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'}' | b']' | b'"') {
+                    break;
+                }
+                end += 1;
+            }
+            out.push_str(VOIP_LOG_REDACTED);
+            i = end;
+        }
+    }
+    out
+}
+
+/// True for the ASCII bytes that may form an opaque token (base64, hex, JWT body).
+fn is_opaque_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+/// Replace JWT bodies and long opaque runs (40+ chars) with `[REDACTED]`.
+fn redact_opaque_tokens(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < line.len() {
+        if line[i..].starts_with("eyJ") {
+            let mut end = i;
+            while end < line.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'"' {
+                end += 1;
+            }
+            out.push_str(VOIP_LOG_REDACTED);
+            i = end;
+            continue;
+        }
+        if is_opaque_char(bytes[i]) {
+            let mut end = i;
+            while end < line.len() && is_opaque_char(bytes[end]) {
+                end += 1;
+            }
+            if end - i >= 40 {
+                out.push_str(VOIP_LOG_REDACTED);
+            } else {
+                out.push_str(&line[i..end]);
+            }
+            i = end;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Value of `key` in a `SIG` line, cut before the next field marker.
+fn sig_field_between<'a>(line: &'a str, key: &str, next: &[&str]) -> Option<&'a str> {
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = next
+        .iter()
+        .filter_map(|marker| rest.find(marker))
+        .min()
+        .unwrap_or(rest.len());
+    let value = rest[..end].trim();
+    if value.is_empty() || value == "-" {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Shape the codec list of one `SIG` line through [`parse_peer_codecs`].
+fn codecs_from_sig_line(line: &str) -> Option<Value> {
+    let codec = sig_field_between(line, "codec=", &[" extendData=", " rtpIP="])?;
+    let extend = sig_field_between(line, "extendData=", &[" rtpIP="]);
+    let media = json!({ "codec": codec });
+    let extend = extend
+        .map(|value| json!({ "extendData": value }))
+        .unwrap_or(Value::Null);
+    let parsed = parse_peer_codecs(&media, &extend);
+    if !parsed.negotiated {
+        return None;
+    }
+    Some(json!({
+        "ok": true,
+        "negotiated": parsed.negotiated,
+        "audio": {
+            "codec": parsed.audio_codec,
+            "pt": parsed.audio_pt,
+            "supported": parsed.has_opus(),
+        },
+        "video": {
+            "codecs": parsed.video_codecs,
+            "h264_pts": parsed.video_pts,
+            "unsupported_pts": parsed.unsupported_video_pts,
+        },
+        "observed_at": line.split('\t').next(),
+        "source": "voip.log",
+        "note": "Codec/PT lấy từ dòng SIG gần nhất trong voip.log, không phải trạng thái nội bộ của engine",
+    }))
+}
+
+/// First `<number><suffix>` token in a `STAT` line (for example `12.3pps`).
+fn stat_rate(body: &str, suffix: &str) -> Option<f64> {
+    body.split_whitespace()
+        .filter_map(|token| token.strip_suffix(suffix))
+        .find_map(|number| number.parse::<f64>().ok())
+}
+
+/// Merge one `STAT` line into the per-stream map (later lines are newer, cumulative counters).
+fn parse_stat_line(line: &str, streams: &mut BTreeMap<String, Value>, mtu_hint: &mut Value) {
+    let body = line.split_once('\t').map(|(_, body)| body).unwrap_or(line);
+    let mut fields: HashMap<&str, &str> = HashMap::new();
+    for token in body.split_whitespace() {
+        if let Some((key, value)) = token.split_once('=') {
+            fields.insert(key, value);
+        }
+    }
+    if body.contains("mtu_hint") {
+        *mtu_hint = json!({
+            "wire_rx_max": fields.get("wire_rx_max").and_then(|v| v.parse::<u64>().ok()),
+            "wire_tx_max": fields.get("wire_tx_max").and_then(|v| v.parse::<u64>().ok()),
+        });
+        return;
+    }
+    let Some(&stream) = fields.get("stream") else {
+        return;
+    };
+    let direction = if stream.starts_with('<') {
+        "in"
+    } else if stream.starts_with('>') {
+        "out"
+    } else {
+        "unknown"
+    };
+    let payload_type = stream
+        .split("pt")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|pt| pt.parse::<u8>().ok());
+    let ssrc = stream.split("ssrc").nth(1).map(str::to_string);
+    let (seq_first, seq_last) = fields
+        .get("seq")
+        .and_then(|value| value.split_once(".."))
+        .map(|(first, last)| (first.parse::<u16>().ok(), last.parse::<u16>().ok()))
+        .unwrap_or((None, None));
+    let (wire_min, wire_max) = fields
+        .get("wire")
+        .and_then(|value| value.strip_prefix("min="))
+        .and_then(|value| value.trim_end_matches(']').split_once(",max="))
+        .map(|(min, max)| (min.parse::<u64>().ok(), max.parse::<u64>().ok()))
+        .unwrap_or((None, None));
+    streams.insert(
+        stream.to_string(),
+        json!({
+            "stream": stream,
+            "direction": direction,
+            "payload_type": payload_type,
+            "ssrc": ssrc,
+            "up_seconds": fields.get("up").and_then(|v| v.trim_end_matches('s').parse::<u64>().ok()),
+            "packets": fields.get("pkts").and_then(|v| v.parse::<u64>().ok()),
+            "bytes": fields.get("bytes").and_then(|v| v.parse::<u64>().ok()),
+            "pps": stat_rate(body, "pps"),
+            "kbps": stat_rate(body, "kbps"),
+            "wire_min": wire_min,
+            "wire_max": wire_max,
+            "seq_first": seq_first,
+            "seq_last": seq_last,
+            "lost": fields.get("lost").and_then(|v| v.parse::<u64>().ok()),
+            "marker": fields.get("marker").and_then(|v| v.parse::<u64>().ok()),
+            "nal": fields.get("nal").map(|v| v.to_string()),
+        }),
+    );
+}
+
+/// Parse a decimal integer, else a float, else keep the raw hex/text field.
+fn number_or_string(value: &str) -> Value {
+    if let Ok(number) = value.parse::<u64>() {
+        return json!(number);
+    }
+    if let Ok(number) = value.parse::<f64>() {
+        return json!(number);
+    }
+    json!(value)
+}
+
+/// Collect every `blk[...]` report block from one `RTCP` line (bounded fields, no payload heads).
+fn parse_rtcp_report_blocks(line: &str, out: &mut Vec<Value>) {
+    let Some((observed_at, body)) = line.split_once('\t') else {
+        return;
+    };
+    let direction = if voip_log_tag(line) == Some("RTCP<") {
+        "in"
+    } else {
+        "out"
+    };
+    let mut rest = body;
+    while let Some(start) = rest.find("blk[") {
+        let after = &rest[start + 4..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        let mut block = serde_json::Map::new();
+        for pair in after[..end].split(',') {
+            if let Some((key, value)) = pair.split_once('=') {
+                block.insert(key.to_string(), number_or_string(value));
+            }
+        }
+        block.insert("direction".to_string(), json!(direction));
+        block.insert("observed_at".to_string(), json!(observed_at));
+        out.push(Value::Object(block));
+        rest = &after[end..];
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1420,10 +2106,209 @@ mod tests {
             "zalo_call_end",
             "zalo_call_audio",
             "zalo_call_virtual_media",
+            "zalo_call_state",
+            "zalo_call_codecs",
+            "zalo_call_media_stats",
+            "zalo_call_log_tail",
         ] {
             assert!(names.iter().any(|name| name == expected), "{expected}");
             assert!(is_call_tool(expected));
         }
+    }
+
+    #[test]
+    fn snapshot_fail_closed_names_the_requested_api() {
+        let (status, payload) = call_snapshot_unavailable("zalo_call_state");
+        assert_eq!(status, 501);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("zalo_call_state"));
+        assert!(payload["requested_api"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("active_call_snapshot"));
+    }
+
+    #[tokio::test]
+    async fn call_state_without_bridge_reports_unavailable() {
+        let runtime = runtime_with(McpConfig::default());
+        let (status, payload) = runtime
+            .execute_call_tool("zalo_call_state", &json!({}))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 503);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CallBridge"));
+    }
+
+    #[tokio::test]
+    async fn call_state_tools_honor_bound_thread_scope() {
+        let runtime = runtime_with(McpConfig {
+            bound_thread: Some("group_1".into()),
+            ..McpConfig::default()
+        });
+        for tool in [
+            "zalo_call_state",
+            "zalo_call_codecs",
+            "zalo_call_media_stats",
+            "zalo_call_log_tail",
+        ] {
+            let (status, payload) = runtime
+                .execute_call_tool(tool, &json!({}))
+                .await
+                .expect("call tool");
+            assert_eq!(status, 400, "{tool}");
+            assert!(
+                payload["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("ràng buộc"),
+                "{tool}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn log_tail_rejects_unknown_tags() {
+        let runtime = runtime_with(McpConfig::default());
+        let (status, payload) = runtime
+            .execute_call_tool("zalo_call_log_tail", &json!({ "tags": ["NOPE"] }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 400);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("NOPE"));
+    }
+
+    #[test]
+    fn log_redaction_hides_credentials_and_opaque_blobs() {
+        let line = concat!(
+            "2026-12-15 10:00:00.000\tSIG act=invite codec=opus/16000/1 ",
+            "token=abc123 \"session\":\"xyz789\" zpw_sek=deadbeef ",
+            "imei=123456789012345 jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig ",
+            "head=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let out = redact_voip_log_line(line);
+        for secret in [
+            "abc123",
+            "xyz789",
+            "deadbeef",
+            "123456789012345",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!out.contains(secret), "leaked {secret}: {out}");
+        }
+        assert!(out.contains("codec=opus/16000/1"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+    }
+
+    #[test]
+    fn log_window_drops_the_partial_first_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("voip.log");
+        std::fs::write(
+            &path,
+            "0123456789abcdef0123456789abcdef\nsecond line\nthird line\n",
+        )
+        .expect("write log");
+        let (lines, truncated) = read_voip_log_window(&path, 20).expect("read window");
+        assert!(truncated);
+        assert_eq!(lines.first().map(String::as_str), Some("third line"));
+    }
+
+    #[test]
+    fn log_tail_is_bounded_and_filters_by_tag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("voip.log");
+        let mut text = String::new();
+        for i in 0..300 {
+            let tag = if i % 3 == 0 { "SIG" } else { "STAT" };
+            text.push_str(&format!(
+                "2026-12-15 10:00:00.000\t{tag} i={i} token=secret{i}\n"
+            ));
+        }
+        std::fs::write(&path, text).expect("write log");
+        let (lines, byte_truncated) = read_voip_log_window(&path, 4096).expect("read window");
+        assert!(byte_truncated);
+        let (selected, line_truncated) = select_voip_log_lines(lines, &["SIG"], 5);
+        assert!(line_truncated);
+        assert_eq!(selected.len(), 5);
+        assert!(selected
+            .iter()
+            .all(|line| voip_log_tag(line) == Some("SIG")));
+        let redacted = redact_voip_log_line(selected.last().expect("line"));
+        assert!(!redacted.contains("secret"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn sig_line_shapes_negotiated_codecs() {
+        let line = concat!(
+            "2026-12-15 10:00:00.000\tSIG act=invite ",
+            "codec=[{\"name\":\"opus/16000/1\",\"payload\":112},{\"name\":\"h264\",\"payload\":99}] ",
+            "extendData={\"video\":{\"codec\":[{\"name\":\"h264\",\"payload\":99}]}} ",
+            "rtpIP=1.2.3.4",
+        );
+        let shaped = codecs_from_sig_line(line).expect("codecs");
+        assert_eq!(shaped["audio"]["pt"], 112);
+        assert_eq!(shaped["audio"]["codec"], "opus/16000/1");
+        assert_eq!(shaped["audio"]["supported"], true);
+        assert_eq!(shaped["video"]["h264_pts"], json!([99]));
+        assert_eq!(shaped["negotiated"], true);
+        assert!(!shaped.to_string().contains("1.2.3.4"), "address leaked");
+        assert!(codecs_from_sig_line(
+            "2026-12-15 10:00:00.000\tSIG act=end codec=- extendData=- rtpIP=-"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn stat_lines_merge_into_latest_stream_snapshot() {
+        let mut streams = BTreeMap::new();
+        let mut mtu = Value::Null;
+        parse_stat_line(
+            "t\tSTAT up=5s stream=<pt112/ssrc00000001 pkts=10 bytes=1000 2.0pps 16.0kbps wire[min=90,max=110] seq=1..10 lost=0 marker=1 nal{}",
+            &mut streams,
+            &mut mtu,
+        );
+        parse_stat_line(
+            "t\tSTAT up=10s stream=<pt112/ssrc00000001 pkts=25 bytes=2500 3.0pps 24.0kbps wire[min=80,max=120] seq=1..25 lost=2 marker=2 nal{h264:3}",
+            &mut streams,
+            &mut mtu,
+        );
+        parse_stat_line(
+            "t\tSTAT up=10s mtu_hint wire_rx_max=120 wire_tx_max=140 (largest datagram incl. relay header)",
+            &mut streams,
+            &mut mtu,
+        );
+        let stream = streams.get("<pt112/ssrc00000001").expect("stream");
+        assert_eq!(stream["packets"], 25);
+        assert_eq!(stream["lost"], 2);
+        assert_eq!(stream["payload_type"], 112);
+        assert_eq!(stream["direction"], "in");
+        assert_eq!(stream["seq_last"], 25);
+        assert_eq!(stream["pps"], 3.0);
+        assert_eq!(mtu["wire_rx_max"], 120);
+    }
+
+    #[test]
+    fn rtcp_report_blocks_are_shaped_without_payload_heads() {
+        let mut out = Vec::new();
+        parse_rtcp_report_blocks(
+            "t\tRTCP< via=rtp-sock peer=1.2.3.4:5 outer=0x80 wire=64 kf_req=0 RR(pt=201,fmt=1,len=32,ssrc=0x00000002),blk[ssrc=0x00000001,fl=3,lost=7,hi=900,jit=12,lsr=0xabc,dlsr=30] head=deadbeef",
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["lost"], 7);
+        assert_eq!(out[0]["direction"], "in");
+        assert_eq!(out[0]["observed_at"], "t");
+        assert!(!out[0].to_string().contains("deadbeef"));
     }
 
     #[test]

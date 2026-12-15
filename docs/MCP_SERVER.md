@@ -214,13 +214,24 @@ Ghi chú an toàn:
 | `zalo_download_file` | Tải đính kèm về thư mục sandbox đã cấu hình (tùy chọn trả khối ảnh MCP/base64) |
 | `zalo_manage_scheduled` | Xem danh sách hoặc hủy tin nhắn đang chờ gửi theo lịch hẹn |
 
-### Công cụ gọi thoại/video (7)
+### Công cụ gọi thoại/video (11)
 
 Thao tác qua `CallBridge` của tiến trình chủ sở hữu; khi không có bridge (ví dụ tiến trình
 `--mcp` độc lập) công cụ trả lỗi tiếng Việt "không khả dụng", không bao giờ giả lập thành
 công và không mở cửa sổ GUI. Riêng `zalo_call_audio` và `zalo_call_virtual_media` là stub
 chưa hỗ trợ: chúng trả lỗi "chưa hỗ trợ" ngay cả khi tiến trình có `CallBridge`, vì chưa có
 API điều khiển âm thanh/nguồn media ảo tương ứng trên bridge.
+
+Bốn công cụ đọc trạng thái chỉ đọc được thêm trong bản này:
+
+- `zalo_call_log_tail`, `zalo_call_codecs` và `zalo_call_media_stats` đọc tệp `voip.log`
+  (đường dẫn `ZALO_VOIP_LOG`, mặc định `./voip.log`) với đuôi tối đa 256 KiB, giới hạn số
+  dòng và che token/khóa/cookie/session/JWT/chuỗi mã hóa dài trước khi trả về.
+- `zalo_call_state` (mã cuộc gọi, trạng thái, chiều, người gọi, video/nhóm, camera, codec)
+  đóng an toàn với lỗi "chưa hỗ trợ" kèm `requested_api` vì `CallBridge` chưa có API truy
+  vấn trạng thái cuộc gọi đang hoạt động.
+- Ở chế độ `--thread` / `--mcp-allow-threads`, cả bốn công cụ bị từ chối khi chưa xác định
+  được hội thoại của cuộc gọi đang hoạt động (cùng lý do với các công cụ thao tác cuộc gọi).
 
 | Tool | Mô tả |
 | :--- | :--- |
@@ -231,11 +242,15 @@ API điều khiển âm thanh/nguồn media ảo tương ứng trên bridge.
 | `zalo_call_end` | Kết thúc hoặc hủy cuộc gọi hiện tại |
 | `zalo_call_audio` | Phát/thu âm thanh cuộc gọi (chưa hỗ trợ — thiếu API CallBridge âm thanh) |
 | `zalo_call_virtual_media` | Nguồn camera/micro ảo (chưa hỗ trợ — thiếu API CallBridge media ảo) |
+| `zalo_call_state` | Trạng thái cuộc gọi đang hoạt động (chưa hỗ trợ — thiếu API truy vấn CallBridge) |
+| `zalo_call_codecs` | Codec và payload type đã thương lượng, đọc từ dòng `SIG` gần nhất trong `voip.log` |
+| `zalo_call_media_stats` | Thống kê media theo luồng RTP và khối báo cáo RTCP từ `voip.log` |
+| `zalo_call_log_tail` | Đuôi `voip.log` đã giới hạn, lọc theo thẻ và che thông tin bí mật (`limit`, `tags`) |
 
 ### Công cụ phiên và sự kiện (6)
 
-Nhóm này nằm cùng danh mục `tools/list` (tổng danh mục là 39 công cụ: 8 ổn định + 18 mở
-rộng + 7 gọi + 6 phiên/sự kiện):
+Nhóm này nằm cùng danh mục `tools/list` (tổng danh mục là 43 công cụ: 8 ổn định + 18 mở
+rộng + 11 gọi + 6 phiên/sự kiện):
 
 | Tool | Mô tả |
 | :--- | :--- |
@@ -252,6 +267,36 @@ Mọi công cụ thay đổi dữ liệu đều tuân theo `--mcp-read-only`; c�
 đã phát vào event bus (ví dụ cập nhật cuộc gọi, lịch hẹn, auto-reply từ các thao tác MCP/REST
 trực tiếp); sự kiện tin nhắn đến trực tiếp từ đồng bộ nền chưa khả dụng trên bản này (xem
 mục 7) — các công cụ chỉ trả dữ liệu đã có tại thời điểm gọi, không hứa thông báo tức thời.
+
+### Dùng các công cụ call từ opencode
+
+Khai báo `ctdozlite` là MCP server cục bộ trong `opencode.json(c)` (chi tiết trường:
+<https://opencode.ai/docs/mcp-servers>):
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "ctdozlite": {
+        "type": "local",
+        "command": ["ctdozlite", "--data-dir", "/duong/dan/du/lieu", "--mcp"]
+      }
+    }
+  }
+}
+```
+
+opencode đặt tên công cụ theo dạng `<server>_<tool>` (ví dụ `ctdozlite_zalo_call_log_tail`);
+dưới Code Mode gọi qua `tools.ctdozlite.zalo_call_log_tail({ limit: 80, tags: ["SIG", "STAT"] })`.
+Cùng lời gọi qua JSON-RPC:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"zalo_call_log_tail","arguments":{"limit":80,"tags":["SIG","STAT"]}}}
+```
+
+`zalo_call_state` và các công cụ cần `CallBridge` chỉ trả dữ liệu thật khi MCP chạy trong
+tiến trình GUI/worker đang sở hữu phiên Zalo; chạy `--mcp` độc lập thì chúng báo "không khả dụng".
+Các công cụ đọc `voip.log` tìm tệp theo thư mục làm việc của tiến trình MCP (hoặc `ZALO_VOIP_LOG`).
 
 ---
 
