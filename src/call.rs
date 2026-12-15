@@ -2087,6 +2087,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                             cur_token = token;
                         }
                         trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
+                    } else {
+                        // Not a ZRTP init reply: hand it to the media loop so inbound RTP is never swallowed.
+                        crate::media::push_rtcp_inbox(&buf_rtp[..n]);
                     }
                 }
                 Ok((n, peer)) = rtcp_loop.recv_from(&mut buf_rtcp) => {

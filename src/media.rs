@@ -1402,9 +1402,10 @@ fn drain_stale_udp_packets(sock: Option<&tokio::net::UdpSocket>) -> (usize, Vec<
     (dropped, preserved.into_iter().collect())
 }
 
-/// Inbox for datagrams received on the RTCP socket. The ZRTP keepalive task in `call.rs` is the
-/// permanent reader of that socket; it forwards everything that is not a ZRTP init reply here so
-/// `run_media_loop` never competes with it for datagrams. Single active call assumed.
+/// Inbox for datagrams received on the RTCP or RTP sockets by the ZRTP keepalive task in
+/// `call.rs`, which is their permanent reader while it runs; it forwards everything that is not a
+/// ZRTP init reply here so `run_media_loop` never loses inbound media to that task. Single active
+/// call assumed.
 static RTCP_INBOX: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 const RTCP_INBOX_MAX: usize = 512;
 
