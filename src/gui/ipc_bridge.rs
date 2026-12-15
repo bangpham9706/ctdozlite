@@ -565,18 +565,8 @@ impl SnapshotCache {
                 expired_ids,
             } => {
                 if !expired_ids.is_empty() {
-                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == *thread_id) {
-                        let mut flipped = false;
-                        for m in t.messages.iter_mut() {
-                            if expired_ids.contains(&m.id) {
-                                flipped |= crate::chat::apply_vanish_expiry(m);
-                            }
-                        }
-                        if flipped {
-                            if let Some(last) = t.messages.last() {
-                                t.preview = last.text.clone();
-                            }
-                        }
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id() == *thread_id) {
+                        t.apply_vanish_expired(expired_ids);
                     }
                 }
                 false
@@ -1710,7 +1700,7 @@ fn attach_connection(
         if ok {
             if let Some(delta) = roster_delta {
                 ok = matches!(
-                    handle.enqueue_snapshot(ServerMsg::Event(delta)),
+                    handle.enqueue_snapshot(ServerMsg::Event(Box::new(delta))),
                     QueueOutcome::Queued(_)
                 );
             }
@@ -1822,9 +1812,13 @@ mod tests {
     fn vanish_expired_flips_cached_thread_and_leaves_others_untouched() {
         let mut cache = SnapshotCache::default();
         cache.threads = vec![
-            Thread {
+            ThreadSummary::from_thread(&Thread {
                 id: "t1".to_string(),
                 preview: "secret".to_string(),
+                presentation: crate::chat::SidebarPresentation {
+                    last_message_id: "m1".to_string(),
+                    ..Default::default()
+                },
                 messages: vec![crate::chat::ChatMessage {
                     id: "m1".to_string(),
                     text: "secret".to_string(),
@@ -1835,17 +1829,21 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            },
-            Thread {
+            }),
+            ThreadSummary::from_thread(&Thread {
                 id: "t2".to_string(),
                 preview: "keep".to_string(),
+                presentation: crate::chat::SidebarPresentation {
+                    last_message_id: "m2".to_string(),
+                    ..Default::default()
+                },
                 messages: vec![crate::chat::ChatMessage {
                     id: "m2".to_string(),
                     text: "keep".to_string(),
                     ..Default::default()
                 }],
                 ..Default::default()
-            },
+            }),
         ];
         let changed = cache.apply(&GuiEvent::VanishExpired {
             thread_id: "t1".to_string(),
@@ -1855,21 +1853,17 @@ mod tests {
         let t1 = cache
             .threads
             .iter()
-            .find(|t| t.id == "t1")
+            .find(|t| t.id() == "t1")
             .expect("t1 cached");
-        assert_eq!(t1.messages[0].text, crate::chat::VANISH_EXPIRED_TEXT);
-        assert_eq!(t1.preview, crate::chat::VANISH_EXPIRED_TEXT);
-        assert!(t1.messages[0].link_url.is_none());
-        assert!(t1.messages[0].link_title.is_none());
-        assert!(t1.messages[0].photo_original_url.is_none());
-        assert!(t1.messages[0].sticker_id.is_none());
+        let t1_shell = t1.to_thread();
+        assert!(t1_shell.messages.is_empty(), "cache shell holds no bodies");
+        assert_eq!(t1_shell.preview, crate::chat::VANISH_EXPIRED_TEXT);
         let t2 = cache
             .threads
             .iter()
-            .find(|t| t.id == "t2")
+            .find(|t| t.id() == "t2")
             .expect("t2 cached");
-        assert_eq!(t2.messages[0].text, "keep");
-        assert_eq!(t2.preview, "keep");
+        assert_eq!(t2.to_thread().preview, "keep");
     }
 
     #[test]

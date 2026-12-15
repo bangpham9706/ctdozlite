@@ -561,6 +561,25 @@ impl ThreadSummary {
         self.0 = merged;
     }
 
+    /// Replace the cached preview with the vanish tombstone when an expired
+    /// id is (or may be) the preview's source message. The shell carries no
+    /// message bodies, so attribution uses `presentation.last_message_id`
+    /// when known and fails closed when it is not.
+    pub(crate) fn apply_vanish_expired(&mut self, expired_ids: &[String]) -> bool {
+        if expired_ids.is_empty() {
+            return false;
+        }
+        let last_id = &self.0.presentation.last_message_id;
+        if !last_id.is_empty() && !expired_ids.iter().any(|id| id == last_id) {
+            return false;
+        }
+        if self.0.preview == crate::chat::VANISH_EXPIRED_TEXT {
+            return false;
+        }
+        self.0.preview = crate::chat::VANISH_EXPIRED_TEXT.to_string();
+        true
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.0.id
     }
