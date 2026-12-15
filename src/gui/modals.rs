@@ -5071,18 +5071,6 @@ impl ZaloGuiApp {
                                             });
                                         }
                                         SettingsTab::Messages => {
-                                            settings_card_frame(pal).show(ui, |ui| {
-                                                ui.set_min_width(card_w);
-                                                ui.set_max_width(card_w);
-                                                ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("Tin nhắn nhanh").color(pal.text_primary).size(13.2));
-                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.quick_messages_enabled, pal);
-                                                    });
-                                                });
-                                            });
-                                            ui.add_space(14.0);
-
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new("Phản hồi nhanh khi từ chối cuộc gọi")
@@ -5449,20 +5437,6 @@ impl ZaloGuiApp {
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         render_toggle_switch(ui, &mut self.settings.suggest_mentions, pal);
-                                                    });
-                                                });
-                                                ui.add_space(10.0);
-                                                ui.horizontal(|ui| {
-                                                    let (b_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                                                    ui.painter().circle_filled(b_rect.center(), 15.0, Color32::from_rgb(82, 139, 255));
-                                                    ui.painter().text(b_rect.center(), egui::Align2::CENTER_CENTER, "GIF", FontId::proportional(10.5), Color32::WHITE);
-                                                    ui.vertical(|ui| {
-                                                        ui.set_max_width(util_label_w);
-                                                        ui.label(RichText::new("Tìm kiếm GIF").color(pal.text_primary).size(13.2).strong());
-                                                        ui.label(RichText::new("Gợi ý và tìm kiếm ảnh động theo từ khóa").color(pal.text_secondary).size(11.8));
-                                                    });
-                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.enable_gif_search, pal);
                                                     });
                                                 });
                                                 ui.add_space(10.0);
@@ -7858,7 +7832,7 @@ impl ZaloGuiApp {
             self.quote_jump = Some(crate::gui::QuoteJump {
                 thread_id: self.threads.get(idx).map(|t| t.id.clone()).unwrap_or_default(),
                 reference: mid,
-                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                highlight_until: ctx.input(|i| i.time) + 3.0,
                 scroll_pending: true,
             });
             self.saved_modal_open = false;

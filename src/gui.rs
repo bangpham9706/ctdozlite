@@ -1069,6 +1069,20 @@ pub enum GuiEvent {
         /// Messages the batch tried to send to this target.
         total: usize,
     },
+    /// Kết quả một lượt tìm kiếm trong hội thoại (worker → workspace).
+    ThreadSearchResults {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+        match_ids: Vec<String>,
+        truncated: bool,
+        error: Option<String>,
+    },
+    /// Tiến trình gửi tệp do phía giữ kết nối đẩy về; GUI áp dụng vào
+    /// registry của composer (không phải sự kiện giao thức mới).
+    UploadProgress {
+        progress: crate::gui::attachments::UploadBatchProgress,
+    },
     ScreenshotCaptured {
         path: std::path::PathBuf,
         width: u32,
@@ -2320,13 +2334,19 @@ pub fn switch_account_settings_json(
 struct QuoteJump {
     thread_id: String,
     reference: String,
-    highlight_until: std::time::Instant,
+    /// Egui time (seconds) at which the highlight expires.
+    highlight_until: f64,
     scroll_pending: bool,
 }
 
 impl QuoteJump {
-    fn target_index(&self, thread_id: &str, messages: &[ChatMessage]) -> Option<usize> {
-        if self.thread_id != thread_id || std::time::Instant::now() >= self.highlight_until {
+    fn target_index(
+        &self,
+        thread_id: &str,
+        messages: &[ChatMessage],
+        now: f64,
+    ) -> Option<usize> {
+        if self.thread_id != thread_id || now >= self.highlight_until {
             return None;
         }
         crate::message_navigation::unique_reference_index(messages, &self.reference)
@@ -2736,8 +2756,8 @@ struct DraftAutosaveState {
     saved_text: String,
     /// Reply reference last handed to the worker.
     saved_reply: String,
-    /// When the running debounce window expires; `None` while idle.
-    deadline: Option<std::time::Instant>,
+    /// Egui time (seconds) when the running debounce window expires; `None` while idle.
+    deadline: Option<f64>,
 }
 
 impl DraftAutosaveState {
@@ -3099,8 +3119,9 @@ pub struct ZaloGuiApp {
     quote_jump: Option<QuoteJump>,
     /// Pinned-strip cycle for the open thread: `(thread id, offset from the newest pin)`.
     pinned_strip_cursor: (String, usize),
-    /// Last pinned-board refresh attempt per thread, bounded by `BOARD_PINS_REFRESH_INTERVAL`.
-    last_board_pins_refresh: Option<(String, std::time::Instant)>,
+    /// Last pinned-board refresh attempt per thread (egui seconds), bounded by
+    /// `BOARD_PINS_REFRESH_INTERVAL`.
+    last_board_pins_refresh: Option<(String, f64)>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
     ime_active: bool,
@@ -4659,20 +4680,19 @@ impl ZaloGuiApp {
             }
             return;
         }
+        let now = ctx.input(|i| i.time);
         if text != self.draft_autosave.observed_text
             || reply_ref != self.draft_autosave.observed_reply
         {
             self.draft_autosave.observed_text = text.clone();
             self.draft_autosave.observed_reply = reply_ref.clone();
-            self.draft_autosave.deadline =
-                Some(std::time::Instant::now() + DRAFT_AUTOSAVE_DEBOUNCE);
+            self.draft_autosave.deadline = Some(now + DRAFT_AUTOSAVE_DEBOUNCE.as_secs_f64());
         }
         let Some(deadline) = self.draft_autosave.deadline else {
             return;
         };
-        let now = std::time::Instant::now();
         if now < deadline {
-            ctx.request_repaint_after(deadline - now);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
             return;
         }
         self.draft_autosave.deadline = None;
@@ -4962,7 +4982,7 @@ impl ZaloGuiApp {
     }
 
     /// Nhảy tới tin của reminder (đổi thread giữ nháp + QuoteJump highlight) (WaveA1).
-    pub(super) fn jump_to_reminder(&mut self, thread_id: &str, msg_id: &str) {
+    pub(super) fn jump_to_reminder(&mut self, thread_id: &str, msg_id: &str, now: f64) {
         let idx = match self.threads.iter().position(|t| t.id == thread_id) {
             Some(i) => i,
             None => {
@@ -4985,7 +5005,7 @@ impl ZaloGuiApp {
             self.quote_jump = Some(QuoteJump {
                 thread_id: thread_id.to_string(),
                 reference,
-                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                highlight_until: now + 5.0,
                 scroll_pending: true,
             });
         } else {
@@ -5034,7 +5054,7 @@ impl ZaloGuiApp {
     /// `WorkerCmd::RefreshBoardPins { thread_id, is_group }` here (its
     /// `GuiEvent::BoardPinsUpdated` handler already stays silent on error); the read-back may
     /// also arrive from socket control events (`pin_message` / `unpin_topic`).
-    fn maybe_refresh_board_pins(&mut self) {
+    fn maybe_refresh_board_pins(&mut self, now: f64) {
         let Some(thread_id) = self
             .threads
             .get(self.selected_thread_index)
@@ -5043,13 +5063,12 @@ impl ZaloGuiApp {
         else {
             return;
         };
-        let now = std::time::Instant::now();
         let throttled = self
             .last_board_pins_refresh
             .as_ref()
             .is_some_and(|(last_thread, last_at)| {
                 *last_thread == thread_id
-                    && now.saturating_duration_since(*last_at) < BOARD_PINS_REFRESH_INTERVAL
+                    && now - *last_at < BOARD_PINS_REFRESH_INTERVAL.as_secs_f64()
             });
         if throttled {
             return;
@@ -6662,7 +6681,7 @@ impl ZaloGuiApp {
                             }
                         }
                         // A pin/unpin from another device arrives only as an event, so re-read the board.
-                        self.maybe_refresh_board_pins();
+                        self.maybe_refresh_board_pins(ctx.input(|i| i.time));
                     }
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
@@ -7410,6 +7429,31 @@ impl ZaloGuiApp {
                     };
                     self.show_toast(summary.clone());
                     self.status_msg = summary;
+                }
+                GuiEvent::ThreadSearchResults {
+                    thread_id,
+                    query,
+                    request_id,
+                    match_ids,
+                    truncated,
+                    error,
+                } => {
+                    // The workspace polls the slot each frame and dedupes by
+                    // request_id, so a late reply for an older query is inert.
+                    crate::gui::worker::record_thread_search_result(
+                        crate::gui::worker::ThreadSearchResult {
+                            thread_id,
+                            query,
+                            request_id,
+                            match_ids,
+                            truncated,
+                            error,
+                        },
+                    );
+                }
+                GuiEvent::UploadProgress { progress } => {
+                    self.status_msg = progress.summary_vi();
+                    crate::gui::attachments::apply_remote_upload_progress(progress);
                 }
                 GuiEvent::ScreenshotCaptured {
                     path,

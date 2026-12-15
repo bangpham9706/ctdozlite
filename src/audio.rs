@@ -744,8 +744,10 @@ fn decode_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>> {
 /// Convert little-endian f32le bytes to samples, capped at [`VOICE_MAX_SAMPLES`].
 fn pcm_bytes_to_samples(raw: &[u8]) -> Vec<f32> {
     let mut out: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     out.truncate(VOICE_MAX_SAMPLES);
     out

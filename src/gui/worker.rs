@@ -8,9 +8,11 @@ pub(super) static VANISH_THREADS: std::sync::Mutex<(String, u64, Vec<String>)> =
 
 /// Terminal payload of one in-chat thread search (`WorkerCmd::SearchThreadMessages`).
 ///
-/// The workspace polls the slot while a search is pending; the critical
-/// section only clones a small result struct and never spans an await or any
-/// I/O (Tier 4 lock rationale, `docs/standards/concurrency-and-locking.md`).
+/// The worker delivers it as [`GuiEvent::ThreadSearchResults`]; the GUI event
+/// handler parks it in this slot and the workspace polls it while a search is
+/// pending. The critical section only clones a small result struct and never
+/// spans an await or any I/O (Tier 4 lock rationale,
+/// `docs/standards/concurrency-and-locking.md`).
 #[derive(Clone, Debug)]
 pub(crate) struct ThreadSearchResult {
     pub thread_id: String,
@@ -676,7 +678,8 @@ pub enum WorkerCmd {
     LoadLocalHistory(LocalHistoryRequest),
     /// Search one thread's stored messages off the UI thread.
     ///
-    /// The result lands in [`ThreadSearchResult`] for the workspace poll, so
+    /// The result is delivered as [`GuiEvent::ThreadSearchResults`] and then
+    /// parked in [`ThreadSearchResult`] for the workspace poll, so
     /// `request_id` (a UI-issued token) lets the UI drop stale completions.
     SearchThreadMessages {
         thread_id: String,
@@ -1238,7 +1241,7 @@ fn emit_forward_sent_events(
             text: clean_text.to_string(),
             time: crate::ui::clock(),
             is_outgoing: true,
-            ts: (crate::login::unix_now() * 1000) as i64,
+            ts: crate::login::unix_now() * 1000,
             delivery: crate::message_model::DeliveryState::ServerAccepted,
             link_url: msg.link_url.clone(),
             link_thumb: msg.link_thumb.clone(),
@@ -3489,7 +3492,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     &thread_id,
                                     &text,
                                     &reply_ref,
-                                    crate::login::unix_now() as i64,
+                                    crate::login::unix_now(),
                                 ) {
                                     crate::logger::log_error(
                                         "gui::worker::SaveDraft",
@@ -5290,6 +5293,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             request_id,
                         } => {
                             let ctx_clone = egui_ctx.clone();
+                            let gui_tx_clone = gui_tx.clone();
                             let wipe_gen_clone = std::sync::Arc::clone(&history_wipe_gen);
                             let admission_wipe_gen =
                                 wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst);
@@ -5354,7 +5358,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 {
                                     return;
                                 }
-                                record_thread_search_result(ThreadSearchResult {
+                                let _ = gui_tx_clone.send(GuiEvent::ThreadSearchResults {
                                     thread_id,
                                     query,
                                     request_id,
@@ -7648,11 +7652,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let fname = fname.clone();
                                             move |p: crate::chat::UploadChunkProgress| {
                                                 super::attachments::report_upload_chunk(idx, p);
-                                                let percent = if p.total_chunks > 0 {
-                                                    p.done_chunks * 100 / p.total_chunks
-                                                } else {
-                                                    0
-                                                };
+                                                let percent = (p.done_chunks * 100)
+                                                    .checked_div(p.total_chunks)
+                                                    .unwrap_or(0);
                                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(
                                                     format!(
                                                         "⏳ Đang tải lên '{fname}' {percent}%…"

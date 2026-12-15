@@ -861,7 +861,7 @@ pub fn can_recall_message(msg: &ChatMessage, now_ms: i64) -> bool {
         return false;
     }
     let age_ms = now_ms.saturating_sub(msg.ts);
-    age_ms >= 0 && age_ms <= RECALL_WINDOW_SECS * 1000
+    (0..=RECALL_WINDOW_SECS * 1000).contains(&age_ms)
 }
 
 

@@ -100,7 +100,7 @@ struct InChatSearchState {
     current: Option<usize>,
     jump_target: Option<String>,
     jump_issued_len: Option<usize>,
-    jump_issued_at: Option<std::time::Instant>,
+    jump_issued_at: Option<f64>,
     jump_pages: u32,
 }
 
@@ -236,7 +236,7 @@ fn in_chat_search_jump_step(
     target_in_memory: bool,
     msg_len: usize,
     reached_start: bool,
-    now: std::time::Instant,
+    now: f64,
 ) -> InChatJumpAction {
     IN_CHAT_SEARCH_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -256,7 +256,7 @@ fn in_chat_search_jump_step(
         let unchanged = st.jump_issued_len == Some(msg_len);
         let cooled_down = st
             .jump_issued_at
-            .is_none_or(|at| now.duration_since(at) >= SEARCH_JUMP_PAGE_RETRY);
+            .is_none_or(|at| now - at >= SEARCH_JUMP_PAGE_RETRY.as_secs_f64());
         let exhausted = reached_start && unchanged && cooled_down;
         let capped = st.jump_pages >= SEARCH_JUMP_MAX_PAGES && cooled_down;
         if exhausted || capped {
@@ -5351,8 +5351,7 @@ impl ZaloGuiApp {
                                     self.quote_jump = Some(QuoteJump {
                                         thread_id: tid,
                                         reference,
-                                        highlight_until: std::time::Instant::now()
-                                            + std::time::Duration::from_secs(3),
+                                        highlight_until: ctx.input(|i| i.time) + 3.0,
                                         scroll_pending: true,
                                     });
                                     ctx.request_repaint();
@@ -7813,20 +7812,20 @@ impl ZaloGuiApp {
                                 .map(|thread| thread.messages.len())
                                 .unwrap_or(0);
                             let reached_start = self.history_reached_start.contains(&thread_id);
+                            let search_now = ctx.input(|i| i.time);
                             match in_chat_search_jump_step(
                                 &thread_id,
                                 target_in_memory,
                                 msg_len,
                                 reached_start,
-                                std::time::Instant::now(),
+                                search_now,
                             ) {
                                 InChatJumpAction::Focus { reference } => {
                                     self.filter_starred_only = false;
                                     self.quote_jump = Some(QuoteJump {
                                         thread_id: thread_id.clone(),
                                         reference,
-                                        highlight_until: std::time::Instant::now()
-                                            + std::time::Duration::from_secs(3),
+                                        highlight_until: search_now + 3.0,
                                         scroll_pending: true,
                                     });
                                     ctx.request_repaint();
@@ -8007,10 +8006,13 @@ impl ZaloGuiApp {
                     if self.chat_render_window.0 != thread_id {
                         self.chat_render_window = (thread_id.clone(), CHAT_RENDER_STEP);
                     }
+                    let jump_now = ui.ctx().input(|i| i.time);
                     let jump_index = self.quote_jump.as_ref().and_then(|jump| {
                         self.threads
                             .get(self.selected_thread_index)
-                            .and_then(|thread| jump.target_index(&thread_id, &thread.messages))
+                            .and_then(|thread| {
+                                jump.target_index(&thread_id, &thread.messages, jump_now)
+                            })
                     });
                     if jump_index.is_none() {
                         self.quote_jump = None;
@@ -8668,7 +8670,7 @@ impl ZaloGuiApp {
                                         self.quote_jump = Some(QuoteJump {
                                             thread_id: thread_id.clone(),
                                             reference,
-                                            highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                                            highlight_until: ctx.input(|i| i.time) + 3.0,
                                             scroll_pending: true,
                                         });
                                         ctx.request_repaint();
@@ -13147,7 +13149,8 @@ impl ZaloGuiApp {
                                 {
                                     let (tid, mid) =
                                         (first.thread_id.clone(), first.msg_id.clone());
-                                    self.jump_to_reminder(&tid, &mid);
+                                    let now = ui.ctx().input(|i| i.time);
+                                    self.jump_to_reminder(&tid, &mid, now);
                                 }
                                 if ui
                                     .add(
@@ -13314,7 +13317,8 @@ impl ZaloGuiApp {
                 });
             if let Some((tid, mid)) = jump {
                 self.reminder_modal_open = false;
-                self.jump_to_reminder(&tid, &mid);
+                let now = ctx.input(|i| i.time);
+                self.jump_to_reminder(&tid, &mid, now);
             }
             if let Some(id) = del {
                 let db = crate::store::db_path_for_account(&self.user_uin);
@@ -13927,7 +13931,7 @@ mod in_chat_search_tests {
         in_chat_search_step("thread-a", false);
         assert_eq!(in_chat_search_jump_target("thread-a").as_deref(), Some("m1"));
 
-        let now = std::time::Instant::now();
+        let now = 0.0_f64;
         assert!(matches!(
             in_chat_search_jump_step("thread-a", false, 10, false, now),
             InChatJumpAction::LoadOlder
@@ -13937,7 +13941,13 @@ mod in_chat_search_tests {
             InChatJumpAction::None
         ));
         assert!(matches!(
-            in_chat_search_jump_step("thread-a", false, 10, true, now + SEARCH_JUMP_PAGE_RETRY),
+            in_chat_search_jump_step(
+                "thread-a",
+                false,
+                10,
+                true,
+                now + SEARCH_JUMP_PAGE_RETRY.as_secs_f64()
+            ),
             InChatJumpAction::GiveUp
         ));
         assert_eq!(in_chat_search_jump_target("thread-a"), None);

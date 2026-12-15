@@ -593,98 +593,6 @@ pub fn is_upload_active() -> bool {
         .is_some_and(|reg| reg.active)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    fn temp_file(name: &str, bytes: usize) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "ctdozlite_preflight_{}_{name}",
-            std::process::id()
-        ));
-        let mut file = std::fs::File::create(&path).expect("create temp file");
-        file.write_all(&vec![7u8; bytes]).expect("write temp file");
-        path
-    }
-
-    #[test]
-    fn preflight_accepts_non_empty_regular_file() {
-        let path = temp_file("ok.bin", 8);
-        assert_eq!(preflight_file(&path), Ok(8));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn preflight_rejects_empty_and_missing_files_in_vietnamese() {
-        let empty = temp_file("empty.bin", 0);
-        let reason = preflight_file(&empty).expect_err("empty file rejected");
-        assert!(reason.contains("rỗng"), "{reason}");
-        let _ = std::fs::remove_file(empty);
-        let missing = std::env::temp_dir().join("ctdozlite_preflight_missing_never_exists");
-        let reason = preflight_file(&missing).expect_err("missing file rejected");
-        assert!(reason.contains("không đọc được"), "{reason}");
-    }
-
-    #[test]
-    fn preflight_rejects_directory_as_unsupported_type() {
-        let dir = std::env::temp_dir().join(format!(
-            "ctdozlite_preflight_dir_{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let reason = preflight_file(&dir).expect_err("directory rejected");
-        assert!(reason.contains("không hỗ trợ"), "{reason}");
-        let _ = std::fs::remove_dir(dir);
-    }
-
-    #[test]
-    fn preflight_split_keeps_accepted_and_explains_rejected() {
-        let ok = temp_file("split_ok.bin", 4);
-        let empty = temp_file("split_empty.bin", 0);
-        let (accepted, rejected) = preflight_paths(vec![ok.clone(), empty.clone()]);
-        assert_eq!(accepted, vec![ok.clone()]);
-        assert_eq!(rejected.len(), 1);
-        assert_eq!(rejected[0].path, empty.clone());
-        assert!(rejected[0].toast_vi().contains("Bỏ qua"));
-        let _ = std::fs::remove_file(ok);
-        let _ = std::fs::remove_file(empty);
-    }
-
-    #[test]
-    fn upload_registry_tracks_batch_progress_and_cancel() {
-        let first = temp_file("reg_first.bin", 10);
-        let second = temp_file("reg_second.bin", 20);
-        let cancel = begin_upload_batch(&[first.clone(), second.clone()]);
-        assert!(!cancel.load(Ordering::SeqCst));
-        report_upload_chunk(
-            0,
-            crate::chat::UploadChunkProgress {
-                done_chunks: 1,
-                total_chunks: 2,
-                done_bytes: 5,
-                total_bytes: 10,
-            },
-        );
-        let snapshot = upload_progress().expect("active batch");
-        assert_eq!(snapshot.files[0].done_chunks, 1);
-        assert_eq!(snapshot.files[0].state, UploadFileState::Uploading);
-        assert!((snapshot.files[0].fraction() - 0.5).abs() < f32::EPSILON);
-        request_upload_cancel();
-        assert!(cancel.load(Ordering::SeqCst));
-        finish_upload_file(0, UploadFileState::Cancelled);
-        finish_upload_batch(true);
-        let snapshot = upload_progress().expect("finished batch kept for the summary");
-        assert!(!snapshot.active);
-        assert_eq!(snapshot.files[0].state, UploadFileState::Cancelled);
-        assert_eq!(snapshot.files[1].state, UploadFileState::Cancelled);
-        dismiss_upload_progress();
-        assert!(upload_progress().is_none());
-        let _ = std::fs::remove_file(first);
-        let _ = std::fs::remove_file(second);
-    }
-}
-
 /// Decode a small preview for image files; other files return `None`.
 pub fn prepare_one(path: PathBuf) -> PreparedAttachment {
     let preview = if is_image_path(&path) {
@@ -1193,5 +1101,97 @@ pub(super) mod win {
             CloseClipboard();
             paths
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_file(name: &str, bytes: usize) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ctdozlite_preflight_{}_{name}",
+            std::process::id()
+        ));
+        let mut file = std::fs::File::create(&path).expect("create temp file");
+        file.write_all(&vec![7u8; bytes]).expect("write temp file");
+        path
+    }
+
+    #[test]
+    fn preflight_accepts_non_empty_regular_file() {
+        let path = temp_file("ok.bin", 8);
+        assert_eq!(preflight_file(&path), Ok(8));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn preflight_rejects_empty_and_missing_files_in_vietnamese() {
+        let empty = temp_file("empty.bin", 0);
+        let reason = preflight_file(&empty).expect_err("empty file rejected");
+        assert!(reason.contains("rỗng"), "{reason}");
+        let _ = std::fs::remove_file(empty);
+        let missing = std::env::temp_dir().join("ctdozlite_preflight_missing_never_exists");
+        let reason = preflight_file(&missing).expect_err("missing file rejected");
+        assert!(reason.contains("không đọc được"), "{reason}");
+    }
+
+    #[test]
+    fn preflight_rejects_directory_as_unsupported_type() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_preflight_dir_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let reason = preflight_file(&dir).expect_err("directory rejected");
+        assert!(reason.contains("không hỗ trợ"), "{reason}");
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn preflight_split_keeps_accepted_and_explains_rejected() {
+        let ok = temp_file("split_ok.bin", 4);
+        let empty = temp_file("split_empty.bin", 0);
+        let (accepted, rejected) = preflight_paths(vec![ok.clone(), empty.clone()]);
+        assert_eq!(accepted, vec![ok.clone()]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].path, empty.clone());
+        assert!(rejected[0].toast_vi().contains("Bỏ qua"));
+        let _ = std::fs::remove_file(ok);
+        let _ = std::fs::remove_file(empty);
+    }
+
+    #[test]
+    fn upload_registry_tracks_batch_progress_and_cancel() {
+        let first = temp_file("reg_first.bin", 10);
+        let second = temp_file("reg_second.bin", 20);
+        let cancel = begin_upload_batch(&[first.clone(), second.clone()]);
+        assert!(!cancel.load(Ordering::SeqCst));
+        report_upload_chunk(
+            0,
+            crate::chat::UploadChunkProgress {
+                done_chunks: 1,
+                total_chunks: 2,
+                done_bytes: 5,
+                total_bytes: 10,
+            },
+        );
+        let snapshot = upload_progress().expect("active batch");
+        assert_eq!(snapshot.files[0].done_chunks, 1);
+        assert_eq!(snapshot.files[0].state, UploadFileState::Uploading);
+        assert!((snapshot.files[0].fraction() - 0.5).abs() < f32::EPSILON);
+        request_upload_cancel();
+        assert!(cancel.load(Ordering::SeqCst));
+        finish_upload_file(0, UploadFileState::Cancelled);
+        finish_upload_batch(true);
+        let snapshot = upload_progress().expect("finished batch kept for the summary");
+        assert!(!snapshot.active);
+        assert_eq!(snapshot.files[0].state, UploadFileState::Cancelled);
+        assert_eq!(snapshot.files[1].state, UploadFileState::Cancelled);
+        dismiss_upload_progress();
+        assert!(upload_progress().is_none());
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
     }
 }

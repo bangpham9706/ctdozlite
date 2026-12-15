@@ -136,9 +136,7 @@ pub enum WireCmd {
     },
     /// In-chat search over one thread's stored messages (daemon-side query).
     ///
-    /// The terminal result needs a `GuiEvent` variant declared in `src/gui.rs`
-    /// (outside this slice); until the integrator adds it, only the request
-    /// crosses the wire.
+    /// The terminal result comes back as [`WireEvent::ThreadSearchResults`].
     SearchThreadMessages {
         thread_id: String,
         query: String,
@@ -423,6 +421,15 @@ pub enum WireEvent {
     UploadProgress {
         progress: crate::gui::attachments::UploadBatchProgress,
     },
+    /// Terminal result of one in-chat thread search.
+    ThreadSearchResults {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+        match_ids: Vec<String>,
+        truncated: bool,
+        error: Option<String>,
+    },
 }
 
 impl WireEvent {
@@ -646,6 +653,24 @@ impl WireEvent {
             GuiEvent::CallRejected { code, reason } => WireEvent::CallRejected {
                 code: *code,
                 reason: reason.clone(),
+            },
+            GuiEvent::UploadProgress { progress } => WireEvent::UploadProgress {
+                progress: progress.clone(),
+            },
+            GuiEvent::ThreadSearchResults {
+                thread_id,
+                query,
+                request_id,
+                match_ids,
+                truncated,
+                error,
+            } => WireEvent::ThreadSearchResults {
+                thread_id: thread_id.clone(),
+                query: query.clone(),
+                request_id: *request_id,
+                match_ids: match_ids.clone(),
+                truncated: *truncated,
+                error: error.clone(),
             },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
@@ -934,10 +959,22 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
-            WireEvent::UploadProgress { progress } => {
-                crate::gui::attachments::apply_remote_upload_progress(progress.clone());
-                GuiEvent::StatusUpdate(progress.summary_vi())
-            }
+            WireEvent::UploadProgress { progress } => GuiEvent::UploadProgress { progress },
+            WireEvent::ThreadSearchResults {
+                thread_id,
+                query,
+                request_id,
+                match_ids,
+                truncated,
+                error,
+            } => GuiEvent::ThreadSearchResults {
+                thread_id,
+                query,
+                request_id,
+                match_ids,
+                truncated,
+                error,
+            },
         }
     }
 
@@ -976,7 +1013,8 @@ impl WireEvent {
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
             | WireEvent::CallRejected { .. }
-            | WireEvent::UploadProgress { .. } => None,
+            | WireEvent::UploadProgress { .. }
+            | WireEvent::ThreadSearchResults { .. } => None,
         }
     }
 }
@@ -2086,6 +2124,14 @@ mod tests {
                     active: true,
                 },
             },
+            WireEvent::ThreadSearchResults {
+                thread_id: "t1".to_string(),
+                query: "chào".to_string(),
+                request_id: 7,
+                match_ids: vec!["m1".to_string(), "m2".to_string()],
+                truncated: false,
+                error: None,
+            },
         ]
     }
 
@@ -2115,6 +2161,12 @@ mod tests {
                 thread_id: "t1".to_string(),
                 last_msg_id: "m1".to_string(),
                 is_group: false,
+            },
+            WireCmd::SaveDraft {
+                uin: "123".to_string(),
+                thread_id: "t1".to_string(),
+                text: "nháp".to_string(),
+                reply_ref: "m9".to_string(),
             },
             WireCmd::Logout,
             WireCmd::StartCall {
@@ -2177,7 +2229,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2186,7 +2238,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 14, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }

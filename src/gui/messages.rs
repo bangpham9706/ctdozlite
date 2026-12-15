@@ -7712,21 +7712,20 @@ pub(super) fn bubble_context_menu(
                     }
 
                     ui.separator();
-                    if crate::chat::can_recall_message(msg, now_ms) {
-                        if menu_item(ui, lucide::BAN, "Thu hồi", Color32::from_rgb(249, 115, 22))
+                    if crate::chat::can_recall_message(msg, now_ms)
+                        && menu_item(ui, lucide::BAN, "Thu hồi", Color32::from_rgb(249, 115, 22))
                             .clicked()
-                        {
-                            action = Some(BubbleAction::RecallForEveryone);
-                            close_menu = true;
-                        }
+                    {
+                        action = Some(BubbleAction::RecallForEveryone);
+                        close_menu = true;
                     }
-                    if retry_send_kind(msg).is_some() {
-                        if menu_item(ui, lucide::REFRESH, "Gửi lại", pal.text_primary).clicked() {
-                            action = Some(BubbleAction::RetrySend {
-                                client_message_id: msg.client_message_id.clone(),
-                            });
-                            close_menu = true;
-                        }
+                    if retry_send_kind(msg).is_some()
+                        && menu_item(ui, lucide::REFRESH, "Gửi lại", pal.text_primary).clicked()
+                    {
+                        action = Some(BubbleAction::RetrySend {
+                            client_message_id: msg.client_message_id.clone(),
+                        });
+                        close_menu = true;
                     }
 
                     if menu_item(
