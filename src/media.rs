@@ -1,8 +1,8 @@
 //! Phase 2 VoIP media: Opus encode/decode + RTP over UDP.
 //!
-//! v1: captures mic, encodes Opus, sends RTP to `rtp_addr`; receives RTP,
-//! decodes Opus, plays to speaker. Simple blocking loop with 20 ms frames.
-//! No jitter buffer / resampling / echo cancellation yet.
+//! v1: captures mic, encodes Opus, sends RTP to `rtp_addr`; receives RTP
+//! through a timestamp-paced jitter buffer (Opus FEC/PLC), plays to speaker.
+//! Simple blocking loop with 20 ms frames. No resampling / echo cancellation yet.
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -10,14 +10,14 @@ use ctdozlite_native_video_ingress::fanout::{
     VideoAu as FanoutVideoAu, VideoFanout, VideoFanoutRx,
 };
 use opus::{Channels as OpusChannels, Decoder, Encoder};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
     atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use crate::call::CallCodecs;
 use crate::gui::{CallParticipant, CallVideoAu, GuiEvent, GuiTx};
 
@@ -1352,6 +1352,393 @@ impl BoundedAudioBuffer {
     /// Cumulative overflow dropped audio duration in milliseconds at `SAMPLE_RATE`.
     pub fn dropped_ms(&self) -> u64 {
         (self.dropped_samples * 1000) / SAMPLE_RATE as u64
+    }
+}
+
+/// Minimum adaptive target delay of the inbound audio jitter buffer.
+pub const AUDIO_JB_MIN_TARGET_MS: u32 = 40;
+/// Startup target delay of the inbound audio jitter buffer.
+pub const AUDIO_JB_INITIAL_TARGET_MS: u32 = 60;
+/// Maximum adaptive target delay of the inbound audio jitter buffer.
+pub const AUDIO_JB_MAX_TARGET_MS: u32 = 200;
+/// Maximum number of packets retained per inbound audio stream.
+pub const AUDIO_JB_MAX_PACKETS: usize = 200;
+/// Maximum number of concurrent inbound audio streams per media slot.
+pub const AUDIO_JB_MAX_STREAMS: usize = 8;
+/// Idle time after which an inbound audio stream is evicted.
+pub const AUDIO_JB_STREAM_TIMEOUT_MS: u64 = 5000;
+/// Maximum age of a packet accepted behind the playout cursor.
+pub const AUDIO_JB_MAX_LATE_MS: u32 = 200;
+/// Maximum playout actions drained per stream and media-loop tick.
+pub const AUDIO_JB_MAX_ACTIONS_PER_TICK: usize = 5;
+/// Scratch PCM capacity for one decoded Opus frame (120 ms at 16 kHz).
+pub const MAX_DECODE_SAMPLES: usize = 1920;
+
+/// Tuning of one [`AudioJitterBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioJitterConfig {
+    /// Lower bound of the adaptive target delay.
+    pub min_target_ms: u32,
+    /// Target delay before the first adaptation.
+    pub initial_target_ms: u32,
+    /// Upper bound of the adaptive target delay.
+    pub max_target_ms: u32,
+    /// Upper bound of buffered packets.
+    pub max_packets: usize,
+}
+
+impl Default for AudioJitterConfig {
+    fn default() -> Self {
+        Self {
+            min_target_ms: AUDIO_JB_MIN_TARGET_MS,
+            initial_target_ms: AUDIO_JB_INITIAL_TARGET_MS,
+            max_target_ms: AUDIO_JB_MAX_TARGET_MS,
+            max_packets: AUDIO_JB_MAX_PACKETS,
+        }
+    }
+}
+
+/// One playout decision of the inbound audio jitter buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioPlayoutAction {
+    /// Decode this packet normally.
+    Play {
+        /// Extended RTP sequence number.
+        seq: u64,
+        /// Opus payload.
+        payload: Vec<u8>,
+    },
+    /// Conceal one missing frame, optionally from the next packet's in-band FEC.
+    Conceal {
+        /// Extended RTP sequence number of the missing packet.
+        seq: u64,
+        /// Next packet payload when available for FEC recovery.
+        fec_payload: Option<Vec<u8>>,
+    },
+}
+
+/// Outcome of [`AudioJitterBuffer::push`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioJitterPush {
+    /// Stored in order.
+    Inserted {
+        /// Extended RTP sequence number.
+        seq_ext: u64,
+    },
+    /// Stored after an out-of-order arrival.
+    Reordered {
+        /// Extended RTP sequence number.
+        seq_ext: u64,
+    },
+    /// Already buffered or already played.
+    Duplicate,
+    /// Older than the playout cursor.
+    TooLate,
+    /// The stream anchor was reset and the packet started a fresh prebuffer.
+    Flushed,
+}
+
+/// Counters and delays of one [`AudioJitterBuffer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioJitterStats {
+    /// Current adaptive target delay in milliseconds.
+    pub target_ms: u32,
+    /// Approximate duration of buffered audio in milliseconds.
+    pub buffered_ms: u32,
+    /// Frames played normally.
+    pub played: u64,
+    /// Frames concealed without FEC.
+    pub plc_frames: u64,
+    /// Frames concealed from in-band FEC.
+    pub fec_frames: u64,
+    /// Packets rejected as too late.
+    pub late: u64,
+    /// Packets rejected as duplicates.
+    pub duplicates: u64,
+    /// Packets dropped by capacity trimming or stream resets.
+    pub flushed: u64,
+    /// Deepest packet backlog observed.
+    pub max_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct JbPacket {
+    payload: Vec<u8>,
+    ts_ext: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JbAnchor {
+    wall: Instant,
+    ts_ext: u64,
+}
+
+const JB_TS_BIAS: u64 = 1 << 32;
+
+/// Per-SSRC inbound audio jitter buffer: ordered, RTP-timestamp paced, adaptive target delay.
+pub struct AudioJitterBuffer {
+    config: AudioJitterConfig,
+    target_ms: u32,
+    anchor: Option<JbAnchor>,
+    next_seq: u64,
+    next_due: Instant,
+    last_frame_ms: u32,
+    packets: BTreeMap<u64, JbPacket>,
+    seq_high_raw: u16,
+    seq_high_ext: u64,
+    ts_high_raw: u32,
+    ts_high_ext: u64,
+    last_arrival: Instant,
+    last_transit: Option<i64>,
+    jitter: f64,
+    last_target_step: Instant,
+    highest_inserted: u64,
+    recent_played: VecDeque<u64>,
+    stats: AudioJitterStats,
+}
+
+impl AudioJitterBuffer {
+    /// Allocate an empty buffer for one stream.
+    pub fn new(config: AudioJitterConfig) -> Self {
+        let min_target_ms = config.min_target_ms;
+        let max_target_ms = config.max_target_ms.max(min_target_ms);
+        let initial_target_ms = config.initial_target_ms.clamp(min_target_ms, max_target_ms);
+        let now = Instant::now();
+        Self {
+            config: AudioJitterConfig {
+                min_target_ms,
+                initial_target_ms,
+                max_target_ms,
+                max_packets: config.max_packets.max(1),
+            },
+            target_ms: initial_target_ms,
+            anchor: None,
+            next_seq: 0,
+            next_due: now,
+            last_frame_ms: 20,
+            packets: BTreeMap::new(),
+            seq_high_raw: 0,
+            seq_high_ext: 0,
+            ts_high_raw: 0,
+            ts_high_ext: 0,
+            last_arrival: now,
+            last_transit: None,
+            jitter: 0.0,
+            last_target_step: now,
+            highest_inserted: 0,
+            recent_played: VecDeque::new(),
+            stats: AudioJitterStats::default(),
+        }
+    }
+
+    /// Override the target delay, clamped to the configured bounds.
+    pub fn set_target_delay_ms(&mut self, ms: u32) {
+        self.target_ms = ms.clamp(self.config.min_target_ms, self.config.max_target_ms);
+    }
+
+    /// Current counters and delays.
+    pub fn stats(&self) -> AudioJitterStats {
+        AudioJitterStats {
+            target_ms: self.target_ms,
+            buffered_ms: (self.packets.len() as u64 * self.last_frame_ms as u64) as u32,
+            ..self.stats
+        }
+    }
+
+    /// Store one received Opus packet.
+    pub fn push(
+        &mut self,
+        seq: u16,
+        rtp_ts: u32,
+        payload: Vec<u8>,
+        now: Instant,
+    ) -> AudioJitterPush {
+        if self.anchor.is_none() {
+            self.anchor_stream(seq, rtp_ts, now);
+            return self.accept(seq as u64, self.ts_high_ext, payload, now);
+        }
+        if now.saturating_duration_since(self.last_arrival) > Duration::from_secs(2) {
+            self.anchor_stream(seq, rtp_ts, now);
+            self.accept(seq as u64, self.ts_high_ext, payload, now);
+            return AudioJitterPush::Flushed;
+        }
+        let ts_delta = rtp_ts.wrapping_sub(self.ts_high_raw) as i32;
+        let ts_cand = self.ts_high_ext as i64 + ts_delta as i64;
+        let ts_jump_ms =
+            (ts_cand - self.ts_high_ext as i64).unsigned_abs() * 1000 / SAMPLE_RATE as u64;
+        if ts_jump_ms > 5000 {
+            self.anchor_stream(seq, rtp_ts, now);
+            self.accept(seq as u64, self.ts_high_ext, payload, now);
+            return AudioJitterPush::Flushed;
+        }
+        if ts_cand > self.ts_high_ext as i64 {
+            self.ts_high_raw = rtp_ts;
+            self.ts_high_ext = ts_cand as u64;
+        }
+        let seq_delta = seq.wrapping_sub(self.seq_high_raw) as i16;
+        let seq_cand = self.seq_high_ext as i64 + seq_delta as i64;
+        if seq_cand < 0 {
+            self.stats.late += 1;
+            return AudioJitterPush::TooLate;
+        }
+        let seq_ext = seq_cand as u64;
+        if seq_ext > self.seq_high_ext {
+            self.seq_high_raw = seq;
+            self.seq_high_ext = seq_ext;
+        }
+        self.accept(seq_ext, ts_cand as u64, payload, now)
+    }
+
+    /// Produce the next due playout action, or `None` while waiting for the next deadline.
+    pub fn poll(&mut self, now: Instant) -> Option<AudioPlayoutAction> {
+        self.anchor?;
+        if now < self.next_due {
+            return None;
+        }
+        let due = match self.packets.get(&self.next_seq) {
+            Some(pkt) => {
+                let due = self.packet_due(pkt.ts_ext);
+                if due > now {
+                    return None;
+                }
+                due
+            }
+            None => {
+                let fec_payload = self
+                    .packets
+                    .get(&(self.next_seq + 1))
+                    .map(|p| p.payload.clone());
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                self.next_due += Duration::from_millis(self.last_frame_ms as u64);
+                if fec_payload.is_some() {
+                    self.stats.fec_frames += 1;
+                } else {
+                    self.stats.plc_frames += 1;
+                }
+                self.target_ms = (self.target_ms + 20).min(self.config.max_target_ms);
+                return Some(AudioPlayoutAction::Conceal { seq, fec_payload });
+            }
+        };
+        let pkt = self.packets.remove(&self.next_seq)?;
+        let duration_ms = match self.packets.get(&(self.next_seq + 1)) {
+            Some(next) if next.ts_ext > pkt.ts_ext => {
+                (((next.ts_ext - pkt.ts_ext) * 1000) / SAMPLE_RATE as u64).clamp(10, 120) as u32
+            }
+            _ => self.last_frame_ms,
+        };
+        self.last_frame_ms = duration_ms;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.next_due = due + Duration::from_millis(duration_ms as u64);
+        self.stats.played += 1;
+        self.recent_played.push_back(seq);
+        if self.recent_played.len() > 64 {
+            self.recent_played.pop_front();
+        }
+        Some(AudioPlayoutAction::Play {
+            seq,
+            payload: pkt.payload,
+        })
+    }
+
+    fn anchor_stream(&mut self, seq: u16, rtp_ts: u32, now: Instant) {
+        self.ts_high_raw = rtp_ts;
+        self.ts_high_ext = rtp_ts as u64 + JB_TS_BIAS;
+        self.seq_high_raw = seq;
+        self.seq_high_ext = seq as u64;
+        self.anchor = Some(JbAnchor {
+            wall: now,
+            ts_ext: self.ts_high_ext,
+        });
+        self.next_seq = seq as u64;
+        self.next_due = now + Duration::from_millis(self.target_ms as u64);
+        self.last_frame_ms = 20;
+        self.packets.clear();
+        self.highest_inserted = seq as u64;
+        self.recent_played.clear();
+        self.last_arrival = now;
+        self.last_transit = None;
+        self.jitter = 0.0;
+        self.last_target_step = now;
+    }
+
+    fn accept(
+        &mut self,
+        seq_ext: u64,
+        ts_ext: u64,
+        payload: Vec<u8>,
+        now: Instant,
+    ) -> AudioJitterPush {
+        if self.packets.contains_key(&seq_ext) || self.recent_played.contains(&seq_ext) {
+            self.stats.duplicates += 1;
+            return AudioJitterPush::Duplicate;
+        }
+        if seq_ext < self.next_seq {
+            self.stats.late += 1;
+            return AudioJitterPush::TooLate;
+        }
+        let reordered = seq_ext < self.highest_inserted;
+        self.highest_inserted = self.highest_inserted.max(seq_ext);
+        self.packets.insert(seq_ext, JbPacket { payload, ts_ext });
+        self.last_arrival = now;
+        self.observe_arrival(ts_ext, now);
+        self.trim_capacity();
+        self.stats.max_depth = self.stats.max_depth.max(self.packets.len());
+        if reordered {
+            AudioJitterPush::Reordered { seq_ext }
+        } else {
+            AudioJitterPush::Inserted { seq_ext }
+        }
+    }
+
+    fn packet_due(&self, ts_ext: u64) -> Instant {
+        let Some(anchor) = self.anchor else {
+            return self.next_due;
+        };
+        let offset_ms =
+            ((ts_ext as i64 - anchor.ts_ext as i64) * 1000 / SAMPLE_RATE as i64).max(0) as u64;
+        anchor.wall + Duration::from_millis(offset_ms + self.target_ms as u64)
+    }
+
+    fn observe_arrival(&mut self, ts_ext: u64, now: Instant) {
+        let Some(anchor) = self.anchor else {
+            return;
+        };
+        let elapsed_ms = now.saturating_duration_since(anchor.wall).as_millis() as i64;
+        let media_ms = ((ts_ext as i64 - anchor.ts_ext as i64) * 1000) / SAMPLE_RATE as i64;
+        let transit = elapsed_ms - media_ms;
+        if let Some(prev) = self.last_transit {
+            let d = (transit - prev).unsigned_abs() as f64;
+            self.jitter += (d - self.jitter) / 16.0;
+            let desired = ((2.0 * self.jitter).ceil() as u32 + 20)
+                .clamp(self.config.min_target_ms, self.config.max_target_ms);
+            if desired > self.target_ms {
+                self.target_ms = desired;
+            } else if desired < self.target_ms
+                && now.saturating_duration_since(self.last_target_step) >= Duration::from_secs(2)
+            {
+                self.last_target_step = now;
+                self.target_ms = self
+                    .target_ms
+                    .saturating_sub(5)
+                    .max(self.config.min_target_ms);
+            }
+        }
+        self.last_transit = Some(transit);
+    }
+
+    fn trim_capacity(&mut self) {
+        while self.packets.len() > self.config.max_packets {
+            let Some((&oldest, _)) = self.packets.iter().next() else {
+                break;
+            };
+            self.packets.remove(&oldest);
+            self.stats.flushed += 1;
+            if let Some((&kept, _)) = self.packets.iter().next() {
+                self.next_seq = self.next_seq.max(kept);
+            }
+        }
     }
 }
 
@@ -4327,6 +4714,50 @@ fn notify_call_status(
     }
 }
 
+/// Decode state of one inbound audio SSRC.
+struct AudioStreamState {
+    jb: AudioJitterBuffer,
+    decoder: Decoder,
+    last_rx: Instant,
+    logged_err: bool,
+}
+
+/// Borrow (creating on demand) the decode state of `ssrc`, evicting the least recently used stream.
+fn audio_stream_for(
+    streams: &mut HashMap<u32, AudioStreamState>,
+    ssrc: u32,
+) -> Option<&mut AudioStreamState> {
+    if !streams.contains_key(&ssrc) {
+        if streams.len() >= AUDIO_JB_MAX_STREAMS {
+            let oldest = streams
+                .iter()
+                .min_by_key(|(_, s)| s.last_rx)
+                .map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                streams.remove(&oldest);
+            }
+        }
+        match Decoder::new(SAMPLE_RATE, OpusChannels::Mono) {
+            Ok(decoder) => {
+                streams.insert(
+                    ssrc,
+                    AudioStreamState {
+                        jb: AudioJitterBuffer::new(AudioJitterConfig::default()),
+                        decoder,
+                        last_rx: Instant::now(),
+                        logged_err: false,
+                    },
+                );
+            }
+            Err(e) => {
+                eprintln!("media: decoder err {e}");
+                return None;
+            }
+        }
+    }
+    streams.get_mut(&ssrc)
+}
+
 /// Run one media slot's audio/video loop.
 ///
 /// Outbound video forwards only live capture access units: nothing is sent
@@ -4467,13 +4898,7 @@ fn run_media_loop(
             return;
         }
     };
-    let mut decoder = match Decoder::new(SAMPLE_RATE, OpusChannels::Mono) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("media: decoder err {e}");
-            return;
-        }
-    };
+    let mut audio_streams: HashMap<u32, AudioStreamState> = HashMap::new();
 
     let mut seq: u16 = 0;
     let mut ts: u32 = 0;
@@ -5397,18 +5822,11 @@ fn run_media_loop(
                     } else {
                         extract_rtp_opus_payload(inner_rtp).map(|s| s.to_vec())
                     };
-                    if let Some(payload) = dec_payload.as_deref() {
-                        let mut pcm = vec![0f32; FRAME_SAMPLES];
-                        if decoder.decode_float(payload, &mut pcm, false).is_ok() {
-                            let r_peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-                            REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
-                            if let Some(ref h) = parsed_h {
-                                note_participant_audio(h.ssrc, r_peak);
-                            }
-                            push_peer_bridge_audio(slot_idx, &pcm);
-                            if let Ok(mut b) = output_buf.lock() {
-                                b.push_samples(&pcm);
-                            }
+                    if let (Some(payload), Some(h)) = (dec_payload.as_deref(), parsed_h.as_ref()) {
+                        if let Some(st) = audio_stream_for(&mut audio_streams, h.ssrc) {
+                            let now = Instant::now();
+                            st.last_rx = now;
+                            st.jb.push(h.seq, h.ts, payload.to_vec(), now);
                         }
                     }
                 } else if inbound == InboundCodec::H264 {
@@ -5525,6 +5943,53 @@ fn run_media_loop(
                 if t.elapsed() >= Duration::from_millis(1800) {
                     stream.last_rx = None;
                     emit_sticker_image_failed(&gui_tx_extra, stream.tex_key.clone());
+                }
+            }
+        }
+        let drain_now = Instant::now();
+        audio_streams.retain(|_, s| {
+            drain_now.saturating_duration_since(s.last_rx).as_millis()
+                < AUDIO_JB_STREAM_TIMEOUT_MS as u128
+        });
+        if !audio_streams.is_empty() {
+            let mut pcm = vec![0f32; MAX_DECODE_SAMPLES];
+            for (ssrc, st) in audio_streams.iter_mut() {
+                let ssrc = *ssrc;
+                for _ in 0..AUDIO_JB_MAX_ACTIONS_PER_TICK {
+                    let Some(action) = st.jb.poll(drain_now) else {
+                        break;
+                    };
+                    let (payload, fec, is_play) = match action {
+                        AudioPlayoutAction::Play { payload, .. } => (payload, false, true),
+                        AudioPlayoutAction::Conceal { fec_payload, .. } => match fec_payload {
+                            Some(payload) => (payload, true, false),
+                            None => (Vec::new(), false, false),
+                        },
+                    };
+                    match st.decoder.decode_float(&payload, &mut pcm, fec) {
+                        Ok(n) => {
+                            let frame = &pcm[..n];
+                            if is_play || fec {
+                                let r_peak = frame.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+                                REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
+                                note_participant_audio(ssrc, r_peak);
+                                push_peer_bridge_audio(slot_idx, frame);
+                            }
+                            if let Ok(mut b) = output_buf.lock() {
+                                b.push_samples(frame);
+                            }
+                        }
+                        Err(e) => {
+                            if !st.logged_err {
+                                st.logged_err = true;
+                                crate::voip_log::line(
+                                    "AJB",
+                                    format!("decode_err ssrc={ssrc:#010x} {e}"),
+                                );
+                            }
+                            let _ = st.decoder.reset_state();
+                        }
+                    }
                 }
             }
         }
@@ -5694,6 +6159,35 @@ fn run_media_loop(
                     pli_sent,
                     video_synced.load(Ordering::Relaxed),
                     cam_au_dropped.load(Ordering::Relaxed)
+                ),
+            );
+            let mut ajb_streams = 0usize;
+            let mut ajb_target = 0u32;
+            let mut ajb_buffered = 0u32;
+            let mut ajb_played = 0u64;
+            let mut ajb_plc = 0u64;
+            let mut ajb_fec = 0u64;
+            let mut ajb_late = 0u64;
+            let mut ajb_dup = 0u64;
+            let mut ajb_flush = 0u64;
+            let mut ajb_depth = 0usize;
+            for s in audio_streams.values() {
+                let st = s.jb.stats();
+                ajb_streams += 1;
+                ajb_target = ajb_target.max(st.target_ms);
+                ajb_buffered = ajb_buffered.saturating_add(st.buffered_ms);
+                ajb_played += st.played;
+                ajb_plc += st.plc_frames;
+                ajb_fec += st.fec_frames;
+                ajb_late += st.late;
+                ajb_dup += st.duplicates;
+                ajb_flush += st.flushed;
+                ajb_depth = ajb_depth.max(st.max_depth);
+            }
+            crate::voip_log::line(
+                "AJB",
+                format!(
+                    "streams={ajb_streams} target_ms={ajb_target} buffered_ms={ajb_buffered} played={ajb_played} plc={ajb_plc} fec={ajb_fec} late={ajb_late} dup={ajb_dup} flush={ajb_flush} max_depth={ajb_depth}"
                 ),
             );
             max_loop_gap = Duration::ZERO;
