@@ -4006,17 +4006,7 @@ impl ZaloGuiApp {
                                                                 if self.remote {
                                                                     self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
                                                                 } else {
-                                                                    match crate::account_manager::delete_saved_account(&target) {
-                                                                        Ok(()) => {
-                                                                            self.show_toast("✅ Đã xóa tài khoản đã lưu khỏi thiết bị.");
-                                                                        }
-                                                                        Err(e) => {
-                                                                            self.show_toast(format!(
-                                                                                "⚠️ Không thể xóa hết dữ liệu tài khoản: {e}"
-                                                                            ));
-                                                                        }
-                                                                    }
-                                                                    self.refresh_saved_credentials_cache();
+                                                                    self.spawn_saved_account_delete(target);
                                                                 }
                                                             }
 
@@ -11820,11 +11810,7 @@ impl ZaloGuiApp {
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
-                match crate::account_manager::delete_saved_account(&uin) {
-                    Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
-                    Err(e) => self.show_toast(format!("⚠️ {e}")),
-                }
-                self.refresh_saved_credentials_cache();
+                self.spawn_saved_account_delete(uin);
             }
         }
     }

@@ -35,6 +35,7 @@ async fn process_sync_v2_msg_batch(
     ctx: &egui::Context,
     inflight: Option<crate::history_sync::SyncV2InflightGuard>,
 ) {
+    let scope = crate::scheduler::ScheduledDispatchScope::capture();
     let note = "📥 Đang tải và giải mã gói tin nhắn từ điện thoại…".to_string();
     if session_matches_active(s) {
         let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
@@ -44,6 +45,11 @@ async fn process_sync_v2_msg_batch(
     crate::logger::log_sync(&format!("batch msg về: sync={} last={}", sync_id, is_last));
     match crate::history_sync::import_sync_v2_messages_inner(s, url, Some(sync_id), is_last).await {
         Ok(count) => {
+            if !scope.matches_session(s) {
+                drop(inflight);
+                ctx.request_repaint();
+                return;
+            }
             let total = inflight.as_ref().map_or_else(
                 || crate::history_sync::add_sync_v2_imported_count(count),
                 |g| g.record_imported(count),
@@ -2062,6 +2068,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     #[cfg(windows)]
     start_settings_writer(&gui_tx);
 
+    let startup_uin = session
+        .login
+        .as_ref()
+        .map(|login| login.uin.clone())
+        .unwrap_or_default();
     let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
     let poll_state =
         std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::PollState::default()));
@@ -2092,6 +2103,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
             };
 
             rt.block_on(async move {
+                if crate::account_manager::is_safe_uin(&startup_uin) {
+                    let uin = startup_uin;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(error) =
+                            crate::account_manager::finalize_interrupted_local_data_wipe(&uin)
+                        {
+                            crate::logger::log_error(
+                                "gui::worker::finalize_local_data_wipe",
+                                &error.to_string(),
+                            );
+                        }
+                    })
+                    .await;
+                }
                 let (archived_status_tx, archived_status_rx) =
                     tokio::sync::mpsc::unbounded_channel::<ArchivedStatusMutationCmd>();
                 let (archived_update_tx, archived_update_rx) =
@@ -2643,6 +2668,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 }
                                             }
                                             if !expired_ids.is_empty() {
+                                                for msg_id in &expired_ids {
+                                                    let _ =
+                                                        store.mark_message_vanished(&tid, msg_id);
+                                                }
                                                 out.push((tid, expired_ids));
                                             }
                                         }
@@ -2682,12 +2711,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if cur_uin.is_empty() {
                                 continue;
                             }
+                            let cur_epoch = crate::account_manager::account_epoch();
                             let now_sec = crate::login::unix_now() as i64;
                             let due: Vec<crate::store::ReminderItem> =
                                 tokio::task::spawn_blocking(move || {
                                     let mut out = Vec::new();
+                                    if crate::account_manager::active_uin() != cur_uin
+                                        || crate::account_manager::account_epoch() != cur_epoch
+                                    {
+                                        return out;
+                                    }
                                     let db = crate::store::db_path_for_account(&cur_uin);
                                     if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                        if store.ensure_storage_owner(&cur_uin).is_err() {
+                                            return out;
+                                        }
                                         out.extend(store.claim_due_reminders(now_sec));
                                     }
                                     out.sort_by_key(|r| r.due_at);
@@ -3329,43 +3367,51 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     std::collections::HashMap::<(u64, u64, String), Thread>::new(),
                 ));
                 let backup_image_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-                let (persist_tx, persist_rx) =
-                    std::sync::mpsc::channel::<(String, u64, Vec<Thread>)>();
+                let (persist_tx, persist_rx) = std::sync::mpsc::channel::<(
+                    String,
+                    u64,
+                    crate::scheduler::ScheduledDispatchScope,
+                    Vec<Thread>,
+                )>();
                 let _ = std::thread::Builder::new()
                     .name("persist-threads".into())
                     .spawn(move || {
-                        while let Ok((mut uin, mut epoch, mut snapshot)) = persist_rx.recv() {
-                            while let Ok((next_uin, next_epoch, next_snapshot)) =
+                        let persist_scoped = |
+                            uin: &str,
+                            epoch: u64,
+                            scope: &crate::scheduler::ScheduledDispatchScope,
+                            snapshot: &[Thread],
+                        | {
+                            if !crate::account_manager::is_safe_uin(uin)
+                                || uin != crate::account_manager::active_uin()
+                                || epoch != crate::account_manager::account_epoch()
+                            {
+                                return;
+                            }
+                            let _ = crate::thread_script::with_current_data_scope(scope, || {
+                                crate::chat::persist_account_threads_and_summary(
+                                    uin, snapshot, true,
+                                )
+                            });
+                        };
+                        while let Ok((mut uin, mut epoch, mut scope, mut snapshot)) =
+                            persist_rx.recv()
+                        {
+                            while let Ok((next_uin, next_epoch, next_scope, next_snapshot)) =
                                 persist_rx.try_recv()
                             {
                                 if next_uin == uin && next_epoch == epoch {
+                                    scope = next_scope;
                                     snapshot = next_snapshot;
                                 } else {
-                                    if crate::account_manager::is_safe_uin(&uin)
-                                        && uin == crate::account_manager::active_uin()
-                                        && epoch == crate::account_manager::account_epoch()
-                                    {
-                                        let _ = crate::chat::persist_account_threads_and_summary(
-                                            &uin,
-                                            &snapshot,
-                                            true,
-                                        );
-                                    }
+                                    persist_scoped(&uin, epoch, &scope, &snapshot);
                                     uin = next_uin;
                                     epoch = next_epoch;
+                                    scope = next_scope;
                                     snapshot = next_snapshot;
                                 }
                             }
-                            if crate::account_manager::is_safe_uin(&uin)
-                                && uin == crate::account_manager::active_uin()
-                                && epoch == crate::account_manager::account_epoch()
-                            {
-                                let _ = crate::chat::persist_account_threads_and_summary(
-                                    &uin,
-                                    &snapshot,
-                                    true,
-                                );
-                            }
+                            persist_scoped(&uin, epoch, &scope, &snapshot);
                         }
                     });
                 while let Some(cmd) = cmd_rx.recv().await {
@@ -3481,7 +3527,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             {
                                 continue;
                             }
-                            let _ = persist_tx.send((uin, epoch, threads_snapshot));
+                            let scope =
+                                crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                    &uin,
+                                );
+                            let _ = persist_tx.send((uin, epoch, scope, threads_snapshot));
                         }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
@@ -3650,6 +3700,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .unwrap_or_else(|e| e.into_inner());
                                 history_wipe_gen
                                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let _data_wipe = if crate::account_manager::is_safe_uin(&cur_uin) {
+                                    match crate::account_manager::begin_local_data_wipe(&cur_uin) {
+                                        Ok(guard) => Some(guard),
+                                        Err(e) => {
+                                            crate::logger::log_error(
+                                                "gui::wipe_local_data",
+                                                &e.to_string(),
+                                            );
+                                            egui_ctx.request_repaint();
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 if crate::account_manager::is_safe_uin(&cur_uin) {
                                     let db = crate::store::db_path_for_account(&cur_uin);
                                     let _ = std::fs::remove_file(&db);
@@ -4217,6 +4282,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         crate::account_manager::set_active_uin(&uin);
                                                         let login_epoch =
                                                             crate::account_manager::account_epoch();
+                                                        let login_scope =
+                                                            crate::scheduler::ScheduledDispatchScope::capture();
                                                         reset_archived_chat_version();
                                                         crate::history_sync::reset_for_account_switch();
                                                         if let Ok(mut kt) = KNOWN_THREADS.lock() {
@@ -4330,8 +4397,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         );
                                                         {
                                                             let mut ps = poll_clone.lock().await;
-                                                            let _ = crate::chat::poll_new_messages(
-                                                                &s, &mut ps, &mut list,
+                                                            let _ = crate::chat::poll_new_messages_scoped(
+                                                                &s, &mut ps, &mut list, &login_scope,
                                                             )
                                                             .await;
                                                         }
@@ -4423,6 +4490,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         ref cmd @ (WorkerCmd::RefreshThreads | WorkerCmd::RefreshThreadsManual) => {
                             let manual = matches!(cmd, WorkerCmd::RefreshThreadsManual);
                             let req_epoch = crate::account_manager::account_epoch();
+                            let refresh_scope = crate::scheduler::ScheduledDispatchScope::capture();
                             let session_clone = session.clone();
                             let poll_clone = poll_state.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -4651,13 +4719,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                     let mut fresh_ps = crate::chat::PollState::default();
                                     if let Err(e) =
-                                        crate::chat::poll_gui_messages(&s, &mut fresh_ps, &mut list)
+                                        crate::chat::poll_gui_messages_scoped(
+                                            &s,
+                                            &mut fresh_ps,
+                                            &mut list,
+                                            &refresh_scope,
+                                        )
                                             .await
                                     {
                                         crate::logger::log_error("gui::refresh_poll", &e.to_string());
                                         errors.push(format!("Tin nhắn: {e}"));
                                     }
-                                    if !session_matches_activation(&s, &refresh_uin, req_epoch) {
+                                    if !session_matches_activation(&s, &refresh_uin, req_epoch)
+                                        || !refresh_scope.is_current_data()
+                                    {
                                         return;
                                     }
                                     {
@@ -4720,10 +4795,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let poll_clone = poll_state.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
+                            let poll_scope = crate::scheduler::ScheduledDispatchScope::capture();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 if s.login.is_some()
                                     && session_matches_activation(&s, &account_uin, poll_epoch)
+                                    && poll_scope.matches_session(&s)
                                 {
                                     let mut temp_threads: Vec<Thread> = known_threads
                                         .into_iter()
@@ -4802,7 +4879,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     match poll_err {
                                         Some(e) => {
                                             if !session_matches_active(&s)
-                                                || crate::account_manager::account_epoch() != poll_epoch
+                                                || crate::account_manager::account_epoch()
+                                                    != poll_epoch
+                                                || !poll_scope.is_current_data()
                                             {
                                                 IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
                                                 return;
@@ -4854,7 +4933,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         None => {
                                             if !session_matches_activation(
                                                 &s, &account_uin, poll_epoch,
-                                            ) {
+                                            ) || !poll_scope.is_current_data()
+                                            {
                                                 IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
                                                 return;
                                             }
@@ -4929,6 +5009,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         &mut temp_threads,
                                                     )
                                                     .await;
+                                                    if !poll_scope.is_current_data() {
+                                                        IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                                        return;
+                                                    }
                                                     if session_matches_activation(
                                                         &s, &account_uin, poll_epoch,
                                                     ) {
@@ -5149,6 +5233,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             have,
                             user_initiated,
                         } => {
+                            let admission_scope =
+                                crate::scheduler::ScheduledDispatchScope::capture();
                             let poll_epoch = crate::account_manager::account_epoch();
                             let admission_wipe_gen =
                                 history_wipe_gen.load(std::sync::atomic::Ordering::SeqCst);
@@ -5233,6 +5319,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let s = session_clone.lock().await.clone();
                                     let account_still_active = s.login.is_some()
                                         && session_matches_active(&s)
+                                        && admission_scope.matches_session(&s)
                                         && crate::account_manager::account_epoch() == poll_epoch
                                         && wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst)
                                             == admission_wipe_gen;
@@ -5578,6 +5665,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             if !session_matches_active(&s)
                                                                 || crate::account_manager::account_epoch()
                                                                     != poll_epoch
+                                                                || !admission_scope.is_current_data()
                                                                 || wipe_gen_clone.load(
                                                                     std::sync::atomic::Ordering::SeqCst,
                                                                 ) != admission_wipe_gen
@@ -5622,6 +5710,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                         e.into_inner()
                                                                     });
                                                                 if session_matches_active(&s)
+                                                                    && admission_scope.is_current_data()
                                                                     && crate::account_manager::account_epoch()
                                                                         == poll_epoch
                                                                     && wipe_gen_clone.load(
@@ -5748,6 +5837,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     std::sync::Arc::clone(&wipe_gate_clone);
                                                 let wipe_gen_write =
                                                     std::sync::Arc::clone(&wipe_gen_clone);
+                                                let wipe_scope_write = admission_scope.clone();
                                                 match tokio::task::spawn_blocking(move || {
                                                     let _wipe_lock = wipe_gate_write
                                                         .lock()
@@ -5755,6 +5845,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     if wipe_gen_write
                                                         .load(std::sync::atomic::Ordering::SeqCst)
                                                         != admission_wipe_gen
+                                                        || !wipe_scope_write.is_current_data()
                                                     {
                                                         return Ok::<(), String>(());
                                                     }
@@ -5834,6 +5925,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     }
                                                 }
                                                 if session_matches_active(&s)
+                                                    && admission_scope.is_current_data()
                                                     && crate::account_manager::account_epoch()
                                                         == poll_epoch
                                                 {
@@ -7784,6 +7876,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 crate::account_manager::set_active_uin(&uin);
                                                 let login_epoch =
                                                     crate::account_manager::account_epoch();
+                                                let login_scope =
+                                                    crate::scheduler::ScheduledDispatchScope::capture();
                                                 reset_archived_chat_version();
                                                 crate::history_sync::reset_for_account_switch();
                                                 if let Ok(mut kt) = KNOWN_THREADS.lock() {
@@ -7868,8 +7962,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 {
                                                     let mut ps = poll_clone.lock().await;
                                                     *ps = crate::chat::PollState::default();
-                                                    let _ = crate::chat::poll_new_messages(
-                                                        &s, &mut ps, &mut list,
+                                                    let _ = crate::chat::poll_new_messages_scoped(
+                                                        &s, &mut ps, &mut list, &login_scope,
                                                     )
                                                     .await;
                                                 }

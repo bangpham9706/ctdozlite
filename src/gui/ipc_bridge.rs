@@ -365,6 +365,7 @@ impl SnapshotCache {
                 threads,
                 account_uin,
                 epoch,
+                window_edge_ts,
             } => {
                 // Hydrated pages merge; a stale epoch must not roll back.
                 if self.logged_out {
@@ -383,6 +384,15 @@ impl SnapshotCache {
                 self.epoch_floor = (*epoch).max(self.epoch_floor);
                 self.ensure_account(account_uin, *epoch);
                 self.merge_threads(threads);
+                if let Some(edge) = *window_edge_ts {
+                    let delivered: HashSet<&str> =
+                        threads.iter().map(|t| t.id.as_str()).collect();
+                    for cached in &mut self.threads {
+                        if delivered.contains(cached.id.as_str()) {
+                            crate::history_sync::trim_below_window(&mut cached.messages, edge);
+                        }
+                    }
+                }
                 self.recompute_unread();
                 true
             }
@@ -883,12 +893,14 @@ fn chunk_wire_event_with_budget(wire: WireEvent, budget: usize) -> Vec<WireEvent
             threads,
             account_uin,
             epoch,
+            window_edge_ts,
         } => split_threads(threads, budget)
             .into_iter()
             .map(|threads| WireEvent::HistoryThreadsLoaded {
                 threads,
                 account_uin: account_uin.clone(),
                 epoch,
+                window_edge_ts,
             })
             .collect(),
         other => vec![other],
@@ -1779,9 +1791,29 @@ mod tests {
                 .collect(),
             account_uin: "123".to_string(),
             epoch: 4,
+            window_edge_ts: Some(1_700_000_000_000),
         };
         let chunks = chunk_wire_event_with_budget(hist, 2048);
         assert!(chunks.len() > 1);
+        let mut total = 0;
+        for chunk in &chunks {
+            match chunk {
+                WireEvent::HistoryThreadsLoaded {
+                    threads,
+                    window_edge_ts,
+                    ..
+                } => {
+                    assert_eq!(
+                        *window_edge_ts,
+                        Some(1_700_000_000_000),
+                        "every chunk must carry the window edge"
+                    );
+                    total += threads.len();
+                }
+                other => panic!("expected HistoryThreadsLoaded chunk, got {other:?}"),
+            }
+        }
+        assert_eq!(total, 5, "no thread may be lost across chunks");
     }
 
     fn threads_msg(kind: SnapshotKind, account: &str, epoch: u64, ids: &[&str]) -> ServerMsg {

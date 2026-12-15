@@ -429,6 +429,18 @@ pub fn run_script(
     Ok(out)
 }
 
+/// Run a synchronous account-data operation under the same gate used by a local history wipe.
+///
+/// Returns `None` when the account activation or its wipe generation changed, so the
+/// caller drops the work instead of recreating or writing a database that was wiped.
+pub fn with_current_data_scope<T>(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    operation: impl FnOnce() -> T,
+) -> Option<T> {
+    let _guard = crate::account_manager::lock_local_data_lifecycle(scope.account_uin()).ok()?;
+    scope.is_current_data().then(operation)
+}
+
 /// Persist 1 dòng log lỗi khi script fail (gọi từ worker/UI trước khi hiện lỗi).
 pub fn persist_error_log(db_path: &str, thread_id: &str, name: &str, err: &str) {
     if let Ok(mut store) = crate::store::MessageStore::open(db_path) {

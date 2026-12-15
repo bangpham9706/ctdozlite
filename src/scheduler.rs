@@ -11,6 +11,81 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
 
+/// The account activation that owns a dispatched sync task and the data it reads.
+///
+/// Captured before the first await of a task so every later await can re-check
+/// that the process still serves the same account, activation generation and
+/// local-data wipe generation.
+#[derive(Clone, Debug)]
+pub struct ScheduledDispatchScope {
+    uin: String,
+    epoch: u64,
+    data_wipe_epoch: u64,
+}
+
+impl ScheduledDispatchScope {
+    /// Capture the active account ownership at dispatch time.
+    pub fn capture() -> Self {
+        let epoch = crate::account_manager::account_epoch();
+        let uin = crate::account_manager::active_uin();
+        let data_wipe_epoch = crate::account_manager::local_data_wipe_epoch(&uin);
+        Self {
+            uin,
+            epoch,
+            data_wipe_epoch,
+        }
+    }
+
+    /// Bind a task to an account id captured earlier, at the current generation.
+    pub fn capture_for_account(account_uin: &str) -> Self {
+        Self {
+            uin: account_uin.to_string(),
+            epoch: crate::account_manager::account_epoch(),
+            data_wipe_epoch: crate::account_manager::local_data_wipe_epoch(account_uin),
+        }
+    }
+
+    /// Account that owns this dispatched task.
+    pub fn account_uin(&self) -> &str {
+        &self.uin
+    }
+
+    /// Whether this account activation still owns delayed work.
+    ///
+    /// # Invariants
+    /// Both the account identity and its activation epoch must still match. Returning
+    /// to the same account after an intervening switch does not revive old work.
+    pub fn is_current(&self) -> bool {
+        !self.uin.is_empty()
+            && crate::account_manager::active_uin() == self.uin
+            && crate::account_manager::account_epoch() == self.epoch
+    }
+
+    /// Whether this activation still owns account data that has not been wiped.
+    ///
+    /// An odd generation means a wipe is running (or was interrupted and is
+    /// finalized at startup), so the data is never considered current then.
+    pub fn is_current_data(&self) -> bool {
+        self.is_current()
+            && (self.data_wipe_epoch & 1) == 0
+            && crate::account_manager::local_data_wipe_epoch(&self.uin) == self.data_wipe_epoch
+    }
+
+    /// Whether this activation still owns the account displayed by the GUI.
+    pub fn matches_account(&self, account_uin: &str) -> bool {
+        self.uin == account_uin && self.is_current()
+    }
+
+    /// Reject a replacement session and any switch away from this activation.
+    pub fn matches_session(&self, session: &crate::session::Session) -> bool {
+        self.is_current_data()
+            && session
+                .login
+                .as_ref()
+                .is_some_and(|login| login.uin == self.uin)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
     In15Minutes,
@@ -533,4 +608,100 @@ pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
         params!["Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại"],
     )?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_manager::{
+        account_epoch, active_uin, adopt_active_account, ACTIVE_ACCOUNT_TEST_LOCK,
+    };
+
+    struct ActiveAccountGuard {
+        uin: String,
+        epoch: u64,
+    }
+
+    impl Drop for ActiveAccountGuard {
+        fn drop(&mut self) {
+            adopt_active_account(&self.uin, self.epoch);
+        }
+    }
+
+    fn lock_active_account() -> std::sync::MutexGuard<'static, ()> {
+        ACTIVE_ACCOUNT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn snapshot_active_account() -> ActiveAccountGuard {
+        ActiveAccountGuard {
+            uin: active_uin(),
+            epoch: account_epoch(),
+        }
+    }
+
+    fn test_uin() -> String {
+        format!("sched-test-{}", std::process::id())
+    }
+
+    #[test]
+    fn scope_capture_binds_the_active_activation() {
+        let _lock = lock_active_account();
+        let _restore = snapshot_active_account();
+        let uin = test_uin();
+        adopt_active_account(&uin, 7);
+
+        let scope = ScheduledDispatchScope::capture();
+        assert_eq!(scope.account_uin(), uin);
+        assert!(scope.is_current());
+        assert!(scope.is_current_data());
+        assert!(scope.matches_account(&uin));
+        assert!(!scope.matches_account("another-account"));
+
+        adopt_active_account("another-account", 8);
+        assert!(!scope.is_current());
+        assert!(!scope.is_current_data());
+        assert!(!scope.matches_account(&uin));
+    }
+
+    #[test]
+    fn scope_capture_for_account_requires_that_account_to_be_active() {
+        let _lock = lock_active_account();
+        let _restore = snapshot_active_account();
+        let uin = test_uin();
+        adopt_active_account(&uin, 9);
+
+        let bound = ScheduledDispatchScope::capture_for_account(&uin);
+        assert_eq!(bound.account_uin(), uin);
+        assert!(bound.is_current());
+        assert!(bound.matches_account(&uin));
+
+        let other = ScheduledDispatchScope::capture_for_account("another-account");
+        assert_eq!(other.account_uin(), "another-account");
+        assert!(!other.is_current());
+        assert!(!other.is_current_data());
+        assert!(!other.matches_account("another-account"));
+    }
+
+    #[test]
+    fn scope_is_current_data_rejects_a_changed_wipe_generation() {
+        let _lock = lock_active_account();
+        let _restore = snapshot_active_account();
+        let uin = test_uin();
+        adopt_active_account(&uin, 11);
+        let scope = ScheduledDispatchScope::capture();
+        assert!(scope.is_current_data());
+
+        std::fs::create_dir_all("accounts").unwrap();
+        let epoch_path = std::path::Path::new("accounts")
+            .join(format!("{uin}_history.lifecycle"));
+        std::fs::write(&epoch_path, b"2").unwrap();
+        assert!(scope.is_current());
+        assert!(!scope.is_current_data());
+
+        std::fs::write(&epoch_path, b"3").unwrap();
+        assert!(!scope.is_current_data());
+        let _ = std::fs::remove_file(&epoch_path);
+    }
 }
