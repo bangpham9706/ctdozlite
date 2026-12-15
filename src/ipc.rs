@@ -839,6 +839,7 @@ impl WireEvent {
             | GuiEvent::BackupKeyRecovered { .. }
             | GuiEvent::BackupProgress { .. }
             | GuiEvent::BackupImportFinished { .. }
+            | GuiEvent::OwnBackupImported { .. }
             | GuiEvent::QrReady { .. }
             | GuiEvent::QrScanned { .. }
             | GuiEvent::QrFailed(_)
@@ -1248,6 +1249,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::ImportDesktopBackup { .. }
         | WorkerCmd::PickOwnBackupDest { .. }
         | WorkerCmd::ExportOwnBackup { .. }
+        | WorkerCmd::PickOwnBackupSource { .. }
+        | WorkerCmd::ImportOwnBackup { .. }
         | WorkerCmd::ReadNotificationAuthorization { .. }
         | WorkerCmd::RequestNotificationAuthorization { .. }
         | WorkerCmd::RequestQr

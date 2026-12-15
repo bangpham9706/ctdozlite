@@ -1430,12 +1430,30 @@ pub(super) fn load_default_emoji_textures(ctx: &egui::Context) -> HashMap<String
     map
 }
 
-/// Render an iOS/Zalo PC style rounded Toggle Switch in pure egui.
+/// Render an iOS/Zalo PC style rounded Toggle Switch with a generic name.
+///
+/// Callers outside Settings keep using this unnamed form; Settings toggles
+/// use [`render_toggle_switch_labeled`] so screen readers announce the
+/// setting instead of a shared "Bật/tắt".
 pub(super) fn render_toggle_switch(
     ui: &mut egui::Ui,
     value: &mut bool,
     pal: &ThemePalette,
 ) -> egui::Response {
+    render_toggle_switch_labeled(ui, value, pal, "Bật/tắt")
+}
+
+/// Render an iOS/Zalo PC style rounded Toggle Switch in pure egui.
+///
+/// `label` is the setting's own Vietnamese name (matching the adjacent
+/// setting text), carried as the checkbox's accessible name.
+pub(super) fn render_toggle_switch_labeled(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    pal: &ThemePalette,
+    label: &str,
+) -> egui::Response {
+    let label = label.to_owned();
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
     if resp.clicked() {
         *value = !*value;
@@ -1443,7 +1461,7 @@ pub(super) fn render_toggle_switch(
     }
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *value, "Bật/tắt")
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *value, label.as_str())
     });
 
     let bg = if *value {

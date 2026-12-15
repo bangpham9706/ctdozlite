@@ -235,21 +235,29 @@ impl Tray {
     ///
     /// A new alert also tags the next balloon with its conversation, so
     /// clicking that balloon can open the thread (Windows offers no per-button
-    /// balloon actions).
+    /// balloon actions). The tag is only set when `tag_alert` is true (the
+    /// caller's tray bubble mode is not Off); recording itself is unchanged.
     pub(super) fn record_message_alerts(
         &mut self,
         account: &str,
         thread: &str,
         messages: &[super::ChatMessage],
         seen: &str,
+        tag_alert: bool,
     ) -> bool {
         let alert = self
             .message_alerts
             .record(account, thread, messages, seen, self.parked_since_ms);
-        if alert {
+        if alert && tag_alert {
             self.alert_thread.set(Some(thread.to_owned()));
         }
         alert
+    }
+
+    /// Drop any pending balloon tag so a later balloon cannot open a stale
+    /// conversation (used when tray bubbles are turned Off).
+    pub(super) fn clear_alert_thread(&self) {
+        self.alert_thread.take();
     }
 
     /// The icon currently shown: the generated badge variant while unread,

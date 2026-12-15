@@ -636,6 +636,19 @@ pub enum WorkerCmd {
         password: zeroize::Zeroizing<String>,
         operation: std::sync::Arc<BackupOperation>,
     },
+    /// Pick an existing own-format backup file to restore.
+    PickOwnBackupSource {
+        operation: std::sync::Arc<BackupOperation>,
+    },
+    /// Restore an own password-protected `.ctdozlite-backup` at `path` into
+    /// the active account store. The password is memory-only and is never
+    /// logged; classified in-process only, exactly like
+    /// [`WorkerCmd::ExportOwnBackup`].
+    ImportOwnBackup {
+        path: std::path::PathBuf,
+        password: zeroize::Zeroizing<String>,
+        operation: std::sync::Arc<BackupOperation>,
+    },
     /// Read OS authorization without prompting.
     ReadNotificationAuthorization {
         request_id: u64,
@@ -3521,6 +3534,78 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     thread_id: String::new(),
                                     message,
                                 });
+                                BACKUP_RUNNING.store(false, Ordering::SeqCst);
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::PickOwnBackupSource { operation } => {
+                            backup_operation = Some(operation.clone());
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let path = if operation.is_cancelled() {
+                                    None
+                                } else {
+                                    super::attachments::pick_single_file()
+                                };
+                                let _ = tx.send(GuiEvent::BackupFileSelected { operation, path });
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::ImportOwnBackup { path, password, operation } => {
+                            use std::sync::atomic::Ordering;
+                            if BACKUP_RUNNING.swap(true, Ordering::SeqCst) {
+                                let _ = gui_tx.send(GuiEvent::OwnBackupImported {
+                                    operation,
+                                    result: Err("Đang có tác vụ sao lưu khác".into()),
+                                });
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                            backup_operation = Some(operation.clone());
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            let session_clone = session.clone();
+                            tokio::spawn(async move {
+                                let valid = session_clone.lock().await.login.as_ref()
+                                    .is_some_and(|login| login.uin == operation.account_id);
+                                let result = if !valid {
+                                    Err("Tài khoản đã thay đổi".into())
+                                } else {
+                                    let task = operation.clone();
+                                    let progress_tx = tx.clone();
+                                    let progress_ctx = ctx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if task.is_cancelled() {
+                                            return Err("Đã hủy khôi phục bản sao lưu".to_string());
+                                        }
+                                        let file = std::fs::File::open(&path).map_err(|_| "Không thể mở tệp sao lưu".to_string())?;
+                                        let input_len = file.metadata().map_err(|_| "Không thể mở tệp sao lưu".to_string())?.len();
+                                        let mut store = crate::store::MessageStore::open_for_backup_account(&task.account_id)
+                                            .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
+                                        let staging_dir = crate::storage_manager::storage_root();
+                                        let report = crate::backup::import_own_backup(
+                                            file,
+                                            input_len,
+                                            password.as_str(),
+                                            &mut store,
+                                            &task.account_id,
+                                            &staging_dir,
+                                            &task.cancelled,
+                                            &|phase| {
+                                                let _ = progress_tx.send(GuiEvent::BackupProgress {
+                                                    operation: task.clone(),
+                                                    phase: phase.to_owned(),
+                                                });
+                                                progress_ctx.request_repaint();
+                                            },
+                                        ).map_err(|e| e.to_string())?;
+                                        let mut threads = Vec::new();
+                                        let refreshed = store.hydrate_threads(&mut threads, crate::store::MessageStore::PRELOAD_MSGS).is_ok();
+                                        Ok((report, threads, refreshed))
+                                    }).await.unwrap_or_else(|_| Err("Tác vụ khôi phục kết thúc ngoài dự kiến".into()))
+                                };
+                                let _ = tx.send(GuiEvent::OwnBackupImported { operation, result });
                                 BACKUP_RUNNING.store(false, Ordering::SeqCst);
                                 ctx.request_repaint();
                             });

@@ -12690,6 +12690,11 @@ pub struct Sync2QuerySpec {
 /// (host, path, params, signing) from an authenticated session; only then add
 /// the host to `src/endpoints.rs`, wrap it here, and replace the guidance-only
 /// Settings text. Never invent device params or mutate devices without it.
+/// Records follow the redacted-shape rule of
+/// `re-notes/privacy-setting-capture.md` (endpoint, cmd id, key names and
+/// value encodings only; never cookies, session keys, IMEI, UIN, phone
+/// numbers, display names, tokens or proxy URLs) and are written up in
+/// `re-notes/device-management-capture.md`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sync_v2_payload_from_parts(
     sync_id: &str,
