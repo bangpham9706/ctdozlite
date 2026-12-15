@@ -485,9 +485,9 @@ async fn rest_search_finds_vietnamese_message_by_substring() {
     let session = test_session();
 
     let (status, body) =
-        handle_rest_request(&session, "GET", "/api/v1/search?q=báo cáo", "", &db).await;
+        handle_rest_request(&session, "GET", "/api/v1/search?q=áo cáo tiến", "", &db).await;
     assert_eq!(status, 200);
-    assert_eq!(body["query"], "báo cáo");
+    assert_eq!(body["query"], "áo cáo tiến");
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["msg_id"], "m1");

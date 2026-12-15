@@ -706,13 +706,15 @@ async fn resolve_bound_thread_is_group(ctx: &ToolContext<'_>) -> Result<Option<b
     }
     let db = ctx.db_path.to_string();
     let key = norm.clone();
+    let group_alias = format!("group_{key}");
+    let wire_key = chat::group_wire_id(&key);
     let res = with_history(uin, &db, HistoryAccess::ReadMessages, move |store, _| {
         let mut stmt = store.conn.prepare(
             "SELECT is_group FROM threads
              WHERE thread_id = ?1 OR thread_id = ?2 OR thread_id = ?3",
         )?;
         let rows = stmt.query_map(
-            rusqlite::params![key, format!("group_{key}"), format!("g{key}")],
+            rusqlite::params![key, group_alias, wire_key],
             |r| r.get::<_, i64>(0),
         )?;
         let mut d = false;
