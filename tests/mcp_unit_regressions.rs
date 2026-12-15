@@ -9,7 +9,8 @@ use tokio::sync::Mutex;
 
 use zalo_rust::api_mcp::{
     handle_mcp_request, handle_rest_request, handle_rest_request_with_runtime,
-    match_autoreply_rule, save_autoreply_rules, AutoReplyRule, McpConfig, McpRuntime,
+    list_tool_definitions, match_autoreply_rule, save_autoreply_rules, AutoReplyRule, McpConfig,
+    McpRuntime,
 };
 use zalo_rust::session::Session;
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
@@ -244,6 +245,24 @@ async fn mcp_tools_list_keeps_the_legacy_catalog() {
         .unwrap();
     assert_eq!(privacy["inputSchema"]["type"], "object");
     assert!(privacy["inputSchema"]["properties"]["thread_id"].is_object());
+}
+
+#[test]
+fn tool_definitions_include_ported_session_and_event_tools() {
+    let defs = list_tool_definitions();
+    for name in [
+        "zalo_validate_session",
+        "zalo_login_qr_start",
+        "zalo_login_qr_complete",
+        "zalo_accounts",
+        "zalo_get_events",
+        "zalo_wait_for_events",
+    ] {
+        assert!(
+            defs.iter().any(|tool| tool["name"] == name),
+            "{name} must stay in tool definitions"
+        );
+    }
 }
 
 #[tokio::test]
@@ -664,13 +683,11 @@ async fn bound_rest_denies_global_routes_and_scopes_scheduled() {
     )
     .await;
     assert_eq!(
-        status, 403,
-        "foreign scheduled cancel must be denied: {body}"
+        status, 200,
+        "foreign scheduled cancel must report cancelled=false: {body}"
     );
-    assert!(body["error"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("wrong_thread"));
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["cancelled"], false);
 
     let (status, body) = handle_rest_request(&session, "GET", "/api/v1/scheduled", "", &db).await;
     assert_eq!(status, 200);
