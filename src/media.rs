@@ -3140,6 +3140,60 @@ enum CameraLane {
     Idle,
 }
 
+/// Shared handle to the FFmpeg capture child of the current owner. The capture
+/// thread keeps its stdout reader and stores the child here, so the handover path
+/// can kill it while that thread is blocked in `stdout.read` (the kill closes the
+/// pipe and the read returns).
+#[derive(Debug, Clone, Default)]
+struct CameraCaptureProcess {
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+
+impl CameraCaptureProcess {
+    /// Store a freshly spawned child, killing and reaping any previous one.
+    fn install(&self, child: std::process::Child) {
+        let previous = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(child);
+        if let Some(mut old) = previous {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+    }
+
+    /// Kill the child without reaping it: its owner thread still calls `wait`.
+    /// Returns whether a child was running.
+    fn kill(&self) -> bool {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(child) => {
+                let _ = child.kill();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take the child out for a restart or teardown, killing and reaping it.
+    /// Returns its exit status when it was still running under this handle.
+    fn take_and_reap(&self) -> Option<std::process::ExitStatus> {
+        let taken = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        taken.and_then(|mut child| {
+            let _ = child.kill();
+            child.wait().ok()
+        })
+    }
+}
+
 /// Camera capture ownership shared by every media loop: only the loop that owns
 /// slot 0 runs a capture thread. A generation names one owner; a leaving owner is
 /// marked releasing and the next owner waits until that thread records its exit,
@@ -3152,6 +3206,9 @@ struct CameraOwnership {
     releasing: bool,
     /// Last generation handed out.
     next: u64,
+    /// Capture child of `owner` (with its generation), reachable from the
+    /// handover path so a blocked capture read can be unblocked.
+    capture: Option<(u64, CameraCaptureProcess)>,
 }
 
 impl CameraOwnership {
@@ -3197,7 +3254,32 @@ impl CameraOwnership {
         if self.owner == Some(generation) {
             self.owner = None;
             self.releasing = false;
+            if self.capture.as_ref().is_some_and(|(g, _)| *g == generation) {
+                self.capture = None;
+            }
         }
+    }
+
+    /// Make the capture child of `generation` reachable from the handover path.
+    fn register_capture(&mut self, generation: u64, process: CameraCaptureProcess) {
+        if self.owner == Some(generation) {
+            self.capture = Some((generation, process));
+        }
+    }
+
+    /// Kill the capture child of a stalled handover; true when a child was killed.
+    /// Only a released owner is killed: a still-live owner keeps its camera.
+    fn force_handover(&mut self) -> bool {
+        if !self.releasing {
+            return false;
+        }
+        let Some((generation, process)) = self.capture.as_ref() else {
+            return false;
+        };
+        if self.owner != Some(*generation) {
+            return false;
+        }
+        process.kill()
     }
 }
 
@@ -3206,6 +3288,7 @@ static CAMERA_OWNERSHIP: Mutex<CameraOwnership> = Mutex::new(CameraOwnership {
     owner: None,
     releasing: false,
     next: 0,
+    capture: None,
 });
 
 /// One loop's camera lane for this iteration, locking the shared ownership.
@@ -3216,12 +3299,47 @@ fn camera_lane_step(held: &mut Option<u64>, owns_slot0: bool) -> CameraLane {
         .step(held, owns_slot0)
 }
 
+/// Publish the capture child of `generation` for the handover path.
+fn camera_register_capture(generation: u64, process: CameraCaptureProcess) {
+    CAMERA_OWNERSHIP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .register_capture(generation, process);
+}
+
+/// Kill the capture child of a stalled handover; true when a child was killed.
+fn camera_force_handover() -> bool {
+    CAMERA_OWNERSHIP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .force_handover()
+}
+
+/// How long a waiting loop tolerates a handover before it kills the previous
+/// capture child: the old thread may be blocked in `stdout.read` with no timeout.
+const CAMERA_HANDOVER_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Whether the capture thread of `generation` still owns the camera.
 fn camera_capture_allowed(generation: u64) -> bool {
     CAMERA_OWNERSHIP
         .lock()
         .map(|state| state.owner == Some(generation) && !state.releasing)
         .unwrap_or(false)
+}
+
+/// Run `write` only while `generation` still owns capture, holding the ownership
+/// lock so a lease retire cannot slip between the check and the write. Returns
+/// false when the generation is stale and nothing was written.
+fn with_camera_capture_lease(generation: u64, write: impl FnOnce()) -> bool {
+    let state = CAMERA_OWNERSHIP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.owner == Some(generation) && !state.releasing {
+        write();
+        true
+    } else {
+        false
+    }
 }
 
 /// Retires camera capture ownership when a capture thread exits, even on panic.
@@ -3231,8 +3349,64 @@ struct CameraCaptureLease {
 
 impl Drop for CameraCaptureLease {
     fn drop(&mut self) {
-        if let Ok(mut state) = CAMERA_OWNERSHIP.lock() {
-            state.retire(self.generation);
+        CAMERA_OWNERSHIP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retire(self.generation);
+    }
+}
+
+/// Loop-side camera ownership. Releases the lane when the media loop ends, on a
+/// normal return and on panic alike, so a dead loop never leaves the camera owned
+/// with no thread left to retire it. A generation whose capture thread was never
+/// spawned is retired outright.
+struct CameraLoopGuard {
+    /// Generation this loop owns, kept across iterations.
+    held: Option<u64>,
+    /// Generation whose capture thread this loop actually spawned.
+    spawned: Option<u64>,
+}
+
+impl CameraLoopGuard {
+    fn new() -> Self {
+        Self {
+            held: None,
+            spawned: None,
+        }
+    }
+
+    /// Advance this loop's camera lane.
+    fn step(&mut self, owns_slot0: bool) -> CameraLane {
+        camera_lane_step(&mut self.held, owns_slot0)
+    }
+
+    /// Record that the capture thread of `generation` started.
+    fn mark_spawned(&mut self, generation: u64) {
+        self.spawned = Some(generation);
+    }
+
+    /// No capture thread exists for `generation` (spawn failed): free it at once.
+    fn abandon(&mut self, generation: u64) {
+        self.held = None;
+        CAMERA_OWNERSHIP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retire(generation);
+    }
+}
+
+impl Drop for CameraLoopGuard {
+    fn drop(&mut self) {
+        let Some(generation) = self.held.take() else {
+            return;
+        };
+        let mut state = CAMERA_OWNERSHIP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.spawned == Some(generation) {
+            state.release(generation);
+        } else {
+            state.retire(generation);
         }
     }
 }
@@ -3254,16 +3428,18 @@ fn spawn_camera_capture_thread(
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
     generation: u64,
-) {
-    thread::spawn(move || {
+) -> std::io::Result<()> {
+    let capture_worker = move || {
         use std::io::Read;
         use std::process::Stdio;
 
         let _lease = CameraCaptureLease { generation };
+        let capture = CameraCaptureProcess::default();
+        camera_register_capture(generation, capture.clone());
 
         let mut current_dev = String::new();
         let mut current_bps = 0u32;
-        let mut child_opt: Option<std::process::Child> = None;
+        let mut child_stdout: Option<std::process::ChildStdout> = None;
         let mut failed_devs: Vec<String> = Vec::new();
         let mut last_good_dev = String::new();
         let mut read_buf = [0u8; 8192];
@@ -3282,19 +3458,15 @@ fn spawn_camera_capture_thread(
 
         while !stop.load(Ordering::Relaxed) && camera_capture_allowed(generation) {
             if !cam_enabled.load(Ordering::Relaxed) {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
+                capture.take_and_reap();
+                child_stdout = None;
                 thread::sleep(Duration::from_millis(80));
                 continue;
             }
 
-            if child_opt.is_some() && want_keyframe.swap(false, Ordering::Relaxed) {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
+            if child_stdout.is_some() && want_keyframe.swap(false, Ordering::Relaxed) {
+                capture.take_and_reap();
+                child_stdout = None;
                 stream_acc.clear();
                 crate::voip_log::line(
                     "VCAM",
@@ -3363,11 +3535,9 @@ fn spawn_camera_capture_thread(
             }
 
             let target_bps = video_target_bps();
-            if child_opt.is_none() || current_dev != desired || current_bps != target_bps {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
+            if child_stdout.is_none() || current_dev != desired || current_bps != target_bps {
+                capture.take_and_reap();
+                child_stdout = None;
                 current_dev = desired.clone();
                 current_bps = target_bps;
                 stream_acc.clear();
@@ -3408,7 +3578,8 @@ fn spawn_camera_capture_thread(
                             format!("started webcam capture: {current_dev}"),
                         );
                         let _ = want_keyframe.swap(false, Ordering::Relaxed);
-                        child_opt = Some(c);
+                        child_stdout = c.stdout.take();
+                        capture.install(c);
                     }
                     Err(e) => {
                         crate::voip_log::line(
@@ -3432,21 +3603,18 @@ fn spawn_camera_capture_thread(
                 }
             }
 
-            let Some(child) = &mut child_opt else {
+            let Some(stdout) = child_stdout.as_mut() else {
                 continue;
             };
-            let Some(stdout) = &mut child.stdout else {
-                child_opt = None;
-                continue;
-            };
-            match stdout.read(&mut read_buf) {
+            let read_result = stdout.read(&mut read_buf);
+            match read_result {
                 Ok(0) | Err(_) => {
-                    let _ = child.kill();
-                    let status = child.wait().ok();
-                    child_opt = None;
+                    let status = capture.take_and_reap();
+                    child_stdout = None;
                     if stream_acc.is_empty()
                         && !current_dev.is_empty()
                         && !failed_devs.contains(&current_dev)
+                        && camera_capture_allowed(generation)
                     {
                         crate::voip_log::line(
                             "VCAM",
@@ -3466,13 +3634,18 @@ fn spawn_camera_capture_thread(
                             last_good_dev.clear();
                         }
                         failed_devs.push(current_dev.clone());
-                    } else if !stop.load(Ordering::Relaxed) && cam_enabled.load(Ordering::Relaxed) {
+                    } else if !stop.load(Ordering::Relaxed)
+                        && cam_enabled.load(Ordering::Relaxed)
+                        && camera_capture_allowed(generation)
+                    {
                         crate::voip_log::line(
                             "VCAM",
                             format!("webcam ffmpeg stream closed unexpectedly (dev={current_dev}, exit={status:?})"),
                         );
                     }
-                    thread::sleep(Duration::from_millis(250));
+                    if camera_capture_allowed(generation) {
+                        thread::sleep(Duration::from_millis(250));
+                    }
                 }
                 Ok(n) => {
                     stream_acc.extend_from_slice(&read_buf[..n]);
@@ -3501,10 +3674,12 @@ fn spawn_camera_capture_thread(
                 }
             }
         }
-        if let Some(mut c) = child_opt.take() {
-            let _ = c.kill();
-        }
-    });
+        capture.take_and_reap();
+    };
+    thread::Builder::new()
+        .name("camera-capture".to_string())
+        .spawn(capture_worker)
+        .map(|_| ())
 }
 
 /// Best-effort teardown of the native capture helper: the capture thread has
@@ -3537,8 +3712,8 @@ fn spawn_native_camera_capture_thread(
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
     generation: u64,
-) {
-    thread::spawn(move || {
+) -> std::io::Result<()> {
+    let capture_worker = move || {
         use std::time::Instant;
 
         let _lease = CameraCaptureLease { generation };
@@ -4004,7 +4179,11 @@ fn spawn_native_camera_capture_thread(
             }
         }
         stop_native_camera(&mut camera);
-    });
+    };
+    thread::Builder::new()
+        .name("camera-capture-native".to_string())
+        .spawn(capture_worker)
+        .map(|_| ())
 }
 
 fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
@@ -4245,29 +4424,44 @@ fn run_local_preview_decoder(
     let mut logged_start = false;
     while !stop.load(Ordering::Relaxed) && camera_capture_allowed(generation) {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(au) => match decoder.decode(&au) {
-                Ok(Some(frame)) => {
-                    if !logged_start {
-                        logged_start = true;
-                        crate::voip_log::line(
-                            "LPDEC",
-                            format!(
-                                "native OpenH264 local preview decoder started ({}x{})",
-                                frame.width, frame.height
-                            ),
+            Ok(au) => {
+                if !camera_capture_allowed(generation) {
+                    break;
+                }
+                match decoder.decode(&au) {
+                    Ok(Some(frame)) => {
+                        let img = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width, frame.height],
+                            &frame.rgba,
                         );
+                        let written = with_camera_capture_lease(generation, || {
+                            emit_sticker_image_ready(
+                                &gui_tx,
+                                &egui_ctx,
+                                "call_local_video".to_string(),
+                                img,
+                            );
+                        });
+                        if !written {
+                            break;
+                        }
+                        if !logged_start {
+                            logged_start = true;
+                            crate::voip_log::line(
+                                "LPDEC",
+                                format!(
+                                    "native OpenH264 local preview decoder started ({}x{})",
+                                    frame.width, frame.height
+                                ),
+                            );
+                        }
                     }
-                    let img = eframe::egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width, frame.height],
-                        &frame.rgba,
-                    );
-                    emit_sticker_image_ready(&gui_tx, &egui_ctx, "call_local_video".to_string(), img);
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = decoder.reset();
+                    }
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    let _ = decoder.reset();
-                }
-            },
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -4540,6 +4734,29 @@ fn remote_video_texture_key(slot: u16) -> String {
     }
 }
 
+/// Texture key for one tile of the group call grid. Tile 0 is the local preview and
+/// tile 1 the primary leg; later tiles are legs whose primary video is decoded under
+/// the reserved `call_remote_video_leg_N` key, falling back to the extra-SSRC
+/// `call_remote_video_N` decoder when no leg texture has been published.
+pub(crate) fn group_call_tile_texture_key(
+    global_idx: usize,
+    has_texture: impl Fn(&str) -> bool,
+) -> String {
+    if global_idx == 0 {
+        return "call_local_video".to_string();
+    }
+    if global_idx == 1 {
+        return "call_remote_video".to_string();
+    }
+    let leg = global_idx - 1;
+    let leg_key = format!("call_remote_video_leg_{leg}");
+    if has_texture(&leg_key) {
+        leg_key
+    } else {
+        format!("call_remote_video_{leg}")
+    }
+}
+
 /// Whether a media slot owns the resources that are per call rather than per leg:
 /// camera capture, the primary remote-video texture, extra-SSRC tracking and the
 /// participant snapshot. The primary leg is kept on slot 0, so exactly one loop owns them.
@@ -4640,8 +4857,8 @@ fn run_media_loop(
     }
     let gui_tx_extra = gui_tx.clone();
     let egui_ctx_extra = egui_ctx.clone();
-    let mut cam_generation: Option<u64> = None;
-    let mut cam_spawned_generation: Option<u64> = None;
+    let mut camera_guard = CameraLoopGuard::new();
+    let mut camera_handover_since: Option<std::time::Instant> = None;
     let mut primary_video_ingress = ctdozlite_native_video_ingress::ingress::VideoIngress::new();
     let host = cpal::default_host();
     let mut applied_device_gen = call_device_generation();
@@ -4802,7 +5019,7 @@ fn run_media_loop(
     let mut logged_first_cam_tx = false;
     let mut last_shared_cam_seq: u64 = 0;
     let mut primary_video_ssrc: u32 = 0;
-    let mut last_primary_vid_rx: Option<std::time::Instant> = None;
+    let mut last_primary_vid_rx: Option<(std::time::Instant, String)> = None;
     let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
     let mut tx_layer_byte: u8 = 0x00;
@@ -4848,32 +5065,71 @@ fn run_media_loop(
             primary_tap_key = remote_video_texture_key(cell_slot);
         }
         let owns_primary = slot_assigned && slot_owns_primary_resources(slot_idx);
-        let camera_lane = camera_lane_step(&mut cam_generation, owns_primary);
-        if let CameraLane::Mine(generation) = camera_lane {
-            if cam_spawned_generation != Some(generation) {
-                cam_spawned_generation = Some(generation);
-                if native_camera_capture_enabled() {
-                    spawn_native_camera_capture_thread(
-                        stop.clone(),
-                        cam_enabled.clone(),
-                        want_keyframe.clone(),
-                        cam_au_tx.clone(),
-                        gui_tx.clone(),
-                        egui_ctx.clone(),
-                        generation,
+        match camera_guard.step(owns_primary) {
+            CameraLane::Mine(generation) => {
+                camera_handover_since = None;
+                if camera_guard.spawned != Some(generation) {
+                    let spawned = if native_camera_capture_enabled() {
+                        spawn_native_camera_capture_thread(
+                            stop.clone(),
+                            cam_enabled.clone(),
+                            want_keyframe.clone(),
+                            cam_au_tx.clone(),
+                            gui_tx.clone(),
+                            egui_ctx.clone(),
+                            generation,
+                        )
+                    } else {
+                        spawn_camera_capture_thread(
+                            stop.clone(),
+                            cam_enabled.clone(),
+                            want_keyframe.clone(),
+                            cam_au_tx.clone(),
+                            gui_tx.clone(),
+                            egui_ctx.clone(),
+                            generation,
+                        )
+                    };
+                    match spawned {
+                        Ok(()) => camera_guard.mark_spawned(generation),
+                        Err(error) => {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("camera capture thread spawn failed: {error}"),
+                            );
+                            camera_guard.abandon(generation);
+                        }
+                    }
+                }
+            }
+            CameraLane::Handover => {
+                let since = *camera_handover_since.get_or_insert_with(|| {
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!(
+                            "camera handover: slot {slot_idx} waits for the previous capture thread"
+                        ),
                     );
-                } else {
-                    spawn_camera_capture_thread(
-                        stop.clone(),
-                        cam_enabled.clone(),
-                        want_keyframe.clone(),
-                        cam_au_tx.clone(),
-                        gui_tx.clone(),
-                        egui_ctx.clone(),
-                        generation,
+                    std::time::Instant::now()
+                });
+                if since.elapsed() >= CAMERA_HANDOVER_TIMEOUT {
+                    camera_handover_since = Some(std::time::Instant::now());
+                    let killed = camera_force_handover();
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!(
+                            "camera handover stalled {} ms; {}",
+                            since.elapsed().as_millis(),
+                            if killed {
+                                "killed the previous capture child"
+                            } else {
+                                "no capture child to kill"
+                            }
+                        ),
                     );
                 }
             }
+            CameraLane::Idle => camera_handover_since = None,
         }
         if let Some((gen, req)) = take_call_device_request(applied_device_gen) {
             applied_device_gen = gen;
@@ -4979,7 +5235,9 @@ fn run_media_loop(
                 }
             }
             MIC_LEVEL_PERMILLE.store((peak * 1000.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
-            mix_peer_bridge_audio(slot_idx, &mut frame);
+            if slot_assigned {
+                mix_peer_bridge_audio(slot_idx, &mut frame);
+            }
             let mut out = vec![0u8; 4000];
             match encoder.encode_float(&frame, &mut out) {
                 Ok(n) => {
@@ -5720,7 +5978,8 @@ fn run_media_loop(
                         if pkt_ssrc != 0 {
                             primary_video_ssrc = pkt_ssrc;
                         }
-                        last_primary_vid_rx = Some(std::time::Instant::now());
+                        last_primary_vid_rx =
+                            Some((std::time::Instant::now(), primary_tap_key.clone()));
                         if let (Some(payload), Some(ref h)) =
                             (dec_vid_payload.as_deref(), parsed_h.as_ref())
                         {
@@ -5802,10 +6061,11 @@ fn run_media_loop(
             }
         }
         // Clear frozen remote video texture if a peer stops sending video RTP for > 1.8s (camera turned off)
-        if let Some(t) = last_primary_vid_rx {
+        if let Some((t, key)) = last_primary_vid_rx.take() {
             if t.elapsed() >= Duration::from_millis(1800) {
-                last_primary_vid_rx = None;
-                emit_sticker_image_failed(&gui_tx_extra, remote_video_texture_key(slot_idx));
+                emit_sticker_image_failed(&gui_tx_extra, key);
+            } else {
+                last_primary_vid_rx = Some((t, key));
             }
         }
         for stream in &mut extra_vid_streams {
@@ -5990,7 +6250,6 @@ fn run_media_loop(
         }
         thread::sleep(Duration::from_millis(5));
     }
-    camera_lane_step(&mut cam_generation, false);
     crate::voip_log::line("CALL", "media stop");
 
     drop(input_stream);
@@ -6601,13 +6860,14 @@ impl UploadBatchProgress {
 mod ingress_routing_tests {
     use super::{
         build_video_rtcp_report, clear_peer_bridge_audio, discard_rtcp_inbox_older_than,
-        drain_rtcp_inbox, ingress_slot_ready, live_slot, mix_peer_bridge_audio, pli_target_ssrc,
-        push_peer_bridge_audio, push_rtcp_inbox, push_rtcp_inbox_for_slot,
-        push_rtcp_inbox_for_slot_cell, relay_header_token, relay_token_decision,
-        remote_video_texture_key, slot_generation_is_current, slot_owns_primary_resources,
-        video_report_block, video_report_target, CamAuSender, CameraLane, CameraOwnership,
-        RelayTokenAction, RemoteVideoKey, RxStats, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES,
-        PEER_AUDIO_BRIDGE, RTCP_INBOX,
+        drain_rtcp_inbox, group_call_tile_texture_key, ingress_slot_ready, live_slot,
+        mix_peer_bridge_audio, pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox,
+        push_rtcp_inbox_for_slot, push_rtcp_inbox_for_slot_cell, relay_header_token,
+        relay_token_decision, remote_video_texture_key, slot_generation_is_current,
+        slot_owns_primary_resources, video_report_block, video_report_target,
+        with_camera_capture_lease, CamAuSender, CameraCaptureProcess, CameraLane,
+        CameraLoopGuard, CameraOwnership, RelayTokenAction, RemoteVideoKey, RxStats,
+        CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -6959,5 +7219,92 @@ mod ingress_routing_tests {
         );
         assert!(ingress_slot_ready(None, 3, true));
         assert!(!ingress_slot_ready(None, 3, false));
+    }
+
+    #[test]
+    fn group_tile_prefers_the_leg_texture() {
+        let has = |key: &str| key == "call_remote_video_leg_2";
+        assert_eq!(group_call_tile_texture_key(0, has), "call_local_video");
+        assert_eq!(group_call_tile_texture_key(1, has), "call_remote_video");
+        assert_eq!(
+            group_call_tile_texture_key(2, has),
+            "call_remote_video_1",
+            "no leg texture for tile 2 keeps the extra-SSRC decoder key"
+        );
+        assert_eq!(
+            group_call_tile_texture_key(3, has),
+            "call_remote_video_leg_2",
+            "a leg's own primary video wins over the extra-SSRC duplicate"
+        );
+        assert_eq!(
+            group_call_tile_texture_key(3, |_| false),
+            "call_remote_video_2"
+        );
+    }
+
+    #[test]
+    fn retired_owner_drops_its_capture_handle() {
+        let mut state = CameraOwnership::default();
+        let mut held = None;
+        assert_eq!(state.step(&mut held, true), CameraLane::Mine(1));
+        state.register_capture(1, CameraCaptureProcess::default());
+        assert!(state.capture.is_some());
+        state.retire(1);
+        assert!(state.capture.is_none());
+        assert!(!state.force_handover());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_handover_kills_the_blocked_capture_child() {
+        use std::io::Read;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let process = CameraCaptureProcess::default();
+        process.install(child);
+        let mut state = CameraOwnership::default();
+        let mut held = None;
+        assert_eq!(state.step(&mut held, true), CameraLane::Mine(1));
+        state.register_capture(1, process.clone());
+        assert!(
+            !state.force_handover(),
+            "a live owner keeps its capture child"
+        );
+        state.release(1);
+        assert!(state.force_handover(), "a stalled handover kills the child");
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).expect("read after kill"),
+            0,
+            "the killed child closes the pipe the capture thread is blocked on"
+        );
+        process.take_and_reap();
+    }
+
+    #[test]
+    fn loop_guard_frees_the_camera_when_the_loop_unwinds() {
+        let mut guard = CameraLoopGuard::new();
+        let generation = match guard.step(true) {
+            CameraLane::Mine(generation) => generation,
+            lane => panic!("expected the camera lane, got {lane:?}"),
+        };
+        let mut wrote = false;
+        assert!(with_camera_capture_lease(generation, || wrote = true));
+        assert!(wrote);
+        drop(guard);
+        let state = CAMERA_OWNERSHIP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.owner, None, "a dropped loop never keeps the camera");
+        assert!(!state.releasing);
+        drop(state);
+        assert!(
+            !with_camera_capture_lease(generation, || panic!("a stale decoder wrote")),
+            "a retired generation no longer writes"
+        );
     }
 }

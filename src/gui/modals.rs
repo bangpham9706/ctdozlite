@@ -11988,13 +11988,10 @@ impl ZaloGuiApp {
                                 let mut aspects = Vec::with_capacity(n_tiles);
                                 for idx in 0..n_tiles {
                                     let global_idx = page_start + idx;
-                                    let tk = if global_idx == 0 {
-                                        "call_local_video".to_string()
-                                    } else if global_idx == 1 {
-                                        "call_remote_video".to_string()
-                                    } else {
-                                        format!("call_remote_video_{}", global_idx - 1)
-                                    };
+                                    let tk = crate::media::group_call_tile_texture_key(
+                                        global_idx,
+                                        |key| self.sticker_textures.contains_key(key),
+                                    );
                                     let a = self
                                         .sticker_textures
                                         .get(&tk)
@@ -12081,13 +12078,10 @@ impl ZaloGuiApp {
                                         ),
                                     );
 
-                                    let tex_key = if is_self_tile {
-                                        "call_local_video".to_string()
-                                    } else if global_idx == 1 {
-                                        "call_remote_video".to_string()
-                                    } else {
-                                        format!("call_remote_video_{}", global_idx - 1)
-                                    };
+                                    let tex_key = crate::media::group_call_tile_texture_key(
+                                        global_idx,
+                                        |key| self.sticker_textures.contains_key(key),
+                                    );
                                     let p_name = &peer.name;
                                     let p_ava = peer.avatar.as_deref();
                                     let show_tex = (!is_self_tile || call.cam_enabled)
