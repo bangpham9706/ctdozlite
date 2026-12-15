@@ -6,8 +6,8 @@ use eframe::egui::{
 };
 
 use super::theme::{
-    draw_lucide_icon, font_family_semibold, lucide, render_toggle_switch, styled_input_frame,
-    ThemePalette,
+    draw_lucide_icon, font_family_semibold, lucide, render_toggle_switch_labeled,
+    styled_input_frame, ThemePalette,
 };
 use super::worker::{set_idle_lock_timeout_secs, WorkerCmd, WORKER_TX};
 use super::{AppLockSettingsAction, REMOTE_ACCOUNT_GATE_MSG, ZaloGuiApp};
@@ -1218,7 +1218,7 @@ fn render_setup_quick_defaults(
                             .size(12.4),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_toggle_switch(ui, &mut state.lock_on_sleep, pal);
+                        render_toggle_switch_labeled(ui, &mut state.lock_on_sleep, pal, "Tự khoá khi máy ngủ");
                     });
                 });
                 ui.add_space(8.0);
@@ -1265,7 +1265,7 @@ fn render_setup_quick_defaults(
                             .size(12.4),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_toggle_switch(ui, &mut state.hide_notifications_when_locked, pal);
+                        render_toggle_switch_labeled(ui, &mut state.hide_notifications_when_locked, pal, "Ẩn nội dung thông báo khi khoá");
                     });
                 });
             }
@@ -2657,10 +2657,11 @@ impl ZaloGuiApp {
                                     .size(13.0),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if render_toggle_switch(
+                                if render_toggle_switch_labeled(
                                     ui,
                                     &mut self.app_lock_config.lock_on_sleep,
                                     pal,
+                                    "Tự khoá khi máy ngủ",
                                 )
                                 .changed()
                                 {
@@ -2704,10 +2705,11 @@ impl ZaloGuiApp {
                                     .size(13.0),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if render_toggle_switch(
+                                if render_toggle_switch_labeled(
                                     ui,
                                     &mut self.app_lock_config.hide_notifications_when_locked,
                                     pal,
+                                    "Ẩn nội dung thông báo khi khoá",
                                 )
                                 .changed()
                                 {

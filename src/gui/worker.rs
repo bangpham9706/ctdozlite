@@ -3474,9 +3474,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         WorkerCmd::ExportOwnBackup { dest, password, operation } => {
                             use std::sync::atomic::Ordering;
                             if BACKUP_RUNNING.swap(true, Ordering::SeqCst) {
-                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
-                                    "Đang có tác vụ sao lưu khác".into(),
-                                ));
+                                let _ = gui_tx.send(GuiEvent::BackupFileSelected {
+                                    operation: operation.clone(),
+                                    path: None,
+                                });
+                                let _ = gui_tx.send(GuiEvent::ScriptToast {
+                                    thread_id: String::new(),
+                                    message: "Không thể xuất bản sao lưu: Đang có tác vụ sao lưu khác".into(),
+                                });
                                 egui_ctx.request_repaint();
                                 continue;
                             }
