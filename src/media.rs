@@ -1094,6 +1094,7 @@ impl MediaHandle {
             None,
             None,
             local_port,
+            None,
             false,
             None,
             None,
@@ -1118,6 +1119,7 @@ impl MediaHandle {
         udp_rtp_sock: Option<Arc<tokio::net::UdpSocket>>,
         udp_rtcp_sock: Option<Arc<tokio::net::UdpSocket>>,
         local_port: u16,
+        slot_cell: Option<Arc<AtomicU16>>,
         is_video: bool,
         gui_tx: Option<GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
@@ -1138,7 +1140,7 @@ impl MediaHandle {
         };
         let mut threads = Vec::new();
         let slot_idx = if udp_rtp_sock.is_some() {
-            local_port
+            resolved_slot(slot_cell.as_ref(), local_port)
         } else {
             0
         };
@@ -1170,6 +1172,7 @@ impl MediaHandle {
                 is_caller,
                 token_t,
                 slot_idx,
+                slot_cell,
                 slot_generation,
                 is_video,
                 gui_tx,
@@ -1526,6 +1529,14 @@ const RTCP_INBOX_MAX: usize = 512;
 /// discarded; younger ones were queued during the restart window and are kept.
 const RTCP_INBOX_STALE_AFTER: Duration = Duration::from_millis(200);
 
+/// While a call runs, entries this old are stranded: their owner loop is gone (failed
+/// candidate, aborted keepalive, retired extra leg) or stalled far past media usefulness.
+/// Cutting them periodically keeps them from crowding live media out of the bounded inbox.
+const RTCP_INBOX_LIVE_STALE_AFTER: Duration = Duration::from_secs(2);
+
+/// How often a running media loop applies the live stale cut.
+const RTCP_INBOX_CUT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Queue a raw (still relay-framed) datagram read from the RTCP or RTP socket. Bounded; oldest is dropped.
 pub fn push_rtcp_inbox(pkt: &[u8]) {
     push_rtcp_inbox_entry(None, pkt);
@@ -1628,23 +1639,45 @@ fn drain_rtcp_inbox(slot: u16) -> Vec<Vec<u8>> {
     out
 }
 
-/// Cross-leg audio conference bridge for multi-member group calls (up to 4 slots).
-/// Decoded PCM from slot `s` is pushed into every other slot's queue and mixed into
+/// Cross-leg audio conference bridge for multi-member group calls, one queue per media
+/// slot. Decoded PCM from slot `s` is pushed into every other slot's queue and mixed into
 /// each slot's outbound Opus stream so all group call participants hear one another.
-static PEER_AUDIO_BRIDGE: [Mutex<VecDeque<f32>>; 4] = [
-    Mutex::new(VecDeque::new()),
-    Mutex::new(VecDeque::new()),
-    Mutex::new(VecDeque::new()),
-    Mutex::new(VecDeque::new()),
-];
+///
+/// Grown on demand: group calls can hold more legs than the old fixed four-slot array
+/// assumed (`GROUP_CALL_MAX_USERS_FALLBACK` is only the pre-server cap), and a slot past
+/// its end used to lose conference audio silently.
+static PEER_AUDIO_BRIDGE: Mutex<Vec<Mutex<VecDeque<f32>>>> = Mutex::new(Vec::new());
+/// Same bound as `SLOT_GENERATIONS_MAX`: a slot id beyond it is not a real leg.
+const PEER_BRIDGE_MAX_SLOTS: usize = 64;
 const PEER_BRIDGE_MAX_SAMPLES: usize = FRAME_SAMPLES * 8;
+
+/// Lock the bridge and make sure slot `idx` has a queue, returning the guard.
+fn peer_bridge_with_slot<T>(
+    idx: usize,
+    f: impl FnOnce(&Mutex<VecDeque<f32>>) -> T,
+) -> Option<T> {
+    if idx >= PEER_BRIDGE_MAX_SLOTS {
+        return None;
+    }
+    let mut bridge = PEER_AUDIO_BRIDGE.lock().ok()?;
+    while bridge.len() <= idx {
+        bridge.push(Mutex::new(VecDeque::new()));
+    }
+    bridge.get(idx).map(f)
+}
 
 fn push_peer_bridge_audio(from_slot: u16, pcm: &[f32]) {
     let idx = from_slot as usize;
-    if idx >= PEER_AUDIO_BRIDGE.len() {
+    if idx >= PEER_BRIDGE_MAX_SLOTS {
         return;
     }
-    for (other, q_mtx) in PEER_AUDIO_BRIDGE.iter().enumerate() {
+    let Ok(mut bridge) = PEER_AUDIO_BRIDGE.lock() else {
+        return;
+    };
+    while bridge.len() <= idx {
+        bridge.push(Mutex::new(VecDeque::new()));
+    }
+    for (other, q_mtx) in bridge.iter().enumerate() {
         if other == idx {
             continue;
         }
@@ -1660,19 +1693,26 @@ fn push_peer_bridge_audio(from_slot: u16, pcm: &[f32]) {
 }
 
 fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
-    let idx = for_slot as usize;
-    if idx >= PEER_AUDIO_BRIDGE.len() {
-        return;
-    }
-    if let Ok(mut q) = PEER_AUDIO_BRIDGE[idx].lock() {
-        if q.len() >= frame.len() {
-            for s in frame.iter_mut() {
-                if let Some(p) = q.pop_front() {
-                    *s = (*s + p).clamp(-1.0, 1.0);
+    let _ = peer_bridge_with_slot(for_slot as usize, |q_mtx| {
+        if let Ok(mut q) = q_mtx.lock() {
+            if q.len() >= frame.len() {
+                for s in frame.iter_mut() {
+                    if let Some(p) = q.pop_front() {
+                        *s = (*s + p).clamp(-1.0, 1.0);
+                    }
                 }
             }
         }
-    }
+    });
+}
+
+/// Drop a slot's queued bridge PCM so a restarted call never mixes a finished call's audio.
+fn clear_peer_bridge_audio(slot: u16) {
+    let _ = peer_bridge_with_slot(slot as usize, |q_mtx| {
+        if let Ok(mut q) = q_mtx.lock() {
+            q.clear();
+        }
+    });
 }
 
 const NS_FFT_SIZE: usize = 512;
@@ -4327,7 +4367,61 @@ fn notify_call_status(
     }
 }
 
+/// Where a native decoder gets the texture key it emits frames under.
+enum RemoteVideoKey {
+    /// A fixed stream key, used by extra-SSRC streams (`call_remote_video_N`).
+    Fixed(String),
+    /// The leg's primary stream: the key follows the live slot through promotions.
+    Primary {
+        slot_cell: Option<Arc<AtomicU16>>,
+        initial_slot: u16,
+    },
+}
+
+impl RemoteVideoKey {
+    fn resolve(&self) -> String {
+        match self {
+            RemoteVideoKey::Fixed(key) => key.clone(),
+            RemoteVideoKey::Primary {
+                slot_cell,
+                initial_slot,
+            } => remote_video_texture_key(resolved_slot(slot_cell.as_ref(), *initial_slot)),
+        }
+    }
+}
+
+/// Texture key for a leg's primary remote-video stream, also used as its fanout stream
+/// key so extra legs never collide with the primary. The in-call view reads
+/// `call_remote_video` for the primary leg, so the key follows the leg's live slot
+/// (a promoted leg is renumbered to 0) instead of the slot it started on.
+fn remote_video_texture_key(slot: u16) -> String {
+    if slot == 0 {
+        "call_remote_video".to_string()
+    } else {
+        format!("call_remote_video_{slot}")
+    }
+}
+
+/// Whether a media slot owns the resources that are per call rather than per leg:
+/// camera capture, the primary remote-video texture, extra-SSRC tracking and the
+/// participant snapshot. The primary leg is kept on slot 0, so exactly one loop owns them.
+fn slot_owns_primary_resources(slot: u16) -> bool {
+    slot == 0
+}
+
+/// Latest known slot from a shared cell, ignoring the transient unassigned sentinel
+/// written while a swap renumbers the cells.
+fn resolved_slot(slot_cell: Option<&Arc<AtomicU16>>, fallback: u16) -> u16 {
+    match slot_cell.map(|cell| cell.load(Ordering::Relaxed)) {
+        Some(slot) if slot != u16::MAX => slot,
+        _ => fallback,
+    }
+}
+
 /// Run one media slot's audio/video loop.
+///
+/// `slot_cell`, when given, is the leg's live slot: a promotion or removal renumbers it,
+/// and the loop follows so the per-call resources above stay with the primary leg.
 ///
 /// Outbound video forwards only live capture access units: nothing is sent
 /// until the first live IDR of a camera-enabled period, so a stalled camera
@@ -4348,8 +4442,9 @@ fn run_media_loop(
     partner_uid_u32: u32,
     is_caller: bool,
     relay_token: Arc<AtomicU32>,
-    slot_idx: u16,
-    slot_generation: u64,
+    mut slot_idx: u16,
+    slot_cell: Option<Arc<AtomicU16>>,
+    mut slot_generation: u64,
     is_video: bool,
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
@@ -4374,42 +4469,29 @@ fn run_media_loop(
     };
     let want_keyframe = Arc::new(AtomicBool::new(false));
     let mut decoder_active = false;
-    let tex_key = if slot_idx == 0 {
-        "call_remote_video".to_string()
-    } else {
-        format!("call_remote_video_{slot_idx}")
-    };
     if let (Some(tx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
         let stop_v = stop.clone();
         let queue_v = primary_video_queue.clone();
+        let slot_cell_v = slot_cell.clone();
+        let initial_slot = slot_idx;
         decoder_active = true;
         thread::spawn(move || {
-            run_h264_native_decoder(stop_v, queue_v, tx, ctx, tex_key);
+            run_h264_native_decoder(
+                stop_v,
+                queue_v,
+                tx,
+                ctx,
+                RemoteVideoKey::Primary {
+                    slot_cell: slot_cell_v,
+                    initial_slot,
+                },
+            );
         });
     }
     let gui_tx_extra = gui_tx.clone();
     let egui_ctx_extra = egui_ctx.clone();
-    if slot_idx == 0 {
-        if native_camera_capture_enabled() {
-            spawn_native_camera_capture_thread(
-                stop.clone(),
-                cam_enabled.clone(),
-                want_keyframe.clone(),
-                cam_au_tx,
-                gui_tx,
-                egui_ctx,
-            );
-        } else {
-            spawn_camera_capture_thread(
-                stop.clone(),
-                cam_enabled.clone(),
-                want_keyframe.clone(),
-                cam_au_tx,
-                gui_tx,
-                egui_ctx,
-            );
-        }
-    }
+    let mut cam_au_tx_pending = Some(cam_au_tx);
+    let mut camera_spawned = false;
     let mut primary_video_ingress = ctdozlite_native_video_ingress::ingress::VideoIngress::new();
     let host = cpal::default_host();
     let mut applied_device_gen = call_device_generation();
@@ -4488,12 +4570,14 @@ fn run_media_loop(
     let mut last_rtcp = call_started_at - Duration::from_secs(1);
     let mut last_nego = call_started_at - Duration::from_secs(2);
     let mut last_twcc_fb = call_started_at;
+    let mut last_inbox_cut = call_started_at;
     let mut last_rtp_tx = std::time::Instant::now();
     let mut last_video_tx = std::time::Instant::now();
     let mut vid_seq: u16 = 0;
     let mut vid_ts: u32 = 0;
     let mut vid_frame_no: u32 = 0;
     discard_rtcp_inbox_older_than(RTCP_INBOX_STALE_AFTER);
+    clear_peer_bridge_audio(slot_idx);
     if let Ok(mut b) = input_buf.lock() {
         b.clear();
     }
@@ -4584,9 +4668,45 @@ fn run_media_loop(
     if partner_uid_u32 != 0 && partner_uid_u32 != from_uid_u32 {
         room_partners.push(partner_uid_u32);
     }
+    let mut primary_tap_key = remote_video_texture_key(slot_idx);
 
     while !stop.load(Ordering::Relaxed) {
         let relay_token = relay_token.load(Ordering::Relaxed);
+        let next_slot = resolved_slot(slot_cell.as_ref(), slot_idx);
+        if next_slot != slot_idx {
+            crate::voip_log::line(
+                "CALL",
+                format!("media slot renumbered {slot_idx} -> {next_slot}"),
+            );
+            slot_idx = next_slot;
+            slot_generation = begin_media_generation(slot_idx);
+            clear_peer_bridge_audio(slot_idx);
+            primary_tap_key = remote_video_texture_key(slot_idx);
+        }
+        if slot_owns_primary_resources(slot_idx) && !camera_spawned {
+            if let Some(cam_tx) = cam_au_tx_pending.take() {
+                camera_spawned = true;
+                if native_camera_capture_enabled() {
+                    spawn_native_camera_capture_thread(
+                        stop.clone(),
+                        cam_enabled.clone(),
+                        want_keyframe.clone(),
+                        cam_tx,
+                        gui_tx.clone(),
+                        egui_ctx.clone(),
+                    );
+                } else {
+                    spawn_camera_capture_thread(
+                        stop.clone(),
+                        cam_enabled.clone(),
+                        want_keyframe.clone(),
+                        cam_tx,
+                        gui_tx.clone(),
+                        egui_ctx.clone(),
+                    );
+                }
+            }
+        }
         if let Some((gen, req)) = take_call_device_request(applied_device_gen) {
             applied_device_gen = gen;
             if req.mic != current_mic {
@@ -4770,7 +4890,7 @@ fn run_media_loop(
                     cam_au_seq = cam_au_seq.wrapping_add(1);
                     outbound_cam_queue.push(au);
                 }
-                if slot_idx > 0 && outbound_cam_queue.is_empty() {
+                if !slot_owns_primary_resources(slot_idx) && outbound_cam_queue.is_empty() {
                     let mut shared_au: Option<Vec<u8>> = None;
                     if let Ok(sh) = SHARED_CAM_H264.lock() {
                         if !sh.2.is_empty() {
@@ -5073,6 +5193,10 @@ fn run_media_loop(
             }
         }
 
+        if last_inbox_cut.elapsed() >= RTCP_INBOX_CUT_INTERVAL {
+            last_inbox_cut = std::time::Instant::now();
+            discard_rtcp_inbox_older_than(RTCP_INBOX_LIVE_STALE_AFTER);
+        }
         let ingress_owner = media_generation_is_current(slot_idx, slot_generation);
         let mut incoming_dgrams: Vec<(crate::voip_log::Via, String, Vec<u8>)> = Vec::new();
         if ingress_owner {
@@ -5434,7 +5558,7 @@ fn run_media_loop(
                             if push_video_rtp_to_ingress_tapped(
                                 &mut primary_video_ingress,
                                 &primary_video_queue,
-                                Some((&video_fanout, "call_remote_video", &mut primary_au_seq)),
+                                Some((&video_fanout, &primary_tap_key, &mut primary_au_seq)),
                                 h.seq,
                                 h.ts,
                                 h.marker,
@@ -5443,7 +5567,7 @@ fn run_media_loop(
                                 pli_gap = true;
                             }
                         }
-                    } else if slot_idx == 0 {
+                    } else if slot_owns_primary_resources(slot_idx) {
                         let stream_pos = extra_vid_streams
                             .iter()
                             .position(|s| s.ssrc == pkt_ssrc);
@@ -5467,7 +5591,7 @@ fn run_media_loop(
                                         queue_n_bg,
                                         tx,
                                         ctx,
-                                        tex_key_cl,
+                                        RemoteVideoKey::Fixed(tex_key_cl),
                                     );
                                 });
                                 extra_vid_streams.push(ExtraVideoStream {
@@ -5512,12 +5636,7 @@ fn run_media_loop(
         if let Some(t) = last_primary_vid_rx {
             if t.elapsed() >= Duration::from_millis(1800) {
                 last_primary_vid_rx = None;
-                let pri_key = if slot_idx == 0 {
-                    "call_remote_video".to_string()
-                } else {
-                    format!("call_remote_video_{slot_idx}")
-                };
-                emit_sticker_image_failed(&gui_tx_extra, pri_key);
+                emit_sticker_image_failed(&gui_tx_extra, remote_video_texture_key(slot_idx));
             }
         }
         for stream in &mut extra_vid_streams {
@@ -5658,7 +5777,9 @@ fn run_media_loop(
         if gap > max_loop_gap {
             max_loop_gap = gap;
         }
-        if slot_idx == 0 && last_participant_emit.elapsed() >= Duration::from_millis(500) {
+        if slot_owns_primary_resources(slot_idx)
+            && last_participant_emit.elapsed() >= Duration::from_millis(500)
+        {
             last_participant_emit = std::time::Instant::now();
             if let Some(tx) = &gui_tx_extra {
                 let snapshot = participant_snapshot();
@@ -5711,7 +5832,7 @@ fn run_h264_native_decoder(
     queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
     gui_tx: VideoFrameTx,
     egui_ctx: eframe::egui::Context,
-    tex_key: String,
+    tex_key: RemoteVideoKey,
 ) {
     let Ok(mut decoder) = ctdozlite_native_video_codec::VideoDecoder::new() else {
         crate::voip_log::line("VDEC", "native OpenH264 decoder init failed");
@@ -5748,7 +5869,7 @@ fn run_h264_native_decoder(
                     emit_sticker_image_ready(
                         &gui_tx,
                         &egui_ctx,
-                        tex_key.clone(),
+                        tex_key.resolve(),
                         color_img,
                     );
                 }
@@ -6312,21 +6433,36 @@ impl UploadBatchProgress {
 #[cfg(test)]
 mod ingress_routing_tests {
     use super::{
-        build_video_rtcp_report, discard_rtcp_inbox_older_than, drain_rtcp_inbox,
-        pli_target_ssrc, push_rtcp_inbox, push_rtcp_inbox_for_slot,
-        push_rtcp_inbox_for_slot_cell, relay_header_token, relay_token_decision,
-        slot_generation_is_current, video_report_block, video_report_target, CamAuSender,
-        RelayTokenAction, RxStats, CAM_AU_QUEUE_DEPTH, RTCP_INBOX,
+        build_video_rtcp_report, clear_peer_bridge_audio, discard_rtcp_inbox_older_than,
+        drain_rtcp_inbox, mix_peer_bridge_audio, pli_target_ssrc, push_peer_bridge_audio,
+        push_rtcp_inbox, push_rtcp_inbox_for_slot, push_rtcp_inbox_for_slot_cell,
+        relay_header_token, relay_token_decision, remote_video_texture_key,
+        slot_generation_is_current, slot_owns_primary_resources, video_report_block,
+        video_report_target, CamAuSender, RelayTokenAction, RxStats, CAM_AU_QUEUE_DEPTH,
+        FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
 
     static INBOX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn locked_inbox() -> std::sync::MutexGuard<'static, ()> {
         let guard = INBOX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut q) = RTCP_INBOX.lock() {
             q.clear();
+        }
+        guard
+    }
+
+    fn locked_bridge() -> std::sync::MutexGuard<'static, ()> {
+        let guard = BRIDGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(bridge) = PEER_AUDIO_BRIDGE.lock() {
+            for q in bridge.iter() {
+                if let Ok(mut q) = q.lock() {
+                    q.clear();
+                }
+            }
         }
         guard
     }
@@ -6476,5 +6612,75 @@ mod ingress_routing_tests {
         assert_eq!(rx.try_recv(), Ok(vec![1]));
         assert!(sender.offer(vec![3]), "room reappears once the loop drains");
         const { assert!(CAM_AU_QUEUE_DEPTH >= 2) };
+    }
+
+    #[test]
+    fn inbox_follows_cells_renumbered_by_a_swap() {
+        let _guard = locked_inbox();
+        let promoted = Arc::new(AtomicU16::new(1));
+        let demoted = Arc::new(AtomicU16::new(0));
+        push_rtcp_inbox_for_slot_cell(&promoted, b"promoted");
+        push_rtcp_inbox_for_slot_cell(&demoted, b"demoted");
+        promoted.store(0, Ordering::Relaxed);
+        demoted.store(1, Ordering::Relaxed);
+        assert_eq!(drain_rtcp_inbox(0), vec![b"promoted".to_vec()]);
+        assert_eq!(drain_rtcp_inbox(1), vec![b"demoted".to_vec()]);
+    }
+
+    #[test]
+    fn stranded_inbox_entries_are_age_cut_but_fresh_media_survives() {
+        let _guard = locked_inbox();
+        let failed = Arc::new(AtomicU16::new(u16::MAX));
+        let retired = Arc::new(AtomicU16::new(7));
+        push_rtcp_inbox_for_slot_cell(&failed, b"failed-candidate");
+        push_rtcp_inbox_for_slot_cell(&retired, b"retired-leg");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        discard_rtcp_inbox_older_than(std::time::Duration::from_millis(1));
+        assert!(drain_rtcp_inbox(0).is_empty(), "unassigned owner was kept");
+        assert!(drain_rtcp_inbox(7).is_empty(), "retired owner was kept");
+        push_rtcp_inbox_for_slot(0, b"live");
+        assert_eq!(drain_rtcp_inbox(0), vec![b"live".to_vec()]);
+    }
+
+    #[test]
+    fn conference_bridge_carries_audio_past_four_slots() {
+        let _guard = locked_bridge();
+        for slot in 0..5u16 {
+            clear_peer_bridge_audio(slot);
+        }
+        for slot in 0..5u16 {
+            push_peer_bridge_audio(slot, &[0.1; FRAME_SAMPLES]);
+        }
+        for slot in 0..5u16 {
+            let mut frame = vec![0.0_f32; FRAME_SAMPLES];
+            mix_peer_bridge_audio(slot, &mut frame);
+            assert!(
+                frame.iter().any(|s| *s != 0.0),
+                "slot {slot} lost conference audio"
+            );
+        }
+        clear_peer_bridge_audio(4);
+        let mut frame = vec![0.0_f32; FRAME_SAMPLES];
+        mix_peer_bridge_audio(4, &mut frame);
+        assert!(
+            frame.iter().all(|s| *s == 0.0),
+            "a cleared slot must not mix a finished call's PCM"
+        );
+    }
+
+    #[test]
+    fn promoted_leg_gains_the_primary_slot_resources() {
+        let cell = Arc::new(AtomicU16::new(1));
+        assert!(!slot_owns_primary_resources(cell.load(Ordering::Relaxed)));
+        assert_eq!(
+            remote_video_texture_key(cell.load(Ordering::Relaxed)),
+            "call_remote_video_1"
+        );
+        cell.store(0, Ordering::Relaxed);
+        assert!(slot_owns_primary_resources(cell.load(Ordering::Relaxed)));
+        assert_eq!(
+            remote_video_texture_key(cell.load(Ordering::Relaxed)),
+            "call_remote_video"
+        );
     }
 }

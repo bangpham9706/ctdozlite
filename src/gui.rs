@@ -3879,35 +3879,53 @@ enum IncomingCallAbsorb {
 }
 
 /// Absorbs a repeated or voice→video `IncomingCall` for the overlay already on screen:
-/// one window keeps its lifecycle state and only the media kind is upgraded. The engine
-/// reports the real call id, so a connected overlay adopts it even when it was created
-/// with id 0 or kept an id from before a leg swap; an unconnected overlay with another id
-/// is a different invite and still rings. A connected overlay is never replaced by a
-/// ringing one.
+/// one window keeps its lifecycle state and only the media kind is upgraded. A repeated
+/// invite carries the call id the overlay already shows. A connected overlay with a
+/// different id is adopted only when the event can be a voice→video upgrade (same
+/// partner and group kind, video on, overlay still on audio and not ringing): the engine
+/// sends no other `IncomingCall` for a call it already has, so anything else is a fresh
+/// invite that must ring instead of being swallowed by a stale connected overlay.
 fn absorb_incoming_call_replay(
     call: &mut ActiveCallOverlay,
     call_id: i64,
     caller_id: &str,
     is_video: bool,
+    is_group: bool,
 ) -> IncomingCallAbsorb {
     if call.error_reason.is_some() {
         return IncomingCallAbsorb::None;
     }
     let same_call = call_id != 0 && call.call_id == call_id;
-    let connected_peer = call.connected && call_id != 0 && call.partner_id == caller_id;
-    if !same_call && !connected_peer {
+    let upgrade_peer = call_id != 0
+        && is_video
+        && !call.is_video
+        && call.connected
+        && !call.is_incoming_ringing
+        && call.partner_id == caller_id
+        && call.is_group == is_group;
+    if !same_call && !upgrade_peer {
         return IncomingCallAbsorb::None;
     }
     call.call_id = call_id;
-    let upgrade = is_video && !call.is_video && call.connected && !call.is_incoming_ringing;
     if is_video {
         call.is_video = true;
     }
-    if upgrade {
+    if upgrade_peer {
         IncomingCallAbsorb::VideoUpgrade
     } else {
         IncomingCallAbsorb::Replay
     }
+}
+
+/// Whether an unabsorbed ringing invite must leave the connected overlay in place.
+///
+/// The engine sends `IncomingCall` for a call it already has only as a voice→video
+/// upgrade (absorbed above), so an unabsorbed invite means the overlay missed its
+/// terminal event. A connected overlay without a video stage is stale and is replaced by
+/// the new invite; a video-stage overlay is kept only for a video invite, where a
+/// leg-swap replay can carry a new call id that is indistinguishable from a new call here.
+fn connected_overlay_keeps_invite(call: Option<&ActiveCallOverlay>, is_video: bool) -> bool {
+    call.is_some_and(|c| c.connected && c.error_reason.is_none() && c.is_video && is_video)
 }
 
 /// The engine marks `video_upgrade_pending` and waits for an `AnswerCall`; the GUI
@@ -6065,8 +6083,10 @@ impl ZaloGuiApp {
         readiness
     }
 
-    /// Closes the call window when the engine's terminal event is missed: a bounded deadline
-    /// per phase so no overlay can hang forever.
+    /// Closes the call window when the engine's terminal event is missed: the pre-connect
+    /// and post-error phases each have a bounded deadline. A connected call is exempt on
+    /// purpose (no max watchdog), so a connected overlay is only replaced by a fresh
+    /// invite or ended by the engine or the user.
     fn tick_call_watchdog(&mut self, ctx: &egui::Context) {
         let Some(call) = self.active_call.as_ref() else {
             return;
@@ -10624,7 +10644,9 @@ impl ZaloGuiApp {
                         .active_call
                         .as_mut()
                         .map(|existing| {
-                            absorb_incoming_call_replay(existing, call_id, &caller_id, is_video)
+                            absorb_incoming_call_replay(
+                                existing, call_id, &caller_id, is_video, is_group,
+                            )
                         })
                         .unwrap_or(IncomingCallAbsorb::None);
                     match absorb {
@@ -10661,11 +10683,7 @@ impl ZaloGuiApp {
                         }
                         IncomingCallAbsorb::None => {}
                     }
-                    if self
-                        .active_call
-                        .as_ref()
-                        .is_some_and(|c| c.connected && c.error_reason.is_none())
-                    {
+                    if connected_overlay_keeps_invite(self.active_call.as_ref(), is_video) {
                         ctx.request_repaint();
                         continue;
                     }
@@ -16404,7 +16422,7 @@ mod call_lifecycle_tests {
     fn repeated_incoming_call_upgrades_without_replacing_state() {
         let mut call = overlay(7, false);
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 7, "u1", true),
+            absorb_incoming_call_replay(&mut call, 7, "u1", true, false),
             IncomingCallAbsorb::Replay
         );
         assert!(call.is_video);
@@ -16412,11 +16430,11 @@ mod call_lifecycle_tests {
         assert_eq!(call.call_id, 7);
         assert_eq!(call.partner_id, "u1");
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 8, "u1", true),
+            absorb_incoming_call_replay(&mut call, 8, "u1", true, false),
             IncomingCallAbsorb::None
         );
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 0, "u1", true),
+            absorb_incoming_call_replay(&mut call, 0, "u1", true, false),
             IncomingCallAbsorb::None
         );
         assert_eq!(call.call_id, 7);
@@ -16429,7 +16447,7 @@ mod call_lifecycle_tests {
         call.connected = true;
         let started = call.started_at;
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 7, "u1", true),
+            absorb_incoming_call_replay(&mut call, 7, "u1", true, false),
             IncomingCallAbsorb::VideoUpgrade
         );
         assert_eq!(call.call_id, 7);
@@ -16437,20 +16455,21 @@ mod call_lifecycle_tests {
         assert!(call.connected);
         assert!(call.is_video);
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 7, "u1", true),
+            absorb_incoming_call_replay(&mut call, 7, "u1", true, false),
             IncomingCallAbsorb::Replay
         );
         let mut dial = overlay(0, false);
         assert_eq!(
-            absorb_incoming_call_replay(&mut dial, 7, "u1", true),
+            absorb_incoming_call_replay(&mut dial, 7, "u1", true, false),
             IncomingCallAbsorb::None
         );
         dial.connected = true;
         assert_eq!(
-            absorb_incoming_call_replay(&mut dial, 7, "u1", false),
-            IncomingCallAbsorb::Replay
+            absorb_incoming_call_replay(&mut dial, 7, "u1", false, false),
+            IncomingCallAbsorb::None,
+            "a voice invite is never a video upgrade; a stale overlay must not swallow it"
         );
-        assert_eq!(dial.call_id, 7);
+        assert_eq!(dial.call_id, 0);
     }
 
     #[test]
@@ -16459,14 +16478,54 @@ mod call_lifecycle_tests {
         call.is_incoming_ringing = false;
         call.connected = true;
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 9, "u1", true),
+            absorb_incoming_call_replay(&mut call, 9, "u1", true, false),
             IncomingCallAbsorb::VideoUpgrade
         );
         assert_eq!(call.call_id, 9);
         assert!(call.is_video);
         assert_eq!(
-            absorb_incoming_call_replay(&mut call, 9, "u1", true),
+            absorb_incoming_call_replay(&mut call, 9, "u1", true, false),
             IncomingCallAbsorb::Replay
+        );
+    }
+
+    #[test]
+    fn fresh_invites_are_not_swallowed_by_a_stale_connected_overlay() {
+        let mut stale = overlay(7, false);
+        stale.is_incoming_ringing = false;
+        stale.connected = true;
+        assert_eq!(
+            absorb_incoming_call_replay(&mut stale, 31, "u1", false, false),
+            IncomingCallAbsorb::None
+        );
+        assert!(
+            !connected_overlay_keeps_invite(Some(&stale), false),
+            "a connected audio overlay is stale once a fresh invite arrives"
+        );
+
+        let mut group_mismatch = overlay(7, false);
+        group_mismatch.is_incoming_ringing = false;
+        group_mismatch.connected = true;
+        assert_eq!(
+            absorb_incoming_call_replay(&mut group_mismatch, 9, "u1", true, true),
+            IncomingCallAbsorb::None,
+            "a group invite is not an upgrade of a one-to-one call"
+        );
+
+        let mut video_stage = overlay(7, true);
+        video_stage.is_incoming_ringing = false;
+        video_stage.connected = true;
+        assert_eq!(
+            absorb_incoming_call_replay(&mut video_stage, 31, "u1", true, false),
+            IncomingCallAbsorb::None
+        );
+        assert!(
+            connected_overlay_keeps_invite(Some(&video_stage), true),
+            "a video-stage overlay keeps an ambiguous video invite"
+        );
+        assert!(
+            !connected_overlay_keeps_invite(Some(&video_stage), false),
+            "a voice invite cannot be an upgrade of a video call"
         );
     }
 

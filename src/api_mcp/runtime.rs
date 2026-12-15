@@ -50,10 +50,12 @@ const VOIP_LOG_LINE_MAX_CHARS: usize = 400;
 /// Newest RTCP report blocks kept by `zalo_call_media_stats`.
 const VOIP_LOG_RTCP_BLOCKS_MAX: usize = 20;
 /// VoIP log tags an MCP caller may request. Tags match exactly, so `SIG` does not
-/// cover the directional `SIG<`/`SIG>` lines.
+/// cover the directional `SIG<`/`SIG>` lines. Only tags written to `voip.log` belong
+/// here: `call_trace.log` tags (`EVT`, `VCALL`, `ZRTP`, `SIG<`, `SIG>`) are not served
+/// by this tool.
 const VOIP_LOG_KNOWN_TAGS: &[&str] = &[
-    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "SIG<", "SIG>", "CALL", "ADAPT",
-    "CODEC", "LPDEC", "PLI", "TXST", "VAUD", "VCAM", "VDEC", "VSR", "EVT", "VCALL", "ZRTP",
+    "RTP>", "RTP<", "RTCP>", "RTCP<", "UNK<", "STAT", "SIG", "CALL", "ADAPT", "CODEC", "LPDEC",
+    "PLI", "TXST", "VAUD", "VCAM", "VDEC", "VSR",
 ];
 /// VoIP log tags returned when the caller does not choose any.
 const VOIP_LOG_DEFAULT_TAGS: &[&str] = &["SIG", "STAT", "CALL"];
