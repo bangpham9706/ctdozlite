@@ -162,10 +162,42 @@ pub async fn run_local_http_server_with_app_lock(
     db_path: String,
     external_app_locked: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
+    run_local_http_server_impl(session, port, db_path, external_app_locked, None).await
+}
+
+/// Start the local HTTP REST & MCP server with the owner process's call engine handle
+/// injected, so call tools dispatch onto the live GUI call bridge.
+///
+/// Only the GUI/worker owner that spawned the [`crate::call::CallBridge`] may call this;
+/// standalone `--mcp`/`--api-only` processes have no bridge and keep the honest
+/// unavailable answer from the runtime.
+///
+/// # Errors
+/// Returns an error if CLI/env config is invalid, `CTDOZLITE_API_TOKEN` is missing, or binding
+/// `127.0.0.1:<port>` fails.
+pub async fn run_local_http_server_with_call_bridge(
+    session: Arc<Mutex<Session>>,
+    port: u16,
+    db_path: String,
+    call_bridge: Option<Arc<crate::call::CallBridge>>,
+) -> Result<()> {
+    run_local_http_server_impl(session, port, db_path, None, call_bridge).await
+}
+
+async fn run_local_http_server_impl(
+    session: Arc<Mutex<Session>>,
+    port: u16,
+    db_path: String,
+    external_app_locked: Option<Arc<AtomicBool>>,
+    call_bridge: Option<Arc<crate::call::CallBridge>>,
+) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut cfg = McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
     cfg.external_app_locked = external_app_locked;
     let runtime = McpRuntime::new(session, db_path, cfg);
+    if let Some(bridge) = call_bridge {
+        runtime.set_call_bridge(bridge);
+    }
     let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     transport::run_local_http_server_with_runtime(runtime, port).await
 }
