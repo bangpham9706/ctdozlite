@@ -426,6 +426,12 @@ pub enum WireEvent {
         id: u64,
         outcome: WireDownloadOutcome,
     },
+    ThreadMediaPageLoaded {
+        request_seq: u64,
+        thread_id: String,
+        category: crate::store::ThreadMediaCategory,
+        page: Result<crate::store::ThreadMediaPage, String>,
+    },
 }
 
 /// Wire form of [`crate::gui::DownloadOutcome`].
@@ -700,6 +706,17 @@ impl WireEvent {
             GuiEvent::DownloadFinished { id, outcome } => WireEvent::DownloadFinished {
                 id: *id,
                 outcome: outcome.into(),
+            },
+            GuiEvent::ThreadMediaPageLoaded {
+                request_seq,
+                thread_id,
+                category,
+                page,
+            } => WireEvent::ThreadMediaPageLoaded {
+                request_seq: *request_seq,
+                thread_id: thread_id.clone(),
+                category: *category,
+                page: page.clone(),
             },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
@@ -1004,6 +1021,17 @@ impl WireEvent {
                 id,
                 outcome: outcome.into(),
             },
+            WireEvent::ThreadMediaPageLoaded {
+                request_seq,
+                thread_id,
+                category,
+                page,
+            } => GuiEvent::ThreadMediaPageLoaded {
+                request_seq,
+                thread_id,
+                category,
+                page,
+            },
         }
     }
 
@@ -1043,7 +1071,8 @@ impl WireEvent {
             | WireEvent::CallStateChanged(_)
             | WireEvent::CallRejected { .. }
             | WireEvent::DownloadProgress { .. }
-            | WireEvent::DownloadFinished { .. } => None,
+            | WireEvent::DownloadFinished { .. }
+            | WireEvent::ThreadMediaPageLoaded { .. } => None,
         }
     }
 }
@@ -2107,6 +2136,17 @@ mod tests {
                     path: "/home/user/Downloads/video.mp4".to_string(),
                 },
             },
+            WireEvent::ThreadMediaPageLoaded {
+                request_seq: 7,
+                thread_id: "t1".to_string(),
+                category: crate::store::ThreadMediaCategory::PhotosVideos,
+                page: Ok(crate::store::ThreadMediaPage {
+                    category: crate::store::ThreadMediaCategory::PhotosVideos,
+                    rows: vec![crate::store::ThreadMediaRow::default()],
+                    next_cursor: Some("1000|m1".to_string()),
+                    has_more: true,
+                }),
+            },
         ]
     }
 
@@ -2200,7 +2240,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 29, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2209,7 +2249,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 13, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }

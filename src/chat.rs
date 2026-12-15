@@ -3783,6 +3783,7 @@ fn resolve_send_branch(kind: SendKind, ext: &str) -> (bool, bool) {
 ///
 /// # Errors
 /// Same as [`send_attachment_in_layout`].
+#[allow(clippy::too_many_arguments)]
 pub async fn send_attachment_item(
     s: &Session,
     to_id: &str,

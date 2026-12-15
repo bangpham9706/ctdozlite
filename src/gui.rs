@@ -1289,6 +1289,13 @@ pub enum GuiEvent {
         msg_id: String,
         err: String,
     },
+    /// Worker finished one `LoadThreadMediaPage` request for the thread-info drawer.
+    ThreadMediaPageLoaded {
+        request_seq: u64,
+        thread_id: String,
+        category: crate::store::ThreadMediaCategory,
+        page: Result<crate::store::ThreadMediaPage, String>,
+    },
     LoggedOut,
     HistoryReachedStart {
         thread_id: String,
@@ -2388,8 +2395,10 @@ pub(crate) mod video_playback {
                         break;
                     }
                     let samples: Vec<f32> = buf[..n]
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
                         .collect();
                     let mut pushed = 0;
                     while pushed < samples.len() {
@@ -9194,6 +9203,20 @@ impl ZaloGuiApp {
                 GuiEvent::DocPreviewFailed { msg_id, err } => {
                     self.doc_preview_loading.remove(&msg_id);
                     self.doc_preview_errors.insert(msg_id, err);
+                }
+                GuiEvent::ThreadMediaPageLoaded {
+                    request_seq,
+                    thread_id,
+                    category,
+                    page,
+                } => {
+                    workspace::apply_thread_media_page(
+                        ctx,
+                        request_seq,
+                        &thread_id,
+                        category,
+                        page,
+                    );
                 }
                 GuiEvent::GroupSummaryReady { message } => {
                     self.show_toast(message);

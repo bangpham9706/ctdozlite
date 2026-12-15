@@ -2331,8 +2331,7 @@ impl ZaloGuiApp {
                                                 egui::ProgressBar::new(fraction)
                                                     .desired_width(200.0)
                                                     .desired_height(4.0)
-                                                    .fill(tone)
-                                                    .animate(true),
+                                                    .fill(tone),
                                             );
                                             let detail = match (row.percent, row.total) {
                                                 (Some(percent), Some(total)) => format!(
@@ -2342,11 +2341,8 @@ impl ZaloGuiApp {
                                                     ),
                                                     crate::storage_manager::format_bytes(total),
                                                 ),
-                                                _ => format!(
-                                                    "{}",
-                                                    crate::storage_manager::format_bytes(
-                                                        row.downloaded
-                                                    ),
+                                                _ => crate::storage_manager::format_bytes(
+                                                    row.downloaded,
                                                 ),
                                             };
                                             ui.label(
@@ -16610,7 +16606,7 @@ struct AnnotateState {
 
 thread_local! {
     static ANNOTATE_STATE: std::cell::RefCell<Option<AnnotateState>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 /// True while the screenshot annotate modal is open (used to block chat interactions).

@@ -1007,9 +1007,9 @@ pub enum WorkerCmd {
         key: String,
         url: String,
     },
-    /// Page one drawer media list of a thread from SQLite. The result is
-    /// published in [`thread_media_result_id`] so the UI thread never waits
-    /// on the database.
+    /// Page one drawer media list of a thread from SQLite. The answer comes
+    /// back as [`GuiEvent::ThreadMediaPageLoaded`] so the UI thread never
+    /// waits on the database.
     LoadThreadMediaPage {
         thread_id: String,
         category: crate::store::ThreadMediaCategory,
@@ -1029,23 +1029,6 @@ pub enum WorkerCmd {
 
 static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// Result of one [`WorkerCmd::LoadThreadMediaPage`] request.
-#[derive(Clone)]
-pub(super) struct ThreadMediaPageResult {
-    pub request_seq: u64,
-    pub thread_id: String,
-    pub category: crate::store::ThreadMediaCategory,
-    pub page: Result<crate::store::ThreadMediaPage, String>,
-}
-
-/// Egui temp-data slot where the worker publishes a media page result.
-pub(super) fn thread_media_result_id(
-    thread_id: &str,
-    category: crate::store::ThreadMediaCategory,
-) -> egui::Id {
-    egui::Id::new(("thread_media_page_result", thread_id, category))
-}
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
@@ -9095,6 +9078,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             limit,
                             request_seq,
                         } => {
+                            let media_tx = gui_tx.clone();
                             let media_ctx = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
                                 let page = crate::chat::with_account_storage_lock(|| {
@@ -9114,16 +9098,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         )
                                         .map_err(|e| e.to_string())
                                 });
-                                media_ctx.data_mut(|d| {
-                                    d.insert_temp(
-                                        thread_media_result_id(&thread_id, category),
-                                        ThreadMediaPageResult {
-                                            request_seq,
-                                            thread_id: thread_id.clone(),
-                                            category,
-                                            page,
-                                        },
-                                    );
+                                let _ = media_tx.send(GuiEvent::ThreadMediaPageLoaded {
+                                    request_seq,
+                                    thread_id,
+                                    category,
+                                    page,
                                 });
                                 media_ctx.request_repaint();
                             });
@@ -10290,7 +10269,7 @@ fn decode_gif_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> 
     for frame in decoder.into_frames().take(ANIM_MAX_FRAMES) {
         let Ok(frame) = frame else { break };
         let (numer, denom) = frame.delay().numer_denom_ms();
-        let ms = if denom == 0 { 0 } else { numer / denom };
+        let ms = numer.checked_div(denom).unwrap_or(0);
         delays.push(anim_delay(ms));
         images.push(anim_frame_color_image(frame.buffer()));
     }

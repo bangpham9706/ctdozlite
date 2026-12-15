@@ -661,7 +661,13 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
     if let Some(backup_wire) = existing_obj.get("backup_wire").filter(|v| v.is_object()) {
         incoming_obj.insert("backup_wire".into(), backup_wire.clone());
     }
-    for key in ["media_group", "media_size", "photo_original_url", "cli_msg_id"] {
+    for key in [
+        "media_group",
+        "media_size",
+        "media_duration_ms",
+        "photo_original_url",
+        "cli_msg_id",
+    ] {
         let missing_in_incoming = incoming_obj
             .get(key)
             .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
@@ -4081,6 +4087,7 @@ impl MessageStore {
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
+                let mut media_duration_ms: Option<u64> = None;
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -4245,6 +4252,9 @@ impl MessageStore {
                         media_size = val
                             .get("media_size")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        media_duration_ms = val
+                            .get("media_duration_ms")
+                            .and_then(|v| v.as_u64());
                         let is_location_tombstone =
                             crate::chat::is_location_tombstone_text(&sm.text);
                         if !is_location_tombstone {
@@ -4375,6 +4385,8 @@ impl MessageStore {
                     oa_card,
                     media_group,
                     media_size,
+                    media_duration_ms: media_duration_ms
+                        .or_else(|| snapshot.as_ref().and_then(|s| s.media_duration_ms)),
 
                     ..snapshot.unwrap_or_default()
                 };
@@ -4516,6 +4528,9 @@ impl MessageStore {
                     if existing.media_group.is_none() {
                         existing.media_group = cm.media_group;
                     }
+                    if existing.media_duration_ms.is_none() {
+                        existing.media_duration_ms = cm.media_duration_ms;
+                    }
                     hydration_index.relocate(&keys_before, &HydrationKeys::of(existing), row);
                 } else {
                     hydration_index.insert(&HydrationKeys::of(&cm), t.messages.len());
@@ -4648,6 +4663,9 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(size) = &m.media_size {
             meta.insert("media_size".into(), serde_json::json!(size));
+        }
+        if let Some(duration_ms) = m.media_duration_ms {
+            meta.insert("media_duration_ms".into(), serde_json::json!(duration_ms));
         }
         let raw_json = if meta.is_empty() || crate::chat::is_vanished_message(m) {
             String::new()
@@ -5774,7 +5792,7 @@ fn first_http_url(text: &str) -> Option<String> {
     let pos = text.find("https://").or_else(|| text.find("http://"))?;
     let after = &text[pos..];
     let end = after.find(char::is_whitespace).unwrap_or(after.len());
-    let candidate = after[..end].trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | ';' | '>' | '.'));
+    let candidate = after[..end].trim_end_matches([')', ']', ',', ';', '>', '.']);
     (!candidate.is_empty()).then(|| candidate.to_string())
 }
 
@@ -6122,6 +6140,35 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    #[test]
+    fn media_duration_survives_persist_and_hydration() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let msg = ChatMessage {
+            id: "m1".into(),
+            sender: "Người gửi".into(),
+            text: "[Video]".into(),
+            kind: crate::message_model::MessageKind::Video,
+            ts: 1000,
+            media_duration_ms: Some(12_000),
+            ..Default::default()
+        };
+        let mut stored = StoredMessage::from(&msg);
+        stored.thread_id = "t1".into();
+        store.upsert_message(&stored).unwrap();
+
+        let mut thread = Thread {
+            id: "t1".into(),
+            ..Default::default()
+        };
+        store.hydrate_single_thread(&mut thread, 10).unwrap();
+        let loaded = thread
+            .messages
+            .iter()
+            .find(|m| m.id == "m1")
+            .expect("stored message hydrates");
+        assert_eq!(loaded.media_duration_ms, Some(12_000));
     }
 
     fn stored_media(

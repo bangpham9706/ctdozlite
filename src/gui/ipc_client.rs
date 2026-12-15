@@ -169,6 +169,7 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchGroupMembers { .. }
             | WorkerCmd::SendSeen { .. }
             | WorkerCmd::LoadLocalHistory(..)
+            | WorkerCmd::LoadThreadMediaPage { .. }
     )
 }
 

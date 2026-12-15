@@ -3,8 +3,9 @@ use super::*;
 /// Page window of one thread-info drawer media section.
 ///
 /// Kept in egui temp data so the drawer can page SQLite without adding fields
-/// to [`ZaloGuiApp`]; the worker publishes its answer under
-/// [`crate::gui::worker::thread_media_result_id`].
+/// to [`ZaloGuiApp`]; the worker answers with
+/// [`GuiEvent::ThreadMediaPageLoaded`](crate::gui::GuiEvent::ThreadMediaPageLoaded),
+/// applied by [`apply_thread_media_page`].
 #[derive(Clone, Default)]
 struct DrawerMediaState {
     thread_id: String,
@@ -126,31 +127,6 @@ fn drawer_media_sync(
         state.loading = false;
         state.error = Some("Không nhận được phản hồi từ tác vụ nền".to_string());
     }
-    let result_id = crate::gui::worker::thread_media_result_id(thread_id, category);
-    let result = ui.ctx().data_mut(|d| {
-        let result = d.get_temp::<crate::gui::worker::ThreadMediaPageResult>(result_id);
-        if result.is_some() {
-            d.remove::<crate::gui::worker::ThreadMediaPageResult>(result_id);
-        }
-        result
-    });
-    if let Some(result) = result {
-        if result.request_seq == state.request_seq
-            && result.thread_id == state.thread_id
-            && result.category == category
-        {
-            state.loading = false;
-            match result.page {
-                Ok(page) => {
-                    state.rows.extend(page.rows);
-                    state.next_cursor = page.next_cursor;
-                    state.has_more = page.has_more;
-                    state.error = None;
-                }
-                Err(err) => state.error = Some(err),
-            }
-        }
-    }
     let view = DrawerMediaView {
         rows: state.rows.clone(),
         has_more: state.has_more,
@@ -182,6 +158,38 @@ fn drawer_media_load_more(
         state.error = Some("Không kết nối được tác vụ nền".to_string());
     }
     ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+}
+
+/// Apply one worker page answer to the drawer section that asked for it.
+///
+/// Stale answers (another thread/category, or a newer request already in
+/// flight) are dropped by the `request_seq` guard.
+pub(super) fn apply_thread_media_page(
+    ctx: &egui::Context,
+    request_seq: u64,
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+    page: Result<crate::store::ThreadMediaPage, String>,
+) {
+    let state_id = drawer_media_state_id(thread_id, category);
+    let mut state: DrawerMediaState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
+    if state.thread_id != thread_id
+        || state.category != category
+        || state.request_seq != request_seq
+    {
+        return;
+    }
+    state.loading = false;
+    match page {
+        Ok(page) => {
+            state.rows.extend(page.rows);
+            state.next_cursor = page.next_cursor;
+            state.has_more = page.has_more;
+            state.error = None;
+        }
+        Err(err) => state.error = Some(err),
+    }
+    ctx.data_mut(|d| d.insert_temp(state_id, state));
 }
 
 /// Loading spinner, error line or empty hint of a drawer media section.
@@ -700,6 +708,7 @@ impl ZaloGuiApp {
         } else {
             None
         };
+        let playback_title = title.clone();
         self.video_player = Some(VideoPlayerModal {
             url: url.clone(),
             title,
@@ -712,8 +721,12 @@ impl ZaloGuiApp {
             cached_path,
         });
         if is_cached {
-            let _ = open_external_url(temp_path.to_str().unwrap_or(&url));
-            self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
+            if self.settings.in_app_video_player {
+                self.start_video_playback(temp_path.clone(), playback_title, None);
+            } else {
+                let opened = open_external_url(temp_path.to_str().unwrap_or(&url));
+                self.show_toast(super::messages::external_video_open_toast(opened));
+            }
         } else if !url.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
             self.show_toast("⏳ Đang tải video để phát…");
             let url_clone = url.clone();
