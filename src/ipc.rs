@@ -5,7 +5,7 @@
 //! the data directory in M1. On non-Unix platforms [`connect`] always errors
 //! so callers fall back to the standalone in-process path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, SeenEvent, Thread, TypingEvent};
-use crate::gui::{GuiEvent, LocalHistoryRequest, WorkerCmd};
+use crate::gui::{GuiEvent, LocalHistoryRequest, TrayBubbleMode, WorkerCmd};
 
 /// Wire protocol version spoken by this build.
 pub const PROTOCOL_V: u32 = 1;
@@ -117,6 +117,113 @@ pub struct AccountInfo {
     pub epoch: u64,
 }
 
+/// Client-side privacy-guard switches mirrored from the GUI to the daemon.
+///
+/// The `session` blocker statics are per process: in two-process mode the
+/// daemon worker sends the outbound typing/delivered/seen traffic, so only
+/// the daemon process's copies matter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyBlockers {
+    /// Block outbound typing indicators.
+    pub typing: bool,
+    /// Block outbound delivered receipts.
+    pub delivered: bool,
+    /// Block outbound seen receipts.
+    pub seen: bool,
+}
+
+/// Proxy URL whose `Debug` output is redacted, so logging a payload that
+/// carries it can never leak proxy credentials (ADR 0005 D12). Serializes as
+/// the plain string; render user-visible text with
+/// [`crate::session::redact_proxy_url`] too.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedProxyUrl(pub String);
+
+impl std::fmt::Debug for RedactedProxyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::session::redact_proxy_url(&self.0))
+    }
+}
+
+/// Daemon-owner preferences snapshot carried by
+/// [`WireCmd::SyncDaemonPrefs`] (everything but its `epoch`).
+///
+/// Frozen field semantics:
+/// - `hidden_threads`: banners show neither the thread name nor the message
+///   text and carry no click tag.
+/// - `preview_hidden_threads`: the thread name may show, but the message
+///   text is replaced by a generic line; `hidden_threads` wins when a thread
+///   is in both sets. No distinct GUI setting exists yet: the GUI derives
+///   this set as its hidden threads minus the threads unlocked in the viewer
+///   session.
+/// - `app_locked` with `hide_when_locked`: while both hold, every chat or
+///   call banner is masked to a generic title/body regardless of the sets
+///   above.
+/// - `dnd_until`: Unix seconds; `0` means off, otherwise do-not-disturb is
+///   active while `now < dnd_until` (no milliseconds, no other sentinel).
+/// - `tray_bubble_mode`: mirrored for daemon-side consumers; OS banners are
+///   not gated by it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DaemonPrefs {
+    pub enable_notifications: bool,
+    pub sound: bool,
+    pub tray_bubble_mode: TrayBubbleMode,
+    /// Muted threads by id with their mute expiry (Unix seconds).
+    pub muted_threads: HashMap<String, i64>,
+    pub hidden_threads: BTreeSet<String>,
+    pub preview_hidden_threads: BTreeSet<String>,
+    pub privacy_blockers: PrivacyBlockers,
+    pub app_locked: bool,
+    pub hide_when_locked: bool,
+    /// Unix seconds; `0` = off (active while `now < dnd_until`).
+    pub dnd_until: u64,
+}
+
+impl DaemonPrefs {
+    /// Wrap this snapshot as a [`WireCmd::SyncDaemonPrefs`] at `epoch`.
+    pub fn to_wire_cmd(&self, epoch: u64) -> WireCmd {
+        WireCmd::SyncDaemonPrefs {
+            epoch,
+            enable_notifications: self.enable_notifications,
+            sound: self.sound,
+            tray_bubble_mode: self.tray_bubble_mode,
+            muted_threads: self.muted_threads.clone(),
+            hidden_threads: self.hidden_threads.clone(),
+            preview_hidden_threads: self.preview_hidden_threads.clone(),
+            privacy_blockers: self.privacy_blockers,
+            app_locked: self.app_locked,
+            hide_when_locked: self.hide_when_locked,
+            dnd_until: self.dnd_until,
+        }
+    }
+
+    /// Whether do-not-disturb is active right now.
+    pub fn dnd_active(&self) -> bool {
+        self.dnd_until != 0 && crate::login::unix_now() < self.dnd_until.min(i64::MAX as u64) as i64
+    }
+
+    /// Whether banners, sounds and call rings may fire at all right now.
+    pub fn notifications_active(&self) -> bool {
+        self.enable_notifications && !self.dnd_active()
+    }
+
+    /// Whether banner content must be masked because the viewer is locked.
+    pub fn masked_when_locked(&self) -> bool {
+        self.app_locked && self.hide_when_locked
+    }
+
+    /// Apply the process-level effects: the privacy-blocker statics that
+    /// every outbound typing/delivered/seen path in this process consults.
+    pub fn apply_process_state(&self) {
+        crate::session::set_privacy_blocker(
+            self.privacy_blockers.typing,
+            self.privacy_blockers.delivered,
+            self.privacy_blockers.seen,
+        );
+    }
+}
+
 /// Commands the GUI viewer may send to the daemon (M1 allowlist).
 ///
 /// Tagged with `"type"` rather than `"t"` because it nests inside the
@@ -170,6 +277,74 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Replace the daemon-owner preferences wholesale (notifications, mutes,
+    /// hidden/preview-hidden threads, privacy blockers, lock masking, DND).
+    ///
+    /// `epoch` is monotonic per GUI sender: the daemon drops syncs below the
+    /// last applied epoch, treats an exact repeat as an idempotent no-op, and
+    /// always accepts the first sync after an attach (its epoch floor resets
+    /// on attach, so a fresh viewer's epoch `0` or `1` is never locked out).
+    ///
+    /// Consumed by the daemon IPC bridge, never forwarded to the worker: the
+    /// running notifier and the process privacy statics are bridge-side.
+    SyncDaemonPrefs {
+        epoch: u64,
+        enable_notifications: bool,
+        sound: bool,
+        tray_bubble_mode: TrayBubbleMode,
+        muted_threads: HashMap<String, i64>,
+        hidden_threads: BTreeSet<String>,
+        preview_hidden_threads: BTreeSet<String>,
+        privacy_blockers: PrivacyBlockers,
+        app_locked: bool,
+        hide_when_locked: bool,
+        /// Unix seconds; `0` = off (active while `now < dnd_until`).
+        dnd_until: u64,
+    },
+    /// Apply (or clear, when empty) the outbound proxy in the daemon worker
+    /// session.
+    ///
+    /// The raw URL crosses only the `0600` daemon socket and must never be
+    /// logged: any rendering uses [`crate::session::redact_proxy_url`].
+    SetProxy {
+        proxy_url: String,
+    },
+}
+
+impl WireCmd {
+    /// The `(epoch, prefs)` carried by a [`WireCmd::SyncDaemonPrefs`], if any.
+    pub fn sync_daemon_prefs(&self) -> Option<(u64, DaemonPrefs)> {
+        match self {
+            WireCmd::SyncDaemonPrefs {
+                epoch,
+                enable_notifications,
+                sound,
+                tray_bubble_mode,
+                muted_threads,
+                hidden_threads,
+                preview_hidden_threads,
+                privacy_blockers,
+                app_locked,
+                hide_when_locked,
+                dnd_until,
+            } => Some((
+                *epoch,
+                DaemonPrefs {
+                    enable_notifications: *enable_notifications,
+                    sound: *sound,
+                    tray_bubble_mode: *tray_bubble_mode,
+                    muted_threads: muted_threads.clone(),
+                    hidden_threads: hidden_threads.clone(),
+                    preview_hidden_threads: preview_hidden_threads.clone(),
+                    privacy_blockers: *privacy_blockers,
+                    app_locked: *app_locked,
+                    hide_when_locked: *hide_when_locked,
+                    dnd_until: *dnd_until,
+                },
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for WireCmd {
@@ -245,6 +420,18 @@ impl std::fmt::Debug for WireCmd {
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
                 .finish(),
+            WireCmd::SyncDaemonPrefs {
+                epoch,
+                enable_notifications,
+                app_locked,
+                ..
+            } => f
+                .debug_struct("SyncDaemonPrefs")
+                .field("epoch", epoch)
+                .field("enable_notifications", enable_notifications)
+                .field("app_locked", app_locked)
+                .finish(),
+            WireCmd::SetProxy { .. } => write!(f, "SetProxy{{..}}"),
         }
     }
 }
@@ -386,6 +573,16 @@ pub enum WireEvent {
     CallRejected {
         code: i64,
         reason: String,
+    },
+    /// Answer to [`WireCmd::SetProxy`] (the daemon worker's
+    /// `GuiEvent::ProxyUpdated`). Exactly one side is set: `proxy_url`
+    /// (`None` in the outer `Some` means the proxy was cleared), or `error`.
+    ///
+    /// The URL crosses only the `0600` daemon socket back to the GUI that
+    /// configured it, and redacts itself in `Debug`; it must never be logged.
+    ProxyUpdated {
+        proxy_url: Option<RedactedProxyUrl>,
+        error: Option<String>,
     },
 }
 
@@ -611,6 +808,14 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
+            GuiEvent::ProxyUpdated(Ok(url)) => WireEvent::ProxyUpdated {
+                proxy_url: url.clone().map(RedactedProxyUrl),
+                error: None,
+            },
+            GuiEvent::ProxyUpdated(Err(error)) => WireEvent::ProxyUpdated {
+                proxy_url: None,
+                error: Some(error.clone()),
+            },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -669,7 +874,6 @@ impl WireEvent {
             | GuiEvent::PollDetailLoaded { .. }
             | GuiEvent::PollVoted { .. }
             | GuiEvent::BoardPinsUpdated { .. }
-            | GuiEvent::ProxyUpdated(_)
             | GuiEvent::FileDownloaded(_)
             | GuiEvent::MediaSaved { .. }
             | GuiEvent::PrintImageReady { .. }
@@ -897,6 +1101,10 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::ProxyUpdated { proxy_url, error } => match error {
+                Some(error) => GuiEvent::ProxyUpdated(Err(error)),
+                None => GuiEvent::ProxyUpdated(Ok(proxy_url.map(|url| url.0))),
+            },
         }
     }
 
@@ -934,7 +1142,8 @@ impl WireEvent {
             | WireEvent::HistoryStatusUpdate { .. }
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
-            | WireEvent::CallRejected { .. } => None,
+            | WireEvent::CallRejected { .. }
+            | WireEvent::ProxyUpdated { .. } => None,
         }
     }
 }
@@ -1013,6 +1222,9 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::SetProxy { proxy_url } => WireCmd::SetProxy {
+            proxy_url: proxy_url.clone(),
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1078,7 +1290,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::SyncPhoneMessages { .. }
         | WorkerCmd::ConfirmSyncMsg { .. }
         | WorkerCmd::ResendPhoneSyncRequest { .. }
-        | WorkerCmd::SetProxy { .. }
         | WorkerCmd::DownloadFile { .. }
         | WorkerCmd::SaveMedia { .. }
         | WorkerCmd::LoadPrintPreview { .. }
@@ -1091,8 +1302,12 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
 }
 
 /// Translate a wire command back into a worker command for the daemon.
-pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
-    match cmd {
+///
+/// Returns `None` for [`WireCmd::SyncDaemonPrefs`]: there is no worker command
+/// for it, the daemon IPC bridge applies it to the running notifier and the
+/// process privacy statics instead of forwarding it.
+pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
+    Some(match cmd {
         WireCmd::RefreshThreads { manual: true } => WorkerCmd::RefreshThreadsManual,
         WireCmd::RefreshThreads { manual: false } => WorkerCmd::RefreshThreads,
         WireCmd::LoadLocalHistory { request } => WorkerCmd::LoadLocalHistory(request),
@@ -1157,7 +1372,9 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_mic,
             is_on_cam,
         },
-    }
+        WireCmd::SetProxy { proxy_url } => WorkerCmd::SetProxy { proxy_url },
+        WireCmd::SyncDaemonPrefs { .. } => return None,
+    })
 }
 
 /// Write one length-prefixed frame. Oversize payloads are rejected before
@@ -1748,7 +1965,7 @@ mod tests {
             is_group: true,
         };
         let wire_cmd = worker_cmd_to_wire(&worker_cmd).expect("SendMessage is allowlisted");
-        let back = wire_cmd_to_worker(wire_cmd);
+        let back = wire_cmd_to_worker(wire_cmd).expect("SendMessage converts back");
         assert!(
             matches!(back, WorkerCmd::SendMessage { ref to_id, ref text, is_group: true } if to_id == "t1" && text == "hi"),
             "SendMessage survives the worker/wire roundtrip"
@@ -1765,7 +1982,7 @@ mod tests {
         ));
         assert!(matches!(
             wire_cmd_to_worker(WireCmd::RefreshThreads { manual: false }),
-            WorkerCmd::RefreshThreads
+            Some(WorkerCmd::RefreshThreads)
         ));
         assert!(matches!(
             worker_cmd_to_wire(&WorkerCmd::RefreshThreadsManual),
@@ -1773,7 +1990,7 @@ mod tests {
         ));
         assert!(matches!(
             wire_cmd_to_worker(WireCmd::RefreshThreads { manual: true }),
-            WorkerCmd::RefreshThreadsManual
+            Some(WorkerCmd::RefreshThreadsManual)
         ));
 
         // into_gui_event stamps fresh/settings_fresh for Normal/Live
@@ -1956,6 +2173,10 @@ mod tests {
                 code: 486,
                 reason: "bận".to_string(),
             },
+            WireEvent::ProxyUpdated {
+                proxy_url: Some(RedactedProxyUrl("http://proxy.invalid:8080".to_string())),
+                error: None,
+            },
         ]
     }
 
@@ -2001,6 +2222,10 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            sample_prefs().to_wire_cmd(7),
+            WireCmd::SetProxy {
+                proxy_url: "http://proxy.invalid:8080".to_string(),
+            },
         ]
     }
 
@@ -2041,7 +2266,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2050,7 +2275,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 13, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -2359,5 +2584,126 @@ mod tests {
         let result = probe_daemon(Duration::ZERO, None, false);
         assert!(start.elapsed() < Duration::from_secs(5), "probe hung");
         assert_eq!(result, ProbeResult::Absent);
+    }
+
+    fn sample_prefs() -> DaemonPrefs {
+        DaemonPrefs {
+            enable_notifications: false,
+            sound: true,
+            tray_bubble_mode: TrayBubbleMode::Simple,
+            muted_threads: HashMap::from([("t1".to_string(), 1_700_000_000)]),
+            hidden_threads: BTreeSet::from(["t2".to_string()]),
+            preview_hidden_threads: BTreeSet::from(["t3".to_string()]),
+            privacy_blockers: PrivacyBlockers {
+                typing: true,
+                delivered: false,
+                seen: true,
+            },
+            app_locked: true,
+            hide_when_locked: true,
+            dnd_until: 1_800_000_000,
+        }
+    }
+
+    #[test]
+    fn sync_daemon_prefs_wire_shape_is_frozen() {
+        let prefs = sample_prefs();
+        let env: Envelope<ClientMsg> = Envelope {
+            v: PROTOCOL_V,
+            seq: 3,
+            body: ClientMsg::Cmd(prefs.to_wire_cmd(7)),
+        };
+        let value = serde_json::to_value(&env).expect("sync prefs serializes");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "v": PROTOCOL_V,
+                "seq": 3,
+                "body": {
+                    "t": "cmd",
+                    "type": "sync_daemon_prefs",
+                    "epoch": 7,
+                    "enable_notifications": false,
+                    "sound": true,
+                    "tray_bubble_mode": "simple",
+                    "muted_threads": {"t1": 1_700_000_000i64},
+                    "hidden_threads": ["t2"],
+                    "preview_hidden_threads": ["t3"],
+                    "privacy_blockers": {"typing": true, "delivered": false, "seen": true},
+                    "app_locked": true,
+                    "hide_when_locked": true,
+                    "dnd_until": 1_800_000_000u64
+                }
+            }),
+            "the SyncDaemonPrefs wire shape is frozen once merged"
+        );
+        let decoded: Envelope<ClientMsg> =
+            serde_json::from_value(value).expect("sync prefs decodes");
+        match decoded.body {
+            ClientMsg::Cmd(cmd) => {
+                assert_eq!(cmd.sync_daemon_prefs(), Some((7, prefs.clone())));
+                assert!(
+                    wire_cmd_to_worker(cmd).is_none(),
+                    "SyncDaemonPrefs has no worker command: the bridge consumes it"
+                );
+            }
+            other => panic!("expected Cmd(SyncDaemonPrefs), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dnd_until_encoding_is_unix_seconds_with_zero_off() {
+        let mut prefs = sample_prefs();
+        prefs.enable_notifications = true;
+        prefs.dnd_until = 0;
+        assert!(!prefs.dnd_active(), "0 means do-not-disturb is off");
+        assert!(prefs.notifications_active());
+        prefs.dnd_until = (crate::login::unix_now() as u64) + 3600;
+        assert!(prefs.dnd_active(), "now < dnd_until is active");
+        assert!(!prefs.notifications_active());
+        prefs.dnd_until = 1;
+        assert!(!prefs.dnd_active(), "a past deadline is inactive");
+    }
+
+    #[test]
+    fn set_proxy_forwards_both_ways_and_never_prints_the_url() {
+        let worker = WorkerCmd::SetProxy {
+            proxy_url: "http://proxy.invalid:8080".to_string(),
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("SetProxy is allowlisted");
+        assert!(matches!(wire, WireCmd::SetProxy { .. }));
+        assert_eq!(format!("{wire:?}"), "SetProxy{..}");
+        let back = wire_cmd_to_worker(wire).expect("SetProxy converts back");
+        assert!(matches!(
+            back,
+            WorkerCmd::SetProxy { ref proxy_url } if proxy_url == "http://proxy.invalid:8080"
+        ));
+    }
+
+    #[test]
+    fn proxy_updated_roundtrips_and_redacts_debug() {
+        let secret = "s3cret";
+        let raw = format!("http://user:{secret}@proxy.invalid:8080");
+        let gui = GuiEvent::ProxyUpdated(Ok(Some(raw.clone())));
+        let wire = WireEvent::from_gui_event(&gui).expect("ProxyUpdated maps to wire");
+        let rendered = format!("{wire:?}");
+        assert!(!rendered.contains(secret), "Debug leaked the proxy secret: {rendered}");
+        assert!(matches!(
+            wire.into_gui_event(),
+            GuiEvent::ProxyUpdated(Ok(Some(ref url))) if url == &raw
+        ));
+
+        let wire = WireEvent::from_gui_event(&GuiEvent::ProxyUpdated(Ok(None)))
+            .expect("cleared proxy maps to wire");
+        assert!(matches!(wire.into_gui_event(), GuiEvent::ProxyUpdated(Ok(None))));
+
+        let wire = WireEvent::from_gui_event(&GuiEvent::ProxyUpdated(Err(
+            "lỗi cấu hình".to_string(),
+        )))
+        .expect("proxy error maps to wire");
+        assert!(matches!(
+            wire.into_gui_event(),
+            GuiEvent::ProxyUpdated(Err(ref error)) if error == "lỗi cấu hình"
+        ));
     }
 }

@@ -687,8 +687,12 @@ pub fn normalize_proxy_url(raw: &str) -> Result<Option<String>> {
     } else {
         format!("http://{trimmed}")
     };
-    let parsed = reqwest::Url::parse(&with_scheme)
-        .map_err(|e| anyhow::anyhow!("Định dạng Proxy không hợp lệ ({e})"))?;
+    let parsed = reqwest::Url::parse(&with_scheme).map_err(|_| {
+        anyhow::anyhow!(
+            "Định dạng Proxy không hợp lệ: {}",
+            redact_proxy_url(trimmed)
+        )
+    })?;
     let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
         bail!("Giao thức Proxy không được hỗ trợ: '{scheme}://' (chỉ hỗ trợ http://, https://, socks5://)");
@@ -696,8 +700,12 @@ pub fn normalize_proxy_url(raw: &str) -> Result<Option<String>> {
     if parsed.host_str().unwrap_or("").is_empty() {
         bail!("Địa chỉ Proxy thiếu tên miền hoặc IP máy chủ");
     }
-    let _ = reqwest::Proxy::all(with_scheme.as_str())
-        .map_err(|e| anyhow::anyhow!("Không tạo được cấu hình Proxy: {e}"))?;
+    let _ = reqwest::Proxy::all(with_scheme.as_str()).map_err(|_| {
+        anyhow::anyhow!(
+            "Không tạo được cấu hình Proxy cho {}",
+            redact_proxy_url(trimmed)
+        )
+    })?;
     Ok(Some(with_scheme))
 }
 
@@ -718,6 +726,9 @@ pub fn redact_proxy_url(raw: &str) -> String {
         if let Some((_, host_part)) = rest.rsplit_once('@') {
             return format!("{scheme}://***:***@{host_part}");
         }
+    }
+    if let Some((_, host_part)) = trimmed.rsplit_once('@') {
+        return format!("***:***@{host_part}");
     }
     trimmed.to_string()
 }
@@ -748,7 +759,12 @@ fn build_http_client_with_redirect(
         );
     if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(norm) = normalize_proxy_url(raw_proxy)? {
-            let mut proxy = reqwest::Proxy::all(&norm)?;
+            let mut proxy = reqwest::Proxy::all(&norm).map_err(|_| {
+                anyhow::anyhow!(
+                    "Không tạo được cấu hình Proxy cho {}",
+                    redact_proxy_url(&norm)
+                )
+            })?;
             if let Ok(parsed) = reqwest::Url::parse(&norm) {
                 let user = parsed.username();
                 if !user.is_empty() {
@@ -2009,5 +2025,37 @@ mod tests {
             COMMON_PARAMS,
             format!("zpw_ver={ZPW_VER}&zpw_type={ZPW_TYPE}")
         );
+    }
+
+    #[test]
+    fn redact_proxy_url_masks_userinfo_in_every_shape() {
+        let secret = "s3cret";
+        let userinfo = format!("user:{secret}");
+        for raw in [
+            format!("http://{userinfo}@proxy.invalid:8080"),
+            format!("socks5://{userinfo}@proxy.invalid:1080"),
+            format!("{userinfo}@proxy.invalid:8080"),
+        ] {
+            let redacted = redact_proxy_url(&raw);
+            assert!(
+                !redacted.contains(secret) && !redacted.contains("user:"),
+                "userinfo leaked: {redacted:?}"
+            );
+            assert!(redacted.contains("proxy.invalid"), "host kept: {redacted:?}");
+        }
+        assert_eq!(
+            redact_proxy_url("http://proxy.invalid:8080"),
+            "http://proxy.invalid:8080",
+            "credential-free URLs pass through untouched"
+        );
+    }
+
+    #[test]
+    fn proxy_errors_never_echo_credentials() {
+        let secret = "s3cret";
+        let raw = format!("http://user:{secret}@");
+        let err = normalize_proxy_url(&raw).expect_err("an empty host must be rejected");
+        let text = err.to_string();
+        assert!(!text.contains(secret), "error leaked the proxy secret: {text}");
     }
 }

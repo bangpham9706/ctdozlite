@@ -1881,7 +1881,7 @@ pub(crate) struct EditingMessage {
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TrayBubbleMode {
+pub enum TrayBubbleMode {
     /// Rich corner chat bubble with sender name, message preview, and quick reply.
     #[default]
     Full,
@@ -2907,6 +2907,14 @@ pub struct ZaloGuiApp {
     /// Remote-client mode (ADR 0005): commands go to the daemon over IPC;
     /// tray/OS banners/script runner are gated off (see `ZaloGuiApp::new`).
     remote: bool,
+    /// Monotonic epoch for daemon prefs syncs (the daemon drops stale ones).
+    daemon_prefs_epoch: u64,
+    /// Last prefs payload handed to the daemon (or applied locally); the
+    /// per-frame diff compares against it.
+    daemon_prefs_last_sent: Option<crate::ipc::DaemonPrefs>,
+    /// Force the next prefs sync even if the payload is unchanged (startup:
+    /// the daemon must get one sync right after attach).
+    daemon_prefs_force: bool,
     dev_panel_open: bool,
     dev_tab: DevTab,
     selected_log: Option<LogEntry>,
@@ -3509,6 +3517,9 @@ impl ZaloGuiApp {
             last_notified_update_version: None,
             dev_mode,
             remote,
+            daemon_prefs_epoch: 0,
+            daemon_prefs_last_sent: None,
+            daemon_prefs_force: true,
             dev_panel_open: false,
             dev_tab: DevTab::Logs,
             selected_log: None,
@@ -3650,6 +3661,7 @@ impl ZaloGuiApp {
         } else {
             spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         }
+        app.sync_daemon_prefs();
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
         if !remote {
@@ -4915,6 +4927,96 @@ impl ZaloGuiApp {
         self.shrink_idle_textures(4 * 1024 * 1024);
         crate::mem_compact::trim_process_memory(true);
         ctx.request_repaint();
+        self.sync_daemon_prefs();
+    }
+
+    /// Conversations whose banner preview must be masked: the hidden threads
+    /// that this viewer session has not unlocked (no distinct GUI setting
+    /// exists yet; see [`crate::ipc::DaemonPrefs`]).
+    fn preview_hidden_threads(&self) -> std::collections::BTreeSet<String> {
+        self.settings
+            .hidden_threads
+            .iter()
+            .filter(|tid| !self.unlocked_hidden_threads.contains(*tid))
+            .cloned()
+            .collect()
+    }
+
+    /// Snapshot the daemon-owner prefs from live GUI state (see
+    /// [`crate::ipc::DaemonPrefs`] for the frozen field semantics).
+    ///
+    /// `dnd_until` is `0` (off): no GUI do-not-disturb control exists yet,
+    /// while the daemon already honors a non-zero deadline.
+    pub(crate) fn build_daemon_prefs(&self) -> crate::ipc::DaemonPrefs {
+        crate::ipc::DaemonPrefs {
+            enable_notifications: self.settings.enable_notifications,
+            sound: self.settings.play_notification_sound,
+            tray_bubble_mode: self.settings.tray_bubble_mode,
+            muted_threads: self.settings.muted_threads.clone(),
+            hidden_threads: self.settings.hidden_threads.iter().cloned().collect(),
+            preview_hidden_threads: self.preview_hidden_threads(),
+            privacy_blockers: crate::ipc::PrivacyBlockers {
+                typing: self.settings.block_typing,
+                delivered: self.settings.block_delivered,
+                seen: self.settings.block_seen,
+            },
+            app_locked: self.app_locked,
+            hide_when_locked: self.app_lock_config.hide_notifications_when_locked,
+            dnd_until: 0,
+        }
+    }
+
+    /// Whether the live settings still match the last synced snapshot.
+    /// Reference comparisons only (no per-frame cloning of the mute/hidden
+    /// maps), so the end-of-frame catch-all stays cheap.
+    fn daemon_prefs_unchanged(&self) -> bool {
+        let Some(last) = self.daemon_prefs_last_sent.as_ref() else {
+            return false;
+        };
+        last.enable_notifications == self.settings.enable_notifications
+            && last.sound == self.settings.play_notification_sound
+            && last.tray_bubble_mode == self.settings.tray_bubble_mode
+            && last.muted_threads == self.settings.muted_threads
+            && last.hidden_threads.len() == self.settings.hidden_threads.len()
+            && last
+                .hidden_threads
+                .iter()
+                .all(|tid| self.settings.hidden_threads.contains(tid))
+            && last.privacy_blockers.typing == self.settings.block_typing
+            && last.privacy_blockers.delivered == self.settings.block_delivered
+            && last.privacy_blockers.seen == self.settings.block_seen
+            && last.app_locked == self.app_locked
+            && last.hide_when_locked == self.app_lock_config.hide_notifications_when_locked
+            && last.dnd_until == 0
+            && last.preview_hidden_threads == self.preview_hidden_threads()
+    }
+
+    /// Push daemon-owner prefs when they changed (cheap diff; no-op
+    /// otherwise). Each emission bumps the monotonic epoch.
+    ///
+    /// Writers covered by the end-of-frame call in `update_frame`: every
+    /// settings toggle in `modals.rs` (notifications, sound, tray bubble,
+    /// privacy blockers), the app-lock UI writers in `app_lock_ui.rs`
+    /// (lock/unlock, hide-when-locked), and the mute/hidden event handlers in
+    /// this module and `workspace.rs`. `lock_now` and `apply_hide_thread`
+    /// also call it directly so a lock or hide is never a frame late.
+    ///
+    /// Remote mode queues the wire sync for the IPC manager (which resends
+    /// the newest one right after every attach `Hello`); standalone mode
+    /// applies the same process-level path locally.
+    pub(crate) fn sync_daemon_prefs(&mut self) {
+        if !self.daemon_prefs_force && self.daemon_prefs_unchanged() {
+            return;
+        }
+        let prefs = self.build_daemon_prefs();
+        self.daemon_prefs_epoch = self.daemon_prefs_epoch.saturating_add(1).max(1);
+        self.daemon_prefs_last_sent = Some(prefs.clone());
+        self.daemon_prefs_force = false;
+        if self.remote {
+            ipc_client::queue_daemon_prefs(prefs.to_wire_cmd(self.daemon_prefs_epoch));
+        } else {
+            prefs.apply_process_state();
+        }
     }
 
     pub(super) fn is_thread_hidden(&self, tid: &str, presentation_hidden: bool) -> bool {
@@ -5050,6 +5152,7 @@ impl ZaloGuiApp {
         self.thread_list_cache = None;
         self.settings.save();
         self.persist_threads_async();
+        self.sync_daemon_prefs();
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::HideThread {
                 thread_id: tid,
@@ -8291,7 +8394,14 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                     Err(e) => {
-                        let msg = format!("⚠️ Lỗi cấu hình Proxy: {e}");
+                        // Never render a raw proxy URL: it may carry credentials.
+                        let display = if self.settings.proxy_url.trim().is_empty() {
+                            e
+                        } else {
+                            let current = self.settings.proxy_url.trim().to_string();
+                            e.replace(&current, &crate::session::redact_proxy_url(&current))
+                        };
+                        let msg = format!("⚠️ Lỗi cấu hình Proxy: {display}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
                     }
@@ -9048,6 +9158,7 @@ impl ZaloGuiApp {
             self.texture_lru.touch(k);
         }
         self.last_frame_textures = touched;
+        self.sync_daemon_prefs();
     }
 }
 
