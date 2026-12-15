@@ -306,6 +306,10 @@ pub enum WireEvent {
         threads: Vec<Thread>,
         account_uin: String,
         epoch: u64,
+        /// Oldest timestamp (ms) the viewer may keep below the delivered window;
+        /// `None` keeps everything. Serde-defaulted so older frames still decode.
+        #[serde(default)]
+        window_edge_ts: Option<i64>,
     },
     LocalHistoryLoaded {
         request: LocalHistoryRequest,
@@ -482,10 +486,12 @@ impl WireEvent {
                 threads,
                 account_uin,
                 epoch,
+                window_edge_ts,
             } => WireEvent::HistoryThreadsLoaded {
                 threads: threads.clone(),
                 account_uin: account_uin.clone(),
                 epoch: *epoch,
+                window_edge_ts: *window_edge_ts,
             },
             GuiEvent::LocalHistoryLoaded { request, thread } => WireEvent::LocalHistoryLoaded {
                 request: request.clone(),
@@ -778,10 +784,12 @@ impl WireEvent {
                 threads,
                 account_uin,
                 epoch,
+                window_edge_ts,
             } => GuiEvent::HistoryThreadsLoaded {
                 threads,
                 account_uin,
                 epoch,
+                window_edge_ts,
             },
             WireEvent::LocalHistoryLoaded { request, thread } => {
                 GuiEvent::LocalHistoryLoaded { request, thread }
@@ -1863,6 +1871,7 @@ mod tests {
                 threads: vec![sample_thread("t2")],
                 account_uin: "123".to_string(),
                 epoch: 4,
+                window_edge_ts: Some(1_700_000_000_000),
             },
             WireEvent::LocalHistoryLoaded {
                 request: LocalHistoryRequest::new("123", "t1", 4, 1),
@@ -2162,6 +2171,7 @@ mod tests {
                 threads: vec![],
                 account_uin: "123".to_string(),
                 epoch: 4,
+                window_edge_ts: None,
             }
             .account_epoch(),
             Some(("123".to_string(), 4))

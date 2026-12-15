@@ -5813,11 +5813,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 {
                                                     if has_thread_payload {
                                                         delivered_count = delivered_count.max(cnt);
+                                                        let window_edge_ts =
+                                                            crate::history_sync::history_window_edge(
+                                                                db_read_ok
+                                                                    && (current_req.is_group
+                                                                        || is_send2me),
+                                                                raw_db_rows,
+                                                                load_limit,
+                                                                &t.messages,
+                                                            );
                                                         let _ = gui_tx_clone.send(
                                                             GuiEvent::HistoryThreadsLoaded {
                                                                 threads: vec![t],
                                                                 account_uin: uin.clone(),
                                                                 epoch: poll_epoch,
+                                                                window_edge_ts,
                                                             },
                                                         );
                                                     }

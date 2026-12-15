@@ -336,6 +336,35 @@ pub fn compute_local_db_window(have: usize, min_window: usize) -> usize {
     have.saturating_add(300).max(min_window).max(500)
 }
 
+/// Oldest timestamp (ms) a history load may keep the GUI thread down to, or `None` to keep all.
+///
+/// A load reads the newest `load_limit` stored rows. Rows the GUI holds below that window
+/// need not connect to it: a poll can add a days-old block beside the newest page
+/// (`re-notes/02_chat_data.md` §2), and keeping it hid every stored row in between. Only a
+/// full, successful read proves older rows are stored, so only then is the thread trimmed;
+/// "Tải thêm" reads them back in order. Callers pass `db_read_ok && (is_group || Cloud của tôi)`
+/// so plain 1-1 threads, whose rows have no cloud copy, are never trimmed.
+pub fn history_window_edge(
+    db_read_ok: bool,
+    raw_db_rows: usize,
+    load_limit: usize,
+    delivered: &[ChatMessage],
+) -> Option<i64> {
+    if !db_read_ok || raw_db_rows < load_limit {
+        return None;
+    }
+    delivered
+        .iter()
+        .map(|m| crate::clock::normalize_ts_ms(m.ts))
+        .filter(|&ts| ts > 0)
+        .min()
+}
+
+/// Drop rows older than `edge_ts` (from [`history_window_edge`]); rows without a time stay.
+pub fn trim_below_window(messages: &mut Vec<ChatMessage>, edge_ts: i64) {
+    messages.retain(|m| m.ts <= 0 || crate::clock::normalize_ts_ms(m.ts) >= edge_ts);
+}
+
 /// Compute the escalated minimum SQLite window for the next click when a full raw window
 /// (`raw_db_rows >= load_limit`) yielded no additional deduplicated messages (`loaded_len <= have`).
 /// Returns `None` when the window should reset (more messages were delivered or DB is exhausted).
@@ -404,19 +433,16 @@ pub fn decide_history_load_outcome(
 /// Returns `true` when selecting a thread should trigger a one-shot hydration from SQLite
 /// (and cloud for groups / Cloud của tôi).
 ///
-/// `already_hydrated` is tracked separately from `reached_start` so 1-1 DMs with `<= preload_limit`
-/// messages are hydrated once instead of re-triggering on every conversation switch.
+/// Message count is no evidence of hydration: a poll can leave a thread with dozens of rows
+/// around a hole (a stale preview block beside the newest page), and skipping the SQLite read
+/// then hid every stored message in between. `already_hydrated` keeps it to once per session.
 pub fn should_auto_hydrate_thread(
     switched_thread: bool,
     current_len: usize,
-    preload_limit: usize,
     already_hydrated: bool,
     reached_start: bool,
 ) -> bool {
-    (switched_thread || current_len == 0)
-        && current_len <= preload_limit
-        && !already_hydrated
-        && !reached_start
+    (switched_thread || current_len == 0) && !already_hydrated && !reached_start
 }
 
 /// The oldest server message id after a merge, or `None` when the page didn't move the cursor
