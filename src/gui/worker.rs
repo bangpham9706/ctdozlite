@@ -799,6 +799,13 @@ pub enum WorkerCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Switch mic/camera/speaker devices and mic gain during a call (`""` = system default).
+    SetCallDevices {
+        mic: String,
+        camera: String,
+        speaker: String,
+        gain: u32,
+    },
     InviteGroupCallMembers {
         user_ids: Vec<String>,
     },
@@ -7490,6 +7497,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_on_cam,
                         } => {
                             call_bridge.set_media_state(is_on_mic, is_on_cam);
+                            egui_ctx.request_repaint();
+                        }
+                        WorkerCmd::SetCallDevices {
+                            mic,
+                            camera,
+                            speaker,
+                            gain,
+                        } => {
+                            crate::media::apply_call_devices(crate::media::CallDeviceSelection {
+                                mic,
+                                camera,
+                                speaker,
+                                gain,
+                            });
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::InviteGroupCallMembers { user_ids } => {
