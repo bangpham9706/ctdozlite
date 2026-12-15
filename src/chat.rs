@@ -12006,7 +12006,17 @@ pub async fn undo_friend_request(s: &Session, fid: &str) -> Result<Value> {
         COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={enc}")).await?;
-    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let err_msg = dec
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            anyhow::bail!("undo error {code}: {err_msg}");
+        }
+    }
+    Ok(dec)
 }
 
 /// Reject a pending incoming friend request (`/api/friend/reject`, cmd `11428`).
@@ -12027,7 +12037,17 @@ pub async fn reject_friend_request(s: &Session, fid: &str) -> Result<Value> {
         COMMON_PARAMS
     );
     let resp = s.post_form(&url, format!("params={enc}")).await?;
-    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let err_msg = dec
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            anyhow::bail!("reject error {code}: {err_msg}");
+        }
+    }
+    Ok(dec)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

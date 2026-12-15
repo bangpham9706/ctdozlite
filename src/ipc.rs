@@ -440,6 +440,8 @@ pub enum WireEvent {
     TypingEventsReceived(Vec<TypingEvent>),
     SeenEventsReceived(Vec<SeenEvent>),
     StatusUpdate(String),
+    /// Visible toast notice; paired with `GuiEvent::Toast`.
+    Toast(String),
     RefreshFinished {
         threads: usize,
         messages: usize,
@@ -508,6 +510,7 @@ impl WireEvent {
             | WireEvent::TypingEventsReceived(_)
             | WireEvent::SeenEventsReceived(_)
             | WireEvent::StatusUpdate(_)
+            | WireEvent::Toast(_)
             | WireEvent::RefreshFinished { .. }
             | WireEvent::HistoryReachedStart { .. }
             | WireEvent::HistoryLoadFinished { .. }
@@ -1581,6 +1584,7 @@ mod tests {
                 seen_ts: 7,
             }]),
             WireEvent::StatusUpdate("xin chào".to_string()),
+            WireEvent::Toast("thông báo".to_string()),
             WireEvent::RefreshFinished {
                 threads: 3,
                 messages: 42,
@@ -1697,7 +1701,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 29, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
