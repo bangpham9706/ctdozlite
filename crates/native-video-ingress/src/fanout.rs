@@ -1,6 +1,6 @@
 //! Bounded multi-consumer fanout for encoded call video access units.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -25,8 +25,9 @@ pub struct VideoAu {
 
 struct Slot {
     queue: VecDeque<VideoAu>,
-    /// False until the first keyframe: a late subscriber waits for an IDR.
-    armed: bool,
+    /// Stream keys this consumer has seen a keyframe for: a late subscriber
+    /// waits for an IDR per stream, and one stream's IDR never arms another.
+    armed: HashSet<String>,
     /// Set when the receiver is dropped; the slot is reused by later subscribers.
     closed: bool,
 }
@@ -62,7 +63,7 @@ impl VideoFanout {
         let mut slots = lock(&self.inner.slots);
         let slot = Slot {
             queue: VecDeque::new(),
-            armed: false,
+            armed: HashSet::new(),
             closed: false,
         };
         let id = match slots.iter().position(|slot| slot.closed) {
@@ -83,9 +84,10 @@ impl VideoFanout {
 
     /// Delivers one unit to every live consumer.
     ///
-    /// An empty or oversize unit is rejected. A consumer whose queue is full
-    /// loses its backlog and waits for the next keyframe, so a slow consumer
-    /// costs itself frames, never the producer or its peers.
+    /// An empty or oversize unit is rejected. Arming and overflow drops are
+    /// per `stream_key`: a full queue loses only the overflowing stream's
+    /// queued units and disarms only that stream, so a slow consumer costs
+    /// itself frames of that stream, never the producer or its peers.
     pub fn publish(&self, au: VideoAu) {
         if au.data.is_empty() || au.data.len() > MAX_AU_BYTES {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
@@ -96,17 +98,20 @@ impl VideoFanout {
             let mut slots = lock(&self.inner.slots);
             for slot in slots.iter_mut().filter(|slot| !slot.closed) {
                 if au.keyframe {
-                    slot.armed = true;
+                    slot.armed.insert(au.stream_key.clone());
                 }
-                if !slot.armed {
+                if !slot.armed.contains(&au.stream_key) {
                     dropped += 1;
                     continue;
                 }
                 if slot.queue.len() >= self.inner.capacity {
-                    dropped += slot.queue.len() as u64;
-                    slot.queue.clear();
-                    slot.armed = au.keyframe;
-                    if !au.keyframe {
+                    let queued_before = slot.queue.len();
+                    slot.queue.retain(|queued| queued.stream_key != au.stream_key);
+                    dropped += (queued_before - slot.queue.len()) as u64;
+                    slot.armed.remove(&au.stream_key);
+                    if au.keyframe {
+                        slot.armed.insert(au.stream_key.clone());
+                    } else {
                         dropped += 1;
                         continue;
                     }

@@ -5,8 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn au(keyframe: bool, seq: u32) -> VideoAu {
+    au_for("call_remote_video", keyframe, seq)
+}
+
+fn au_for(stream_key: &str, keyframe: bool, seq: u32) -> VideoAu {
     VideoAu {
-        stream_key: "call_remote_video".to_string(),
+        stream_key: stream_key.to_string(),
         data: Arc::new(vec![seq as u8; 4]),
         keyframe,
         seq,
@@ -112,6 +116,53 @@ fn recv_timeout_returns_none_without_traffic() {
     let fanout = VideoFanout::new(2);
     let rx = fanout.subscribe();
     assert!(rx.recv_timeout(Duration::from_millis(20)).is_none());
+}
+
+#[test]
+fn keyframe_arms_only_its_own_stream() {
+    let fanout = VideoFanout::new(8);
+    let rx = fanout.subscribe();
+    fanout.publish(au_for("call_local_video", true, 0));
+    fanout.publish(au_for("call_remote_video", false, 1));
+    fanout.publish(au_for("call_remote_video", true, 2));
+    fanout.publish(au_for("call_remote_video", false, 3));
+    fanout.publish(au_for("call_local_video", false, 4));
+    let received: Vec<(String, u32)> = (0..4)
+        .filter_map(|_| rx.try_recv())
+        .map(|au| (au.stream_key, au.seq))
+        .collect();
+    assert_eq!(
+        received,
+        vec![
+            ("call_local_video".to_string(), 0),
+            ("call_remote_video".to_string(), 2),
+            ("call_remote_video".to_string(), 3),
+            ("call_local_video".to_string(), 4),
+        ],
+        "a local IDR must not arm the remote stream, and vice versa"
+    );
+    assert!(rx.try_recv().is_none());
+    assert_eq!(fanout.dropped(), 1, "only the unarmed remote delta is dropped");
+}
+
+#[test]
+fn overflow_disarms_only_the_overflowing_stream() {
+    let fanout = VideoFanout::new(3);
+    let rx = fanout.subscribe();
+    fanout.publish(au_for("call_local_video", true, 0));
+    fanout.publish(au_for("call_remote_video", true, 1));
+    fanout.publish(au_for("call_remote_video", false, 2));
+    fanout.publish(au_for("call_remote_video", false, 3));
+    fanout.publish(au_for("call_local_video", false, 4));
+    fanout.publish(au_for("call_remote_video", false, 5));
+    fanout.publish(au_for("call_remote_video", true, 6));
+    let received: Vec<u32> = (0..3).filter_map(|_| rx.try_recv()).map(|au| au.seq).collect();
+    assert_eq!(
+        received,
+        vec![0, 4, 6],
+        "remote overflow drops only queued remote units; the local unit stays deliverable"
+    );
+    assert!(rx.try_recv().is_none());
 }
 
 #[test]
