@@ -17,6 +17,34 @@ pub(crate) fn receive_beta_updates() -> bool {
     RECEIVE_BETA_UPDATES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Id -> position index for a thread list, so repeated merges are O(1)
+/// lookups instead of a linear scan per incoming thread. The first
+/// occurrence of an id wins, matching `iter_mut().find(|t| t.id == id)`.
+#[derive(Default)]
+struct ThreadPositions {
+    by_id: std::collections::HashMap<String, usize>,
+}
+
+impl ThreadPositions {
+    fn from_list(list: &[Thread]) -> Self {
+        let mut by_id = std::collections::HashMap::with_capacity(list.len());
+        for (idx, thread) in list.iter().enumerate() {
+            by_id.entry(thread.id.clone()).or_insert(idx);
+        }
+        Self { by_id }
+    }
+
+    fn get(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    fn push(&mut self, list: &mut Vec<Thread>, thread: Thread) {
+        let idx = list.len();
+        self.by_id.entry(thread.id.clone()).or_insert(idx);
+        list.push(thread);
+    }
+}
+
 /// True when `s` belongs to the currently active account in `account_manager::active_uin()`.
 pub(super) fn session_matches_active(s: &Session) -> bool {
     let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
@@ -2961,8 +2989,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             }
                                             if ev.is_chat_ish() {
                                                 let mut ws_threads = Vec::new();
+                                                let mut ws_seen: std::collections::HashSet<String> =
+                                                    std::collections::HashSet::new();
                                                 if let Some(li) = s_snap.login.as_ref() {
                                                     if !li.send2me_id.is_empty() {
+                                                        ws_seen.insert(li.send2me_id.clone());
                                                         ws_threads.push(Thread {
                                                             presentation: Default::default(),
                                                             unread: Default::default(),
@@ -2981,7 +3012,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 if let Ok(known) = KNOWN_THREADS.lock() {
                                                     if known.0 == ws_uin && known.1 == ws_gen {
                                                         for (id, name, is_group) in known.2.iter() {
-                                                            if !ws_threads.iter().any(|t| &t.id == id) {
+                                                            if ws_seen.insert(id.clone()) {
                                                                 ws_threads.push(Thread {
                                                                     presentation: Default::default(),
                                                                     unread: Default::default(),
@@ -4223,6 +4254,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ctx_clone.request_repaint();
 
                                                         let mut list: Vec<Thread> = Vec::new();
+                                                        let mut positions = ThreadPositions::from_list(&list);
                                                         if let Ok(friends) =
                                                             crate::chat::get_friends(&s).await
                                                         {
@@ -4232,10 +4264,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 .map(|ft| ft.id.clone())
                                                                 .collect();
                                                             for ft in friends {
-                                                                if let Some(ex) = list
-                                                                    .iter_mut()
-                                                                    .find(|t| t.id == ft.id)
-                                                                {
+                                                                if let Some(idx) = positions.get(&ft.id) {
+                                                                    let ex = &mut list[idx];
                                                                     crate::chat::adopt_thread_name(
                                                                         ex,
                                                                         ft.name,
@@ -4253,7 +4283,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                         ex.presentation.is_friend = ft.presentation.is_friend;
                                                                     }
                                                                 } else {
-                                                                    list.push(ft);
+                                                                    positions.push(&mut list, ft);
                                                                 }
                                                             }
                                                             if !friend_ids.is_empty() {
@@ -4276,10 +4306,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             crate::chat::get_groups(&s).await
                                                         {
                                                             for gt in groups {
-                                                                if let Some(ex) = list
-                                                                    .iter_mut()
-                                                                    .find(|t| t.id == gt.id)
-                                                                {
+                                                                if let Some(idx) = positions.get(&gt.id) {
+                                                                    let ex = &mut list[idx];
                                                                     if !gt.name.is_empty() {
                                                                         ex.name = gt.name;
                                                                     }
@@ -4292,7 +4320,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
                                                                     ex.is_group = true;
                                                                 } else {
-                                                                    list.push(gt);
+                                                                    positions.push(&mut list, gt);
                                                                 }
                                                             }
                                                         }
@@ -4529,6 +4557,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     for thread in &mut list {
                                         thread.messages = Vec::new();
                                     }
+                                    let mut positions = ThreadPositions::from_list(&list);
                                     let mut errors = Vec::new();
                                     match crate::chat::get_friends(&s).await {
                                         Ok(friends) => {
@@ -4538,7 +4567,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .map(|ft| ft.id.clone())
                                                 .collect();
                                             for ft in friends {
-                                                if let Some(ex) = list.iter_mut().find(|t| t.id == ft.id) {
+                                                if let Some(idx) = positions.get(&ft.id) {
+                                                    let ex = &mut list[idx];
                                                     crate::chat::adopt_thread_name(
                                                         ex,
                                                         ft.name,
@@ -4555,7 +4585,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ex.presentation.is_friend = ft.presentation.is_friend;
                                                     }
                                                 } else {
-                                                    list.push(ft);
+                                                    positions.push(&mut list, ft);
                                                 }
                                             }
                                             if !friend_ids.is_empty() {
@@ -4586,7 +4616,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     match crate::chat::get_groups(&s).await {
                                         Ok(groups) => {
                                             for gt in groups {
-                                                if let Some(ex) = list.iter_mut().find(|t| t.id == gt.id) {
+                                                if let Some(idx) = positions.get(&gt.id) {
+                                                    let ex = &mut list[idx];
                                                     if !gt.name.is_empty() {
                                                         ex.name = gt.name;
                                                     }
@@ -4599,7 +4630,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
                                                     ex.is_group = true;
                                                 } else {
-                                                    list.push(gt);
+                                                    positions.push(&mut list, gt);
                                                 }
                                             }
                                         }
@@ -5015,13 +5046,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &uin_cache,
                                                 crate::store::MessageStore::PRELOAD_MSGS,
                                             );
+                                        let mut positions =
+                                            ThreadPositions::from_list(&updated_threads);
                                         for synced in synced_threads {
-                                            if let Some(existing) =
-                                                updated_threads.iter_mut().find(|x| x.id == synced.id)
-                                            {
-                                                crate::chat::merge_thread_into(existing, synced, false);
+                                            if let Some(idx) = positions.get(&synced.id) {
+                                                crate::chat::merge_thread_into(
+                                                    &mut updated_threads[idx],
+                                                    synced,
+                                                    false,
+                                                );
                                             } else {
-                                                updated_threads.push(synced);
+                                                positions.push(&mut updated_threads, synced);
                                             }
                                         }
                                         crate::chat::save_threads_cache_for(&uin_cache, &updated_threads);
@@ -7733,13 +7768,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 ctx_clone.request_repaint();
 
                                                 let mut list: Vec<Thread> = Vec::new();
+                                                let mut positions = ThreadPositions::from_list(&list);
                                                 if let Ok(friends) =
                                                     crate::chat::get_friends(&s).await
                                                 {
                                                     for ft in friends {
-                                                        if let Some(ex) =
-                                                            list.iter_mut().find(|t| t.id == ft.id)
-                                                        {
+                                                        if let Some(idx) = positions.get(&ft.id) {
+                                                            let ex = &mut list[idx];
                                                             crate::chat::adopt_thread_name(
                                                                 ex,
                                                                 ft.name,
@@ -7754,7 +7789,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             ex.is_group =
                                                                 ex.is_group || ft.is_group;
                                                         } else {
-                                                            list.push(ft);
+                                                            positions.push(&mut list, ft);
                                                         }
                                                     }
                                                 }
@@ -7762,9 +7797,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     crate::chat::get_groups(&s).await
                                                 {
                                                     for gt in groups {
-                                                        if let Some(ex) =
-                                                            list.iter_mut().find(|t| t.id == gt.id)
-                                                        {
+                                                        if let Some(idx) = positions.get(&gt.id) {
+                                                            let ex = &mut list[idx];
                                                             if !gt.name.is_empty() {
                                                                 ex.name = gt.name;
                                                             }
@@ -7777,7 +7811,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             ex.presentation.posting_restricted = gt.presentation.posting_restricted;
                                                             ex.is_group = true;
                                                         } else {
-                                                            list.push(gt);
+                                                            positions.push(&mut list, gt);
                                                         }
                                                     }
                                                 }
@@ -9859,4 +9893,53 @@ fn export_print_page_png_blocking(
     }
 
     Ok((final_name, dest_path.display().to_string()))
+}
+
+#[cfg(test)]
+mod thread_list_index_tests {
+    use super::*;
+
+    fn thread(id: &str) -> Thread {
+        Thread {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn thread_positions_match_naive_find_for_10k_updates() {
+        let mut list: Vec<Thread> = Vec::new();
+        let mut positions = ThreadPositions::from_list(&list);
+        for i in 0..10_000usize {
+            let id = format!("t{}", (i * 37) % 4001);
+            let naive = list.iter().position(|t| t.id == id);
+            if i % 100 == 0 {
+                assert_eq!(positions.get(&id), naive, "step {i}");
+            }
+            if naive.is_none() {
+                positions.push(&mut list, thread(&id));
+            }
+        }
+        let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
+        let mut distinct = std::collections::HashSet::new();
+        for id in &ids {
+            assert!(distinct.insert(*id), "duplicate id {id} in indexed list");
+        }
+        let expected: std::collections::HashSet<String> = (0..10_000usize)
+            .map(|i| format!("t{}", (i * 37) % 4001))
+            .collect();
+        assert_eq!(distinct.len(), expected.len());
+        assert_eq!(ids.len(), expected.len());
+    }
+
+    #[test]
+    fn thread_positions_keep_first_occurrence_for_duplicate_ids() {
+        let mut list = vec![thread("a"), thread("b"), thread("a")];
+        let mut positions = ThreadPositions::from_list(&list);
+        assert_eq!(positions.get("a"), Some(0));
+        assert_eq!(positions.get("b"), Some(1));
+        positions.push(&mut list, thread("a"));
+        assert_eq!(positions.get("a"), Some(0));
+        assert_eq!(list.len(), 4);
+    }
 }

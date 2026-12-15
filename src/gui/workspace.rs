@@ -21,6 +21,34 @@ pub(crate) fn resolve_group_manage_click(is_group: bool, currently_open: bool) -
     }
 }
 
+/// Decorate-sort-undecorate for the sidebar list: pinned first, then newest
+/// presentation timestamp, ties keeping the incoming index order.
+///
+/// The pin flag and timestamp are computed once per thread instead of once per
+/// comparison, and `last_ts` is the presentation timestamp already computed for
+/// display rather than a rescan of the messages vec.
+fn sorted_thread_indices(
+    indices: Vec<usize>,
+    threads: &[Thread],
+    is_pinned: impl Fn(&Thread) -> bool,
+) -> Vec<usize> {
+    let mut decorated: Vec<(bool, i64, usize)> = indices
+        .into_iter()
+        .map(|idx| {
+            let thread = &threads[idx];
+            (
+                is_pinned(thread),
+                normalize_ts_ms(thread.presentation.last_message_ts),
+                idx,
+            )
+        })
+        .collect();
+    decorated.sort_by_key(|&(pinned, ts, idx)| {
+        (std::cmp::Reverse(pinned), std::cmp::Reverse(ts), idx)
+    });
+    decorated.into_iter().map(|(_, _, idx)| idx).collect()
+}
+
 /// Returns `Some(target_bottom_y)` when `chat_scroll` rendered at a stale offset while forced
 /// or stuck to bottom, so the frame discards and re-renders aligned to the bottom.
 pub(crate) fn compute_chat_scroll_resync(
@@ -1701,6 +1729,8 @@ impl ZaloGuiApp {
                         t.id.hash(&mut h);
                         t.preview.hash(&mut h);
                         t.messages.len().hash(&mut h);
+                        t.presentation.pinned.hash(&mut h);
+                        t.presentation.last_message_ts.hash(&mut h);
                     });
                     if let Some(t) = self.threads.get(self.selected_thread_index) {
                         t.id.hash(&mut h);
@@ -1816,40 +1846,19 @@ impl ZaloGuiApp {
                         .map(|(i, _)| i)
                         .collect();
 
-                    filtered_indices.sort_by(|&a, &b| {
-                        let ta = &self.threads[a];
-                        let tb = &self.threads[b];
-                        let a_pinned = ta.presentation.pinned
-                            || self.settings.pinned_threads.contains(&ta.id)
-                            || crate::chat::is_pinned_in_list(
-                                &ta.id,
-                                ta.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        let b_pinned = tb.presentation.pinned
-                            || self.settings.pinned_threads.contains(&tb.id)
-                            || crate::chat::is_pinned_in_list(
-                                &tb.id,
-                                tb.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        if a_pinned != b_pinned {
-                            return b_pinned.cmp(&a_pinned);
-                        }
-                        let ts_a = ta
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        let ts_b = tb
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        ts_b.cmp(&ts_a)
-                    });
+                    filtered_indices = sorted_thread_indices(
+                        filtered_indices,
+                        &self.threads,
+                        |t| {
+                            t.presentation.pinned
+                                || self.settings.pinned_threads.contains(&t.id)
+                                || crate::chat::is_pinned_in_list(
+                                    &t.id,
+                                    t.is_group,
+                                    &self.settings.pinned_threads,
+                                )
+                        },
+                    );
 
                     let msg_hits: crate::gui::MsgHits =
                         if query.chars().count() >= 2 && !pin_query_matched {
@@ -12245,5 +12254,88 @@ impl ZaloGuiApp {
                 self.reminder_modal_open = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_list_sort_tests {
+    use super::*;
+    use crate::chat::SidebarPresentation;
+    use crate::gui::ChatMessage;
+
+    fn thread(id: &str, pinned: bool, ts: i64) -> Thread {
+        Thread {
+            id: id.to_string(),
+            presentation: SidebarPresentation {
+                pinned,
+                last_message_ts: ts,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn decorated_sort_matches_naive_comparator_on_10k_threads() {
+        let threads: Vec<Thread> = (0..10_000)
+            .map(|i| thread(&format!("t{i}"), i % 97 == 0, ((i * 7919) % 10_000) as i64))
+            .collect();
+        let indices: Vec<usize> = (0..threads.len()).collect();
+        let pinned_ids: std::collections::HashSet<String> = (0..10_000)
+            .filter(|i| i % 131 == 0)
+            .map(|i| format!("t{i}"))
+            .collect();
+        let is_pinned = |t: &Thread| t.presentation.pinned || pinned_ids.contains(&t.id);
+        let indexed = sorted_thread_indices(indices.clone(), &threads, is_pinned);
+
+        let mut naive = indices;
+        naive.sort_by(|&a, &b| {
+            let ta = &threads[a];
+            let tb = &threads[b];
+            let a_pinned = ta.presentation.pinned || pinned_ids.contains(&ta.id);
+            let b_pinned = tb.presentation.pinned || pinned_ids.contains(&tb.id);
+            if a_pinned != b_pinned {
+                return b_pinned.cmp(&a_pinned);
+            }
+            let ts_a = normalize_ts_ms(ta.presentation.last_message_ts);
+            let ts_b = normalize_ts_ms(tb.presentation.last_message_ts);
+            ts_b.cmp(&ts_a)
+        });
+        assert_eq!(
+            indexed, naive,
+            "decorated sort must match the naive comparator"
+        );
+    }
+
+    #[test]
+    fn decorated_sort_uses_presentation_ts_not_messages() {
+        let threads = vec![
+            Thread {
+                id: "a".into(),
+                presentation: SidebarPresentation {
+                    last_message_ts: 10,
+                    ..Default::default()
+                },
+                messages: vec![ChatMessage {
+                    ts: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Thread {
+                id: "b".into(),
+                presentation: SidebarPresentation {
+                    last_message_ts: 20,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let sorted = sorted_thread_indices(vec![0, 1], &threads, |_| false);
+        assert_eq!(
+            sorted,
+            vec![1, 0],
+            "presentation timestamp orders, messages do not"
+        );
     }
 }

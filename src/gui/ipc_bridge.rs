@@ -631,15 +631,25 @@ impl SnapshotCache {
     /// Merge incoming threads into the cache the way the GUI merges them
     /// into its list: same-id threads update in place, new ids append.
     fn merge_threads(&mut self, updates: &[Thread]) {
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(self.threads.len());
+        for (idx, thread) in self.threads.iter().enumerate() {
+            positions.entry(thread.id.clone()).or_insert(idx);
+        }
         for incoming in updates {
             // Empty/"0" ids would poison the cache and every snapshot.
             if !valid_thread_id(&incoming.id) {
                 continue;
             }
-            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == incoming.id) {
-                crate::chat::merge_thread_into(existing, incoming.clone(), true);
+            if let Some(&idx) = positions.get(&incoming.id) {
+                crate::chat::merge_thread_into(
+                    &mut self.threads[idx],
+                    incoming.clone(),
+                    true,
+                );
                 continue;
             }
+            positions.insert(incoming.id.clone(), self.threads.len());
             self.threads.push(incoming.clone());
         }
     }
@@ -1972,5 +1982,34 @@ mod tests {
             expired: false,
         };
         assert_eq!(chunk_wire_event(empty).len(), 1);
+    }
+
+    #[test]
+    fn merge_threads_matches_naive_find_on_repeated_updates() {
+        let updates: Vec<Thread> = (0..2_000)
+            .map(|i| thread_with_preview(&format!("t{}", i % 700), i % 5))
+            .collect();
+        let mut cache = SnapshotCache::default();
+        cache.merge_threads(&updates);
+        let mut reference: Vec<Thread> = Vec::new();
+        for incoming in &updates {
+            if !valid_thread_id(&incoming.id) {
+                continue;
+            }
+            if let Some(existing) = reference.iter_mut().find(|t| t.id == incoming.id) {
+                crate::chat::merge_thread_into(existing, incoming.clone(), true);
+            } else {
+                reference.push(incoming.clone());
+            }
+        }
+        let cache_ids: Vec<&str> = cache.threads.iter().map(|t| t.id.as_str()).collect();
+        let reference_ids: Vec<&str> = reference.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            cache_ids, reference_ids,
+            "merge order must match the reference"
+        );
+        for (a, b) in cache.threads.iter().zip(reference.iter()) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
     }
 }
