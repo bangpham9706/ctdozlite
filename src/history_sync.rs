@@ -3164,6 +3164,7 @@ struct SyncV2RunState {
     run_gen: u64,
     inflight: usize,
     imported_count: usize,
+    dropped_count: usize,
 }
 
 static ACTIVE_V2_SYNC_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -3171,6 +3172,7 @@ static SYNC_V2_RUN_STATE: std::sync::Mutex<SyncV2RunState> = std::sync::Mutex::n
     run_gen: 1,
     inflight: 0,
     imported_count: 0,
+    dropped_count: 0,
 });
 static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -3247,6 +3249,7 @@ pub fn reset_sync_v2_imported_count() {
         st.run_gen = st.run_gen.saturating_add(1);
         st.inflight = 0;
         st.imported_count = 0;
+        st.dropped_count = 0;
     }
     SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
     clear_pending_sync_v2_batches(None);
@@ -3355,6 +3358,25 @@ pub fn sync_v2_imported_count() -> usize {
     SYNC_V2_RUN_STATE
         .lock()
         .map(|st| st.imported_count)
+        .unwrap_or(0)
+}
+
+/// Count a Sync V2 batch dropped because its account activation or sync id went stale.
+pub fn record_dropped_sync_v2_batch() -> usize {
+    match SYNC_V2_RUN_STATE.lock() {
+        Ok(mut st) => {
+            st.dropped_count = st.dropped_count.saturating_add(1);
+            st.dropped_count
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Batches dropped as stale since the last account switch.
+pub fn sync_v2_dropped_count() -> usize {
+    SYNC_V2_RUN_STATE
+        .lock()
+        .map(|st| st.dropped_count)
         .unwrap_or(0)
 }
 
@@ -3842,6 +3864,16 @@ pub async fn import_sync_v2_messages(s: &Session, url: &str, is_last: bool) -> R
     import_sync_v2_messages_inner(s, url, None, is_last).await
 }
 
+/// Whether a Sync V2 batch still matches its captured account activation and active sync id.
+fn sync_batch_scope_is_current(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    session: &Session,
+    sync_id: Option<&str>,
+) -> bool {
+    scope.matches_session(session)
+        && sync_id.is_none_or(|sid| active_v2_sync_id().as_deref() == Some(sid))
+}
+
 /// Download and decrypt a Sync V2 message batch (`batchType == 1`) inside `tokio::task::spawn_blocking`,
 /// awaiting `SyncSessionRegistry::wait_for_session_record` (`60 s`) if metadata arrived out-of-order.
 pub(crate) async fn import_sync_v2_messages_inner(
@@ -3850,6 +3882,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
     sync_id: Option<&str>,
     is_last: bool,
 ) -> Result<usize> {
+    let scope = crate::scheduler::ScheduledDispatchScope::capture();
     let session_record = if let Some(sid) = sync_id {
         if SyncSessionRegistry::global()
             .with_session(sid, |_| ())
@@ -3866,11 +3899,28 @@ pub(crate) async fn import_sync_v2_messages_inner(
         Sync2SessionRecord::decode_proto(&current_v2_session()?)?
     };
 
+    if !sync_batch_scope_is_current(&scope, s, sync_id) {
+        record_dropped_sync_v2_batch();
+        crate::logger::log_sync(&format!(
+            "bỏ sync v2 batch: tài khoản hoặc phiên đồng bộ đã đổi (dropped={})",
+            sync_v2_dropped_count()
+        ));
+        return Ok(0);
+    }
+
     let _dl_permit = SYNC_V2_DOWNLOAD_SEM
         .acquire()
         .await
         .map_err(|_| anyhow::anyhow!("sync v2 download semaphore closed"))?;
     let bytes = download_sync_v2_blob_uncapped(s, url).await?;
+    if !sync_batch_scope_is_current(&scope, s, sync_id) {
+        record_dropped_sync_v2_batch();
+        crate::logger::log_sync(&format!(
+            "bỏ sync v2 batch sau khi tải: tài khoản hoặc phiên đồng bộ đã đổi (dropped={})",
+            sync_v2_dropped_count()
+        ));
+        return Ok(0);
+    }
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let origin_uin = uin.clone();
     let origin_epoch = crate::account_manager::account_epoch();
@@ -3884,6 +3934,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
     let noise_map = snapshot_sync_v2_noise_map();
 
     let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
+    let scope_for_persist = scope.clone();
     let (imported, convs) = tokio::task::spawn_blocking(move || -> Result<_> {
         let frames = split_sync_v2_frames(&bytes)?;
         if frames.is_empty() {
@@ -3898,13 +3949,21 @@ pub(crate) async fn import_sync_v2_messages_inner(
             plaintexts.push(plaintext);
         }
         drop(bytes);
-        decode_and_persist_sync_v2_plaintexts_blocking(
-            &uin,
-            &my_name,
-            plaintexts,
-            is_conv_session,
-            &noise_map,
-        )
+        match crate::thread_script::with_current_data_scope(&scope_for_persist, || {
+            decode_and_persist_sync_v2_plaintexts_blocking(
+                &uin,
+                &my_name,
+                plaintexts,
+                is_conv_session,
+                &noise_map,
+            )
+        }) {
+            Some(result) => result,
+            None => {
+                record_dropped_sync_v2_batch();
+                Ok((0, Vec::new()))
+            }
+        }
     })
     .await??;
     drop(_batch_guard);

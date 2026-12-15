@@ -1824,6 +1824,12 @@ pub fn merge_thread_into(
             let existing_msg = &mut target.messages[idx];
             identities.remove(existing_msg, idx);
             existing_msg.merge_reaction_metadata(&msg);
+            if existing_msg.delivery == crate::message_model::DeliveryState::Failed
+                && msg.is_outgoing
+                && server_message_id(&msg).is_some()
+            {
+                existing_msg.delivery = crate::message_model::DeliveryState::ServerAccepted;
+            }
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
             merge_reply_metadata(existing_msg, &msg);
             if msg.is_restored() && !existing_msg.is_restored() {
@@ -1937,7 +1943,11 @@ pub fn merge_thread_into(
     }
     if latest_incoming_ts > 0 {
         for m in target.messages.iter_mut() {
-            if m.is_outgoing && m.ts > 0 && m.ts <= latest_incoming_ts {
+            if m.is_outgoing
+                && m.delivery != crate::message_model::DeliveryState::Failed
+                && m.ts > 0
+                && m.ts <= latest_incoming_ts
+            {
                 m.delivery = crate::message_model::DeliveryState::Read;
             }
         }
@@ -8274,15 +8284,65 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, true).await
+    poll_messages_and_previews(s, state, threads, true, None).await
 }
 
-pub(crate) async fn poll_gui_messages(
+pub(crate) async fn poll_gui_messages_scoped(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
+    scope: &crate::scheduler::ScheduledDispatchScope,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, false).await
+    poll_messages_and_previews(s, state, threads, false, Some(scope)).await
+}
+
+pub(crate) async fn poll_new_messages_scoped(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+    scope: &crate::scheduler::ScheduledDispatchScope,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, true, Some(scope)).await
+}
+
+pub(crate) async fn poll_agent_messages(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+    scope: &crate::scheduler::ScheduledDispatchScope,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, true, Some(scope)).await
+}
+
+/// Reject a poll step whose captured account activation is no longer current.
+fn ensure_dispatch_scope(
+    scope: Option<&crate::scheduler::ScheduledDispatchScope>,
+    s: &Session,
+) -> Result<()> {
+    if let Some(scope) = scope {
+        anyhow::ensure!(
+            scope.matches_session(s),
+            "account data changed while polling"
+        );
+    }
+    Ok(())
+}
+
+/// Persist a polling snapshot only while its original account data still exists.
+///
+/// # Errors
+/// Rejects snapshots invalidated by an account switch or wipe; SQLite failures stay
+/// inside [`persist_account_threads_and_summary`]'s own best-effort contract.
+pub fn persist_polled_threads(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    uin: &str,
+    threads: &[Thread],
+) -> Result<()> {
+    crate::thread_script::with_current_data_scope(scope, || {
+        persist_account_threads_and_summary(uin, threads, false)
+    })
+    .ok_or_else(|| anyhow::anyhow!("account data changed while polling"))?
+    .map(|_| ())
 }
 
 async fn poll_messages_and_previews(
@@ -8290,7 +8350,9 @@ async fn poll_messages_and_previews(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
     preload_group_history: bool,
+    scope: Option<&crate::scheduler::ScheduledDispatchScope>,
 ) -> Result<()> {
+    ensure_dispatch_scope(scope, s)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -8304,6 +8366,7 @@ async fn poll_messages_and_previews(
         let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
             break;
         };
+        ensure_dispatch_scope(scope, s)?;
         merge_previews_for_account(threads, &lp_resp, self_uin.as_deref());
         let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
         let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);
@@ -8315,6 +8378,7 @@ async fn poll_messages_and_previews(
         }
     }
     if let Ok(preview_resp) = get_last_msgs(s, &[]).await {
+        ensure_dispatch_scope(scope, s)?;
         merge_previews_for_account(threads, &preview_resp, self_uin.as_deref());
     }
     prune_invalid_placeholder_threads(threads);
@@ -8331,6 +8395,7 @@ async fn poll_messages_and_previews(
         .collect();
     for chunk in known_ids.chunks(25) {
         if let Ok(preview_resp) = get_last_msgs(s, chunk).await {
+            ensure_dispatch_scope(scope, s)?;
             merge_previews_for_account(threads, &preview_resp, self_uin.as_deref());
         }
     }
@@ -8342,6 +8407,7 @@ async fn poll_messages_and_previews(
             .unwrap_or_default();
         if !send2me_id.is_empty() {
             if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
+                ensure_dispatch_scope(scope, s)?;
                 if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
                     merge_group_history(t, &cm_resp);
                 } else {
@@ -8356,6 +8422,7 @@ async fn poll_messages_and_previews(
             .collect();
         for gid in group_ids {
             if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
+                ensure_dispatch_scope(scope, s)?;
                 if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
                     merge_group_history(t, &cm_resp);
                 }
@@ -8363,10 +8430,15 @@ async fn poll_messages_and_previews(
         }
     }
     resolve_thread_names(s, threads).await;
+    ensure_dispatch_scope(scope, s)?;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
     if let Some(uin) = self_uin.as_deref() {
-        let _ = persist_account_threads_and_summary(uin, threads, false);
+        if let Some(scope) = scope {
+            persist_polled_threads(scope, uin, threads)?;
+        } else {
+            let _ = persist_account_threads_and_summary(uin, threads, false);
+        }
     }
     Ok(())
 }

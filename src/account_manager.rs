@@ -128,6 +128,119 @@ static ACCOUNT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static CREDENTIAL_WIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CREDENTIAL_WIPE_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static LOCAL_DATA_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const LOCAL_DATA_LIFECYCLE_LOCK_FILE: &str = "_history.lifecycle.lock";
+const LOCAL_DATA_WIPE_EPOCH_FILE: &str = "_history.lifecycle";
+
+/// Lock account-owned SQLite access against a local history wipe in this and other processes.
+pub struct LocalDataLifecycleGuard {
+    _thread_guard: std::sync::MutexGuard<'static, ()>,
+    _process_guard: std::fs::File,
+}
+
+/// Acquire the stable per-account process lock before any scoped SQLite operation.
+///
+/// # Errors
+/// Returns an error for unsafe account IDs or an unavailable lock file.
+pub fn lock_local_data_lifecycle(uin: &str) -> Result<LocalDataLifecycleGuard> {
+    lock_local_data_lifecycle_in(Path::new("."), uin)
+}
+
+fn lock_local_data_lifecycle_in(
+    data_dir: &Path,
+    uin: &str,
+) -> Result<LocalDataLifecycleGuard> {
+    anyhow::ensure!(
+        is_safe_uin(uin),
+        "mã tài khoản không hợp lệ cho vòng đời dữ liệu cục bộ"
+    );
+    let thread_guard = LOCAL_DATA_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = accounts_dir_in(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("{uin}{LOCAL_DATA_LIFECYCLE_LOCK_FILE}")))?;
+    lock_file.lock()?;
+    Ok(LocalDataLifecycleGuard {
+        _thread_guard: thread_guard,
+        _process_guard: lock_file,
+    })
+}
+
+/// Capture the account lifecycle generation used to invalidate delayed account-data work.
+///
+/// Odd values mean a wipe is in progress (or crashed mid-wipe), even values mean the
+/// account data is settled. An unsafe or unknown account reads as `0`.
+pub fn local_data_wipe_epoch(uin: &str) -> u64 {
+    local_data_wipe_epoch_in(Path::new("."), uin)
+}
+
+fn local_data_wipe_epoch_in(data_dir: &Path, uin: &str) -> u64 {
+    if !is_safe_uin(uin) {
+        return 0;
+    }
+    match std::fs::read_to_string(
+        accounts_dir_in(data_dir).join(format!("{uin}{LOCAL_DATA_WIPE_EPOCH_FILE}")),
+    ) {
+        Ok(value) => value.trim().parse().unwrap_or(1),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => 1,
+    }
+}
+
+fn bump_local_data_wipe_epoch(data_dir: &Path, uin: &str, wiping: bool) -> Result<()> {
+    let current = local_data_wipe_epoch_in(data_dir, uin);
+    let mut next = current.wrapping_add(1);
+    if (next & 1 != 0) != wiping {
+        next = next.wrapping_add(1);
+    }
+    crate::data_dir::write_private_atomic(
+        &accounts_dir_in(data_dir).join(format!("{uin}{LOCAL_DATA_WIPE_EPOCH_FILE}")),
+        next.to_string().as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Serialize a history wipe with account-owned SQLite operations and invalidate delayed work.
+pub struct LocalDataWipeGuard {
+    _guard: LocalDataLifecycleGuard,
+    uin: String,
+    data_dir: PathBuf,
+}
+
+/// Serialize an account history wipe across threads and processes.
+///
+/// # Errors
+/// Returns an error when the lifecycle lock or generation cannot be persisted.
+pub fn begin_local_data_wipe(uin: &str) -> Result<LocalDataWipeGuard> {
+    begin_local_data_wipe_in(Path::new("."), uin)
+}
+
+fn begin_local_data_wipe_in(data_dir: &Path, uin: &str) -> Result<LocalDataWipeGuard> {
+    let guard = lock_local_data_lifecycle_in(data_dir, uin)?;
+    bump_local_data_wipe_epoch(data_dir, uin, true)?;
+    Ok(LocalDataWipeGuard {
+        _guard: guard,
+        uin: uin.to_string(),
+        data_dir: data_dir.to_path_buf(),
+    })
+}
+
+impl Drop for LocalDataWipeGuard {
+    fn drop(&mut self) {
+        if let Err(error) = bump_local_data_wipe_epoch(&self.data_dir, &self.uin, false) {
+            eprintln!(
+                "could not finish local data generation for {}: {error}",
+                self.uin
+            );
+        }
+    }
+}
 
 /// Acquire the cross-thread lock serializing credential snapshot writes against wipes.
 fn lock_credential_wipe() -> std::sync::MutexGuard<'static, ()> {
@@ -659,10 +772,14 @@ fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
 }
 
 /// Delete a saved account and all of its isolated history/cache/sync files from `<data_dir>/accounts/`.
+///
+/// Account deletion is a local-data lifecycle boundary: the per-account process lock is
+/// held and the wipe generation is bumped so delayed work captured earlier is invalidated.
 pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
+    let _data_wipe = begin_local_data_wipe_in(data_dir, uin)?;
     let dir = accounts_dir_in(data_dir);
     let mut errors = Vec::<String>::new();
 
