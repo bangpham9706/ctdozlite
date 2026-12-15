@@ -6607,7 +6607,7 @@ impl ZaloGuiApp {
                             self.persist_threads_async();
                             if let Some(tx) = WORKER_TX.get() {
                                 for (tid, is_group) in hidden_ids {
-                                    let op_seq = self.begin_thread_flag_op(
+                                    let op_seq = self.begin_thread_flag_op_bulk(
                                         ThreadFlagKind::Hide,
                                         &tid,
                                         ThreadFlagPrev::Hide { hidden: true },

@@ -2892,9 +2892,10 @@ pub struct ZaloGuiApp {
     pending_attachments: Vec<attachments::PendingAttachment>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
-    /// Latest optimistic pin/mark-unread/hide op per flag: sequence plus the
-    /// exact pre-mutation state to restore when the mutation fails.
-    thread_flag_pending: HashMap<(ThreadFlagKind, String), (u64, ThreadFlagPrev)>,
+    /// Latest optimistic pin/mark-unread/hide op per flag: sequence, the exact
+    /// pre-mutation state to restore when the mutation fails, and whether the
+    /// success toast is suppressed because a bulk summary toast covers this op.
+    thread_flag_pending: HashMap<(ThreadFlagKind, String), (u64, ThreadFlagPrev, bool)>,
     /// In-flight media-drawer page requests: `request_id` → drawer temp-state id.
     media_page_requests: HashMap<u64, egui::Id>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
@@ -5171,7 +5172,9 @@ impl ZaloGuiApp {
     /// optimistic update, or restore its exact previous state with a Vietnamese
     /// toast naming the failed action. A snapshot carried by the same event is
     /// applied afterwards, so server truth wins over both. Returns whether the
-    /// event was the newest op for this flag (stale events change nothing).
+    /// event was the newest op for this flag (stale events change nothing). Bulk
+    /// ops registered with suppression skip only the success toast (their caller
+    /// already showed a summary); failure toasts are always shown.
     fn reconcile_thread_flag(
         &mut self,
         ctx: &egui::Context,
@@ -5182,12 +5185,17 @@ impl ZaloGuiApp {
         error: Option<&str>,
         op_seq: u64,
     ) -> bool {
-        let Some(prev) = self.take_thread_flag_op(kind, tid, op_seq) else {
+        let Some((prev, suppress_ok_toast)) =
+            self.take_thread_flag_op(kind, tid, op_seq)
+        else {
             return false;
         };
         if ok {
             if kind == ThreadFlagKind::Hide {
                 self.apply_hidden_flag_state(tid, desired);
+            }
+            if suppress_ok_toast {
+                return true;
             }
             let done = match (kind, desired) {
                 (ThreadFlagKind::Pin, true) => "📌 Đã ghim hội thoại",
@@ -5297,27 +5305,53 @@ impl ZaloGuiApp {
         tid: &str,
         prev: ThreadFlagPrev,
     ) -> u64 {
+        self.begin_thread_flag_op_inner(kind, tid, prev, false)
+    }
+
+    /// Like [`Self::begin_thread_flag_op`], but the caller shows one bulk
+    /// summary toast for the whole batch (ResetAll), so the per-thread success
+    /// toast is suppressed; failure toasts still fire per thread.
+    fn begin_thread_flag_op_bulk(
+        &mut self,
+        kind: ThreadFlagKind,
+        tid: &str,
+        prev: ThreadFlagPrev,
+    ) -> u64 {
+        self.begin_thread_flag_op_inner(kind, tid, prev, true)
+    }
+
+    /// Stash one optimistic op with its success-toast suppression flag.
+    fn begin_thread_flag_op_inner(
+        &mut self,
+        kind: ThreadFlagKind,
+        tid: &str,
+        prev: ThreadFlagPrev,
+        suppress_ok_toast: bool,
+    ) -> u64 {
         let seq = next_thread_flag_op_seq();
         self.thread_flag_pending
-            .insert((kind, tid.to_string()), (seq, prev));
+            .insert((kind, tid.to_string()), (seq, prev, suppress_ok_toast));
         seq
     }
 
-    /// Remove and return the stashed state only when `op_seq` is still the
-    /// newest op for the flag; stale or unknown events return `None`.
+    /// Remove and return the stashed state (and its suppression flag) only when
+    /// `op_seq` is still the newest op for the flag; stale or unknown events
+    /// return `None`.
     fn take_thread_flag_op(
         &mut self,
         kind: ThreadFlagKind,
         tid: &str,
         op_seq: u64,
-    ) -> Option<ThreadFlagPrev> {
+    ) -> Option<(ThreadFlagPrev, bool)> {
         let key = (kind, tid.to_string());
         let is_newest = matches!(
             self.thread_flag_pending.get(&key),
-            Some((seq, _)) if *seq == op_seq
+            Some((seq, ..)) if *seq == op_seq
         );
         if is_newest {
-            self.thread_flag_pending.remove(&key).map(|(_, prev)| prev)
+            self.thread_flag_pending
+                .remove(&key)
+                .map(|(_, prev, suppress_ok_toast)| (prev, suppress_ok_toast))
         } else {
             None
         }

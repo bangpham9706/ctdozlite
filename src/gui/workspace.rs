@@ -5193,7 +5193,7 @@ impl ZaloGuiApp {
                                 .ctx()
                                 .data(|d| d.get_temp(media_db_id))
                                 .unwrap_or_default();
-                            let (shared_photos, oldest_photo) =
+                            let (shared_photos, oldest_photo, stored_appended_photo) =
                                 merge_media_items(shared_photos, &media_db, media_photo_item);
 
                             egui::Frame::none()
@@ -5235,7 +5235,11 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_media { MEDIA_RAM_EXPANDED_CAP } else { 8 };
+                                            let limit = if show_all_media {
+                                                MEDIA_RAM_EXPANDED_CAP + stored_appended_photo
+                                            } else {
+                                                8
+                                            };
                                             let gap = 6.0_f32;
                                             let grid_w = (ui.available_width() - 4.0).max(160.0);
                                             let cell_sz =
@@ -5407,7 +5411,7 @@ impl ZaloGuiApp {
                                 .ctx()
                                 .data(|d| d.get_temp(media_db_id))
                                 .unwrap_or_default();
-                            let (shared_files, oldest_file) =
+                            let (shared_files, oldest_file, stored_appended_file) =
                                 merge_media_items(shared_files, &media_db, media_file_item);
 
                             egui::Frame::none()
@@ -5449,7 +5453,11 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_files { MEDIA_RAM_EXPANDED_CAP } else { 3 };
+                                            let limit = if show_all_files {
+                                                MEDIA_RAM_EXPANDED_CAP + stored_appended_file
+                                            } else {
+                                                3
+                                            };
                                             for (_fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
                                                 shared_files.iter().take(limit)
                                             {
@@ -5622,7 +5630,7 @@ impl ZaloGuiApp {
                                 .ctx()
                                 .data(|d| d.get_temp(media_db_id))
                                 .unwrap_or_default();
-                            let (shared_links, oldest_link) =
+                            let (shared_links, oldest_link, stored_appended_link) =
                                 merge_media_items(shared_links, &media_db, media_link_item);
 
                             egui::Frame::none()
@@ -5664,7 +5672,11 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_links { MEDIA_RAM_EXPANDED_CAP } else { 3 };
+                                            let limit = if show_all_links {
+                                                MEDIA_RAM_EXPANDED_CAP + stored_appended_link
+                                            } else {
+                                                3
+                                            };
                                             for (ltitle, lurl, ldomain, ltime) in
                                                 shared_links.iter().take(limit)
                                             {
@@ -11384,8 +11396,9 @@ impl MediaTabKind {
 /// How many stored rows one "Tải thêm" page reads.
 const MEDIA_PAGE_SIZE: usize = 24;
 
-/// Upper bound of media rows one tab keeps in RAM (and renders expanded); the
-/// SQLite pager below the list serves everything older.
+/// Upper bound of the RAM-built portion of one media tab (and of the expanded
+/// render before stored pages are added); stored pages the user explicitly
+/// loaded through the SQLite pager below the list are appended untruncated.
 const MEDIA_RAM_EXPANDED_CAP: usize = 240;
 
 /// Request ids of asynchronous media pages, so a late
@@ -11555,30 +11568,44 @@ fn media_link_item(m: &ChatMessage) -> Option<(String, String, String, String)> 
 
 /// Merge stored media messages into a RAM-built list, newest first and deduped by
 /// id. RAM entries carry their source message `(ts, id)` so the returned cursor is
-/// the oldest *displayed* item in `(ts DESC, msg_id DESC)` order, never a guess
-/// from the thread's oldest message. The merged list is capped at
-/// [`MEDIA_RAM_EXPANDED_CAP`] so "Xem tất cả" cannot grow without bound.
+/// the oldest item of the pre-truncate merge in `(ts DESC, msg_id DESC)` order,
+/// never a guess from the thread's oldest message. Only the RAM portion is capped
+/// at [`MEDIA_RAM_EXPANDED_CAP`]; stored pages are appended untruncated, so the
+/// cursor advances past the cap and the next page differs instead of refetching
+/// the same page forever. The returned stored-appended count lets the expanded
+/// render take `MEDIA_RAM_EXPANDED_CAP + stored_appended` rows.
 fn merge_media_items<T>(
     ram: Vec<(T, i64, String)>,
     stored: &[crate::store::StoredMessage],
     extract: impl Fn(&ChatMessage) -> Option<T>,
-) -> (Vec<T>, Option<(i64, String)>) {
+) -> (Vec<T>, Option<(i64, String)>, usize) {
     let ram_ids: std::collections::HashSet<String> =
         ram.iter().map(|(_, _, id)| id.clone()).collect();
+    let mut oldest: Option<(i64, String)> =
+        ram.iter().map(|(_, ts, id)| (*ts, id.clone())).min();
     let mut merged: Vec<(T, i64, String)> = ram;
+    merged.truncate(MEDIA_RAM_EXPANDED_CAP);
     let mut seen = std::collections::HashSet::new();
+    let mut stored_appended: usize = 0;
     for sm in stored {
         let msg = chat_message_from_stored(sm.clone());
         if ram_ids.contains(&msg.id) || !seen.insert(msg.id.clone()) {
             continue;
         }
         if let Some(item) = extract(&msg) {
+            let key = (msg.ts, msg.id.clone());
+            if oldest.as_ref().is_none_or(|cur| key < *cur) {
+                oldest = Some(key);
+            }
             merged.push((item, msg.ts, msg.id.clone()));
+            stored_appended += 1;
         }
     }
-    merged.truncate(MEDIA_RAM_EXPANDED_CAP);
-    let oldest = merged.iter().map(|(_, ts, id)| (*ts, id.clone())).min();
-    (merged.into_iter().map(|(item, _, _)| item).collect(), oldest)
+    (
+        merged.into_iter().map(|(item, _, _)| item).collect(),
+        oldest,
+        stored_appended,
+    )
 }
 
 /// Draw one media tab's "Tải thêm từ lịch sử" control.
@@ -12662,28 +12689,70 @@ mod media_merge_tests {
     fn merge_media_items_cursor_is_oldest_displayed_row() {
         let ram = vec![("ram-new".to_string(), 300, "ram-new".to_string())];
         let stored = vec![stored("s0", 200), stored("s1", 199), stored("s2", 198)];
-        let (items, oldest) = merge_media_items(ram, &stored, extract);
+        let (items, oldest, stored_appended) = merge_media_items(ram, &stored, extract);
         assert_eq!(items, vec!["ram-new", "s0", "s1", "s2"]);
         assert_eq!(oldest, Some((198, "s2".to_string())));
+        assert_eq!(stored_appended, 3);
     }
 
     #[test]
     fn merge_media_items_dedupes_against_displayed_ids_only() {
         let ram = vec![("a".to_string(), 10, "a".to_string())];
         let stored = vec![stored("a", 10), stored("b", 9), stored("b", 9)];
-        let (items, oldest) = merge_media_items(ram, &stored, extract);
+        let (items, oldest, stored_appended) = merge_media_items(ram, &stored, extract);
         assert_eq!(items, vec!["a", "b"]);
         assert_eq!(oldest, Some((9, "b".to_string())));
+        assert_eq!(stored_appended, 1);
     }
 
     #[test]
-    fn merge_media_items_caps_the_ram_list() {
-        let stored: Vec<_> = (0..(MEDIA_RAM_EXPANDED_CAP as i64 + 10))
+    fn merge_media_items_caps_only_the_ram_portion() {
+        let ram: Vec<_> = (0..(MEDIA_RAM_EXPANDED_CAP as i64 + 10))
+            .map(|i| (format!("r{i}"), 2000 - i, format!("r{i}")))
+            .collect();
+        let stored: Vec<_> = (0..10)
             .map(|i| stored(&format!("s{i}"), 1000 - i))
             .collect();
-        let (items, oldest) = merge_media_items(Vec::new(), &stored, extract);
-        assert_eq!(items.len(), MEDIA_RAM_EXPANDED_CAP);
-        let last = MEDIA_RAM_EXPANDED_CAP as i64 - 1;
-        assert_eq!(oldest, Some((1000 - last, format!("s{last}"))));
+        let (items, oldest, stored_appended) = merge_media_items(ram, &stored, extract);
+        assert_eq!(items.len(), MEDIA_RAM_EXPANDED_CAP + 10);
+        assert_eq!(items[MEDIA_RAM_EXPANDED_CAP - 1], "r239");
+        assert_eq!(items[MEDIA_RAM_EXPANDED_CAP], "s0");
+        assert_eq!(stored_appended, 10);
+        assert_eq!(oldest, Some((991, "s9".to_string())));
+    }
+
+    #[test]
+    fn merge_media_items_cursor_advances_past_cap_across_pages() {
+        let universe: Vec<_> = (0..300)
+            .map(|i| stored(&format!("s{i}"), 1000 - i))
+            .collect();
+        let mut fetched: Vec<crate::store::StoredMessage> = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        for page_no in 0..3 {
+            let page: Vec<_> = universe
+                .iter()
+                .filter(|row| {
+                    cursor.as_ref().is_none_or(|(ts, id)| (row.ts, &row.msg_id) < (*ts, id))
+                })
+                .take(120)
+                .cloned()
+                .collect();
+            assert!(!page.is_empty());
+            if page_no == 2 {
+                assert_eq!(page[0].msg_id, "s240");
+            }
+            fetched.extend(page);
+            let (items, oldest, stored_appended) =
+                merge_media_items(Vec::new(), &fetched, extract);
+            assert_eq!(items.len(), fetched.len());
+            assert_eq!(stored_appended, fetched.len());
+            assert_ne!(oldest, cursor);
+            cursor = oldest;
+            if fetched.len() == MEDIA_RAM_EXPANDED_CAP {
+                assert_eq!(cursor, Some((761, "s239".to_string())));
+            }
+        }
+        assert_eq!(fetched.len(), 300);
+        assert_eq!(cursor, Some((701, "s299".to_string())));
     }
 }
