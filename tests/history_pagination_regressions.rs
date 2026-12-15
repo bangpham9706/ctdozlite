@@ -1,8 +1,8 @@
 use zalo_rust::chat::{ChatMessage, Thread, VanishSetting};
 use zalo_rust::history_sync::{
-    compute_local_db_window, decide_history_load_outcome, is_server_msg_id,
+    compute_local_db_window, decide_history_load_outcome, history_window_edge, is_server_msg_id,
     next_cloud_page_action, next_escalated_db_window, oldest_server_msg_id,
-    should_auto_hydrate_thread, CloudPageAction, HistoryLoadOutcome,
+    should_auto_hydrate_thread, trim_below_window, CloudPageAction, HistoryLoadOutcome,
 };
 use zalo_rust::store::{persist_received_messages, MessageStore, StoredMessage, StoredThread};
 
@@ -211,24 +211,21 @@ fn decide_history_load_outcome_uses_raw_rows_for_local_exhaustion_and_silences_d
 
 #[test]
 fn should_auto_hydrate_thread_hydrates_dm_once_then_stops_on_subsequent_clicks() {
-    let preload = MessageStore::PRELOAD_MSGS;
     // First time opening a 1-1 DM with <= 20 messages triggers one-shot hydration.
-    assert!(should_auto_hydrate_thread(true, 12, preload, false, false));
+    assert!(should_auto_hydrate_thread(true, 12, false, false));
     // Once recorded in `hydrated_threads`, clicking back and forth does not re-trigger,
     // even though 1-1 DMs do not set `history_reached_start`.
-    assert!(!should_auto_hydrate_thread(true, 12, preload, true, false));
+    assert!(!should_auto_hydrate_thread(true, 12, true, false));
     // Even for an empty thread, `already_hydrated = true` prevents infinite loops.
-    assert!(!should_auto_hydrate_thread(true, 0, preload, true, false));
-    // Threads already past PRELOAD_MSGS do not auto-hydrate on switch.
-    assert!(!should_auto_hydrate_thread(
-        true,
-        preload + 1,
-        preload,
-        false,
-        false
-    ));
+    assert!(!should_auto_hydrate_thread(true, 0, true, false));
     // Threads marked reached_start do not auto-hydrate.
-    assert!(!should_auto_hydrate_thread(true, 12, preload, false, true));
+    assert!(!should_auto_hydrate_thread(true, 12, false, true));
+}
+
+#[test]
+fn should_auto_hydrate_thread_hydrates_first_open_past_preload_count() {
+    let poll_hole_len = MessageStore::PRELOAD_MSGS + 50;
+    assert!(should_auto_hydrate_thread(true, poll_hole_len, false, false));
 }
 
 #[test]
@@ -297,4 +294,77 @@ fn history_persist_preserves_stored_vanish_and_read_point() {
     );
     assert_eq!(reloaded.unread.last_seen_id.as_deref(), Some("999999"));
     assert_eq!(reloaded.messages.len(), 1);
+}
+
+const BASE_TS: i64 = 1_700_000_000_000;
+
+fn row(i: i64) -> ChatMessage {
+    ChatMessage {
+        id: format!("{}", 10_000 + i),
+        text: format!("{}", 10_000 + i),
+        ts: BASE_TS + i * 1000,
+        ..Default::default()
+    }
+}
+
+/// 1500 stored rows; the GUI holds the newest 50 plus a stale block of the oldest 20.
+/// Hydrating the newest window, merging and trimming must leave exactly `load_limit`
+/// contiguous newest rows, with the stale block gone.
+#[test]
+fn history_load_trims_a_stale_block_held_below_the_window() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    for i in 1..=1500_i64 {
+        let id = format!("{}", 10_000 + i);
+        store
+            .upsert_message(&sample_stored_msg("g1", &id, &id, BASE_TS + i * 1000))
+            .unwrap();
+    }
+    let mut held = Thread {
+        id: "g1".into(),
+        is_group: true,
+        messages: (1..=20).chain(1451..=1500).map(row).collect(),
+        ..Default::default()
+    };
+    let load_limit = compute_local_db_window(held.messages.len(), 0);
+    let mut loaded = Thread {
+        id: "g1".into(),
+        is_group: true,
+        ..Default::default()
+    };
+    let raw = store.hydrate_single_thread(&mut loaded, load_limit).unwrap();
+    let edge = history_window_edge(true, raw, load_limit, &loaded.messages).unwrap();
+    zalo_rust::chat::merge_thread_into(&mut held, loaded, true);
+    trim_below_window(&mut held.messages, edge);
+    assert_eq!(held.messages.len(), load_limit);
+    assert_eq!(held.messages.first().unwrap().id, row(1001).id);
+    assert_eq!(held.messages.last().unwrap().id, row(1500).id);
+}
+
+#[test]
+fn history_window_edge_only_trusts_a_full_successful_read() {
+    let delivered = [row(5), row(3), ChatMessage::default()];
+    assert_eq!(
+        history_window_edge(true, 500, 500, &delivered),
+        Some(row(3).ts)
+    );
+    assert_eq!(history_window_edge(false, 500, 500, &delivered), None);
+    assert_eq!(history_window_edge(true, 499, 500, &delivered), None);
+    assert_eq!(history_window_edge(true, 500, 500, &[]), None);
+}
+
+#[test]
+fn trim_below_window_keeps_untimed_rows_and_reads_seconds_as_milliseconds() {
+    let untimed = ChatMessage {
+        id: "pending".into(),
+        ..Default::default()
+    };
+    let legacy_seconds = ChatMessage {
+        id: "legacy".into(),
+        ts: (BASE_TS + 10_000) / 1000,
+        ..Default::default()
+    };
+    let mut messages = vec![row(1), untimed, legacy_seconds, row(20)];
+    trim_below_window(&mut messages, BASE_TS + 10_000);
+    let ids: Vec<_> = messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["pending", "legacy", row(20).id.as_str()]);
 }

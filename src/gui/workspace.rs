@@ -2983,7 +2983,6 @@ impl ZaloGuiApp {
                         let needs_history = crate::history_sync::should_auto_hydrate_thread(
                             switched_thread,
                             current_len,
-                            crate::store::MessageStore::PRELOAD_MSGS,
                             self.hydrated_threads.contains(&tid)
                                 || self.hydrating_threads.contains(&tid),
                             self.history_reached_start.contains(&tid),
