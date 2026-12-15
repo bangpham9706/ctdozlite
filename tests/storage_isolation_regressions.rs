@@ -160,7 +160,7 @@ fn schema_v8_migration_heals_duplicates_and_bad_senders() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 9);
+    assert_eq!(user_ver, 11);
 
     let msgs = store.messages_for("995144610173421775", 50).unwrap();
     assert_eq!(

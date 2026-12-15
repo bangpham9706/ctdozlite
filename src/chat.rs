@@ -1942,13 +1942,72 @@ pub fn merge_thread_into(
     }
 }
 
+/// Hashed identity key of one thread for the linear dedupe index.
+///
+/// Every key is a superset of one match path in [`threads_represent_same_contact`],
+/// so a lookup can only return candidates that the full predicate then confirms.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum DedupeKey {
+    Id(String),
+    Cloud,
+    Avatar(bool, String),
+}
+
+impl DedupeKey {
+    /// Keys a thread is registered under and looked up by: current id, the
+    /// singleton "Cloud của tôi" contact, and the stable avatar filename.
+    fn for_thread(t: &Thread) -> Vec<Self> {
+        let mut keys = Vec::with_capacity(3);
+        if !t.id.is_empty() {
+            keys.push(Self::Id(t.id.clone()));
+        }
+        if !t.is_group && t.name.contains("Cloud của tôi") {
+            keys.push(Self::Cloud);
+        }
+        if let Some(k) = avatar_file_key(t.avatar.as_deref()) {
+            if !k.contains("default") {
+                keys.push(Self::Avatar(t.is_group, k));
+            }
+        }
+        keys
+    }
+}
+
+/// True when `t`'s id is authoritative, counting the `g<gid>` wire form of group ids.
+fn is_authoritative(auth: &std::collections::HashSet<String>, t: &Thread) -> bool {
+    auth.contains(&t.id) || (t.is_group && auth.contains(&group_wire_id(&t.id)))
+}
+
+/// Same decision as the former linear `find` closure in [`deduplicate_threads`].
+fn dedupe_entry_matches(
+    existing: &Thread,
+    incoming: &Thread,
+    authoritative_ids: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    if existing.id == incoming.id {
+        return true;
+    }
+    if let Some(auth) = authoritative_ids {
+        if is_authoritative(auth, existing) && is_authoritative(auth, incoming) {
+            return false;
+        }
+    }
+    threads_represent_same_contact(existing, incoming)
+}
+
 /// Deduplicate `threads` in-place, merging entries that represent the same contact/group
 /// (by `id`, avatar hash, or non-generic display name) and preserving the authoritative/newer `id`.
+///
+/// Single pass with a keyed index: the first already-merged entry that matches wins,
+/// exactly as the former linear scan did, but without rescanning every merged entry.
 pub fn deduplicate_threads(
     threads: &mut Vec<Thread>,
     authoritative_ids: Option<&std::collections::HashSet<String>>,
 ) {
     let mut merged: Vec<Thread> = Vec::with_capacity(threads.len());
+    let mut keys_by_index: Vec<Vec<DedupeKey>> = Vec::with_capacity(threads.len());
+    let mut index: std::collections::HashMap<DedupeKey, std::collections::BTreeSet<usize>> =
+        std::collections::HashMap::new();
     for mut t in threads.drain(..) {
         if t.id.is_empty() || t.id == "0" {
             continue;
@@ -1968,34 +2027,52 @@ pub fn deduplicate_threads(
                 t.time = newest.time.clone();
             }
         }
-        let is_auth = |auth: &std::collections::HashSet<String>, tid: &str, is_grp: bool| {
-            auth.contains(tid) || (is_grp && auth.contains(&group_wire_id(tid)))
-        };
-        if let Some(existing) = merged.iter_mut().find(|e| {
-            if e.id == t.id {
-                return true;
+        let lookup = DedupeKey::for_thread(&t);
+        let mut candidates: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for key in &lookup {
+            if let Some(indices) = index.get(key) {
+                candidates.extend(indices.iter().copied());
             }
-            if let Some(auth) = authoritative_ids {
-                if is_auth(auth, &e.id, e.is_group) && is_auth(auth, &t.id, t.is_group) {
-                    return false;
-                }
-            }
-            threads_represent_same_contact(e, &t)
-        }) {
+        }
+        let found = candidates
+            .into_iter()
+            .find(|&idx| dedupe_entry_matches(&merged[idx], &t, authoritative_ids));
+        if let Some(idx) = found {
             let incoming_auth = if let Some(auth) = authoritative_ids {
-                is_auth(auth, &t.id, t.is_group) && !is_auth(auth, &existing.id, existing.is_group)
+                is_authoritative(auth, &t) && !is_authoritative(auth, &merged[idx])
             } else {
                 // In cache order, later entries or entries with newer avatar URL timestamps come from newer sessions
                 let t_time = avatar_url_time(t.avatar.as_deref());
-                let e_time = avatar_url_time(existing.avatar.as_deref());
+                let e_time = avatar_url_time(merged[idx].avatar.as_deref());
                 if t_time != e_time {
                     t_time > e_time
                 } else {
                     true
                 }
             };
-            merge_thread_into(existing, t, incoming_auth);
+            merge_thread_into(&mut merged[idx], t, incoming_auth);
+            for key in std::mem::take(&mut keys_by_index[idx]) {
+                let now_empty = if let Some(indices) = index.get_mut(&key) {
+                    indices.remove(&idx);
+                    indices.is_empty()
+                } else {
+                    false
+                };
+                if now_empty {
+                    index.remove(&key);
+                }
+            }
+            let fresh_keys = DedupeKey::for_thread(&merged[idx]);
+            for key in &fresh_keys {
+                index.entry(key.clone()).or_default().insert(idx);
+            }
+            keys_by_index[idx] = fresh_keys;
         } else {
+            let idx = merged.len();
+            for key in &lookup {
+                index.entry(key.clone()).or_default().insert(idx);
+            }
+            keys_by_index.push(lookup);
             merged.push(t);
         }
     }
@@ -2082,6 +2159,231 @@ pub fn with_account_storage_lock<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Opt-in startup phase tracing (`CTDOZLITE_STARTUP_TRACE=1`).
+///
+/// Emits one stable, machine-greppable stderr line per phase:
+/// `[startup-trace] phase=<name> ms=<millis>`, where `ms` is the time since
+/// [`init_from_env`] ran at process start (a milestone timestamp, so the four
+/// lines form a comparable startup timeline). Nothing is emitted when the
+/// flag is off; every phase boundary costs one cached bool check.
+pub mod startup_trace {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// One startup milestone, in emission order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Phase {
+        SessionLoad,
+        Ingest,
+        Hydrate,
+        FirstFrame,
+    }
+
+    impl Phase {
+        /// Every phase the trace knows, in emission order.
+        pub const ALL: [Phase; 4] = [
+            Phase::SessionLoad,
+            Phase::Ingest,
+            Phase::Hydrate,
+            Phase::FirstFrame,
+        ];
+
+        /// Stable machine-readable phase name used in trace lines.
+        pub fn name(self) -> &'static str {
+            match self {
+                Phase::SessionLoad => "session_load",
+                Phase::Ingest => "ingest",
+                Phase::Hydrate => "hydrate",
+                Phase::FirstFrame => "first_frame",
+            }
+        }
+    }
+
+    /// Prefix shared by every startup trace line.
+    pub const PREFIX: &str = "[startup-trace]";
+
+    /// The exact trace line for `phase` reached after `ms` milliseconds.
+    pub fn format_line(phase: Phase, ms: u128) -> String {
+        let name = phase.name();
+        format!("{PREFIX} phase={name} ms={ms}")
+    }
+
+    /// Whether a `CTDOZLITE_STARTUP_TRACE` value enables the trace; only `1` does.
+    pub fn parse_enabled(value: Option<&str>) -> bool {
+        matches!(value, Some("1"))
+    }
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+
+    fn read_flag() -> bool {
+        parse_enabled(std::env::var("CTDOZLITE_STARTUP_TRACE").ok().as_deref())
+    }
+
+    /// Parse the env flag once at startup; later reads reuse the cached value.
+    pub fn init_from_env() -> bool {
+        let _ = STARTED.set(Instant::now());
+        *ENABLED.get_or_init(read_flag)
+    }
+
+    /// The cached flag (`false` unless [`init_from_env`] ran or the env var is set).
+    pub fn enabled() -> bool {
+        *ENABLED.get_or_init(read_flag)
+    }
+
+    /// Record `phase` on the startup timeline; a no-op when the trace is off.
+    pub fn mark(phase: Phase) {
+        if !enabled() {
+            return;
+        }
+        let started = *STARTED.get_or_init(Instant::now);
+        eprintln!("{}", format_line(phase, started.elapsed().as_millis()));
+    }
+}
+
+#[cfg(test)]
+mod startup_trace_tests {
+    use super::startup_trace::{format_line, parse_enabled, Phase};
+
+    #[test]
+    fn startup_trace_lines_are_stable_for_every_phase() {
+        let expected = [
+            (
+                Phase::SessionLoad,
+                "[startup-trace] phase=session_load ms=7",
+            ),
+            (Phase::Ingest, "[startup-trace] phase=ingest ms=7"),
+            (Phase::Hydrate, "[startup-trace] phase=hydrate ms=7"),
+            (Phase::FirstFrame, "[startup-trace] phase=first_frame ms=7"),
+        ];
+        for (phase, line) in expected {
+            assert_eq!(format_line(phase, 7), line);
+        }
+        let names: Vec<&str> = Phase::ALL.iter().map(|phase| phase.name()).collect();
+        assert_eq!(names, ["session_load", "ingest", "hydrate", "first_frame"]);
+    }
+
+    #[test]
+    fn startup_trace_flag_accepts_only_one() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("1")));
+    }
+}
+static SNAPSHOT_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const SNAPSHOT_NOTICE_CAP: usize = 8;
+
+fn push_snapshot_notice(message: String) {
+    if let Ok(mut notices) = SNAPSHOT_NOTICES.lock() {
+        if notices.len() >= SNAPSHOT_NOTICE_CAP {
+            notices.remove(0);
+        }
+        notices.push(message);
+    }
+}
+
+/// Drain queued quarantine notices so the GUI can toast them (or the TUI print them).
+pub fn take_snapshot_notices() -> Vec<String> {
+    SNAPSHOT_NOTICES
+        .lock()
+        .map(|mut notices| std::mem::take(&mut *notices))
+        .unwrap_or_default()
+}
+
+/// Preserve a corrupt snapshot under `<name>.corrupt-<unix_ts>` instead of deleting it.
+///
+/// The original bytes stay untouched, an existing quarantine file is never
+/// overwritten (a numeric suffix is added on collision), and the source path is
+/// gone afterwards so startup can continue without it.
+pub fn quarantine_corrupt_snapshot(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    quarantine_corrupt_snapshot_at(path, crate::login::unix_now())
+}
+
+fn quarantine_corrupt_snapshot_at(
+    path: &std::path::Path,
+    unix_ts: i64,
+) -> Option<std::path::PathBuf> {
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    for attempt in 0..1000u32 {
+        let candidate = if attempt == 0 {
+            format!("{file_name}.corrupt-{unix_ts}")
+        } else {
+            format!("{file_name}.corrupt-{unix_ts}-{attempt}")
+        };
+        let target = path.with_file_name(candidate);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        match std::fs::rename(path, &target) {
+            Ok(()) => {
+                crate::logger::log_error(
+                    "chat::quarantine_snapshot",
+                    &format!("corrupt snapshot preserved at {}", target.display()),
+                );
+                push_snapshot_notice(format!(
+                    "Bản lưu hội thoại bị hỏng đã được giữ lại tại {}",
+                    target.display()
+                ));
+                return Some(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                crate::logger::log_error("chat::quarantine_snapshot", &err.to_string());
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Parse a thread snapshot; a corrupt file is quarantined and treated as absent
+/// so startup falls back to SQLite instead of failing.
+fn parse_thread_snapshot_or_quarantine(
+    path: &std::path::Path,
+    text: &str,
+) -> Option<Vec<Thread>> {
+    match serde_json::from_str::<Vec<Thread>>(text) {
+        Ok(threads) => Some(threads),
+        Err(err) => {
+            crate::logger::log_error(
+                "chat::load_threads_cache",
+                &format!("snapshot parse failed: {err}"),
+            );
+            quarantine_corrupt_snapshot(path);
+            None
+        }
+    }
+}
+
+/// Ingest one startup snapshot source; a corrupt source is quarantined and
+/// reported as absent instead of aborting startup. Returns the restored
+/// summaries together with the number of carried messages.
+fn ingest_snapshot_or_quarantine(
+    store: &mut crate::store::MessageStore,
+    source: &std::path::Path,
+) -> anyhow::Result<Option<(Vec<Thread>, usize)>> {
+    match std::fs::File::open(source) {
+        Ok(file) => match store.ingest_startup_snapshot_counted(file) {
+            Ok(ingested) => Ok(Some(ingested)),
+            Err(err) => {
+                crate::logger::log_error(
+                    "chat::load_gui_thread_summaries",
+                    &err.to_string(),
+                );
+                if quarantine_corrupt_snapshot(source).is_some() {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub(crate) fn has_saved_account_snapshots() -> bool {
     let Ok(entries) = std::fs::read_dir("accounts") else {
         return false;
@@ -2098,7 +2400,9 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
         return with_account_storage_lock(|| {
             let acc_path = crate::account_manager::threads_snapshot_path(uin);
             if let Ok(text) = std::fs::read_to_string(&acc_path) {
-                if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
+                if let Some(mut threads) =
+                    parse_thread_snapshot_or_quarantine(std::path::Path::new(&acc_path), &text)
+                {
                     deduplicate_threads(&mut threads, None);
                     repair_poll_notices(&mut threads);
                     prune_invalid_placeholder_threads(&mut threads);
@@ -2113,7 +2417,10 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
     }
     if std::path::Path::new("session.json").exists() {
         if let Ok(text) = std::fs::read_to_string("threads_cache.json") {
-            if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
+            if let Some(mut threads) = parse_thread_snapshot_or_quarantine(
+                std::path::Path::new("threads_cache.json"),
+                &text,
+            ) {
                 deduplicate_threads(&mut threads, None);
                 repair_poll_notices(&mut threads);
                 prune_invalid_placeholder_threads(&mut threads);
@@ -2146,26 +2453,120 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
 
         let mut summaries = Vec::new();
         let mut has_pending = false;
+        let mut pending_messages = 0usize;
         for (source, importing) in [(&pending, true), (&snapshot, false)] {
-            match std::fs::File::open(source) {
-                Ok(file) => {
-                    summaries.extend(store.ingest_startup_snapshot(file)?);
-                    has_pending |= importing;
+            if let Some((threads, carried_messages)) = ingest_snapshot_or_quarantine(&mut store, source)? {
+                summaries.extend(threads);
+                has_pending |= importing;
+                if importing {
+                    pending_messages = carried_messages;
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
             }
         }
+        startup_trace::mark(startup_trace::Phase::Ingest);
 
         store.hydrate_gui_thread_summaries(&mut summaries, cloud_id)?;
+        startup_trace::mark(startup_trace::Phase::Hydrate);
         prune_invalid_placeholder_threads(&mut summaries);
         if has_pending {
-            let compact = serde_json::to_vec(&summaries)?;
-            crate::data_dir::write_private_atomic(&snapshot, &compact)?;
-            std::fs::remove_file(pending)?;
+            commit_startup_snapshot(&snapshot, &pending, &summaries, pending_messages)?;
         }
         Ok(summaries)
     })
+}
+
+/// Finish a pending startup import.
+///
+/// The snapshot is rewritten only when the pending file actually carried
+/// messages; a metadata-only pending import leaves the snapshot bytes and
+/// mtime untouched. The pending marker is cleared either way once the import
+/// committed, since the SQLite store already holds every imported thread.
+fn commit_startup_snapshot(
+    snapshot: &std::path::Path,
+    pending: &std::path::Path,
+    summaries: &[Thread],
+    pending_messages: usize,
+) -> anyhow::Result<()> {
+    if pending_messages > 0 {
+        let compact = serde_json::to_vec(summaries)?;
+        crate::data_dir::write_private_atomic(snapshot, &compact)?;
+    }
+    std::fs::remove_file(pending)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod startup_snapshot_tests {
+    use super::*;
+
+    fn temp_snapshot_dir(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_startup_snapshot_{tag}_{}_{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixed_mtime(path: &std::path::Path, at: std::time::SystemTime) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    fn summary(id: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            name: format!("Thread {id}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn startup_snapshot_rewrite_is_skipped_without_pending_messages() {
+        let dir = temp_snapshot_dir("skip");
+        let snapshot = dir.join("100_threads.json");
+        let pending = dir.join("100_threads.startup-migration");
+        let original = b"[{\"id\":\"old\"}]".to_vec();
+        std::fs::write(&snapshot, &original).unwrap();
+        let untouched =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fixed_mtime(&snapshot, untouched);
+        let summaries = vec![summary("new")];
+
+        for _ in 0..2 {
+            std::fs::write(&pending, b"[]").unwrap();
+            commit_startup_snapshot(&snapshot, &pending, &summaries, 0).unwrap();
+            assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+            assert_eq!(
+                std::fs::metadata(&snapshot).unwrap().modified().unwrap(),
+                untouched
+            );
+            assert!(!pending.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_snapshot_rewrite_commits_pending_messages() {
+        let dir = temp_snapshot_dir("commit");
+        let snapshot = dir.join("100_threads.json");
+        let pending = dir.join("100_threads.startup-migration");
+        std::fs::write(&snapshot, b"[]").unwrap();
+        std::fs::write(&pending, b"[{\"id\":\"old\"}]").unwrap();
+        let summaries = vec![summary("one"), summary("two")];
+
+        commit_startup_snapshot(&snapshot, &pending, &summaries, 3).unwrap();
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            serde_json::to_vec(&summaries).unwrap()
+        );
+        assert!(!pending.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// Notice text for a `group.poll` event, from the localized template Zalo sends in
@@ -2416,10 +2817,16 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
 
     // Merge user groups (`getlg/v4` + `getmg-v2`) into threads list, upgrading any placeholder group names
     if let Ok(mut groups) = get_groups(s).await {
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(threads.len());
+        for (idx, thread) in threads.iter().enumerate() {
+            positions.entry(thread.id.clone()).or_insert(idx);
+        }
         for g in groups.drain(..) {
-            if let Some(existing) = threads.iter_mut().find(|t| t.id == g.id) {
-                merge_thread_into(existing, g, true);
+            if let Some(&idx) = positions.get(&g.id) {
+                merge_thread_into(&mut threads[idx], g, true);
             } else {
+                positions.insert(g.id.clone(), threads.len());
                 threads.push(g);
             }
         }
@@ -6993,6 +7400,97 @@ pub(crate) fn build_recall_payload(
 mod recall_payload_tests {
     use super::*;
 
+    static NOTICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn quarantine_renames_corrupt_snapshot_and_preserves_bytes() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_threads.json");
+        let original = b"{not a snapshot";
+        std::fs::write(&path, original).unwrap();
+        let _ = take_snapshot_notices();
+
+        let quarantined = quarantine_corrupt_snapshot(&path).unwrap();
+
+        assert!(!path.exists());
+        assert!(quarantined
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(".corrupt-"));
+        assert_eq!(std::fs::read(&quarantined).unwrap(), original);
+        let notices = take_snapshot_notices();
+        assert!(notices.iter().any(|n| n.contains("giữ lại")));
+    }
+
+    #[test]
+    fn quarantine_never_overwrites_an_existing_quarantine_file() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_threads.json");
+        let reserved = dir.path().join("123_threads.json.corrupt-1700000000");
+        std::fs::write(&reserved, b"older quarantine").unwrap();
+
+        std::fs::write(&path, b"first").unwrap();
+        let first = quarantine_corrupt_snapshot_at(&path, 1_700_000_000).unwrap();
+        std::fs::write(&path, b"second").unwrap();
+        let second = quarantine_corrupt_snapshot_at(&path, 1_700_000_000).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&reserved).unwrap(), b"older quarantine");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+    }
+
+    #[test]
+    fn corrupt_thread_snapshot_is_quarantined_and_treated_as_absent() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_threads.json");
+        std::fs::write(&path, b"[broken").unwrap();
+        assert!(parse_thread_snapshot_or_quarantine(&path, "[broken").is_none());
+        assert!(!path.exists());
+        assert!(dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-")));
+
+        let valid = dir.path().join("456_threads.json");
+        std::fs::write(&valid, b"[]").unwrap();
+        let parsed = parse_thread_snapshot_or_quarantine(&valid, "[]");
+        assert_eq!(parsed.map(|t| t.len()), Some(0));
+        assert!(valid.exists());
+    }
+
+    #[test]
+    fn corrupt_startup_snapshot_is_quarantined_and_ingest_continues() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let mut store = crate::store::MessageStore::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("pending_threads.json");
+        std::fs::write(&corrupt, b"[broken").unwrap();
+
+        let result = ingest_snapshot_or_quarantine(&mut store, &corrupt).unwrap();
+
+        assert!(result.is_none());
+        assert!(!corrupt.exists());
+        let missing = dir.path().join("missing_threads.json");
+        assert!(ingest_snapshot_or_quarantine(&mut store, &missing)
+            .unwrap()
+            .is_none());
+        let empty = dir.path().join("empty_threads.json");
+        std::fs::write(&empty, b"[]").unwrap();
+        assert_eq!(
+            ingest_snapshot_or_quarantine(&mut store, &empty)
+                .unwrap()
+                .map(|(threads, _)| threads.len()),
+            Some(0)
+        );
+    }
+
     #[test]
     fn restored_recall_rejects_conflicting_client_ids() {
         let msg = ChatMessage {
@@ -8403,11 +8901,16 @@ async fn poll_messages_and_previews(
             .filter(|t| t.is_group && !t.id.is_empty())
             .map(|t| t.id.clone())
             .collect();
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(threads.len());
+        for (idx, thread) in threads.iter().enumerate() {
+            positions.entry(thread.id.clone()).or_insert(idx);
+        }
         for gid in group_ids {
             if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
                 ensure_dispatch_scope(scope, s)?;
-                if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
-                    merge_group_history(t, &cm_resp);
+                if let Some(&idx) = positions.get(&gid) {
+                    merge_group_history(&mut threads[idx], &cm_resp);
                 }
             }
         }
@@ -10692,6 +11195,11 @@ pub fn merge_previews_for_account(
             index
         })
         .collect();
+    let mut thread_positions: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(threads.len());
+    for (idx, thread) in threads.iter().enumerate() {
+        thread_positions.entry(thread.id.clone()).or_insert(idx);
+    }
 
     for (entry, is_grp_bucket, is_page_bucket) in entries {
         let mut raw_msgs: Vec<(&Value, bool, bool)> = Vec::new();
@@ -10827,7 +11335,7 @@ pub fn merge_previews_for_account(
                 }
             }
 
-            if let Some(thread_index) = threads.iter().position(|thread| thread.id == tid) {
+            if let Some(&thread_index) = thread_positions.get(&tid) {
                 let t = &mut threads[thread_index];
                 let identities = &mut message_indices[thread_index];
                 if thread_is_group {
@@ -10948,6 +11456,7 @@ pub fn merge_previews_for_account(
                 let mut identities = MessageIdentityIndex::default();
                 identities.insert(&parsed, 0);
                 message_indices.push(identities);
+                thread_positions.insert(tid.clone(), threads.len());
                 threads.push(Thread {
                     presentation: SidebarPresentation {
                         is_oa: if is_page { Some(true) } else { None },
@@ -15597,5 +16106,249 @@ mod avatar_freshness_tests {
         t.presentation.contact_name = true;
         adopt_profile_thread_name(&mut t, "Tên trên Zalo");
         assert_eq!(t.name, "Alias của tôi");
+    }
+}
+
+#[cfg(test)]
+mod thread_list_index_tests {
+    use super::*;
+
+    /// Former O(N^2) implementation, kept verbatim as the behavioural reference.
+    fn naive_deduplicate_threads(
+        threads: &mut Vec<Thread>,
+        authoritative_ids: Option<&std::collections::HashSet<String>>,
+    ) {
+        let mut merged: Vec<Thread> = Vec::with_capacity(threads.len());
+        for mut t in threads.drain(..) {
+            if t.id.is_empty() || t.id == "0" {
+                continue;
+            }
+            t.messages.retain(|m| m.text != "sendBubbleMessage");
+            if let Some(newest) = t.messages.last() {
+                if !newest.text.is_empty()
+                    && (t.preview.is_empty() || t.preview == "sendBubbleMessage")
+                {
+                    t.preview = newest.text.replace('\n', " ");
+                    t.time = newest.time.clone();
+                }
+            }
+            if let Some(existing) = merged.iter_mut().find(|e| {
+                if e.id == t.id {
+                    return true;
+                }
+                if let Some(auth) = authoritative_ids {
+                    if is_authoritative(auth, e) && is_authoritative(auth, t) {
+                        return false;
+                    }
+                }
+                threads_represent_same_contact(e, &t)
+            }) {
+                let incoming_auth = if let Some(auth) = authoritative_ids {
+                    is_authoritative(auth, &t) && !is_authoritative(auth, existing)
+                } else {
+                    let t_time = avatar_url_time(t.avatar.as_deref());
+                    let e_time = avatar_url_time(existing.avatar.as_deref());
+                    if t_time != e_time {
+                        t_time > e_time
+                    } else {
+                        true
+                    }
+                };
+                merge_thread_into(existing, t, incoming_auth);
+            } else {
+                merged.push(t);
+            }
+        }
+        let cloud_msg_ids: std::collections::HashSet<String> = merged
+            .iter()
+            .filter(|t| t.name.contains("Cloud của tôi"))
+            .flat_map(|t| t.messages.iter())
+            .filter_map(|m| {
+                if !m.id.is_empty() && !m.id.starts_with("out_") && !m.id.starts_with("local_") {
+                    Some(m.id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !cloud_msg_ids.is_empty() {
+            for t in merged.iter_mut() {
+                if !t.name.contains("Cloud của tôi") {
+                    let before = t.messages.len();
+                    t.messages.retain(|m| !cloud_msg_ids.contains(&m.id));
+                    if t.messages.len() != before {
+                        if let Some(newest) = t.messages.last() {
+                            t.preview = newest.text.replace('\n', " ");
+                            t.time = newest.time.clone();
+                        } else {
+                            t.preview.clear();
+                            t.time.clear();
+                        }
+                    }
+                }
+            }
+        }
+        for t in merged.iter_mut() {
+            repair_thread_quote_replies(&mut t.messages);
+        }
+        *threads = merged;
+    }
+
+    fn avatar_url(key: usize, time: i64) -> String {
+        format!("https://cdn.example/avatar/s120/{key:012}.jpg?time={time}")
+    }
+
+    fn message(id: &str, ts: i64, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            ts,
+            time: format!("t{ts}"),
+            text: text.to_string(),
+            sender: "sender".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Deterministic 10k-thread corpus: exact id duplicates, shared-avatar contacts,
+    /// generic names, groups, cloud threads and unique contacts, with no randomness source.
+    fn fixture() -> Vec<Thread> {
+        let mut threads = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let base = i / 10;
+            let slot = i % 10;
+            let (id, name, avatar, is_group): (String, String, Option<String>, bool) = match slot {
+                0 | 1 => (format!("u{base}"), format!("Contact {base}"), None, false),
+                2 => (
+                    format!("u{base}-alt"),
+                    format!("Contact {base}"),
+                    Some(avatar_url(base, base as i64)),
+                    false,
+                ),
+                3 => (
+                    format!("x{base}"),
+                    format!("Người dùng {base}"),
+                    Some(avatar_url(base, base as i64 + 1)),
+                    false,
+                ),
+                4 => (
+                    format!("g{base}"),
+                    format!("Group {base}"),
+                    Some(avatar_url(base, base as i64)),
+                    true,
+                ),
+                5 => (
+                    format!("cloud{}", base % 5),
+                    "Cloud của tôi".to_string(),
+                    None,
+                    false,
+                ),
+                6 | 7 => (format!("u{i}"), format!("Unique {i}"), None, false),
+                8 => (
+                    format!("g{i}"),
+                    format!("Nhóm {i}"),
+                    Some(avatar_url(900_000 + i, i as i64)),
+                    true,
+                ),
+                _ => (
+                    format!("u{i}"),
+                    String::new(),
+                    Some(avatar_url(800_000 + i, i as i64)),
+                    false,
+                ),
+            };
+            let messages = if i % 3 == 0 {
+                vec![
+                    message(&format!("m{i}-a"), i as i64, &format!("hello {i}")),
+                    message(&format!("m{i}-b"), i as i64 + 1, &format!("reply {i}")),
+                ]
+            } else {
+                vec![message(&format!("m{i}"), i as i64, &format!("msg {i}"))]
+            };
+            threads.push(Thread {
+                presentation: SidebarPresentation {
+                    last_message_ts: i as i64 + 1,
+                    ..Default::default()
+                },
+                unread: Default::default(),
+                id,
+                name,
+                preview: String::new(),
+                time: String::new(),
+                avatar,
+                is_group,
+                messages,
+                vanish: None,
+            });
+        }
+        threads
+    }
+
+    fn assert_same_threads(indexed: &[Thread], naive: &[Thread]) {
+        let indexed_ids: Vec<&str> = indexed.iter().map(|t| t.id.as_str()).collect();
+        let naive_ids: Vec<&str> = naive.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            indexed_ids, naive_ids,
+            "thread order and ids must match the reference"
+        );
+        for (pos, (a, b)) in indexed.iter().zip(naive.iter()).enumerate() {
+            assert_eq!(
+                format!("{a:?}"),
+                format!("{b:?}"),
+                "thread {pos} differs from the reference"
+            );
+        }
+    }
+
+    #[test]
+    fn dedupe_index_matches_naive_reference_on_10k_threads() {
+        let mut indexed = fixture();
+        let mut naive = fixture();
+        deduplicate_threads(&mut indexed, None);
+        naive_deduplicate_threads(&mut naive, None);
+        assert_same_threads(&indexed, &naive);
+    }
+
+    #[test]
+    fn dedupe_index_matches_naive_reference_with_authoritative_ids() {
+        let auth: std::collections::HashSet<String> = (0..10_000usize)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("u{i}"))
+            .collect();
+        let mut indexed = fixture();
+        let mut naive = fixture();
+        deduplicate_threads(&mut indexed, Some(&auth));
+        naive_deduplicate_threads(&mut naive, Some(&auth));
+        assert_same_threads(&indexed, &naive);
+    }
+
+    #[test]
+    fn dedupe_keeps_first_seen_slot_and_authoritative_id() {
+        let threads = vec![
+            Thread {
+                id: "a".into(),
+                name: "One".into(),
+                ..Default::default()
+            },
+            Thread {
+                id: "b".into(),
+                name: "Two".into(),
+                ..Default::default()
+            },
+            Thread {
+                id: "a".into(),
+                name: "One newer".into(),
+                ..Default::default()
+            },
+        ];
+        let auth: std::collections::HashSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        let mut indexed = threads.clone();
+        let mut naive = threads;
+        deduplicate_threads(&mut indexed, Some(&auth));
+        naive_deduplicate_threads(&mut naive, Some(&auth));
+        assert_same_threads(&indexed, &naive);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[0].id, "a");
+        assert_eq!(indexed[1].id, "b");
     }
 }

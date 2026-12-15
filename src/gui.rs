@@ -4926,7 +4926,19 @@ impl ZaloGuiApp {
         if self.account_switch_in_flight || !crate::account_manager::is_safe_uin(&self.user_uin) {
             return;
         }
-        let snapshot = self.threads.clone();
+        let mut snapshot = self.threads.clone();
+        // Optimistic Pending/Failed bubbles are UI-only: the durable pending_sends row owns
+        // them, so a restart never resurrects a stuck fake message from the messages table.
+        for t in &mut snapshot {
+            t.messages.retain(|m| {
+                !(m.is_outgoing
+                    && matches!(
+                        m.delivery,
+                        crate::message_model::DeliveryState::Pending
+                            | crate::message_model::DeliveryState::Failed
+                    ))
+            });
+        }
         if let Some(wtx) = WORKER_TX.get() {
             let _ = wtx.send(WorkerCmd::PersistThreads {
                 uin: self.user_uin.clone(),
@@ -6819,6 +6831,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                 } => {
+                    self.adopt_pending_bubble(&thread_id, &text, &client_message_id);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
                         let now = crate::ui::clock();
@@ -6893,6 +6906,11 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::AttachmentSent { thread_id, msg } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.messages.retain(|m| {
+                            !(m.is_outgoing
+                                && m.delivery == crate::message_model::DeliveryState::Pending
+                                && m.text == msg.text)
+                        });
                         t.preview = msg.text.clone();
                         t.time = msg.time.clone();
                         merge_sent_message(t, msg);
@@ -6907,6 +6925,7 @@ impl ZaloGuiApp {
                     msg_id,
                     quoted,
                 } => {
+                    self.adopt_pending_bubble(&thread_id, &text, &client_message_id);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
                         let now = crate::ui::clock();
@@ -7791,11 +7810,12 @@ impl ZaloGuiApp {
                     self.phone_lookup_error = Some(err);
                 }
                 GuiEvent::SendFailed {
-                    thread_id: _,
+                    thread_id,
                     text,
                     error,
                 } => {
-                    if self.input_message.is_empty() && !text.is_empty() {
+                    let marked = self.mark_pending_bubble_failed(&thread_id, &text);
+                    if !marked && self.input_message.is_empty() && !text.is_empty() {
                         self.input_message = text;
                     }
                     self.status_msg = format!("Không gửi được: {error}");
@@ -9005,6 +9025,56 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    /// Optimistic Pending bubble for a queued text send; the worker's ack merges it by client id.
+    fn queue_pending_bubble(&mut self, thread_id: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.messages.push(ChatMessage {
+                id: format!("out_pending_{}", crate::chat::next_client_message_id()),
+                sender: "Tôi".into(),
+                text: text.to_string(),
+                time: crate::ui::clock(),
+                is_outgoing: true,
+                ts: crate::login::unix_now() * 1000,
+                delivery: crate::message_model::DeliveryState::Pending,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Adopt the worker's client id on the optimistic bubble so the ack merges into it.
+    fn adopt_pending_bubble(&mut self, thread_id: &str, text: &str, client_message_id: &str) {
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(m) = t.messages.iter_mut().rev().find(|m| {
+                m.is_outgoing
+                    && m.delivery == crate::message_model::DeliveryState::Pending
+                    && m.text == text
+                    && m.client_message_id.is_empty()
+            }) {
+                m.client_message_id = client_message_id.to_string();
+                m.id = format!("out_{client_message_id}");
+            }
+        }
+    }
+
+    /// Mark the optimistic bubble for `text` as Failed; returns true when one was found.
+    fn mark_pending_bubble_failed(&mut self, thread_id: &str, text: &str) -> bool {
+        let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let Some(m) = t.messages.iter_mut().rev().find(|m| {
+            m.is_outgoing
+                && m.delivery == crate::message_model::DeliveryState::Pending
+                && m.text == text
+        }) else {
+            return false;
+        };
+        m.delivery = crate::message_model::DeliveryState::Failed;
+        true
+    }
+
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.update_windows_close(ctx);

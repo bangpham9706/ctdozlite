@@ -110,7 +110,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     std::panic::set_hook(Box::new(|info| {
-        use std::io::Write;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -118,13 +117,7 @@ fn main() -> Result<()> {
         let bt = std::backtrace::Backtrace::force_capture();
         let msg = format!("[{ts}] PANIC: {info}\n{bt}\n");
         eprint!("{msg}");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("crash.log")
-        {
-            let _ = f.write_all(msg.as_bytes());
-        }
+        let _ = crate::logger::append_crash_log(std::path::Path::new("crash.log"), &msg);
     }));
     let dev_mode = args
         .iter()
@@ -214,6 +207,7 @@ fn main() -> Result<()> {
         });
 
     logger::init(dev_mode);
+    chat::startup_trace::init_from_env();
 
     // Before `--logout`, so a second launch cannot delete the running GUI's session.
     let headless_api = api_port.is_some() && args.iter().any(|a| a == "--api-only");
@@ -413,6 +407,7 @@ fn main() -> Result<()> {
     } else {
         false
     };
+    chat::startup_trace::mark(chat::startup_trace::Phase::SessionLoad);
 
     if agent_mode {
         let Some(tid) = thread_arg.clone() else {
@@ -553,30 +548,22 @@ fn main() -> Result<()> {
                     let ctx = cc.egui_ctx.clone();
                     guard.spawn_show_listener(move || single_instance::show_window(&ctx));
                 }
-                Ok(Box::new(gui::ZaloGuiApp::new(
-                    cc,
-                    app_session,
-                    dev_mode,
-                    Vec::new(),
-                    hidden,
-                    remote,
-                )))
+                let app =
+                    gui::ZaloGuiApp::new(cc, app_session, dev_mode, Vec::new(), hidden, remote);
+                chat::startup_trace::mark(chat::startup_trace::Phase::FirstFrame);
+                Ok(Box::new(app))
             }),
         )
         .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
         if let Err(ref e) = res {
-            use std::io::Write;
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("crash.log")
-            {
-                let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {e}");
-            }
+            let _ = crate::logger::append_crash_log(
+                std::path::Path::new("crash.log"),
+                &format!("[{ts}] EFRAME_EXIT_ERR: {e}"),
+            );
         }
         if res.is_ok() {
             std::process::exit(0);
@@ -692,6 +679,9 @@ fn main() -> Result<()> {
     }
 
     let mut initial_threads = chat::load_threads_cache();
+    for notice in chat::take_snapshot_notices() {
+        eprintln!("⚠️ {notice}");
+    }
     let tui_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
     let tui_db = store::db_path_for_account(tui_uin);
     store::load_history_into_threads(&tui_db, &mut initial_threads, 200);

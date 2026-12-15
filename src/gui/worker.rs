@@ -17,6 +17,34 @@ pub(crate) fn receive_beta_updates() -> bool {
     RECEIVE_BETA_UPDATES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Id -> position index for a thread list, so repeated merges are O(1)
+/// lookups instead of a linear scan per incoming thread. The first
+/// occurrence of an id wins, matching `iter_mut().find(|t| t.id == id)`.
+#[derive(Default)]
+struct ThreadPositions {
+    by_id: std::collections::HashMap<String, usize>,
+}
+
+impl ThreadPositions {
+    fn from_list(list: &[Thread]) -> Self {
+        let mut by_id = std::collections::HashMap::with_capacity(list.len());
+        for (idx, thread) in list.iter().enumerate() {
+            by_id.entry(thread.id.clone()).or_insert(idx);
+        }
+        Self { by_id }
+    }
+
+    fn get(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    fn push(&mut self, list: &mut Vec<Thread>, thread: Thread) {
+        let idx = list.len();
+        self.by_id.entry(thread.id.clone()).or_insert(idx);
+        list.push(thread);
+    }
+}
+
 /// True when `s` belongs to the currently active account in `account_manager::active_uin()`.
 pub(super) fn session_matches_active(s: &Session) -> bool {
     let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
@@ -2062,6 +2090,93 @@ fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<
     })
 }
 
+/// Database path for durable outbox rows, only for a valid account id.
+fn outbox_db(uin: &str) -> Option<String> {
+    crate::account_manager::is_safe_uin(uin).then(|| crate::store::db_path_for_account(uin))
+}
+
+/// Client id for one send attempt: a retry keeps the stored id, a fresh send allocates one.
+fn send_client_id(retry_cli: Option<&str>) -> u64 {
+    retry_cli
+        .and_then(|cli| cli.parse::<u64>().ok())
+        .unwrap_or_else(crate::chat::next_client_message_id)
+}
+
+/// Run one durable-outbox operation on the blocking pool, never on the UI thread.
+async fn outbox_store<T, F>(db: String, work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut crate::store::MessageStore) -> anyhow::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut store = crate::store::MessageStore::open(&db).ok()?;
+        work(&mut store).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Flush the durable seen outbox: one coalesced mark per thread, cleared only on ack.
+///
+/// A failed send keeps its row (with the error) so the next flush retries it, and a newer
+/// mark queued meanwhile coalesces to a greater id instead of being lost.
+async fn flush_seen_outbox(
+    session: std::sync::Arc<tokio::sync::Mutex<Session>>,
+    uin: String,
+) {
+    if !crate::account_manager::is_safe_uin(&uin)
+        || !crate::store::seen_queue_allowed(crate::session::privacy_blocker_state().2)
+    {
+        return;
+    }
+    let Some(db) = outbox_db(&uin) else {
+        return;
+    };
+    let rows = {
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<crate::store::PendingSend>> {
+            let store = crate::store::MessageStore::open(&db)?;
+            store.pending_seen_marks()
+        })
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or_default()
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let s = session.lock().await.clone();
+    if s.login.is_none() {
+        return;
+    }
+    for row in rows {
+        if row.last_msg_id.is_empty() {
+            continue;
+        }
+        match crate::chat::send_seen_v2(&s, &row.thread_id, row.is_group, &row.last_msg_id).await {
+            Ok(_) => {
+                let (db, thread, acked) =
+                    (db.clone(), row.thread_id.clone(), row.last_msg_id.clone());
+                let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    store.ack_seen_mark(&thread, &acked)
+                })
+                .await;
+            }
+            Err(e) => {
+                let (db, thread, err) = (db.clone(), row.thread_id.clone(), e.to_string());
+                let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    store.mark_seen_failed(&thread, &err)
+                })
+                .await;
+            }
+        }
+    }
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -2101,6 +2216,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     return;
                 }
             };
+            let _ = WORKER_RUNTIME.set(rt.handle().clone());
 
             rt.block_on(async move {
                 if crate::account_manager::is_safe_uin(&startup_uin) {
@@ -2443,14 +2559,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
                 // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
                 // carry live/offline pushes instead of hammering HTTP `lp_chat` every 1.2 s.
-                tokio::spawn(async {
+                let session_tick = session.clone();
+                tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(1200));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut was_connected = false;
                     loop {
                         tick.tick().await;
                         if crate::socket::is_connected() {
+                            if !was_connected {
+                                let uin = crate::account_manager::active_uin();
+                                if !uin.is_empty() {
+                                    flush_seen_outbox(session_tick.clone(), uin).await;
+                                }
+                            }
+                            was_connected = true;
                             continue;
                         }
+                        was_connected = false;
                         let known_entry = KNOWN_THREADS.lock().map(|k| k.clone()).ok();
                         if let Some((account_uin, epoch, known_threads)) = known_entry {
                             if crate::account_manager::is_safe_uin(&account_uin)
@@ -2500,13 +2626,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
-                            if recovered_dbs.insert(db_path.clone())
-                                && crate::scheduler::recover_stale_sending_messages(&db_path)
-                                    .unwrap_or(0)
-                                    > 0
-                            {
-                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
-                                ctx_sched.request_repaint();
+                            if recovered_dbs.insert(db_path.clone()) {
+                                let scheduled =
+                                    crate::scheduler::recover_stale_sending_messages(&db_path)
+                                        .unwrap_or(0);
+                                let outbox = crate::store::MessageStore::open(&db_path)
+                                    .and_then(|mut st| st.recover_pending_sends())
+                                    .unwrap_or(0);
+                                if scheduled > 0 || outbox > 0 {
+                                    let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                    ctx_sched.request_repaint();
+                                }
                             }
                             let now_ts = crate::login::unix_now() as i64;
                             let due = crate::scheduler::claim_due_scheduled_messages(
@@ -3025,8 +3155,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             }
                                             if ev.is_chat_ish() {
                                                 let mut ws_threads = Vec::new();
+                                                let mut ws_seen: std::collections::HashSet<String> =
+                                                    std::collections::HashSet::new();
                                                 if let Some(li) = s_snap.login.as_ref() {
                                                     if !li.send2me_id.is_empty() {
+                                                        ws_seen.insert(li.send2me_id.clone());
                                                         ws_threads.push(Thread {
                                                             presentation: Default::default(),
                                                             unread: Default::default(),
@@ -3045,7 +3178,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 if let Ok(known) = KNOWN_THREADS.lock() {
                                                     if known.0 == ws_uin && known.1 == ws_gen {
                                                         for (id, name, is_group) in known.2.iter() {
-                                                            if !ws_threads.iter().any(|t| &t.id == id) {
+                                                            if ws_seen.insert(id.clone()) {
                                                                 ws_threads.push(Thread {
                                                                     presentation: Default::default(),
                                                                     unread: Default::default(),
@@ -4316,6 +4449,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ctx_clone.request_repaint();
 
                                                         let mut list: Vec<Thread> = Vec::new();
+                                                        let mut positions = ThreadPositions::from_list(&list);
                                                         if let Ok(friends) =
                                                             crate::chat::get_friends(&s).await
                                                         {
@@ -4325,10 +4459,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 .map(|ft| ft.id.clone())
                                                                 .collect();
                                                             for ft in friends {
-                                                                if let Some(ex) = list
-                                                                    .iter_mut()
-                                                                    .find(|t| t.id == ft.id)
-                                                                {
+                                                                if let Some(idx) = positions.get(&ft.id) {
+                                                                    let ex = &mut list[idx];
                                                                     crate::chat::adopt_thread_name(
                                                                         ex,
                                                                         ft.name,
@@ -4346,7 +4478,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                         ex.presentation.is_friend = ft.presentation.is_friend;
                                                                     }
                                                                 } else {
-                                                                    list.push(ft);
+                                                                    positions.push(&mut list, ft);
                                                                 }
                                                             }
                                                             if !friend_ids.is_empty() {
@@ -4369,10 +4501,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             crate::chat::get_groups(&s).await
                                                         {
                                                             for gt in groups {
-                                                                if let Some(ex) = list
-                                                                    .iter_mut()
-                                                                    .find(|t| t.id == gt.id)
-                                                                {
+                                                                if let Some(idx) = positions.get(&gt.id) {
+                                                                    let ex = &mut list[idx];
                                                                     if !gt.name.is_empty() {
                                                                         ex.name = gt.name;
                                                                     }
@@ -4385,7 +4515,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
                                                                     ex.is_group = true;
                                                                 } else {
-                                                                    list.push(gt);
+                                                                    positions.push(&mut list, gt);
                                                                 }
                                                             }
                                                         }
@@ -4560,6 +4690,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if !session_matches_activation(&s, &expected_uin, req_epoch) {
                                         return;
                                     }
+                                    flush_seen_outbox(session_clone.clone(), expected_uin.clone())
+                                        .await;
                                     if let Some((uid, name)) = s.sync_profile_me().await {
                                         if crate::account_manager::account_epoch() != req_epoch
                                             || !session_matches_active(&s)
@@ -4623,6 +4755,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     for thread in &mut list {
                                         thread.messages = Vec::new();
                                     }
+                                    let mut positions = ThreadPositions::from_list(&list);
                                     let mut errors = Vec::new();
                                     match crate::chat::get_friends(&s).await {
                                         Ok(friends) => {
@@ -4632,7 +4765,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .map(|ft| ft.id.clone())
                                                 .collect();
                                             for ft in friends {
-                                                if let Some(ex) = list.iter_mut().find(|t| t.id == ft.id) {
+                                                if let Some(idx) = positions.get(&ft.id) {
+                                                    let ex = &mut list[idx];
                                                     crate::chat::adopt_thread_name(
                                                         ex,
                                                         ft.name,
@@ -4649,7 +4783,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ex.presentation.is_friend = ft.presentation.is_friend;
                                                     }
                                                 } else {
-                                                    list.push(ft);
+                                                    positions.push(&mut list, ft);
                                                 }
                                             }
                                             if !friend_ids.is_empty() {
@@ -4680,7 +4814,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     match crate::chat::get_groups(&s).await {
                                         Ok(groups) => {
                                             for gt in groups {
-                                                if let Some(ex) = list.iter_mut().find(|t| t.id == gt.id) {
+                                                if let Some(idx) = positions.get(&gt.id) {
+                                                    let ex = &mut list[idx];
                                                     if !gt.name.is_empty() {
                                                         ex.name = gt.name;
                                                     }
@@ -4693,7 +4828,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
                                                     ex.is_group = true;
                                                 } else {
-                                                    list.push(gt);
+                                                    positions.push(&mut list, gt);
                                                 }
                                             }
                                         }
@@ -4875,6 +5010,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             }
                                         }
                                     }
+
+                                    flush_seen_outbox(session_clone.clone(), account_uin.clone())
+                                        .await;
 
                                     match poll_err {
                                         Some(e) => {
@@ -5125,13 +5263,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &uin_cache,
                                                 crate::store::MessageStore::PRELOAD_MSGS,
                                             );
+                                        let mut positions =
+                                            ThreadPositions::from_list(&updated_threads);
                                         for synced in synced_threads {
-                                            if let Some(existing) =
-                                                updated_threads.iter_mut().find(|x| x.id == synced.id)
-                                            {
-                                                crate::chat::merge_thread_into(existing, synced, false);
+                                            if let Some(idx) = positions.get(&synced.id) {
+                                                crate::chat::merge_thread_into(
+                                                    &mut updated_threads[idx],
+                                                    synced,
+                                                    false,
+                                                );
                                             } else {
-                                                updated_threads.push(synced);
+                                                positions.push(&mut updated_threads, synced);
                                             }
                                         }
                                         crate::chat::save_threads_cache_for(&uin_cache, &updated_threads);
@@ -6103,7 +6245,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
+                                let retry_cli = match &db {
+                                    Some(db) => {
+                                        let (thread, body) = (to_id.clone(), text.clone());
+                                        outbox_store(db.clone(), move |store| {
+                                            store.find_failed_pending_send(&thread, &body)
+                                        })
+                                        .await
+                                        .flatten()
+                                        .map(|row| row.cli_msg_id)
+                                    }
+                                    None => None,
+                                };
+                                let client_id = send_client_id(retry_cli.as_deref());
+                                if let Some(db) = &db {
+                                    let row = crate::store::PendingSend {
+                                        thread_id: to_id.clone(),
+                                        kind: crate::store::PendingSendKind::Text,
+                                        text: text.clone(),
+                                        cli_msg_id: client_id.to_string(),
+                                        is_group,
+                                        ..Default::default()
+                                    };
+                                    let _ = outbox_store(db.clone(), move |store| {
+                                        store.queue_pending_send(&row)?;
+                                        store.mark_pending_send_sending(&row.cli_msg_id)
+                                    })
+                                    .await;
+                                }
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
                                         .await
@@ -6164,12 +6335,26 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 msg,
                                             });
+                                            if let Some(db) = &db {
+                                                let cli = client_id.to_string();
+                                                let _ = outbox_store(db.clone(), move |store| {
+                                                    store.clear_pending_send(&cli)
+                                                })
+                                                .await;
+                                            }
                                             ctx_clone.request_repaint();
                                             return;
                                         }
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_link", &err_s);
+                                            if let Some(db) = &db {
+                                                let (cli, err) = (client_id.to_string(), err_s.clone());
+                                                let _ = outbox_store(db.clone(), move |store| {
+                                                    store.mark_pending_send_failed(&cli, &err)
+                                                })
+                                                .await;
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id,
                                                 text,
@@ -6189,6 +6374,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 match res {
                                     Ok(resp) => {
                                         let msg_id = extract_msg_id(&resp);
+                                        if let Some(db) = &db {
+                                            let cli = client_id.to_string();
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.clear_pending_send(&cli)
+                                            })
+                                            .await;
+                                        }
                                         let _ = gui_tx_clone.send(GuiEvent::MessageSent {
                                             client_message_id: client_id.to_string(),
                                             thread_id: to_id,
@@ -6200,6 +6392,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_message", &err_s);
+                                        if let Some(db) = &db {
+                                            let (cli, err) = (client_id.to_string(), err_s.clone());
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.mark_pending_send_failed(&cli, &err)
+                                            })
+                                            .await;
+                                        }
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text,
@@ -7456,6 +7655,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let media_uin = session_clone
+                                    .lock()
+                                    .await
+                                    .login
+                                    .as_ref()
+                                    .map(|l| l.uin.clone())
+                                    .unwrap_or_default();
+                                let media_db = outbox_db(&media_uin);
+                                let attachment_ref = paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let batch_cli = crate::chat::next_client_message_id().to_string();
+                                if let Some(db) = &media_db {
+                                    let row = crate::store::PendingSend {
+                                        thread_id: to_id.clone(),
+                                        kind: crate::store::PendingSendKind::Media,
+                                        text: caption.clone(),
+                                        attachment_ref,
+                                        cli_msg_id: batch_cli.clone(),
+                                        is_group,
+                                        ..Default::default()
+                                    };
+                                    let _ = outbox_store(db.clone(), move |store| {
+                                        store.queue_pending_send(&row)?;
+                                        store.mark_pending_send_sending(&row.cli_msg_id)
+                                    })
+                                    .await;
+                                }
+                                let mut first_error: Option<String> = None;
                                 let paths = super::attachments::album_send_order(paths);
                                 let total = paths.len();
                                 // Two or more still photos go out as one album; GIFs, videos
@@ -7516,6 +7746,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
+                                            first_error.get_or_insert_with(|| err_s.clone());
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
@@ -7551,6 +7782,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_caption", &err_s);
+                                            first_error.get_or_insert_with(|| err_s.clone());
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id,
                                                 text: caption,
@@ -7559,6 +7791,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     ctx_clone.request_repaint();
+                                }
+                                if let Some(db) = &media_db {
+                                    match first_error {
+                                        Some(err) => {
+                                            let cli = batch_cli.clone();
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.mark_pending_send_failed(&cli, &err)
+                                            })
+                                            .await;
+                                        }
+                                        None => {
+                                            let cli = batch_cli.clone();
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.clear_pending_send(&cli)
+                                            })
+                                            .await;
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -7905,13 +8155,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 ctx_clone.request_repaint();
 
                                                 let mut list: Vec<Thread> = Vec::new();
+                                                let mut positions = ThreadPositions::from_list(&list);
                                                 if let Ok(friends) =
                                                     crate::chat::get_friends(&s).await
                                                 {
                                                     for ft in friends {
-                                                        if let Some(ex) =
-                                                            list.iter_mut().find(|t| t.id == ft.id)
-                                                        {
+                                                        if let Some(idx) = positions.get(&ft.id) {
+                                                            let ex = &mut list[idx];
                                                             crate::chat::adopt_thread_name(
                                                                 ex,
                                                                 ft.name,
@@ -7926,7 +8176,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             ex.is_group =
                                                                 ex.is_group || ft.is_group;
                                                         } else {
-                                                            list.push(ft);
+                                                            positions.push(&mut list, ft);
                                                         }
                                                     }
                                                 }
@@ -7934,9 +8184,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     crate::chat::get_groups(&s).await
                                                 {
                                                     for gt in groups {
-                                                        if let Some(ex) =
-                                                            list.iter_mut().find(|t| t.id == gt.id)
-                                                        {
+                                                        if let Some(idx) = positions.get(&gt.id) {
+                                                            let ex = &mut list[idx];
                                                             if !gt.name.is_empty() {
                                                                 ex.name = gt.name;
                                                             }
@@ -7949,7 +8198,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             ex.presentation.posting_restricted = gt.presentation.posting_restricted;
                                                             ex.is_group = true;
                                                         } else {
-                                                            list.push(gt);
+                                                            positions.push(&mut list, gt);
                                                         }
                                                     }
                                                 }
@@ -9008,8 +9257,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         } => {
                             let session_clone = session.clone();
                             tokio::spawn(async move {
-                                let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::send_seen_v2(&s, &thread_id, is_group, &last_msg_id).await;
+                                if !crate::store::seen_queue_allowed(
+                                    crate::session::privacy_blocker_state().2,
+                                ) {
+                                    return;
+                                }
+                                let uin = crate::account_manager::active_uin();
+                                let Some(db) = outbox_db(&uin) else {
+                                    return;
+                                };
+                                let queued = outbox_store(db, move |store| {
+                                    store.queue_seen_mark(&thread_id, is_group, &last_msg_id)
+                                })
+                                .await;
+                                if queued.is_some() {
+                                    flush_seen_outbox(session_clone, uin).await;
+                                }
                             });
                         }
                     }
@@ -9712,6 +9975,311 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
     }
 }
 
+/// Shared reading of the active account database shown by the maintenance dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbMaintenanceState {
+    pub uin: String,
+    pub db_path: String,
+    pub main_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+    pub integrity: Option<String>,
+    pub busy: bool,
+    pub last_vacuum_reclaimed: Option<u64>,
+    pub export_path: Option<String>,
+}
+
+impl DbMaintenanceState {
+    /// Bytes the next `VACUUM` can return to the filesystem.
+    pub fn reclaimable_bytes(&self) -> u64 {
+        u64::try_from(self.freelist_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+
+    /// Bytes currently allocated by the main database file's pages.
+    pub fn allocated_bytes(&self) -> u64 {
+        u64::try_from(self.page_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+}
+
+static DB_MAINTENANCE: std::sync::Mutex<Option<DbMaintenanceState>> =
+    std::sync::Mutex::new(None);
+static DB_MAINTENANCE_TOASTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static DB_MAINTENANCE_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WORKER_RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+const DB_MAINTENANCE_TOAST_CAP: usize = 8;
+
+/// Latest maintenance reading for the dialog; a short lock, never I/O.
+pub fn db_maintenance_state() -> Option<DbMaintenanceState> {
+    DB_MAINTENANCE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// Drain queued Vietnamese maintenance toasts for the toast overlay.
+pub fn take_db_maintenance_toasts() -> Vec<String> {
+    DB_MAINTENANCE_TOASTS
+        .lock()
+        .map(|mut toasts| std::mem::take(&mut *toasts))
+        .unwrap_or_default()
+}
+
+fn push_db_maintenance_toast(message: String) {
+    if let Ok(mut toasts) = DB_MAINTENANCE_TOASTS.lock() {
+        if toasts.len() >= DB_MAINTENANCE_TOAST_CAP {
+            toasts.remove(0);
+        }
+        toasts.push(message);
+    }
+}
+
+fn update_db_maintenance(update: impl FnOnce(&mut DbMaintenanceState)) {
+    if let Ok(mut guard) = DB_MAINTENANCE.lock() {
+        update(guard.get_or_insert_with(DbMaintenanceState::default));
+    }
+}
+
+fn apply_db_measurement(measured: DbMaintenanceState) {
+    if let Ok(mut guard) = DB_MAINTENANCE.lock() {
+        let mut next = measured;
+        if let Some(old) = guard.as_ref() {
+            next.busy = old.busy;
+            if old.uin == next.uin {
+                next.last_vacuum_reclaimed = old.last_vacuum_reclaimed;
+                next.export_path = old.export_path.clone();
+            }
+        }
+        *guard = Some(next);
+    }
+}
+
+fn file_len(path: &str) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Spawn one maintenance task on the worker runtime's blocking pool.
+///
+/// Returns `false` and queues a Vietnamese toast when another task is already
+/// running or when no local worker runtime exists (remote viewer: the database
+/// belongs to the daemon process).
+fn spawn_db_maintenance(task: impl FnOnce() + Send + 'static) -> bool {
+    if DB_MAINTENANCE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        push_db_maintenance_toast("Đang chạy tác vụ bảo trì, vui lòng chờ…".to_string());
+        return false;
+    }
+    let Some(handle) = WORKER_RUNTIME.get() else {
+        DB_MAINTENANCE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        push_db_maintenance_toast(
+            "Chỉ khả dụng trên máy đang giữ cơ sở dữ liệu (chế độ cục bộ).".to_string(),
+        );
+        return false;
+    };
+    update_db_maintenance(|state| state.busy = true);
+    drop(handle.spawn_blocking(move || {
+        task();
+        DB_MAINTENANCE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        update_db_maintenance(|state| state.busy = false);
+    }));
+    true
+}
+
+fn measure_db_maintenance(uin: &str) -> anyhow::Result<DbMaintenanceState> {
+    crate::chat::with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        let stats = store.page_stats()?;
+        let integrity = store.integrity_check()?;
+        Ok(DbMaintenanceState {
+            uin: uin.to_string(),
+            db_path: db_path.clone(),
+            main_bytes: file_len(&db_path),
+            wal_bytes: file_len(&format!("{db_path}-wal")),
+            shm_bytes: file_len(&format!("{db_path}-shm")),
+            page_count: stats.page_count,
+            freelist_count: stats.freelist_count,
+            page_size: stats.page_size,
+            integrity: Some(integrity.summary()),
+            ..DbMaintenanceState::default()
+        })
+    })
+}
+
+/// Read page counters, file sizes and the integrity result off the UI thread.
+pub fn request_db_maintenance_stats(uin: &str) {
+    let uin = uin.to_string();
+    let _ = spawn_db_maintenance(move || match measure_db_maintenance(&uin) {
+        Ok(measured) => apply_db_measurement(measured),
+        Err(err) => push_db_maintenance_toast(format!(
+            "⚠️ Không đọc được thông tin cơ sở dữ liệu: {err}"
+        )),
+    });
+}
+
+/// Run `VACUUM` off the UI thread under the per-account storage lock.
+///
+/// An integrity problem aborts before the rewrite, and a lock or I/O error only
+/// queues a Vietnamese toast: no row is ever removed by this path.
+pub fn request_db_vacuum(uin: &str) {
+    let uin = uin.to_string();
+    let _ = spawn_db_maintenance(move || {
+        let outcome = crate::chat::with_account_storage_lock(
+            || -> anyhow::Result<(crate::store::DbPageStats, crate::store::DbPageStats)> {
+                let db_path = crate::store::db_path_for_account(&uin);
+                let mut store = crate::store::MessageStore::open(&db_path)?;
+                store.ensure_storage_owner(&uin)?;
+                let integrity = store.integrity_check()?;
+                if !integrity.is_healthy() {
+                    anyhow::bail!("cơ sở dữ liệu có lỗi toàn vẹn: {}", integrity.summary());
+                }
+                let before = store.page_stats()?;
+                store.vacuum()?;
+                let after = store.page_stats()?;
+                Ok((before, after))
+            },
+        );
+        match outcome {
+            Ok((before, after)) => {
+                let reclaimed = before
+                    .reclaimable_bytes()
+                    .saturating_sub(after.reclaimable_bytes());
+                update_db_maintenance(|state| {
+                    state.page_count = after.page_count;
+                    state.freelist_count = after.freelist_count;
+                    state.page_size = after.page_size;
+                    state.last_vacuum_reclaimed = Some(reclaimed);
+                });
+                if reclaimed > 0 {
+                    push_db_maintenance_toast(format!(
+                        "✅ Đã nén cơ sở dữ liệu, giải phóng {}",
+                        crate::storage_manager::format_bytes(reclaimed)
+                    ));
+                } else {
+                    push_db_maintenance_toast(
+                        "✅ Cơ sở dữ liệu đã gọn, không có trang trống cần giải phóng."
+                            .to_string(),
+                    );
+                }
+            }
+            Err(err) => push_db_maintenance_toast(format!(
+                "⚠️ Không nén được cơ sở dữ liệu: {err}"
+            )),
+        }
+    });
+}
+
+/// One allowlisted diagnostics bundle input.
+///
+/// It deliberately holds no session, cookie, message body or database row:
+/// adding a field here is the only way new content can reach the bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticsInput {
+    pub app_version: String,
+    pub platform: String,
+    pub trace_enabled: bool,
+    pub db_main_bytes: u64,
+    pub db_wal_bytes: u64,
+    pub db_shm_bytes: u64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+    pub integrity: String,
+    pub error_log_lines: Vec<String>,
+    pub crash_log_lines: Vec<String>,
+}
+
+/// Render the allowlisted diagnostics bundle text.
+pub fn build_diagnostics_report(input: &DiagnosticsInput, generated_at_unix: i64) -> String {
+    let reclaimable = u64::try_from(input.freelist_count.max(0))
+        .unwrap_or(0)
+        .saturating_mul(u64::try_from(input.page_size.max(0)).unwrap_or(0));
+    let mut out = String::new();
+    out.push_str("ctdozlite diagnostics\n");
+    out.push_str(&format!("generated_at_unix: {generated_at_unix}\n"));
+    out.push_str(&format!("app_version: {}\n", input.app_version));
+    out.push_str(&format!("platform: {}\n", input.platform));
+    out.push_str(&format!(
+        "startup_trace: {}\n",
+        if input.trace_enabled { "on" } else { "off" }
+    ));
+    out.push_str(&format!("db_main_bytes: {}\n", input.db_main_bytes));
+    out.push_str(&format!("db_wal_bytes: {}\n", input.db_wal_bytes));
+    out.push_str(&format!("db_shm_bytes: {}\n", input.db_shm_bytes));
+    out.push_str(&format!("page_count: {}\n", input.page_count));
+    out.push_str(&format!("freelist_count: {}\n", input.freelist_count));
+    out.push_str(&format!("page_size: {}\n", input.page_size));
+    out.push_str(&format!("reclaimable_bytes: {reclaimable}\n"));
+    out.push_str(&format!("integrity_check: {}\n", input.integrity));
+    out.push_str("--- error log tail ---\n");
+    for line in &input.error_log_lines {
+        out.push_str(&crate::logger::redact_for_export(line));
+        out.push('\n');
+    }
+    out.push_str("--- crash.log tail ---\n");
+    for line in &input.crash_log_lines {
+        out.push_str(&crate::logger::redact_for_export(line));
+        out.push('\n');
+    }
+    out
+}
+
+fn build_and_write_diagnostics(uin: &str) -> anyhow::Result<std::path::PathBuf> {
+    let measured = measure_db_maintenance(uin)?;
+    let trace_enabled = std::env::var("CTDOZLITE_STARTUP_TRACE")
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "1" || value == "true" || value == "on"
+        })
+        .unwrap_or(false);
+    let input = DiagnosticsInput {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        trace_enabled,
+        db_main_bytes: measured.main_bytes,
+        db_wal_bytes: measured.wal_bytes,
+        db_shm_bytes: measured.shm_bytes,
+        page_count: measured.page_count,
+        freelist_count: measured.freelist_count,
+        page_size: measured.page_size,
+        integrity: measured.integrity.unwrap_or_else(|| "unknown".to_string()),
+        error_log_lines: crate::logger::error_tail_for_export(50),
+        crash_log_lines: crate::logger::crash_log_tail(
+            std::path::Path::new("crash.log"),
+            40,
+            8192,
+        ),
+    };
+    let now = crate::login::unix_now();
+    let report = build_diagnostics_report(&input, now);
+    let path = std::env::current_dir()?.join(format!("diagnostics-{now}.txt"));
+    crate::data_dir::write_private_atomic(&path, report.as_bytes())?;
+    Ok(path)
+}
+
+/// Export the allowlisted diagnostics bundle off the UI thread.
+pub fn request_diagnostics_export(uin: &str) {
+    let uin = uin.to_string();
+    let _ = spawn_db_maintenance(move || match build_and_write_diagnostics(&uin) {
+        Ok(path) => {
+            let shown = path.display().to_string();
+            update_db_maintenance(|state| state.export_path = Some(shown.clone()));
+            push_db_maintenance_toast(format!("📄 Đã xuất gói chẩn đoán: {shown}"));
+        }
+        Err(err) => push_db_maintenance_toast(format!(
+            "⚠️ Không xuất được gói chẩn đoán: {err}"
+        )),
+    });
+}
+
 #[cfg(test)]
 mod streaming_download_tests {
     use super::*;
@@ -10126,5 +10694,151 @@ mod cache_provenance_tests {
         assert!(!provenance_blocks_install(None, AVATAR_V1));
         assert!(!provenance_blocks_install(Some(AVATAR_V1), "local:///tmp/ava.png"));
         assert!(provenance_blocks_install(Some(OTHER_AVATAR), AVATAR_V2));
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+
+    #[test]
+    fn retry_keeps_the_stored_client_id() {
+        assert_eq!(send_client_id(Some("1234567890123")), 1_234_567_890_123);
+        assert!(send_client_id(Some("not-a-number")) > 0);
+        assert!(send_client_id(None) > 0);
+    }
+
+    #[test]
+    fn outbox_db_requires_a_safe_account_id() {
+        assert!(outbox_db("").is_none());
+        assert!(outbox_db("../escape").is_none());
+    }
+}
+
+#[cfg(test)]
+mod thread_list_index_tests {
+    use super::*;
+
+    fn thread(id: &str) -> Thread {
+        Thread {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn thread_positions_match_naive_find_for_10k_updates() {
+        let mut list: Vec<Thread> = Vec::new();
+        let mut positions = ThreadPositions::from_list(&list);
+        for i in 0..10_000usize {
+            let id = format!("t{}", (i * 37) % 4001);
+            let naive = list.iter().position(|t| t.id == id);
+            if i % 100 == 0 {
+                assert_eq!(positions.get(&id), naive, "step {i}");
+            }
+            if naive.is_none() {
+                positions.push(&mut list, thread(&id));
+            }
+        }
+        let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
+        let mut distinct = std::collections::HashSet::new();
+        for id in &ids {
+            assert!(distinct.insert(*id), "duplicate id {id} in indexed list");
+        }
+        let expected: std::collections::HashSet<String> = (0..10_000usize)
+            .map(|i| format!("t{}", (i * 37) % 4001))
+            .collect();
+        assert_eq!(distinct.len(), expected.len());
+        assert_eq!(ids.len(), expected.len());
+    }
+
+    #[test]
+    fn thread_positions_keep_first_occurrence_for_duplicate_ids() {
+        let mut list = vec![thread("a"), thread("b"), thread("a")];
+        let mut positions = ThreadPositions::from_list(&list);
+        assert_eq!(positions.get("a"), Some(0));
+        assert_eq!(positions.get("b"), Some(1));
+        positions.push(&mut list, thread("a"));
+        assert_eq!(positions.get("a"), Some(0));
+        assert_eq!(list.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod db_maintenance_tests {
+    use super::*;
+
+    fn sample_input() -> DiagnosticsInput {
+        DiagnosticsInput {
+            app_version: "1.2.3".into(),
+            platform: "linux x86_64".into(),
+            trace_enabled: true,
+            db_main_bytes: 4096,
+            db_wal_bytes: 128,
+            db_shm_bytes: 64,
+            page_count: 10,
+            freelist_count: 3,
+            page_size: 4096,
+            integrity: "ok".into(),
+            error_log_lines: vec!["ctx: boom".into()],
+            crash_log_lines: vec!["[1] PANIC: nope".into()],
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_contains_the_allowlisted_fields() {
+        let report = build_diagnostics_report(&sample_input(), 42);
+        for expected in [
+            "generated_at_unix: 42",
+            "app_version: 1.2.3",
+            "platform: linux x86_64",
+            "startup_trace: on",
+            "db_main_bytes: 4096",
+            "db_wal_bytes: 128",
+            "db_shm_bytes: 64",
+            "page_count: 10",
+            "freelist_count: 3",
+            "page_size: 4096",
+            "reclaimable_bytes: 12288",
+            "integrity_check: ok",
+            "ctx: boom",
+            "[1] PANIC: nope",
+        ] {
+            assert!(report.contains(expected), "missing {expected}");
+        }
+        assert!(!report.contains("session.json"));
+        assert!(!report.contains("cookie"));
+    }
+
+    #[test]
+    fn diagnostics_report_redacts_secret_values_in_log_lines() {
+        let mut input = sample_input();
+        input.error_log_lines = vec!["login zpw_sek=supersecret cookie=abc".into()];
+        input.crash_log_lines = vec!["token another-secret".into()];
+        let report = build_diagnostics_report(&input, 7);
+        assert!(!report.contains("supersecret"));
+        assert!(!report.contains("abc"));
+        assert!(!report.contains("another-secret"));
+        assert!(report.contains("zpw_sek=[redacted]"));
+    }
+
+    #[test]
+    fn maintenance_state_derives_reclaimable_and_allocated_bytes() {
+        let state = DbMaintenanceState {
+            page_count: 10,
+            freelist_count: 3,
+            page_size: 4096,
+            ..DbMaintenanceState::default()
+        };
+        assert_eq!(state.reclaimable_bytes(), 12_288);
+        assert_eq!(state.allocated_bytes(), 40_960);
+    }
+
+    #[test]
+    fn maintenance_without_worker_runtime_reports_local_only() {
+        let _ = take_db_maintenance_toasts();
+        request_db_maintenance_stats("123");
+        let toasts = take_db_maintenance_toasts();
+        assert!(toasts.iter().any(|toast| toast.contains("cục bộ")));
     }
 }

@@ -25,12 +25,13 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use generic_array::typenum::U16;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{COOKIE, ORIGIN, USER_AGENT};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::session::{Session, COMMON_PARAMS};
@@ -684,6 +685,21 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 
 const PING_SECS: u64 = 15;
 
+/// Inbound silence window as a multiple of the ping interval: two missed pongs close it.
+const SILENCE_PING_MULTIPLIER: u32 = 3;
+
+/// Reconnect pacing: the first delay, the cap it doubles up to, and the uptime
+/// that forgives the accumulated delay.
+const BACKOFF_BASE_SECS: u64 = 2;
+const BACKOFF_MAX_SECS: u64 = 30;
+const BACKOFF_STABLE_SECS: u64 = 60;
+
+/// Jitter around a reconnect delay: ±25%.
+const BACKOFF_JITTER: f64 = 0.25;
+
+/// Server error code meaning this shard does not host the session.
+const NOT_FOUND_WORKER_CODE: u16 = 3002;
+
 // -- wire level ----------------------------------------------------------------
 
 fn now_ms() -> u64 {
@@ -1032,9 +1048,9 @@ fn pull_next_frame(
 
 /// Connect, authenticate, pull the control/voip queues, then stream events.
 ///
-/// Reconnects forever with capped backoff. Dropping the returned receiver stops the task.
+/// Reconnects forever with capped, jittered backoff. Dropping the returned receiver stops the task.
 pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsEvent> {
-    spawn_with_role(sess, SocketRole::Active)
+    spawn_with_role(sess, SocketRole::Active, SocketOptions::default())
 }
 
 /// Like [`spawn`], for an account that is signed in but not shown in the UI.
@@ -1042,7 +1058,25 @@ pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsEvent> {
 /// The socket only receives: it never becomes the target of [`send_ws_frame`], so
 /// outbound frames of the active account cannot leak onto another account's connection.
 pub fn spawn_passive(sess: Session) -> mpsc::UnboundedReceiver<WsEvent> {
-    spawn_with_role(sess, SocketRole::Passive)
+    spawn_with_role(sess, SocketRole::Passive, SocketOptions::default())
+}
+
+/// Supervisor tuning for tests; production callers use [`SocketOptions::default`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketOptions {
+    /// Replaces the ping interval, and with it the 3x inbound silence watchdog.
+    ///
+    /// Production always derives both from the existing ping constant; integration
+    /// tests inject a short value so the watchdog fires quickly without asserting
+    /// any wall-clock timing.
+    pub ping_interval: Option<Duration>,
+}
+
+/// Like [`spawn`], with test tuning.
+#[doc(hidden)]
+pub fn spawn_with_options(sess: Session, opts: SocketOptions) -> mpsc::UnboundedReceiver<WsEvent> {
+    spawn_with_role(sess, SocketRole::Active, opts)
 }
 
 /// Whether a socket carries the UI's outbound frames or only listens.
@@ -1052,55 +1086,155 @@ enum SocketRole {
     Passive,
 }
 
-fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<WsEvent> {
+/// Watchdog state at one instant: the deadline to wait for and whether it passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SilenceDeadline {
+    /// Instant at which inbound silence exceeds the watchdog window.
+    pub deadline: Instant,
+    /// True when `now` is at or past `deadline`.
+    pub expired: bool,
+}
+
+/// Decide the silence watchdog deadline for `last_inbound` at `now`.
+///
+/// Pure: the clock is injected and nothing here does I/O. The window is
+/// [`SILENCE_PING_MULTIPLIER`] ping intervals, so it tracks the existing ping
+/// source instead of a second interval constant. A window that cannot be
+/// represented on the `Instant` timeline is treated as already expired.
+pub fn silence_deadline(
+    last_inbound: Instant,
+    ping_interval: Duration,
+    now: Instant,
+) -> SilenceDeadline {
+    let window = ping_interval.saturating_mul(SILENCE_PING_MULTIPLIER);
+    let deadline = last_inbound.checked_add(window).unwrap_or(now);
+    SilenceDeadline {
+        deadline,
+        expired: now >= deadline,
+    }
+}
+
+/// Apply the ±25% reconnect jitter to `base`.
+///
+/// `factor` is the injected position inside the window (`0.0` = −25%, `0.5` =
+/// unchanged, `1.0` = +25%). It is clamped, so the result is never negative and
+/// never exceeds 1.25x the base. Tests inject the factor and the caller derives
+/// it from the clock, so no randomness source is needed anywhere.
+pub fn jittered_backoff(base: Duration, factor: f64) -> Duration {
+    let factor = if factor.is_finite() {
+        factor.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let scale = 1.0 - BACKOFF_JITTER + 2.0 * BACKOFF_JITTER * factor;
+    Duration::try_from_secs_f64(base.as_secs_f64() * scale).unwrap_or(Duration::MAX)
+}
+
+/// Clock-derived jitter position in `[0, 1)`; the pure helper does the math.
+fn jitter_factor() -> f64 {
+    (now_ms() % 1000) as f64 / 1000.0
+}
+
+/// Whether a reconnect starts the backoff over.
+///
+/// Only a session that authenticated and then heard from the server again, or a
+/// connection that stayed up past [`BACKOFF_STABLE_SECS`], earns that; connect,
+/// handshake and auth failures keep the accumulated delay.
+fn should_reset_backoff(authed: bool, first_inbound_after_auth: bool, stable: Duration) -> bool {
+    (authed && first_inbound_after_auth) || stable > Duration::from_secs(BACKOFF_STABLE_SECS)
+}
+
+/// Why a connection ended, which decides endpoint rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisconnectKind {
+    /// The HTTP upgrade failed: another shard may answer.
+    Handshake,
+    /// The server answered `3002 NOT_FOUND_WORKER`: this shard does not host the session.
+    WorkerNotFound,
+    /// Silence, EOF, close, IO error or auth rejection: retry the same endpoint.
+    Other,
+}
+
+impl DisconnectKind {
+    /// Whether the next attempt should move to another endpoint from `domains.ws`.
+    fn rotates_endpoint(self) -> bool {
+        matches!(self, Self::Handshake | Self::WorkerNotFound)
+    }
+}
+
+/// What stopped one connection attempt, before reconnect policy is applied.
+enum EndReason {
+    /// The event receiver's owner went away.
+    ReceiverDropped,
+    /// The peer closed the stream.
+    Eof,
+    /// The peer sent a close frame.
+    Close(Option<CloseFrame<'static>>),
+    /// The inbound silence watchdog fired after this long.
+    Silence(Duration),
+    /// The server reported `3002 NOT_FOUND_WORKER`.
+    WorkerNotFound,
+    /// The HTTP upgrade failed; the detail is kept for the trace line.
+    HandshakeFailed(String),
+}
+
+/// One ended connection attempt and what the supervisor should do next.
+struct RunOutcome {
+    kind: DisconnectKind,
+    reason: String,
+    reset_backoff: bool,
+}
+
+fn spawn_with_role(
+    sess: Session,
+    role: SocketRole,
+    opts: SocketOptions,
+) -> mpsc::UnboundedReceiver<WsEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut backoff = INITIAL_RECONNECT_BACKOFF_SECS;
+        let mut backoff = BACKOFF_BASE_SECS;
         let mut endpoint_idx = 0usize;
         // Task-owned cursor table (single-writer, no lock) preserved across reconnects.
         let mut queue_cursors: std::collections::HashMap<(u16, u8), Value> =
             std::collections::HashMap::new();
         loop {
-            let mut authed_at: Option<std::time::Instant> = None;
-            let exit_summary = match run_once(
-                &sess,
-                &tx,
-                endpoint_idx,
-                role,
-                &mut queue_cursors,
-                &mut authed_at,
-            )
-            .await
-            {
-                Ok(reason) => {
-                    trace(format!("closed: {reason}"));
-                    format!("closed: {reason}")
-                }
-                Err(e) => {
-                    trace(format!("error: {e:#}"));
-                    "transport error".to_string()
-                }
-            };
+            let outcome = run_once(&sess, &tx, endpoint_idx, role, &mut queue_cursors, opts).await;
+            trace(format!("closed: {}", outcome.reason));
             if tx.is_closed() {
                 break;
             }
-            let authed_dur = authed_at.map(|t| t.elapsed());
-            let (delay, next_backoff) = next_reconnect_backoff(backoff, authed_dur);
-            backoff = next_backoff;
-            if role == SocketRole::Active {
-                crate::logger::log_sync(&format!(
-                    "WS active disconnected ({exit_summary}), reconnecting in {delay}s"
-                ));
+            if outcome.kind.rotates_endpoint() {
+                endpoint_idx = endpoint_idx.wrapping_add(1);
             }
-            // `3002 NOT_FOUND_WORKER` means this shard does not host the session; rotate.
-            endpoint_idx = endpoint_idx.wrapping_add(1);
+            if outcome.reset_backoff {
+                backoff = BACKOFF_BASE_SECS;
+            }
+            let delay = jittered_backoff(Duration::from_secs(backoff), jitter_factor());
             tokio::select! {
                 _ = tx.closed() => break,
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
+            backoff = (backoff * 2).min(BACKOFF_MAX_SECS);
         }
     });
     rx
+}
+
+/// What one connection attempt proved, for the reconnect policy.
+struct ConnFacts {
+    /// When the websocket handshake completed; `None` if it never did.
+    connected_at: Option<Instant>,
+    /// The server completed authentication.
+    authed: bool,
+    /// At least one frame arrived after authentication.
+    first_inbound_after_auth: bool,
+}
+
+impl ConnFacts {
+    /// How long the connection was actually up.
+    fn stable_for(&self) -> Duration {
+        self.connected_at.map(|at| at.elapsed()).unwrap_or_default()
+    }
 }
 
 async fn run_once(
@@ -1109,9 +1243,73 @@ async fn run_once(
     endpoint_idx: usize,
     role: SocketRole,
     queue_cursors: &mut std::collections::HashMap<(u16, u8), Value>,
-    authed_at: &mut Option<std::time::Instant>,
-) -> Result<String> {
-    *authed_at = None;
+    opts: SocketOptions,
+) -> RunOutcome {
+    let mut facts = ConnFacts {
+        connected_at: None,
+        authed: false,
+        first_inbound_after_auth: false,
+    };
+    let end = run_connection(
+        sess,
+        tx,
+        endpoint_idx,
+        role,
+        queue_cursors,
+        opts,
+        &mut facts,
+    )
+    .await;
+    let (kind, reason) = classify_end(end);
+    RunOutcome {
+        kind,
+        reason,
+        reset_backoff: should_reset_backoff(
+            facts.authed,
+            facts.first_inbound_after_auth,
+            facts.stable_for(),
+        ),
+    }
+}
+
+/// Map a connection's end to the reconnect policy.
+fn classify_end(end: Result<EndReason>) -> (DisconnectKind, String) {
+    match end {
+        Ok(EndReason::WorkerNotFound) => (
+            DisconnectKind::WorkerNotFound,
+            format!("server {NOT_FOUND_WORKER_CODE} NOT_FOUND_WORKER"),
+        ),
+        Ok(EndReason::Close(Some(frame))) if is_worker_not_found(&frame) => {
+            (DisconnectKind::WorkerNotFound, format!("close {frame:?}"))
+        }
+        Ok(EndReason::Close(c)) => (DisconnectKind::Other, format!("close {c:?}")),
+        Ok(EndReason::Eof) => (DisconnectKind::Other, "eof".to_string()),
+        Ok(EndReason::Silence(silent_for)) => (
+            DisconnectKind::Other,
+            format!("silence watchdog after {silent_for:?}"),
+        ),
+        Ok(EndReason::ReceiverDropped) => (DisconnectKind::Other, "receiver dropped".to_string()),
+        Ok(EndReason::HandshakeFailed(detail)) => (DisconnectKind::Handshake, detail),
+        Err(e) => (DisconnectKind::Other, format!("error: {e:#}")),
+    }
+}
+
+/// Whether a close frame carries the `3002 NOT_FOUND_WORKER` shard signal.
+fn is_worker_not_found(frame: &CloseFrame<'_>) -> bool {
+    u16::from(frame.code) == NOT_FOUND_WORKER_CODE || frame.reason.contains("3002")
+}
+
+/// One websocket connection, from handshake to disconnect; records `facts` as it goes.
+async fn run_connection(
+    sess: &Session,
+    tx: &mpsc::UnboundedSender<WsEvent>,
+    endpoint_idx: usize,
+    role: SocketRole,
+    queue_cursors: &mut std::collections::HashMap<(u16, u8), Value>,
+    opts: SocketOptions,
+    facts: &mut ConnFacts,
+) -> Result<EndReason> {
+    let ping_interval = opts.ping_interval.unwrap_or(Duration::from_secs(PING_SECS));
     let url = build_url(sess, endpoint_idx);
     trace(format!("connect {url}"));
 
@@ -1136,18 +1334,23 @@ async fn run_once(
             for (k, v) in resp.headers() {
                 detail.push_str(&format!("\n  {k}: {}", v.to_str().unwrap_or("<bin>")));
             }
-            bail!("{detail}");
+            return Ok(EndReason::HandshakeFailed(detail));
         }
         Err(e) => return Err(e.into()),
     };
     trace(format!("handshake {}", resp.status()));
+    let connected_at = Instant::now();
+    facts.connected_at = Some(connected_at);
+    let mut last_inbound = connected_at;
+    let mut silence = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::from_std(
+        silence_deadline(last_inbound, ping_interval, last_inbound).deadline
+    )));
 
     const MAX_PENDING_OUTBOUND: usize = 32;
     let mut cipher_key: Option<Vec<u8>> = None;
-    let mut authed = false;
     let mut pending_outbound: Vec<Vec<u8>> = Vec::new();
     let mut req_id = 0u64;
-    let mut ping = tokio::time::interval(Duration::from_secs(PING_SECS));
+    let mut ping = tokio::time::interval(ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // consume the immediate first tick
 
@@ -1163,10 +1366,13 @@ async fn run_once(
             // The owner dropped the receiver (account switched or removed): close the
             // connection instead of keeping a second session alive for that account.
             _ = tx.closed() => {
-                return Ok("receiver dropped".into());
+                return Ok(EndReason::ReceiverDropped);
+            }
+            _ = &mut silence => {
+                return Ok(EndReason::Silence(last_inbound.elapsed()));
             }
             _ = ping.tick() => {
-                if authed {
+                if facts.authed {
                     let body = json!({ "eventId": now_ms() });
                     let f = encode_frame(CMD_PING, SUB_KEEP_CONNECTION, 1, Some(&body));
                     ws.send(Message::Binary(f.into())).await?;
@@ -1174,7 +1380,7 @@ async fn run_once(
                 }
             }
             Some(frame) = out_rx.recv() => {
-                if authed {
+                if facts.authed {
                     ws.send(Message::Binary(frame.into())).await?;
                     trace("-> outbound ws frame");
                 } else if pending_outbound.len() < MAX_PENDING_OUTBOUND {
@@ -1186,9 +1392,16 @@ async fn run_once(
             }
             incoming = ws.next() => {
                 let Some(incoming) = incoming else {
-                    return Ok("eof".into());
+                    return Ok(EndReason::Eof);
                 };
                 let incoming = incoming?;
+                last_inbound = Instant::now();
+                silence.as_mut().reset(tokio::time::Instant::from_std(
+                    silence_deadline(last_inbound, ping_interval, last_inbound).deadline,
+                ));
+                if facts.authed {
+                    facts.first_inbound_after_auth = true;
+                }
                 let buf = match incoming {
                     Message::Binary(b) => b,
                     Message::Text(t) => {
@@ -1201,7 +1414,7 @@ async fn run_once(
                         ws.send(Message::Pong(p)).await?;
                         continue;
                     }
-                    Message::Close(c) => return Ok(format!("close {c:?}")),
+                    Message::Close(c) => return Ok(EndReason::Close(c)),
                     _ => continue,
                 };
 
@@ -1219,6 +1432,10 @@ async fn run_once(
                         "<- v{version} cmd={cmd} sub={sub_cmd} enc={encrypt} err={err:?} {}",
                         truncate(&envelope.to_string(), 300)
                     ));
+                }
+
+                if err == Some(i64::from(NOT_FOUND_WORKER_CODE)) {
+                    return Ok(EndReason::WorkerNotFound);
                 }
 
                 if cmd == CMD_AUTHEN {
@@ -1241,8 +1458,7 @@ async fn run_once(
                     if auth.get("error_code").and_then(|v| v.as_i64()) != Some(0) {
                         return Err(anyhow!("auth rejected: {text}"));
                     }
-                    authed = true;
-                    *authed_at = Some(std::time::Instant::now());
+                    facts.authed = true;
                     if let Some(handle) = active_handle.as_ref() {
                         handle.mark_authenticated();
                     }
@@ -1329,9 +1545,136 @@ async fn run_once(
                     crate::logger::log_sync(&format!("WS về cmd={cmd}: {}", payload.to_string().chars().take(400).collect::<String>()));
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {
-                    return Ok("receiver dropped".into());
+                    return Ok(EndReason::ReceiverDropped);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    #[test]
+    fn silence_deadline_waits_before_the_window() {
+        let start = Instant::now();
+        let d = silence_deadline(
+            start,
+            Duration::from_secs(10),
+            start + Duration::from_secs(29),
+        );
+        assert_eq!(d.deadline, start + Duration::from_secs(30));
+        assert!(!d.expired);
+    }
+
+    #[test]
+    fn silence_deadline_expires_at_the_window() {
+        let start = Instant::now();
+        let d = silence_deadline(
+            start,
+            Duration::from_secs(10),
+            start + Duration::from_secs(30),
+        );
+        assert_eq!(d.deadline, start + Duration::from_secs(30));
+        assert!(d.expired);
+    }
+
+    #[test]
+    fn silence_deadline_expires_past_the_window() {
+        let start = Instant::now();
+        let d = silence_deadline(
+            start,
+            Duration::from_secs(10),
+            start + Duration::from_secs(45),
+        );
+        assert_eq!(d.deadline, start + Duration::from_secs(30));
+        assert!(d.expired);
+    }
+
+    #[test]
+    fn silence_deadline_zero_interval_expires_immediately() {
+        let start = Instant::now();
+        let d = silence_deadline(start, Duration::ZERO, start);
+        assert_eq!(d.deadline, start);
+        assert!(d.expired);
+    }
+
+    #[test]
+    fn silence_deadline_unrepresentable_window_expires() {
+        let start = Instant::now();
+        let d = silence_deadline(start, Duration::MAX, start);
+        assert!(d.expired);
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_bounds() {
+        let base = Duration::from_secs(8);
+        for factor in [
+            0.0,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            0.9,
+            1.0,
+            -1.0,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let delay = jittered_backoff(base, factor);
+            assert!(delay >= Duration::from_secs(6), "{factor}: {delay:?}");
+            assert!(delay <= Duration::from_secs(10), "{factor}: {delay:?}");
+        }
+    }
+
+    #[test]
+    fn jittered_backoff_is_exact_at_the_injected_extremes() {
+        let base = Duration::from_secs(2);
+        assert_eq!(jittered_backoff(base, 0.0), Duration::from_millis(1500));
+        assert_eq!(jittered_backoff(base, 0.5), base);
+        assert_eq!(jittered_backoff(base, 1.0), Duration::from_millis(2500));
+        assert_eq!(jittered_backoff(Duration::ZERO, 1.0), Duration::ZERO);
+        assert_eq!(jittered_backoff(Duration::MAX, 1.0), Duration::MAX);
+    }
+
+    #[test]
+    fn jittered_backoff_non_finite_factor_keeps_the_base() {
+        assert_eq!(
+            jittered_backoff(Duration::from_secs(3), f64::NAN),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn backoff_resets_only_after_a_proven_session() {
+        assert!(should_reset_backoff(true, true, Duration::ZERO));
+        assert!(!should_reset_backoff(true, false, Duration::from_secs(59)));
+        assert!(!should_reset_backoff(false, false, Duration::ZERO));
+        assert!(!should_reset_backoff(true, false, Duration::from_secs(60)));
+        assert!(should_reset_backoff(false, false, Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn endpoint_rotates_only_for_shard_or_handshake_failures() {
+        assert!(DisconnectKind::Handshake.rotates_endpoint());
+        assert!(DisconnectKind::WorkerNotFound.rotates_endpoint());
+        assert!(!DisconnectKind::Other.rotates_endpoint());
+    }
+
+    #[test]
+    fn close_frame_3002_is_worker_not_found() {
+        let not_found = CloseFrame {
+            code: CloseCode::Library(NOT_FOUND_WORKER_CODE),
+            reason: "NOT_FOUND_WORKER".into(),
+        };
+        assert!(is_worker_not_found(&not_found));
+        let normal = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "bye".into(),
+        };
+        assert!(!is_worker_not_found(&normal));
     }
 }

@@ -721,6 +721,134 @@ impl WireEvent {
         })
     }
 
+    /// Owned counterpart of [`Self::from_gui_event`]: identical wire output,
+    /// but the bulk payloads (thread lists, hydrated pages, friend/mute
+    /// snapshots) are moved instead of cloned.
+    ///
+    /// The daemon bridge derives its snapshot-cache entry from the event by
+    /// reference first, then hands the event over here, so the same thread
+    /// payload is never copied into the cache and onto the wire queue. Small
+    /// payloads keep the borrowing conversion below to avoid a second match
+    /// arm for every scalar variant.
+    pub fn from_gui_event_owned(ev: GuiEvent) -> Option<Self> {
+        Some(match ev {
+            GuiEvent::ThreadsUpdated {
+                account,
+                epoch,
+                threads,
+            } => WireEvent::Threads {
+                kind: SnapshotKind::Normal,
+                account,
+                epoch,
+                threads,
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
+            },
+            GuiEvent::LiveThreadsUpdated {
+                account,
+                epoch,
+                threads,
+            } => WireEvent::Threads {
+                kind: SnapshotKind::Live,
+                account,
+                epoch,
+                threads,
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
+            },
+            GuiEvent::SyncThreadsUpdated {
+                account,
+                epoch,
+                threads,
+            } => WireEvent::Threads {
+                kind: SnapshotKind::Sync,
+                account,
+                epoch,
+                threads,
+                name: String::new(),
+                avatar: None,
+                send2me_id: String::new(),
+                is_logged_in: false,
+                expired: false,
+            },
+            GuiEvent::StartupThreadsLoaded {
+                account,
+                epoch,
+                threads,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
+            } => WireEvent::Threads {
+                kind: SnapshotKind::Startup,
+                account,
+                epoch,
+                threads,
+                name,
+                avatar,
+                send2me_id,
+                is_logged_in,
+                expired,
+            },
+            GuiEvent::HistoryThreadsLoaded {
+                threads,
+                account_uin,
+                epoch,
+            } => WireEvent::HistoryThreadsLoaded {
+                threads,
+                account_uin,
+                epoch,
+            },
+            GuiEvent::LocalHistoryLoaded { request, thread } => {
+                WireEvent::LocalHistoryLoaded { request, thread }
+            }
+            GuiEvent::FriendsLoaded {
+                account,
+                epoch,
+                ids,
+            } => WireEvent::FriendsLoaded {
+                account,
+                epoch,
+                ids: ids.into_iter().collect(),
+            },
+            GuiEvent::MuteSnapshotSynced {
+                account,
+                epoch,
+                mute_map,
+            } => WireEvent::MuteSnapshotSynced {
+                account,
+                epoch,
+                mute_map,
+            },
+            GuiEvent::IncomingCall {
+                call_id,
+                caller_id,
+                caller_name,
+                is_video,
+                is_group,
+            } => WireEvent::IncomingCall {
+                call_id,
+                caller_id,
+                caller_name,
+                is_video,
+                is_group,
+            },
+            GuiEvent::AttachmentSent { thread_id, msg } => {
+                WireEvent::AttachmentSent { thread_id, msg }
+            }
+            GuiEvent::TypingEventsReceived(events) => WireEvent::TypingEventsReceived(events),
+            GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events),
+            other => return Self::from_gui_event(&other),
+        })
+    }
+
     /// Convert a wire event back into an in-process GUI event.
     pub fn into_gui_event(self) -> GuiEvent {
         match self {
@@ -968,6 +1096,84 @@ impl WireEvent {
             | WireEvent::CallStateChanged(_)
             | WireEvent::CallRejected { .. } => None,
         }
+    }
+}
+
+/// One cached thread entry for the daemon's attach snapshot: the thread shell
+/// without message bodies.
+///
+/// The replay only feeds the viewer's sidebar and its identity/unread state;
+/// the viewer hydrates message history from the local store when a thread
+/// opens (`LocalHistoryLoaded`). Wrapping the shell keeps that invariant
+/// structural: the inner thread is only ever built by [`Self::from_thread`],
+/// which copies every field except `messages`, so a merge can never regrow
+/// message bodies inside the cache.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ThreadSummary(Thread);
+
+impl ThreadSummary {
+    /// Derive the summary of `thread` by reference: every field is copied
+    /// except the message list, the payload this cache exists to avoid
+    /// retaining.
+    pub(crate) fn from_thread(thread: &Thread) -> Self {
+        Self(thread_shell(thread))
+    }
+
+    /// Expand back into the wire shell replayed on attach (empty messages).
+    pub(crate) fn to_thread(&self) -> Thread {
+        self.0.clone()
+    }
+
+    /// Fold a newer thread payload into this entry with the same field
+    /// semantics as merging the full thread, without materialising its
+    /// messages: the cached side merges by value in place, the incoming side
+    /// is reduced to a shell first.
+    pub(crate) fn merge(&mut self, incoming: &Thread) {
+        let mut merged = std::mem::take(&mut self.0);
+        crate::chat::merge_thread_into(&mut merged, thread_shell(incoming), true);
+        if !incoming.preview.is_empty() {
+            merged.preview = incoming.preview.clone();
+            merged.time = incoming.time.clone();
+        }
+        self.0 = merged;
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub(crate) fn is_group(&self) -> bool {
+        self.0.is_group
+    }
+
+    pub(crate) fn vanish_enabled(&self) -> bool {
+        self.0.vanish.as_ref().is_some_and(|v| v.enabled())
+    }
+
+    pub(crate) fn unread(&self) -> &crate::unread::UnreadState {
+        &self.0.unread
+    }
+}
+
+/// Copy a thread without its message bodies. Field-explicit on purpose: a new
+/// `Thread` field fails compilation here until someone decides whether the
+/// daemon cache needs it.
+fn thread_shell(thread: &Thread) -> Thread {
+    Thread {
+        presentation: thread.presentation.clone(),
+        id: thread.id.clone(),
+        name: thread.name.clone(),
+        preview: thread.preview.clone(),
+        time: thread.time.clone(),
+        avatar: thread.avatar.clone(),
+        is_group: thread.is_group,
+        messages: Vec::new(),
+        unread: thread.unread.clone(),
+        vanish: thread.vanish.clone(),
     }
 }
 
@@ -2471,5 +2677,145 @@ mod tests {
         let result = probe_daemon(Duration::ZERO, None, false);
         assert!(start.elapsed() < Duration::from_secs(5), "probe hung");
         assert_eq!(result, ProbeResult::Absent);
+    }
+
+    #[test]
+    fn owned_conversion_matches_borrowing_conversion() {
+        fn assert_parity(make: impl Fn() -> GuiEvent) {
+            let borrowed = WireEvent::from_gui_event(&make());
+            let owned = WireEvent::from_gui_event_owned(make());
+            assert_eq!(
+                serde_json::to_value(borrowed).expect("borrowed wire serializes"),
+                serde_json::to_value(owned).expect("owned wire serializes"),
+                "owned conversion must produce the same wire event",
+            );
+        }
+        assert_parity(|| GuiEvent::ThreadsUpdated {
+            account: "123".to_string(),
+            epoch: 4,
+            threads: vec![Thread {
+                id: "t1".to_string(),
+                messages: vec![ChatMessage::default()],
+                ..Thread::default()
+            }],
+        });
+        assert_parity(|| GuiEvent::StartupThreadsLoaded {
+            account: "123".to_string(),
+            epoch: 7,
+            threads: vec![sample_thread("t1")],
+            name: "An".to_string(),
+            avatar: Some("a.png".to_string()),
+            send2me_id: "s2m".to_string(),
+            is_logged_in: true,
+            expired: false,
+        });
+        assert_parity(|| GuiEvent::HistoryThreadsLoaded {
+            threads: vec![sample_thread("t2")],
+            account_uin: "123".to_string(),
+            epoch: 4,
+        });
+        assert_parity(|| GuiEvent::LocalHistoryLoaded {
+            request: LocalHistoryRequest::new("123", "t1", 4, 1),
+            thread: Some(sample_thread("t1")),
+        });
+        assert_parity(|| GuiEvent::IncomingCall {
+            call_id: 9,
+            caller_id: "u1".to_string(),
+            caller_name: "An".to_string(),
+            is_video: true,
+            is_group: false,
+        });
+        assert_parity(|| GuiEvent::MessageSent {
+            client_message_id: "c1".to_string(),
+            thread_id: "t1".to_string(),
+            text: "hi".to_string(),
+            msg_id: "m1".to_string(),
+        });
+        assert_parity(|| GuiEvent::QrFailed("boom".to_string()));
+    }
+
+    #[test]
+    fn owned_conversion_moves_friend_ids_as_a_set() {
+        let Some(WireEvent::FriendsLoaded { ids, .. }) =
+            WireEvent::from_gui_event_owned(GuiEvent::FriendsLoaded {
+                account: "123".to_string(),
+                epoch: 4,
+                ids: ["u1".to_string(), "u2".to_string()].into_iter().collect(),
+            })
+        else {
+            panic!("FriendsLoaded maps to the wire");
+        };
+        let mut ids = ids;
+        ids.sort();
+        assert_eq!(ids, ["u1", "u2"]);
+    }
+
+    #[test]
+    fn thread_summary_keeps_shell_fields_and_drops_messages() {
+        let mut thread = Thread {
+            id: "t1".to_string(),
+            name: "An".to_string(),
+            preview: "xin chào".to_string(),
+            time: "10:00".to_string(),
+            avatar: Some("a.png".to_string()),
+            is_group: true,
+            messages: vec![ChatMessage::default(), ChatMessage::default()],
+            unread: crate::unread::UnreadState {
+                last_seen_id: Some("9".to_string()),
+                unread_ids: ["10".to_string()].into_iter().collect(),
+                ..Default::default()
+            },
+            vanish: Some(crate::chat::VanishSetting {
+                duration_sec: 60,
+                started_at_sec: 1,
+            }),
+            ..Thread::default()
+        };
+        thread.presentation.pinned = true;
+        thread.presentation.last_message_ts = 123;
+        let summary = ThreadSummary::from_thread(&thread);
+        let shell = summary.to_thread();
+        assert!(shell.messages.is_empty(), "message bodies must not be cached");
+        assert_eq!(shell.id, "t1");
+        assert_eq!(shell.name, "An");
+        assert_eq!(shell.preview, "xin chào");
+        assert_eq!(shell.time, "10:00");
+        assert_eq!(shell.avatar.as_deref(), Some("a.png"));
+        assert!(shell.is_group);
+        assert!(shell.presentation.pinned, "pinned stays on the shell");
+        assert_eq!(shell.presentation.last_message_ts, 123);
+        assert_eq!(shell.unread.last_seen_id.as_deref(), Some("9"));
+        assert_eq!(summary.id(), "t1");
+        assert_eq!(summary.name(), "An");
+        assert!(summary.is_group());
+        assert!(summary.vanish_enabled());
+        assert_eq!(summary.unread().count(), 1);
+    }
+
+    #[test]
+    fn thread_summary_merge_updates_fields_but_never_messages() {
+        let mut summary = ThreadSummary::from_thread(&Thread {
+            id: "t1".to_string(),
+            ..Thread::default()
+        });
+        let incoming = Thread {
+            id: "t1".to_string(),
+            name: "Bình".to_string(),
+            preview: "mới".to_string(),
+            time: "11:00".to_string(),
+            messages: vec![ChatMessage::default()],
+            unread: crate::unread::UnreadState {
+                last_seen_id: Some("7".to_string()),
+                ..Default::default()
+            },
+            ..Thread::default()
+        };
+        summary.merge(&incoming);
+        let shell = summary.to_thread();
+        assert!(shell.messages.is_empty(), "merge must not regrow messages");
+        assert_eq!(shell.name, "Bình");
+        assert_eq!(shell.preview, "mới");
+        assert_eq!(shell.time, "11:00");
+        assert_eq!(shell.unread.last_seen_id.as_deref(), Some("7"));
     }
 }

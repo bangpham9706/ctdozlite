@@ -1763,6 +1763,11 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_toast_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let mut pending_notices: Vec<String> = crate::chat::take_snapshot_notices();
+        pending_notices.extend(crate::gui::worker::take_db_maintenance_toasts());
+        if !pending_notices.is_empty() {
+            self.show_toast(pending_notices.join(" · "));
+        }
         let is_locked = self.app_locked;
         let mask_avatar = self.should_mask_notifications();
         let allow_interact = crate::app_lock::popup_allows_interaction(is_locked);
@@ -7127,6 +7132,103 @@ impl ZaloGuiApp {
             self.show_toast("Đã lưu cấu hình mẫu autoreply_rules.json");
         }
 
+        let vacuum_confirm_id = egui::Id::new("db_vacuum_confirm_open");
+        let vacuum_confirm_open = ctx
+            .data(|d| d.get_temp::<bool>(vacuum_confirm_id))
+            .unwrap_or(false);
+        if vacuum_confirm_open {
+            let mut keep_open = true;
+            let active_uin = if !self.user_uin.is_empty() {
+                self.user_uin.clone()
+            } else {
+                crate::account_manager::active_uin()
+            };
+            let maintenance =
+                crate::gui::worker::db_maintenance_state().filter(|m| m.uin == active_uin);
+            egui::Window::new("db_vacuum_confirm_window")
+                .order(egui::Order::Foreground)
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::symmetric(18.0, 16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(
+                        RichText::new("Nén cơ sở dữ liệu?")
+                            .color(pal.text_primary)
+                            .size(14.5)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Tệp dữ liệu sẽ được viết lại để thu hồi các trang trống. Tin nhắn đang có không bị xoá.")
+                            .color(pal.text_secondary)
+                            .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                    match maintenance.as_ref() {
+                        Some(m) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Số trang: {} · Trang trống: {} · Kích thước trang: {} B",
+                                    m.page_count, m.freelist_count, m.page_size
+                                ))
+                                .color(pal.text_secondary)
+                                .size(11.8),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Có thể thu hồi khoảng {}",
+                                    crate::storage_manager::format_bytes(m.reclaimable_bytes())
+                                ))
+                                .color(pal.text_primary)
+                                .size(12.5)
+                                .strong(),
+                            );
+                            if let Some(integrity) = &m.integrity {
+                                ui.label(
+                                    RichText::new(format!("Toàn vẹn: {integrity}"))
+                                        .color(if integrity == "ok" { pal.text_secondary } else { pal.danger_text })
+                                        .size(11.8),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("Đang đọc thông tin cơ sở dữ liệu…")
+                                    .color(pal.text_secondary)
+                                    .size(11.8),
+                            );
+                            ctx.request_repaint_after(Duration::from_millis(120));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let busy = maintenance.as_ref().is_some_and(|m| m.busy);
+                        let healthy = maintenance
+                            .as_ref()
+                            .is_some_and(|m| m.integrity.as_deref() == Some("ok"));
+                        if ui
+                            .add_enabled(healthy && !busy, egui::Button::new("Nén ngay"))
+                            .clicked()
+                        {
+                            crate::gui::worker::request_db_vacuum(&active_uin);
+                            keep_open = false;
+                        }
+                        if ui.button("Hủy").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+            ctx.data_mut(|d| d.insert_temp(vacuum_confirm_id, keep_open));
+        }
         if !open {
             self.settings_modal_open = false;
             self.settings.save();

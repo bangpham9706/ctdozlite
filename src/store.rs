@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, Thread};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct StoredMessage {
     pub msg_id: String,
     pub thread_id: String,
@@ -160,7 +160,7 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
     q
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
 pub struct StoredThread {
     pub thread_id: String,
     pub name: String,
@@ -178,7 +178,144 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 11;
+
+/// What a durable outbox row represents: an outgoing text, an attachment batch, or a seen receipt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingSendKind {
+    #[default]
+    Text,
+    Media,
+    Seen,
+}
+
+impl PendingSendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Media => "media",
+            Self::Seen => "seen",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "media" => Self::Media,
+            "seen" => Self::Seen,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// Lifecycle of a durable outbox row. Success is terminal and deletes the row, so it has no state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingSendState {
+    /// Queued, not yet handed to the network.
+    #[default]
+    Pending,
+    /// Handed to the network; a crash here recovers as `Failed`, never silently dropped.
+    Sending,
+    /// The attempt failed; the row keeps its error and waits for a retry.
+    Failed,
+}
+
+impl PendingSendState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sending => "sending",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "sending" => Self::Sending,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// One durable send/seen outbox row: written before the attempt, kept until a terminal outcome.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingSend {
+    pub id: i64,
+    pub thread_id: String,
+    pub kind: PendingSendKind,
+    /// Message text, or the caption of an attachment batch.
+    pub text: String,
+    /// Existing media reference (local file path), never raw bytes.
+    pub attachment_ref: String,
+    pub cli_msg_id: String,
+    /// Server id of the sent message once known.
+    pub msg_id: String,
+    /// Coalesced last-seen message id for `Seen` rows.
+    pub last_msg_id: String,
+    pub state: PendingSendState,
+    pub error: String,
+    pub is_group: bool,
+}
+
+/// Coalesce two seen marks for one thread, keeping the greatest message id.
+///
+/// Zalo message ids are decimal strings and compare numerically. When either side is not
+/// numeric the newer mark wins: an opaque id cannot be ordered, and keeping the older one
+/// could acknowledge less than the user has already read.
+pub(crate) fn coalesce_seen_mark(current: Option<&str>, incoming: &str) -> String {
+    let current = current.unwrap_or("");
+    if incoming.is_empty() {
+        return current.to_string();
+    }
+    if current.is_empty() {
+        return incoming.to_string();
+    }
+    match (current.parse::<u128>(), incoming.parse::<u128>()) {
+        (Ok(seen), Ok(next)) => {
+            if next >= seen {
+                incoming.to_string()
+            } else {
+                current.to_string()
+            }
+        }
+        _ => incoming.to_string(),
+    }
+}
+
+/// True when a stored seen mark is already covered by an acknowledgement of `acked`.
+pub(crate) fn seen_mark_at_most(stored: &str, acked: &str) -> bool {
+    if stored.is_empty() || stored == acked {
+        return true;
+    }
+    match (stored.parse::<u128>(), acked.parse::<u128>()) {
+        (Ok(seen), Ok(next)) => seen <= next,
+        _ => false,
+    }
+}
+
+/// Seen receipts may enter the outbox only while the privacy blocker allows them.
+pub(crate) fn seen_queue_allowed(block_seen: bool) -> bool {
+    !block_seen
+}
+
+fn pending_send_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingSend> {
+    Ok(PendingSend {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        kind: PendingSendKind::parse(&row.get::<_, String>(2)?),
+        text: row.get(3)?,
+        attachment_ref: row.get(4)?,
+        cli_msg_id: row.get(5)?,
+        msg_id: row.get(6)?,
+        last_msg_id: row.get(7)?,
+        state: PendingSendState::parse(&row.get::<_, String>(8)?),
+        error: row.get(9)?,
+        is_group: row.get::<_, i64>(10)? != 0,
+    })
+}
+
+const PENDING_SEND_COLUMNS: &str =
+    "id, thread_id, kind, text, attachment_ref, cli_msg_id, msg_id, last_msg_id, state, error, is_group";
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -189,6 +326,10 @@ struct ImportedSnapshotMessage {
 pub struct MessageStore {
     pub conn: Connection,
     pub(crate) backup_account: Option<String>,
+    /// Stable identity of the database behind `conn` for the persist delta-skip
+    /// cache: the file path for on-disk databases, a unique token per connection
+    /// for in-memory ones, which have no identity across connections.
+    db_identity: String,
 }
 /// Returns the database path scoped to the active account UIN.
 /// If `uin` is a safe UIN: `accounts/<uin>_history.db`.
@@ -623,10 +764,112 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
     serde_json::Value::Object(incoming_obj).to_string()
 }
 
+/// SQL shape chosen for one free-text message search.
+enum MessageSearchPlan {
+    /// FTS5 MATCH expression, already folded and tokenized.
+    Fts(String),
+    /// Escaped `%...%` pattern for the substring fallback.
+    Like(String),
+}
+/// Page-level size counters used by the manual maintenance dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DbPageStats {
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+}
+
+impl DbPageStats {
+    /// Bytes the next `VACUUM` can return to the filesystem (free pages only).
+    pub fn reclaimable_bytes(&self) -> u64 {
+        u64::try_from(self.freelist_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+
+    /// Total bytes currently allocated by the database file.
+    pub fn allocated_bytes(&self) -> u64 {
+        u64::try_from(self.page_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+}
+
+/// Outcome of `PRAGMA integrity_check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbIntegrity {
+    Healthy,
+    Problems(Vec<String>),
+}
+
+impl DbIntegrity {
+    pub fn is_healthy(&self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+
+    /// One line per reported problem, or `ok` when healthy.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Healthy => "ok".to_string(),
+            Self::Problems(problems) => problems.join("; "),
+        }
+    }
+}
+
+/// Read `page_count`, `freelist_count` and `page_size`; all three PRAGMAs are read-only.
+pub fn db_page_stats(conn: &Connection) -> Result<DbPageStats> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    Ok(DbPageStats {
+        page_count,
+        freelist_count,
+        page_size,
+    })
+}
+
+/// Run `PRAGMA integrity_check` and collect every reported problem.
+///
+/// The check only reads the database; a structurally unreadable file surfaces
+/// as `Err` from SQLite instead of a problem list.
+pub fn db_integrity_check(conn: &Connection) -> Result<DbIntegrity> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let mut rows = stmt.query([])?;
+    let mut problems = Vec::new();
+    while let Some(row) = rows.next()? {
+        let line: String = row.get(0)?;
+        if line != "ok" {
+            problems.push(line);
+        }
+    }
+    if problems.is_empty() {
+        Ok(DbIntegrity::Healthy)
+    } else {
+        Ok(DbIntegrity::Problems(problems))
+    }
+}
+
 impl MessageStore {
     /// Messages per thread loaded at startup / on refresh. The list only needs the newest one
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
+
+    /// Newest-first projection driven by the FTS5 index.
+    const SEARCH_FTS_SQL: &str =
+        "SELECT m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts, m.is_outgoing, m.raw_json
+         FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+         WHERE messages_fts MATCH ?1
+         ORDER BY m.ts DESC
+         LIMIT ?2";
+
+    /// Exact substring fallback over text and sender name.
+    const SEARCH_LIKE_SQL: &str =
+        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+         FROM messages
+         WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
+            OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
+         ORDER BY ts DESC
+         LIMIT ?2";
 
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
@@ -652,9 +895,20 @@ impl MessageStore {
         check(&conn)?;
         Self::supported_schema_version(&conn)?;
         Self::configure_connection(&conn);
+        let db_identity = if path == ":memory:" {
+            static NEXT_IN_MEMORY_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            format!(
+                ":memory:#{}",
+                NEXT_IN_MEMORY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )
+        } else {
+            path.to_string()
+        };
         Ok(Self {
             conn,
             backup_account: None,
+            db_identity,
         })
     }
 
@@ -676,6 +930,29 @@ impl MessageStore {
         let _ = self.conn.execute_batch(
             "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize; PRAGMA shrink_memory;",
         );
+        Ok(())
+    }
+
+    /// Read the page counters shown by the manual maintenance dialog.
+    pub fn page_stats(&self) -> Result<DbPageStats> {
+        db_page_stats(&self.conn)
+    }
+
+    /// Run a read-only `PRAGMA integrity_check` on this connection.
+    pub fn integrity_check(&self) -> Result<DbIntegrity> {
+        db_integrity_check(&self.conn)
+    }
+
+    /// Rebuild the database file and return its free pages to the filesystem.
+    ///
+    /// `VACUUM` only moves live rows into a compact file; it never deletes them.
+    /// It must run outside any transaction, and callers serialize it with the
+    /// per-account storage lock so no writer holds the database meanwhile.
+    pub fn vacuum(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            anyhow::bail!("Không thể nén cơ sở dữ liệu khi đang có giao dịch mở");
+        }
+        self.conn.execute_batch("VACUUM")?;
         Ok(())
     }
 
@@ -763,6 +1040,7 @@ impl MessageStore {
         Self::ensure_draft_reminder_schema(conn)?;
         Self::ensure_edit_history_schema(conn)?;
         Self::ensure_script_schema(conn)?;
+        Self::ensure_pending_send_schema(conn)?;
         if user_ver < SCHEMA_VERSION {
             Self::migrate_backup_schema(conn)?;
         }
@@ -854,6 +1132,17 @@ impl MessageStore {
             if version < 9 {
                 Self::migrate_v9_canonical_group_thread_ids(conn)?;
             }
+            if version < 10 {
+                Self::ensure_pending_send_schema(conn)?;
+            }
+            if version < 11 {
+                Self::ensure_fts5_schema(conn)?;
+            }
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            if version < 9 {
+                Self::migrate_v9_canonical_group_thread_ids(conn)?;
+            }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         })();
@@ -863,6 +1152,66 @@ impl MessageStore {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Create the FTS5 index over `messages` plus its external-content sync triggers
+    /// (`user_version = 11`).
+    ///
+    /// The virtual table keeps tokens only; rows stay in `messages`
+    /// (`content = 'messages'`). `messages.msg_id` is a TEXT primary key, so the
+    /// table's implicit integer `rowid` is the only usable `content_rowid`.
+    ///
+    /// `unicode61 remove_diacritics 2` folds Vietnamese vowel marks on both index and
+    /// query, but it never maps `đ`/`Đ` to `d`/`D` (they are distinct letters, not
+    /// diacritics). The triggers therefore normalize `đ` with `replace()` and
+    /// [`Self::fold_vn_search`] does the same on the query side.
+    fn ensure_fts5_schema(conn: &Connection) -> Result<()> {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                 text, sender_name,
+                 content = 'messages', content_rowid = 'rowid',
+                 tokenize = 'unicode61 remove_diacritics 2'
+             );",
+        )?;
+        conn.execute_batch(
+            r#"CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                   INSERT INTO messages_fts(rowid, text, sender_name)
+                   VALUES (new.rowid,
+                           replace(replace(COALESCE(new.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(new.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+               END;
+               CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                   INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+                   VALUES ('delete', old.rowid,
+                           replace(replace(COALESCE(old.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(old.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+               END;
+               CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, sender_name ON messages BEGIN
+                   INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+                   VALUES ('delete', old.rowid,
+                           replace(replace(COALESCE(old.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(old.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+                   INSERT INTO messages_fts(rowid, text, sender_name)
+                   VALUES (new.rowid,
+                           replace(replace(COALESCE(new.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(new.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+               END;"#,
+        )?;
+        if !exists {
+            conn.execute_batch(
+                "INSERT INTO messages_fts(rowid, text, sender_name)
+                 SELECT rowid,
+                        replace(replace(COALESCE(text, ''), 'đ', 'd'), 'Đ', 'D'),
+                        replace(replace(COALESCE(sender_name, ''), 'đ', 'd'), 'Đ', 'D')
+                 FROM messages;",
+            )?;
         }
         Ok(())
     }
@@ -1810,6 +2159,260 @@ impl MessageStore {
     }
 
 
+    /// Tạo bảng outbox gửi/đã-xem bền vững (user_version 10). Chạy an toàn nhiều lần:
+    /// chỉ `CREATE TABLE/INDEX IF NOT EXISTS`; row chỉ mất khi có kết quả cuối cùng.
+    fn ensure_pending_send_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_sends (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'text',
+                text TEXT NOT NULL DEFAULT '',
+                attachment_ref TEXT NOT NULL DEFAULT '',
+                cli_msg_id TEXT NOT NULL DEFAULT '',
+                msg_id TEXT NOT NULL DEFAULT '',
+                last_msg_id TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending',
+                error TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                created_ts INTEGER NOT NULL DEFAULT 0,
+                updated_ts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_cli
+                ON pending_sends(cli_msg_id) WHERE cli_msg_id <> '';
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_seen
+                ON pending_sends(thread_id) WHERE kind = 'seen';",
+        )?;
+        Ok(())
+    }
+
+    /// Ghi (hoặc hồi sinh) 1 row outbox trước khi thử gửi. Cùng `cli_msg_id` → giữ id cũ,
+    /// đưa state về Pending và xoá lỗi cũ (retry dùng lại đúng id, không sinh id mới).
+    pub(crate) fn queue_pending_send(&mut self, row: &PendingSend) -> Result<i64> {
+        use rusqlite::OptionalExtension;
+        let now = crate::login::unix_now();
+        if !row.cli_msg_id.is_empty() {
+            let existing: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM pending_sends WHERE cli_msg_id = ?1",
+                    [&row.cli_msg_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                self.conn.execute(
+                    "UPDATE pending_sends SET thread_id = ?2, kind = ?3, text = ?4,
+                        attachment_ref = ?5, msg_id = '', last_msg_id = '', state = ?6,
+                        error = '', is_group = ?7, updated_ts = ?8 WHERE id = ?1",
+                    params![
+                        id,
+                        row.thread_id,
+                        row.kind.as_str(),
+                        row.text,
+                        row.attachment_ref,
+                        PendingSendState::Pending.as_str(),
+                        i64::from(row.is_group),
+                        now
+                    ],
+                )?;
+                return Ok(id);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref, cli_msg_id,
+                msg_id, last_msg_id, state, error, is_group, created_ts, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', '', ?6, '', ?7, ?8, ?8)",
+            params![
+                row.thread_id,
+                row.kind.as_str(),
+                row.text,
+                row.attachment_ref,
+                row.cli_msg_id,
+                PendingSendState::Pending.as_str(),
+                i64::from(row.is_group),
+                now
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Đánh dấu row đã chuyển sang gửi thật (in-flight).
+    pub(crate) fn mark_pending_send_sending(&mut self, cli_msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
+             WHERE cli_msg_id = ?1",
+            params![
+                cli_msg_id,
+                PendingSendState::Sending.as_str(),
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Ghi lỗi và giữ row lại cho retry (Failed không bao giờ tự mất).
+    pub(crate) fn mark_pending_send_failed(&mut self, cli_msg_id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET state = ?2, error = ?3, updated_ts = ?4
+             WHERE cli_msg_id = ?1",
+            params![
+                cli_msg_id,
+                PendingSendState::Failed.as_str(),
+                error,
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Kết quả cuối cùng (đã gửi/đã xem xong): xoá row.
+    pub(crate) fn clear_pending_send(&mut self, cli_msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_sends WHERE cli_msg_id = ?1",
+            [cli_msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Tin nhắn Failed cũ nhất cùng thread + text: đích retry để giữ nguyên cli_msg_id.
+    pub(crate) fn find_failed_pending_send(
+        &self,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<Option<PendingSend>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
+                     WHERE thread_id = ?1 AND text = ?2 AND kind = 'text' AND state = 'failed'
+                     ORDER BY id ASC LIMIT 1"
+                ),
+                params![thread_id, text],
+                pending_send_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Sau crash: row kẹt ở Sending được đưa về Failed để người dùng thấy và retry,
+    /// không bao giờ bị gửi lại ngầm. Trả số row đã đổi.
+    pub(crate) fn recover_pending_sends(&mut self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE pending_sends SET state = ?1, error = ?2, updated_ts = ?3
+             WHERE state = 'sending'",
+            params![
+                PendingSendState::Failed.as_str(),
+                "Ứng dụng đã đóng khi đang gửi",
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    /// Gom 1 seen mark vào outbox: mỗi thread chỉ giữ last_msg_id lớn nhất. Trả giá trị đã gom.
+    pub(crate) fn queue_seen_mark(
+        &mut self,
+        thread_id: &str,
+        is_group: bool,
+        last_msg_id: &str,
+    ) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        let tx = self.conn.transaction()?;
+        let now = crate::login::unix_now();
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, last_msg_id FROM pending_sends WHERE kind = 'seen' AND thread_id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let coalesced = match existing {
+            Some((id, current)) => {
+                let coalesced = coalesce_seen_mark(Some(&current), last_msg_id);
+                tx.execute(
+                    "UPDATE pending_sends SET last_msg_id = ?2, state = ?3, error = '',
+                        is_group = ?4, updated_ts = ?5 WHERE id = ?1",
+                    params![
+                        id,
+                        coalesced,
+                        PendingSendState::Pending.as_str(),
+                        i64::from(is_group),
+                        now
+                    ],
+                )?;
+                coalesced
+            }
+            None => {
+                let coalesced = coalesce_seen_mark(None, last_msg_id);
+                tx.execute(
+                    "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref,
+                        cli_msg_id, msg_id, last_msg_id, state, error, is_group,
+                        created_ts, updated_ts)
+                     VALUES (?1, 'seen', '', '', '', '', ?2, ?3, '', ?4, ?5, ?5)",
+                    params![
+                        thread_id,
+                        coalesced,
+                        PendingSendState::Pending.as_str(),
+                        i64::from(is_group),
+                        now
+                    ],
+                )?;
+                coalesced
+            }
+        };
+        tx.commit()?;
+        Ok(coalesced)
+    }
+
+    /// Các seen mark đang chờ gửi (1 row/thread, đã gom).
+    pub(crate) fn pending_seen_marks(&self) -> Result<Vec<PendingSend>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends WHERE kind = 'seen' ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map([], pending_send_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Ack 1 seen mark: chỉ xoá khi row đã gom không vượt quá mốc vừa gửi thành công
+    /// (mark mới hơn đến trong lúc gửi phải còn lại). Trả true khi đã xoá.
+    pub(crate) fn ack_seen_mark(&mut self, thread_id: &str, acked_msg_id: &str) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let tx = self.conn.transaction()?;
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, last_msg_id FROM pending_sends WHERE kind = 'seen' AND thread_id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let cleared = match existing {
+            Some((id, stored)) if seen_mark_at_most(&stored, acked_msg_id) => {
+                tx.execute("DELETE FROM pending_sends WHERE id = ?1", [id])?;
+                true
+            }
+            _ => false,
+        };
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    /// Ghi lỗi cho seen mark nhưng giữ nguyên last_msg_id để lần gom sau lấy max mới.
+    pub(crate) fn mark_seen_failed(&mut self, thread_id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET state = ?2, error = ?3, updated_ts = ?4
+             WHERE kind = 'seen' AND thread_id = ?1",
+            params![
+                thread_id,
+                PendingSendState::Failed.as_str(),
+                error,
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms.
     pub fn save_message_edit(
         &mut self,
@@ -2496,6 +3099,149 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Fold Vietnamese text to lowercase ASCII: `"Nguyễn Văn Đẹp"` becomes `"nguyen van dep"`.
+    ///
+    /// Mirrors the FTS5 index normalization (`remove_diacritics 2` plus the `đ`/`Đ`
+    /// replace in the sync triggers) so accented and unaccented spellings meet on
+    /// the same token. Standalone combining marks (decomposed input) are dropped.
+    fn fold_vn_search(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for raw in input.chars() {
+            for lower in raw.to_lowercase() {
+                let mapped = match lower {
+                    'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă'
+                    | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+                    'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+                    'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+                    'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ'
+                    | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
+                    'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+                    'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+                    'đ' => 'd',
+                    other => other,
+                };
+                if !('\u{0300}'..='\u{036F}').contains(&mapped) {
+                    out.push(mapped);
+                }
+            }
+        }
+        out
+    }
+
+    /// Folded alphanumeric tokens of a search query, shared by both query paths.
+    fn search_query_tokens(query: &str) -> Vec<String> {
+        Self::fold_vn_search(query)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// FTS5 MATCH expression for a query, or `None` when a token is shorter than 3
+    /// characters: such stems match most of the index, so the exact LIKE path is
+    /// both cheaper and more precise.
+    fn fts_match_expr(tokens: &[String], column: Option<&str>) -> Option<String> {
+        if tokens.is_empty() || tokens.iter().any(|token| token.chars().count() < 3) {
+            return None;
+        }
+        let terms = tokens
+            .iter()
+            .map(|token| format!("{token}*"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        Some(match column {
+            Some(name) => format!("{name} : ({terms})"),
+            None => terms,
+        })
+    }
+
+    /// Whether this database carries the FTS5 index. Databases opened through
+    /// [`Self::open_no_migrate`] before the `user_version = 11` migration do not.
+    fn has_messages_fts(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Whether the FTS5 expression matches at least one indexed row.
+    fn fts_has_match(&self, expr: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages_fts WHERE messages_fts MATCH ?1)",
+                params![expr],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Escape `%`, `_` and `\` so a user query is one literal LIKE pattern.
+    fn like_pattern(query: &str) -> String {
+        format!(
+            "%{}%",
+            query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        )
+    }
+
+    /// Pick the SQL shape for one free-text search.
+    ///
+    /// FTS5 answers whole-token queries that hit the index; everything else keeps
+    /// the exact substring LIKE fallback (short tokens, mid-word fragments, and
+    /// databases without the index).
+    fn plan_message_search(&self, query: &str) -> MessageSearchPlan {
+        let trimmed = query.trim();
+        if self.has_messages_fts() {
+            let tokens = Self::search_query_tokens(trimmed);
+            if let Some(expr) = Self::fts_match_expr(&tokens, None) {
+                if self.fts_has_match(&expr) {
+                    return MessageSearchPlan::Fts(expr);
+                }
+            }
+        }
+        MessageSearchPlan::Like(Self::like_pattern(trimmed))
+    }
+
+    /// Map one `messages` projection row (msg_id..raw_json) to [`StoredMessage`].
+    fn stored_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+        let is_outgoing_num: i64 = row.get(7)?;
+        Ok(StoredMessage {
+            msg_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            sender_id: row.get(2).unwrap_or_default(),
+            sender_name: row.get(3).unwrap_or_default(),
+            text: row.get(4).unwrap_or_default(),
+            msg_type: row.get(5).unwrap_or_default(),
+            ts: row.get(6)?,
+            is_outgoing: is_outgoing_num != 0,
+            raw_json: row.get(8).unwrap_or_default(),
+        })
+    }
+
+    /// FTS5 search over both indexed columns, newest message first.
+    fn search_messages_fts(&self, expr: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(Self::SEARCH_FTS_SQL)?;
+        let rows = stmt.query_map(params![expr, limit as i64], Self::stored_message_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Exact substring LIKE search over text and sender name, newest message first.
+    fn search_messages_like(&self, pattern: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(Self::SEARCH_LIKE_SQL)?;
+        let rows = stmt.query_map(params![pattern, limit as i64], Self::stored_message_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     // ── Search operators (WaveA2) ─────────────────────────────────
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
@@ -2551,9 +3297,29 @@ impl MessageStore {
             sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
             args.push(P::S(like(&format!("#{tag}"))));
         }
-        for w in &query.words {
-            sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-            args.push(P::S(like(w)));
+        let words_fts = if query.words.is_empty() || !self.has_messages_fts() {
+            None
+        } else {
+            let tokens: Vec<String> = query
+                .words
+                .iter()
+                .flat_map(|word| Self::search_query_tokens(word))
+                .collect();
+            Self::fts_match_expr(&tokens, Some("text")).filter(|expr| self.fts_has_match(expr))
+        };
+        match words_fts {
+            Some(expr) => {
+                sql.push_str(
+                    " AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+                );
+                args.push(P::S(expr));
+            }
+            None => {
+                for w in &query.words {
+                    sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
+                    args.push(P::S(like(w)));
+                }
+            }
         }
         sql.push_str(" ORDER BY ts DESC LIMIT ?");
         args.push(P::I(limit as i64));
@@ -3170,42 +3936,42 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Search messages across all threads by keyword (case-insensitive substring match) (#35).
+    /// Search messages across all threads by keyword (#35).
+    ///
+    /// Whole-token queries (every token 3+ characters, at least one indexed match)
+    /// run on the FTS5 index with prefix matching over folded text, so `"dep"` finds
+    /// `"đẹp"` and `"đẹp"` finds `"dep"`. Short tokens, mid-word fragments and
+    /// unmatched queries keep the exact substring LIKE behaviour over the raw text.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
-        let q = query.trim();
-        if q.is_empty() {
+        if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        // The backslash is the escape character itself, so it is escaped first.
-        let pattern = format!(
-            "%{}%",
-            q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-        );
-        let mut stmt = self.conn.prepare(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-             FROM messages
-             WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
-                OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
-             ORDER BY ts DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
-            let is_outgoing_num: i64 = row.get(7)?;
-            Ok(StoredMessage {
-                msg_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                sender_id: row.get(2).unwrap_or_default(),
-                sender_name: row.get(3).unwrap_or_default(),
-                text: row.get(4).unwrap_or_default(),
-                msg_type: row.get(5).unwrap_or_default(),
-                ts: row.get(6)?,
-                is_outgoing: is_outgoing_num != 0,
-                raw_json: row.get(8).unwrap_or_default(),
-            })
-        })?;
+        match self.plan_message_search(query) {
+            MessageSearchPlan::Fts(expr) => self.search_messages_fts(&expr, limit),
+            MessageSearchPlan::Like(pattern) => self.search_messages_like(&pattern, limit),
+        }
+    }
+
+    /// Test-support: `EXPLAIN QUERY PLAN` detail lines for the statement
+    /// [`Self::search_messages`] would execute for `query` against this store.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot prepare the statement.
+    #[doc(hidden)]
+    pub fn explain_search_messages(&self, query: &str) -> Result<Vec<String>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sql, arg) = match self.plan_message_search(trimmed) {
+            MessageSearchPlan::Fts(expr) => (Self::SEARCH_FTS_SQL, expr),
+            MessageSearchPlan::Like(pattern) => (Self::SEARCH_LIKE_SQL, pattern),
+        };
+        let mut stmt = self.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let mut rows = stmt.query(params![arg, 25i64])?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        while let Some(row) = rows.next()? {
+            out.push(row.get::<_, String>(3)?);
         }
         Ok(out)
     }
@@ -3650,14 +4416,24 @@ impl MessageStore {
     }
 
     /// Import legacy snapshot rows without retaining message bodies in the sidebar.
-    pub fn ingest_startup_snapshot(
+    pub fn ingest_startup_snapshot(&mut self, reader: impl std::io::Read) -> Result<Vec<Thread>> {
+        Ok(self.ingest_startup_snapshot_counted(reader)?.0)
+    }
+
+    /// Import legacy snapshot rows in ONE transaction, returning the sidebar
+    /// summaries and how many messages the snapshot carried.
+    ///
+    /// All rows of the snapshot commit together or not at all: a parse or
+    /// persistence error rolls the whole file back, so readers never see a
+    /// partially imported snapshot.
+    pub fn ingest_startup_snapshot_counted(
         &mut self,
         reader: impl std::io::Read,
-    ) -> Result<Vec<Thread>> {
+    ) -> Result<(Vec<Thread>, usize)> {
         struct SnapshotVisitor<'a>(&'a mut MessageStore);
 
         impl<'de> serde::de::Visitor<'de> for SnapshotVisitor<'_> {
-            type Value = Vec<Thread>;
+            type Value = (Vec<Thread>, usize);
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a conversation snapshot array")
@@ -3668,6 +4444,7 @@ impl MessageStore {
                 mut sequence: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut summaries = Vec::new();
+                let mut carried_messages = 0usize;
                 while let Some(mut thread) = sequence.next_element::<Thread>()? {
                     if thread.id.is_empty() || thread.id == "0" {
                         continue;
@@ -3697,55 +4474,70 @@ impl MessageStore {
                     self.0
                         .persist_snapshot_thread(&thread)
                         .map_err(serde::de::Error::custom)?;
+                    carried_messages += thread
+                        .messages
+                        .iter()
+                        .filter(|m| m.text != "sendBubbleMessage")
+                        .count();
                     thread.messages = Vec::new();
                     summaries.push(thread);
                 }
                 crate::chat::deduplicate_threads(&mut summaries, None);
-                Ok(summaries)
+                Ok((summaries, carried_messages))
             }
         }
 
-        let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
-        let summaries = serde::Deserializer::deserialize_seq(&mut json, SnapshotVisitor(self))?;
-        json.end()?;
-        Ok(summaries)
+        self.conn.execute_batch("BEGIN")?;
+        let parsed = (|| -> Result<(Vec<Thread>, usize)> {
+            let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+            let value = serde::Deserializer::deserialize_seq(&mut json, SnapshotVisitor(self))?;
+            json.end()?;
+            Ok(value)
+        })();
+        match parsed {
+            Ok(value) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
+    /// Write one snapshot thread; the caller owns the surrounding transaction.
     fn persist_snapshot_thread(&mut self, thread: &Thread) -> Result<()> {
-        self.conn.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
-            let exists: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
-                [&thread.id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                let stored = StoredThread {
-                    thread_id: thread.id.clone(),
-                    name: thread.name.clone(),
-                    is_group: thread.is_group,
-                    last_ts: thread.presentation.last_message_ts,
-                    vanish_duration_sec: thread.vanish.as_ref().map_or(0, |v| v.duration_sec),
-                    vanish_started_at_sec: thread.vanish.as_ref().map_or(0, |v| v.started_at_sec),
-                    last_read_msg_id: thread.unread.last_seen_id.clone().unwrap_or_default(),
-                };
-                self.upsert_thread_inner(&stored, true, thread.presentation.contact_name)?;
-            }
-            for message in thread.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-                let id = if message.id.is_empty() {
-                    format!("{}_{}", thread.id, message.ts)
-                } else {
-                    message.id.clone()
-                };
-                self.persist_snapshot_message(thread, message, &id)?;
-            }
-            self.conn.execute_batch("COMMIT")?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = self.conn.execute_batch("ROLLBACK");
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
+            [&thread.id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let stored = StoredThread {
+                thread_id: thread.id.clone(),
+                name: thread.name.clone(),
+                is_group: thread.is_group,
+                last_ts: thread.presentation.last_message_ts,
+                vanish_duration_sec: thread.vanish.as_ref().map_or(0, |v| v.duration_sec),
+                vanish_started_at_sec: thread.vanish.as_ref().map_or(0, |v| v.started_at_sec),
+                last_read_msg_id: thread.unread.last_seen_id.clone().unwrap_or_default(),
+            };
+            self.upsert_thread_inner(&stored, true, thread.presentation.contact_name)?;
         }
-        result
+        for message in thread
+            .messages
+            .iter()
+            .filter(|m| m.text != "sendBubbleMessage")
+        {
+            let id = if message.id.is_empty() {
+                format!("{}_{}", thread.id, message.ts)
+            } else {
+                message.id.clone()
+            };
+            self.persist_snapshot_message(thread, message, &id)?;
+        }
+        Ok(())
     }
 
     fn persist_snapshot_message(
@@ -4902,6 +5694,129 @@ pub fn persist_received_messages(store: &mut MessageStore, threads: &[Thread]) -
     persist_threads_in_transaction(store, threads, false)
 }
 
+/// Hash of everything a persist pass writes for one thread: the thread row,
+/// the vanish row, the contact-name flag and every normalized message row,
+/// plus the user-state mode that decides which of them are written.
+type PersistFingerprint = u64;
+
+std::thread_local! {
+    /// Fingerprints of the last successful persist, keyed by database identity,
+    /// user-state mode and thread id. Thread-local on purpose: the long-lived
+    /// persist thread of the worker owns its cache without a lock, while every
+    /// other caller (polling, history sync, tests) gets an isolated cache
+    /// instead of sharing entries across unrelated databases.
+    static PERSIST_FINGERPRINTS: std::cell::RefCell<
+        std::collections::HashMap<(String, bool, String), PersistFingerprint>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Upper bound on cached fingerprints per thread before entries of other
+/// databases are dropped; a dropped entry only costs one rewrite.
+const PERSIST_FINGERPRINT_CAP: usize = 100_000;
+
+fn persist_fingerprint(
+    with_user_state: bool,
+    thread: &StoredThread,
+    contact_name: bool,
+    messages: &[StoredMessage],
+) -> PersistFingerprint {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    with_user_state.hash(&mut hasher);
+    thread.hash(&mut hasher);
+    contact_name.hash(&mut hasher);
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        message.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Whether the rows a cached fingerprint stands for still exist in this
+/// database; a database wiped, deleted or recreated at the same path must never
+/// be skipped.
+fn cached_thread_rows_present(
+    store: &MessageStore,
+    thread_id: &str,
+    messages: &[StoredMessage],
+) -> Result<bool> {
+    let thread_present: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    if !thread_present {
+        return Ok(false);
+    }
+    let Some(message) = messages.last() else {
+        return Ok(true);
+    };
+    let message_present: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = ?1 AND thread_id = ?2)",
+        params![message.msg_id, thread_id],
+        |row| row.get(0),
+    )?;
+    Ok(message_present)
+}
+
+/// One thread normalized into exactly the rows a persist pass writes.
+struct PreparedThreadPersist {
+    thread: StoredThread,
+    contact_name: bool,
+    messages: Vec<StoredMessage>,
+}
+
+fn prepare_thread_persist(t: &Thread, with_user_state: bool) -> PreparedThreadPersist {
+    let last_ts = t
+        .messages
+        .iter()
+        .map(|m| m.ts)
+        .max()
+        .unwrap_or(0)
+        .max(t.presentation.last_message_ts);
+    let thread = StoredThread {
+        thread_id: t.id.clone(),
+        name: t.name.clone(),
+        is_group: t.is_group,
+        last_ts,
+        vanish_duration_sec: t.vanish.as_ref().map(|v| v.duration_sec).unwrap_or(0),
+        vanish_started_at_sec: t.vanish.as_ref().map(|v| v.started_at_sec).unwrap_or(0),
+        last_read_msg_id: if with_user_state {
+            t.unread.last_seen_id.clone().unwrap_or_default()
+        } else {
+            String::new()
+        },
+    };
+    let mut messages = Vec::new();
+    for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+        let mut sm = StoredMessage::from(m);
+        sm.thread_id = t.id.clone();
+        if sm.msg_id.is_empty() {
+            sm.msg_id = format!("{}_{}", t.id, sm.ts);
+        }
+        if !t.is_group
+            && !sm.is_outgoing
+            && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
+        {
+            sm.sender_id = t.id.clone();
+        }
+        if !t.is_group
+            && sm.is_outgoing
+            && !t.name.contains("Cloud của tôi")
+            && !t.name.trim().is_empty()
+            && sm.sender_name.trim() == t.name.trim()
+        {
+            sm.sender_name = "Tôi".to_string();
+        }
+        messages.push(sm);
+    }
+    PreparedThreadPersist {
+        thread,
+        contact_name: t.presentation.contact_name,
+        messages,
+    }
+}
+
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
@@ -4913,65 +5828,61 @@ fn persist_threads_in_transaction(
     store
         .conn
         .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    res
+    let (new_count, fingerprints) = res?;
+    if !fingerprints.is_empty() {
+        let db_identity = store.db_identity.clone();
+        PERSIST_FINGERPRINTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for (thread_id, fingerprint) in fingerprints {
+                if cache.len() >= PERSIST_FINGERPRINT_CAP {
+                    cache.retain(|(db, _, _), _| db == &db_identity);
+                }
+                cache.insert((db_identity.clone(), with_user_state, thread_id), fingerprint);
+            }
+        });
+    }
+    Ok(new_count)
 }
+
 fn persist_threads_inner(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
-) -> Result<usize> {
+) -> Result<(usize, Vec<(String, PersistFingerprint)>)> {
+    let db_identity = store.db_identity.clone();
     let mut new_count = 0;
+    let mut fingerprints = Vec::new();
     for t in threads {
         if t.id.is_empty() || t.id == "0" {
             continue;
         }
-        let last_ts = t
-            .messages
-            .iter()
-            .map(|m| m.ts)
-            .max()
-            .unwrap_or(0)
-            .max(t.presentation.last_message_ts);
-        let st = StoredThread {
-            thread_id: t.id.clone(),
-            name: t.name.clone(),
-            is_group: t.is_group,
-            last_ts,
-            vanish_duration_sec: t.vanish.as_ref().map(|v| v.duration_sec).unwrap_or(0),
-            vanish_started_at_sec: t.vanish.as_ref().map(|v| v.started_at_sec).unwrap_or(0),
-            last_read_msg_id: if with_user_state {
-                t.unread.last_seen_id.clone().unwrap_or_default()
-            } else {
-                String::new()
-            },
-        };
-        store.upsert_thread_inner(&st, with_user_state, t.presentation.contact_name)?;
-        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-            let mut sm = StoredMessage::from(m);
-            sm.thread_id = t.id.clone();
-            if sm.msg_id.is_empty() {
-                sm.msg_id = format!("{}_{}", t.id, sm.ts);
-            }
-            if !t.is_group
-                && !sm.is_outgoing
-                && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
-            {
-                sm.sender_id = t.id.clone();
-            }
-            if !t.is_group
-                && sm.is_outgoing
-                && !t.name.contains("Cloud của tôi")
-                && !t.name.trim().is_empty()
-                && sm.sender_name.trim() == t.name.trim()
-            {
-                sm.sender_name = "Tôi".to_string();
-            }
-            if store.upsert_message(&sm)? {
+        let prepared = prepare_thread_persist(t, with_user_state);
+        let fingerprint = persist_fingerprint(
+            with_user_state,
+            &prepared.thread,
+            prepared.contact_name,
+            &prepared.messages,
+        );
+        let cached = PERSIST_FINGERPRINTS.with(|cache| {
+            cache
+                .borrow()
+                .get(&(db_identity.clone(), with_user_state, t.id.clone()))
+                .copied()
+        });
+        if cached == Some(fingerprint)
+            && cached_thread_rows_present(store, &t.id, &prepared.messages)?
+        {
+            continue;
+        }
+        store.upsert_thread_inner(&prepared.thread, with_user_state, prepared.contact_name)?;
+        for message in &prepared.messages {
+            if store.upsert_message(message)? {
                 new_count += 1;
             }
         }
+        fingerprints.push((t.id.clone(), fingerprint));
     }
-    Ok(new_count)
+    Ok((new_count, fingerprints))
 }
 
 /// Convenience helper: open `zalo_history.db` (or `path`) and hydrate `threads` with saved history.
@@ -6130,5 +7041,616 @@ mod tests {
             thread.messages[0].delivery,
             crate::message_model::DeliveryState::Read
         );
+    }
+
+    fn temp_db_path(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("ctdozlite-pending-sends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{tag}.db")).to_string_lossy().to_string()
+    }
+
+    fn remove_db(path: &str) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    fn pending_row(store: &MessageStore, cli: &str) -> Option<PendingSend> {
+        use rusqlite::OptionalExtension;
+        store
+            .conn
+            .query_row(
+                &format!("SELECT {PENDING_SEND_COLUMNS} FROM pending_sends WHERE cli_msg_id = ?1"),
+                [cli],
+                pending_send_from_row,
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn pending_send_roundtrip_survives_reopen() {
+        let path = temp_db_path("roundtrip");
+        remove_db(&path);
+        {
+            let mut store = MessageStore::open(&path).unwrap();
+            let row = PendingSend {
+                thread_id: "u1".into(),
+                kind: PendingSendKind::Text,
+                text: "xin chào".into(),
+                cli_msg_id: "777".into(),
+                ..Default::default()
+            };
+            let id = store.queue_pending_send(&row).unwrap();
+            assert!(id > 0);
+            store.mark_pending_send_sending("777").unwrap();
+        }
+        {
+            let store = MessageStore::open(&path).unwrap();
+            let row = pending_row(&store, "777").expect("row survives reopen");
+            assert_eq!(row.thread_id, "u1");
+            assert_eq!(row.kind, PendingSendKind::Text);
+            assert_eq!(row.text, "xin chào");
+            assert_eq!(row.state, PendingSendState::Sending);
+            assert_eq!(row.error, "");
+        }
+        remove_db(&path);
+    }
+
+    #[test]
+    fn pending_send_state_transitions_persist_error_and_clear() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "g1".into(),
+            kind: PendingSendKind::Text,
+            text: "a".into(),
+            cli_msg_id: "42".into(),
+            is_group: true,
+            ..Default::default()
+        };
+        store.queue_pending_send(&row).unwrap();
+        assert_eq!(
+            pending_row(&store, "42").unwrap().state,
+            PendingSendState::Pending
+        );
+        store.mark_pending_send_sending("42").unwrap();
+        store.mark_pending_send_failed("42", "mất mạng").unwrap();
+        let failed = pending_row(&store, "42").unwrap();
+        assert_eq!(failed.state, PendingSendState::Failed);
+        assert_eq!(failed.error, "mất mạng");
+        assert!(failed.is_group);
+        let revived = store.queue_pending_send(&row).unwrap();
+        assert_eq!(revived, failed.id, "retry revives the same row/id");
+        let revived_row = pending_row(&store, "42").unwrap();
+        assert_eq!(revived_row.state, PendingSendState::Pending);
+        assert_eq!(revived_row.error, "");
+        store.clear_pending_send("42").unwrap();
+        assert!(pending_row(&store, "42").is_none());
+    }
+
+    #[test]
+    fn failed_pending_send_is_found_for_retry_and_recovered_after_crash() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "u2".into(),
+            kind: PendingSendKind::Text,
+            text: "trùng nội dung".into(),
+            cli_msg_id: "900".into(),
+            ..Default::default()
+        };
+        store.queue_pending_send(&row).unwrap();
+        store.mark_pending_send_sending("900").unwrap();
+        assert_eq!(store.recover_pending_sends().unwrap(), 1);
+        let recovered = pending_row(&store, "900").unwrap();
+        assert_eq!(recovered.state, PendingSendState::Failed);
+        assert!(!recovered.error.is_empty());
+        let target = store
+            .find_failed_pending_send("u2", "trùng nội dung")
+            .unwrap()
+            .expect("failed row is the retry target");
+        assert_eq!(target.cli_msg_id, "900");
+        assert!(store
+            .find_failed_pending_send("u2", "khác")
+            .unwrap()
+            .is_none());
+        assert_eq!(store.recover_pending_sends().unwrap(), 0);
+    }
+
+    #[test]
+    fn pending_sends_schema_migrates_from_user_version_8() {
+        let path = temp_db_path("migrate8");
+        remove_db(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 8).unwrap();
+        }
+        let store = MessageStore::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let table: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_sends')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(table);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn seen_coalescing_keeps_max_per_thread_and_threads_stay_independent() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        assert_eq!(store.queue_seen_mark("u1", false, "100").unwrap(), "100");
+        assert_eq!(store.queue_seen_mark("u1", false, "300").unwrap(), "300");
+        assert_eq!(store.queue_seen_mark("u1", false, "200").unwrap(), "300");
+        assert_eq!(store.queue_seen_mark("g1", true, "50").unwrap(), "50");
+        let marks = store.pending_seen_marks().unwrap();
+        assert_eq!(marks.len(), 2);
+        let u1 = marks.iter().find(|m| m.thread_id == "u1").unwrap();
+        assert_eq!(u1.last_msg_id, "300");
+        assert_eq!(u1.kind, PendingSendKind::Seen);
+        let g1 = marks.iter().find(|m| m.thread_id == "g1").unwrap();
+        assert_eq!(g1.last_msg_id, "50");
+        assert!(g1.is_group);
+    }
+
+    #[test]
+    fn seen_ack_clears_only_the_acked_thread_and_max() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store.queue_seen_mark("u1", false, "100").unwrap();
+        store.queue_seen_mark("g1", true, "50").unwrap();
+        assert!(!store.ack_seen_mark("u1", "90").unwrap());
+        assert_eq!(store.pending_seen_marks().unwrap().len(), 2);
+        store.queue_seen_mark("u1", false, "400").unwrap();
+        assert!(!store.ack_seen_mark("u1", "100").unwrap());
+        assert!(store.ack_seen_mark("u1", "400").unwrap());
+        let marks = store.pending_seen_marks().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].thread_id, "g1");
+        assert!(store.ack_seen_mark("g1", "50").unwrap());
+        assert!(store.pending_seen_marks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn seen_coalescing_is_pure_and_orders_numeric_ids() {
+        assert_eq!(coalesce_seen_mark(None, "5"), "5");
+        assert_eq!(coalesce_seen_mark(Some("5"), "9"), "9");
+        assert_eq!(coalesce_seen_mark(Some("9"), "5"), "9");
+        assert_eq!(coalesce_seen_mark(Some("9"), ""), "9");
+        assert_eq!(coalesce_seen_mark(Some("zzz"), "aaa"), "aaa");
+        assert_eq!(coalesce_seen_mark(None, ""), "");
+        assert!(seen_mark_at_most("5", "5"));
+        assert!(seen_mark_at_most("5", "9"));
+        assert!(!seen_mark_at_most("9", "5"));
+        assert!(seen_mark_at_most("", "9"));
+        assert!(!seen_mark_at_most("zzz", "aaa"));
+    }
+
+    #[test]
+    fn blocked_seen_queues_nothing() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let blocked = true;
+        if seen_queue_allowed(blocked) {
+            store.queue_seen_mark("u1", false, "100").unwrap();
+        }
+        assert!(store.pending_seen_marks().unwrap().is_empty());
+        assert!(seen_queue_allowed(false));
+    }
+
+    type ThreadRow = (String, String, i64, String, i64, i64);
+
+    fn persist_thread(id: &str) -> Thread {
+        Thread {
+            id: id.to_string(),
+            name: format!("Hội thoại {id}"),
+            messages: vec![chat(
+                &format!("{id}-msg-1"),
+                "xin chào",
+                1_760_000_000_000,
+                false,
+                &format!("cli-{id}"),
+            )],
+            ..Default::default()
+        }
+    }
+
+    fn thread_rows(store: &MessageStore) -> Vec<ThreadRow> {
+        let mut statement = store
+            .conn
+            .prepare(
+                "SELECT thread_id, COALESCE(name, ''), COALESCE(last_ts, 0),
+                        COALESCE(last_read_msg_id, ''), COALESCE(vanish_duration_sec, 0),
+                        COALESCE(contact_name, 0)
+                 FROM threads ORDER BY thread_id",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .unwrap();
+        rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn row_of(rows: &[ThreadRow], id: &str) -> Option<ThreadRow> {
+        rows.iter().find(|entry| entry.0 == id).cloned()
+    }
+
+    /// The persist tests below assert exact `total_changes` counters, so drop
+    /// the FTS sync triggers first: they legitimately inflate the counters and
+    /// the search tests already cover them.
+    fn without_fts_triggers(store: &MessageStore) {
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS messages_fts_ai;
+                 DROP TRIGGER IF EXISTS messages_fts_ad;
+                 DROP TRIGGER IF EXISTS messages_fts_au;",
+            )
+            .unwrap();
+    }
+
+    /// Persisting an unchanged snapshot a second time must not touch SQLite:
+    /// every thread's fingerprint matches and the whole pass is skipped.
+    #[test]
+    fn identical_snapshot_second_pass_writes_nothing() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
+        persist_threads(&mut store, &threads).unwrap();
+        let rows_after_first = thread_rows(&store);
+        let changes_after_first = store.conn.total_changes();
+        assert!(changes_after_first > 0);
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes(), changes_after_first);
+        assert_eq!(thread_rows(&store), rows_after_first);
+    }
+
+    /// The cache is keyed by database identity, not by connection: a reopened
+    /// connection on the same file still skips the unchanged pass.
+    #[test]
+    fn unchanged_snapshot_after_reopen_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let path = path.to_str().unwrap();
+        let threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
+        {
+            let mut store = MessageStore::open(path).unwrap();
+            persist_threads(&mut store, &threads).unwrap();
+        }
+        let mut store = MessageStore::open(path).unwrap();
+        let baseline = store.conn.total_changes();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes(), baseline);
+    }
+
+    /// Adding a message to one thread rewrites only that thread: one message
+    /// insert plus one threads upsert (thread_vanish only writes when the
+    /// thread has a vanish setting), while the other thread stays identical.
+    #[test]
+    fn one_changed_thread_persists_alone() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        without_fts_triggers(&store);
+        let mut threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
+        persist_threads(&mut store, &threads).unwrap();
+        let baseline = store.conn.total_changes();
+        let rows_before = thread_rows(&store);
+        let messages_before = store.messages_for("thread-b", 10).unwrap();
+        threads[0].messages.push(chat(
+            "thread-a-msg-2",
+            "tin mới",
+            1_760_000_500_000,
+            false,
+            "cli-a2",
+        ));
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes() - baseline, 2);
+        let rows_after = thread_rows(&store);
+        assert_ne!(row_of(&rows_after, "thread-a"), row_of(&rows_before, "thread-a"));
+        assert_eq!(row_of(&rows_after, "thread-b"), row_of(&rows_before, "thread-b"));
+        assert_eq!(store.messages_for("thread-b", 10).unwrap(), messages_before);
+        assert_eq!(store.messages_for("thread-a", 10).unwrap().len(), 2);
+    }
+
+    /// Each fingerprint input busts the cache on its own: name, read point and
+    /// a new message each rewrite the single thread exactly once.
+    #[test]
+    fn fingerprint_covers_name_read_point_and_messages() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        without_fts_triggers(&store);
+        let mut threads = vec![persist_thread("thread-a")];
+        persist_threads(&mut store, &threads).unwrap();
+
+        let mut baseline = store.conn.total_changes();
+        threads[0].name = "Tên khác".to_string();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(
+            store.conn.total_changes() - baseline,
+            1,
+            "name change: threads upsert"
+        );
+
+        baseline = store.conn.total_changes();
+        threads[0].unread.last_seen_id = Some("thread-a-msg-1".to_string());
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(
+            store.conn.total_changes() - baseline,
+            1,
+            "read-point change: threads upsert"
+        );
+
+        baseline = store.conn.total_changes();
+        threads[0].messages.push(chat(
+            "thread-a-msg-2",
+            "tin mới",
+            1_760_000_001_000,
+            false,
+            "cli-2",
+        ));
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(
+            store.conn.total_changes() - baseline,
+            2,
+            "new message: message insert + threads upsert"
+        );
+
+        baseline = store.conn.total_changes();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes(), baseline);
+    }
+
+    /// A thread whose rows were deleted is rewritten instead of being skipped:
+    /// a cached fingerprint is only trusted while its rows still exist.
+    #[test]
+    fn deleted_thread_rows_are_rewritten() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let threads = vec![persist_thread("thread-a")];
+        persist_threads(&mut store, &threads).unwrap();
+        store.delete_thread("thread-a").unwrap();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.messages_for("thread-a", 10).unwrap().len(), 1);
+        let thread_present: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = 'thread-a')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(thread_present);
+    }
+
+    /// A failed pass never caches its fingerprints: once the failure is gone
+    /// the same snapshot is written again.
+    #[test]
+    fn failed_persist_keeps_the_previous_fingerprint() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let mut threads = vec![persist_thread("thread-a")];
+        persist_threads(&mut store, &threads).unwrap();
+        threads[0].name = "Tên mới".to_string();
+        store.conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(persist_threads(&mut store, &threads).is_err());
+        store.conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+        let baseline = store.conn.total_changes();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes() - baseline, 1);
+    }
+
+    fn snapshot_thread(id: &str, message_ids: &[&str]) -> Thread {
+        Thread {
+            id: id.into(),
+            name: format!("Thread {id}"),
+            messages: message_ids
+                .iter()
+                .map(|mid| ChatMessage {
+                    id: (*mid).into(),
+                    text: format!("Message {mid}"),
+                    ts: 1_780_000_000_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn startup_snapshot_ingest_commits_all_rows_together() {
+        let mut db = MessageStore::open(":memory:").unwrap();
+        db.upsert_message(&StoredMessage {
+            msg_id: "kept".into(),
+            thread_id: "existing".into(),
+            sender_id: "s".into(),
+            sender_name: "S".into(),
+            text: "kept".into(),
+            msg_type: "text".into(),
+            ts: 1,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
+        let good = serde_json::to_string(&snapshot_thread("100", &["m1"])).unwrap();
+        assert!(db
+            .ingest_startup_snapshot(format!("[{good},{{").as_bytes())
+            .is_err());
+        let threads: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE thread_id = '100'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(threads, 0);
+        let messages: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = '100'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 0);
+        assert_eq!(db.messages_for("existing", 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn startup_snapshot_counts_carried_messages() {
+        let mut first = snapshot_thread("100", &["m1"]);
+        first.messages.push(ChatMessage {
+            id: "bubble".into(),
+            text: "sendBubbleMessage".into(),
+            ..Default::default()
+        });
+        let second = snapshot_thread("200", &["m2"]);
+        let input = serde_json::to_vec(&[&first, &second]).unwrap();
+
+        let mut db = MessageStore::open(":memory:").unwrap();
+        let (summaries, carried) = db
+            .ingest_startup_snapshot_counted(input.as_slice())
+            .unwrap();
+        assert_eq!(carried, 2);
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().all(|thread| thread.messages.is_empty()));
+        assert_eq!(db.messages_for("100", 20).unwrap().len(), 1);
+        assert_eq!(db.messages_for("200", 20).unwrap().len(), 1);
+
+        let (empty, carried) = db.ingest_startup_snapshot_counted("[]".as_bytes()).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(carried, 0);
+    }
+    #[test]
+    fn vacuum_reclaims_free_pages_and_keeps_every_live_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vacuum.db");
+        let store = MessageStore::open(path.to_str().unwrap()).unwrap();
+        store
+            .conn
+            .execute_batch("CREATE TABLE vacuum_probe (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+            .unwrap();
+        let payload = vec![7u8; 4096];
+        store.conn.execute_batch("BEGIN").unwrap();
+        for id in 0..400i64 {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO vacuum_probe (id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![id, payload],
+                )
+                .unwrap();
+        }
+        store.conn.execute_batch("COMMIT").unwrap();
+        store
+            .conn
+            .execute("DELETE FROM vacuum_probe WHERE id > 0", [])
+            .unwrap();
+
+        let before_stats = store.page_stats().unwrap();
+        assert!(before_stats.page_count > 0);
+        assert!(before_stats.page_size > 0);
+        assert!(before_stats.freelist_count > 0);
+        assert!(before_stats.reclaimable_bytes() > 0);
+        assert_eq!(store.integrity_check().unwrap(), DbIntegrity::Healthy);
+        let rows_before: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT id, payload FROM vacuum_probe ORDER BY id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+
+        store.vacuum().unwrap();
+
+        let rows_after: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT id, payload FROM vacuum_probe ORDER BY id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(rows_before, rows_after);
+        assert_eq!(rows_after.len(), 1);
+        let after_stats = store.page_stats().unwrap();
+        assert_eq!(after_stats.freelist_count, 0);
+        assert!(after_stats.page_count <= before_stats.page_count);
+        assert_eq!(store.integrity_check().unwrap(), DbIntegrity::Healthy);
+    }
+
+    #[test]
+    fn vacuum_refuses_to_run_inside_a_transaction() {
+        let store = MessageStore::open(":memory:").unwrap();
+        store.conn.execute_batch("BEGIN").unwrap();
+        assert!(store.vacuum().is_err());
+        store.conn.execute_batch("ROLLBACK").unwrap();
+        assert!(store.vacuum().is_ok());
+    }
+
+    #[test]
+    fn integrity_check_reports_healthy_for_a_fresh_store() {
+        let store = MessageStore::open(":memory:").unwrap();
+        let report = store.integrity_check().unwrap();
+        assert_eq!(report, DbIntegrity::Healthy);
+        assert_eq!(report.summary(), "ok");
+    }
+
+    #[test]
+    fn integrity_check_reports_corruption_without_mutating_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                 BEGIN;",
+            )
+            .unwrap();
+            for id in 0..300i64 {
+                conn.execute(
+                    "INSERT INTO t (id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![id, "x".repeat(512)],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 8192);
+        let header = 4096 + 3;
+        bytes[header] = 0xFF;
+        bytes[header + 1] = 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let after_corruption = std::fs::read(&path).unwrap();
+
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let report = db_integrity_check(&conn);
+        let not_healthy = match &report {
+            Ok(DbIntegrity::Healthy) => false,
+            Ok(DbIntegrity::Problems(problems)) => !problems.is_empty(),
+            Err(_) => true,
+        };
+        assert!(not_healthy, "corrupt database must not pass integrity_check");
+        drop(conn);
+        assert_eq!(std::fs::read(&path).unwrap(), after_corruption);
     }
 }

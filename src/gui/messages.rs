@@ -6371,6 +6371,7 @@ pub(super) fn render_chat_bubble(
                 let mut card_action = None;
                 let mut quote_action = None;
                 let mut reaction_action = None;
+                let mut retry_action = None;
                 let fr = egui::Frame::none()
                     .fill(fill)
                     .stroke(stroke)
@@ -6480,6 +6481,21 @@ pub(super) fn render_chat_bubble(
                                 } else {
                                     ""
                                 });
+                                if msg.delivery == crate::message_model::DeliveryState::Failed
+                                    && !msg.text.trim().is_empty()
+                                {
+                                    let retry = ui.add(
+                                        egui::Label::new(
+                                            RichText::new("· Gửi lại").size(11.0).color(pal.primary),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if retry.clicked() {
+                                        retry_action = Some(BubbleAction::RetrySend {
+                                            text: msg.text.clone(),
+                                        });
+                                    }
+                                }
                             }
                             if !vanished {
                                 if let Some(badge) = vanish_badge_label(vanish_remain) {
@@ -6515,6 +6531,7 @@ pub(super) fn render_chat_bubble(
                     None
                 };
                 reaction_action
+                    .or(retry_action)
                     .or(quote_action)
                     .or(card_action)
                     .or(hover_action)
@@ -6817,6 +6834,10 @@ pub(super) enum BubbleAction {
     RetryMediaFetch {
         key: String,
         url: String,
+    },
+    /// Gửi lại tin nhắn đang ở trạng thái Failed qua đúng đường gửi hiện có.
+    RetrySend {
+        text: String,
     },
     OpenMentionProfile {
         name: String,
