@@ -313,48 +313,140 @@ fn delete_message_exact(store: &MessageStore, thread_id: &str, msg_id: &str) -> 
 }
 
 fn stored_message_to_chat_message(sm: &StoredMessage) -> ChatMessage {
-    let mut cm = ChatMessage {
-        id: sm.msg_id.clone(),
-        sender: sm.sender_name.clone(),
-        text: sm.text.clone(),
-        ts: sm.ts,
-        is_outgoing: sm.is_outgoing,
-        ..Default::default()
-    };
-    if sm.raw_json.trim().is_empty() {
-        return cm;
+    let mt_low = sm.msg_type.trim().to_ascii_lowercase();
+    let is_sticker_msg = mt_low.contains("sticker") || mt_low == "5" || sm.text == "[Nhãn dán]";
+
+    let mut sticker_id = None;
+    let mut sticker_cate_id = None;
+    let mut sticker_type = None;
+    let mut reply_to_id = None;
+    let mut reply_to_sender = None;
+    let mut reply_to_text = None;
+    let mut reply_to_thumb = None;
+    let mut link_url = None;
+    let mut link_title = None;
+    let mut link_desc = None;
+    let mut link_thumb = None;
+    let mut photo_original_url = None;
+    let mut link_src = None;
+
+    if !sm.raw_json.trim().is_empty() {
+        if let Ok(val) = serde_json::from_str::<Value>(&sm.raw_json) {
+            sticker_id = val.get("stickerId").and_then(Value::as_u64).or_else(|| {
+                if is_sticker_msg {
+                    val.get("id").and_then(Value::as_u64)
+                } else {
+                    None
+                }
+            });
+            if sticker_id.is_some() || is_sticker_msg {
+                sticker_cate_id = val
+                    .get("cateId")
+                    .or_else(|| val.get("catId"))
+                    .and_then(Value::as_u64);
+                sticker_type = val.get("type").and_then(Value::as_u64).map(|n| n as u32);
+            }
+            reply_to_id = val
+                .get("reply_to_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            reply_to_sender = val
+                .get("reply_to_sender")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            reply_to_text = val
+                .get("reply_to_text")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            reply_to_thumb = val
+                .get("reply_to_thumb")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            link_url = ["link_url", "href", "url", "fileUrl", "photo_original_url"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_title = ["link_title", "fileName", "name", "title"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_desc = ["link_desc", "description", "caption"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_thumb = val
+                .get("link_thumb")
+                .or_else(|| val.get("thumb"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            photo_original_url = val
+                .get("photo_original_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            link_src = val
+                .get("link_src")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
     }
-    let Ok(val) = serde_json::from_str::<Value>(&sm.raw_json) else {
-        return cm;
+
+    let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
+    let kind = if sticker_id.is_some() || is_sticker_msg {
+        crate::message_model::MessageKind::Sticker
+    } else if parsed_kind != crate::message_model::MessageKind::Unknown {
+        parsed_kind
+    } else {
+        crate::message_model::MessageKind::Text
     };
-    cm.sticker_id = val.get("stickerId").and_then(Value::as_u64);
-    cm.sticker_cate_id = val
-        .get("cateId")
-        .or_else(|| val.get("catId"))
-        .and_then(Value::as_u64);
-    cm.sticker_type = val.get("type").and_then(Value::as_u64).map(|n| n as u32);
-    cm.reply_to_id = val
-        .get("reply_to_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    cm.reply_to_sender = val
-        .get("reply_to_sender")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    cm.reply_to_text = val
-        .get("reply_to_text")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    cm.link_url = val
-        .get("link_url")
-        .or_else(|| val.get("href"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    cm.link_title = val
-        .get("link_title")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    cm
+
+    ChatMessage {
+        id: sm.msg_id.clone(),
+        sender: if !sm.sender_name.is_empty() {
+            sm.sender_name.clone()
+        } else {
+            sm.sender_id.clone()
+        },
+        text: sm.text.clone(),
+        time: crate::clock::message_time(sm.ts),
+        is_outgoing: sm.is_outgoing,
+        ts: sm.ts,
+        kind,
+        sticker_id,
+        sticker_cate_id,
+        sticker_type,
+        reply_to_id,
+        reply_to_sender,
+        reply_to_text,
+        reply_to_thumb,
+        link_url,
+        link_title,
+        link_desc,
+        link_thumb,
+        photo_original_url,
+        link_src,
+        ..Default::default()
+    }
 }
 
 /// Normalized attachment or link metadata extracted from a persisted message.
@@ -657,6 +749,101 @@ async fn check_bound_thread_typed(
         .check_thread_bound_typed_with_hint(tool, got, is_group, hint)
 }
 
+/// Load a stored message together with its thread type (`is_group` from the threads table).
+async fn load_stored_message_typed(
+    ctx: &ToolContext<'_>,
+    msg_id: &str,
+) -> Result<Option<(StoredMessage, Option<bool>)>> {
+    if ctx.db_path.is_empty() {
+        return Ok(None);
+    }
+    let mid = msg_id.to_string();
+    let res = with_history(
+        session_account(ctx.session).await,
+        ctx.db_path,
+        HistoryAccess::ReadMessages,
+        move |store, _| {
+            let sm = stored_message_by_id(store, &mid)?;
+            Ok(match sm {
+                Some(sm) => {
+                    let is_group = thread_is_group(store, &sm.thread_id)?;
+                    Some((sm, is_group))
+                }
+                None => None,
+            })
+        },
+    )
+    .await?;
+    Ok(res.flatten())
+}
+
+/// Verify a stored source message against the allow-list, the typed bound scope, and the
+/// caller-supplied thread identity (normalized key plus direct/group agreement).
+fn check_source_message_belonging(
+    config: &McpConfig,
+    tool: &str,
+    sm: &StoredMessage,
+    sm_is_group: Option<bool>,
+    supplied_tid: Option<&str>,
+    supplied_is_group: Option<bool>,
+    hint: Option<bool>,
+) -> Result<(), String> {
+    let resolved_is_group = sm_is_group.unwrap_or_else(|| is_group_thread_alias(&sm.thread_id));
+    config.check_thread_allowed(&sm.thread_id)?;
+    config.check_thread_bound_typed_with_hint(
+        tool,
+        Some(&sm.thread_id),
+        resolved_is_group,
+        hint,
+    )?;
+    if let Some(tid) = supplied_tid {
+        let type_agrees = supplied_is_group.is_none_or(|g| g == resolved_is_group);
+        if normalize_thread_key(&sm.thread_id) == normalize_thread_key(tid) && type_agrees {
+            return Ok(());
+        }
+        return Err(format!("Tin nhắn không thuộc hội thoại '{tid}'"));
+    }
+    Ok(())
+}
+
+/// Encode a QR payload as a PNG image and return `(base64_png, side_px)`.
+fn encode_qr_png_b64(payload: &str) -> Result<(String, u32)> {
+    use base64::Engine as _;
+    use image::ImageEncoder as _;
+    let code = qrcode::QrCode::new(payload.as_bytes())?;
+    let mods = code.width();
+    let quiet = 4usize;
+    let scale = 6usize;
+    let side = (mods + quiet * 2) * scale;
+    let mut luma = vec![255u8; side * side];
+    for y in 0..mods {
+        for x in 0..mods {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let py0 = (y + quiet) * scale;
+                let px0 = (x + quiet) * scale;
+                for dy in 0..scale {
+                    let row = (py0 + dy) * side;
+                    for dx in 0..scale {
+                        luma[row + px0 + dx] = 0;
+                    }
+                }
+            }
+        }
+    }
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    encoder.write_image(
+        &luma,
+        side as u32,
+        side as u32,
+        image::ExtendedColorType::L8,
+    )?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(png_bytes),
+        side as u32,
+    ))
+}
+
 async fn persist_outgoing_message(
     ctx: &ToolContext<'_>,
     thread_id: &str,
@@ -718,8 +905,9 @@ fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
 /// Return the full MCP `tools/list` specification array.
 ///
 /// The first eight entries are the legacy tools and stay byte-compatible with
-/// the pre-split server; the remaining entries are the ported catalog, and the
-/// runtime-owned call family is appended last.
+/// the pre-split server; the next entries are the ported catalog plus the
+/// session/account/event tools (39 advertised in total), and the runtime-owned
+/// call family is appended last.
 pub fn list_tool_definitions() -> Vec<Value> {
     let mut defs = vec![
         tool_def(
@@ -1057,6 +1245,66 @@ pub fn list_tool_definitions() -> Vec<Value> {
                 "required": ["action"]
             }),
         ),
+        tool_def(
+            "zalo_validate_session",
+            "Xác thực phiên Zalo hiện tại trực tiếp với máy chủ (Valid / Expired / Unreachable)",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
+            "zalo_login_qr_start",
+            "Tạo mã QR đăng nhập Zalo mới và trả về ảnh PNG (MCP image block) để quét trên điện thoại",
+            json!({
+                "type": "object",
+                "properties": {
+                    "language": { "type": "string", "description": "Ngôn ngữ QR (mặc định 'vi')" }
+                }
+            }),
+        ),
+        tool_def(
+            "zalo_login_qr_complete",
+            "Chờ quét và xác nhận mã QR đã tạo từ zalo_login_qr_start để hoàn tất đăng nhập và lưu session.json",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
+            "zalo_accounts",
+            "Liệt kê các tài khoản đã lưu hoặc chuyển đổi tài khoản đang hoạt động",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "switch"], "description": "'list' hoặc 'switch' (mặc định 'list')" },
+                    "target_uin": { "type": "string", "description": "UIN tài khoản đích khi action='switch'" }
+                }
+            }),
+        ),
+        tool_def(
+            "zalo_get_events",
+            "Đọc các sự kiện thời gian thực (tin nhắn đến/đi, tệp, lịch hẹn, thay đổi trạng thái) kể từ con trỏ cursor",
+            json!({
+                "type": "object",
+                "properties": {
+                    "since_cursor": { "type": "integer", "description": "Chỉ lấy sự kiện có cursor > since_cursor (mặc định 0)" },
+                    "kinds": { "type": "array", "items": { "type": "string" }, "description": "Lọc theo loại sự kiện (ví dụ ['message_received', 'message_sent'])" },
+                    "thread_id": { "type": "string", "description": "Lọc theo hội thoại" },
+                    "is_group": { "type": "boolean", "description": "Lọc theo loại hội thoại (true = nhóm, false = cá nhân)" },
+                    "limit": { "type": "integer", "description": "Số sự kiện tối đa (mặc định 50)" }
+                }
+            }),
+        ),
+        tool_def(
+            "zalo_wait_for_events",
+            "Long-poll chờ tới khi có sự kiện mới (tin nhắn đến, tệp, lịch hẹn, ...) hoặc hết timeout_ms",
+            json!({
+                "type": "object",
+                "properties": {
+                    "since_cursor": { "type": "integer", "description": "Con trỏ sự kiện đã xử lý trước đó" },
+                    "kinds": { "type": "array", "items": { "type": "string" }, "description": "Lọc theo loại sự kiện" },
+                    "thread_id": { "type": "string", "description": "Lọc theo hội thoại" },
+                    "is_group": { "type": "boolean", "description": "Lọc theo loại hội thoại (true = nhóm, false = cá nhân)" },
+                    "limit": { "type": "integer", "description": "Số sự kiện tối đa (mặc định 20)" },
+                    "timeout_ms": { "type": "integer", "description": "Thời gian chờ tối đa tính bằng ms (mặc định 15000, tối đa 30000)" }
+                }
+            }),
+        ),
     ];
     defs.extend(call_tool_definitions());
     defs
@@ -1074,8 +1322,8 @@ pub async fn execute_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -
         return match runtime.execute_call_tool(name, args).await {
             Some((status, payload)) if status < 400 => ToolResult::ok_json(payload),
             Some((status, payload)) => {
-                let text = serde_json::to_string_pretty(&payload)
-                    .unwrap_or_else(|_| payload.to_string());
+                let text =
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
                 ToolResult {
                     is_error: true,
                     profile_access_denied: false,
@@ -1118,6 +1366,12 @@ pub async fn execute_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -
             exec_file_tool(&ctx, name, args).await
         }
         "zalo_manage_scheduled" => exec_automation_tool(&ctx, name, args).await,
+        "zalo_validate_session" => exec_validate_session(runtime).await,
+        "zalo_login_qr_start" => exec_login_qr_start(runtime, args).await,
+        "zalo_login_qr_complete" => exec_login_qr_complete(runtime).await,
+        "zalo_accounts" => exec_accounts(runtime, args).await,
+        "zalo_get_events" => exec_events_tool(runtime, args, false).await,
+        "zalo_wait_for_events" => exec_events_tool(runtime, args, true).await,
         _ => ToolResult::err(format!("Unknown tool: {name}")),
     }
 }
@@ -1134,14 +1388,29 @@ async fn exec_status(ctx: &ToolContext<'_>) -> ToolResult {
             .unwrap_or_default();
         (logged_in, uin, display_name)
     };
+    let bound_hint = match resolve_bound_thread_is_group(ctx).await {
+        Ok(h) => h,
+        Err(e) => return ToolResult::err(e),
+    };
+    let cfg = ctx.config.clone();
     let counts = with_history(
         uin.clone(),
         ctx.db_path,
         HistoryAccess::ReadMessages,
-        |store, _| {
-            let threads = store.all_threads().map_or(0, |v| v.len());
+        move |store, _| {
+            let threads = store.all_threads().map_or(0, |v| {
+                v.into_iter()
+                    .filter(|t| cfg.is_thread_allowed_typed(&t.thread_id, t.is_group, bound_hint))
+                    .count()
+            });
             let scheduled =
-                scheduler::list_pending_scheduled_on(&store.conn, None).map_or(0, |v| v.len());
+                scheduler::list_pending_scheduled_on(&store.conn, None).map_or(0, |v| {
+                    v.into_iter()
+                        .filter(|item| {
+                            cfg.is_thread_allowed_typed(&item.thread_id, item.is_group, bound_hint)
+                        })
+                        .count()
+                });
             Ok((threads, scheduled))
         },
     )
@@ -1150,7 +1419,7 @@ async fn exec_status(ctx: &ToolContext<'_>) -> ToolResult {
         Err(error) if error.is::<ProfileAccessDenied>() => {
             return ToolResult::profile_access_denied()
         }
-        Err(error) => return ToolResult::err(error.to_string()),
+        Err(_) => (0, 0),
         Ok(v) => v.unwrap_or_default(),
     };
     ToolResult::ok_json(json!({
@@ -1182,11 +1451,19 @@ async fn exec_list_threads(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(error) if error.is::<ProfileAccessDenied>() => {
             return ToolResult::profile_access_denied()
         }
-        Err(error) => return ToolResult::err(error.to_string()),
+        Err(_) => Vec::new(),
         Ok(v) => v.unwrap_or_default(),
+    };
+    let bound_hint = match resolve_bound_thread_is_group(ctx).await {
+        Ok(h) => h,
+        Err(e) => return ToolResult::err(e),
     };
     let items: Vec<Value> = threads
         .into_iter()
+        .filter(|t| {
+            ctx.config
+                .is_thread_allowed_typed(&t.id, t.is_group, bound_hint)
+        })
         .take(limit)
         .map(|t| {
             json!({
@@ -1213,6 +1490,9 @@ async fn exec_get_messages(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(tid) = args.get("thread_id").and_then(Value::as_str) else {
         return ToolResult::err("Missing required argument: thread_id");
     };
+    if let Err(e) = ctx.config.check_thread_allowed(tid) {
+        return ToolResult::err(e);
+    }
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -1250,11 +1530,24 @@ async fn exec_search_messages(ctx: &ToolContext<'_>, args: &Value) -> ToolResult
         .unwrap_or(50)
         .min(200) as usize;
     let query = q.to_owned();
+    let cfg = ctx.config.clone();
     match with_history(
         session_account(ctx.session).await,
         ctx.db_path,
         HistoryAccess::ReadMessages,
-        move |store, _| store.search_messages(&query, limit),
+        move |store, _| {
+            let hits = store.search_messages(&query, limit)?;
+            Ok(hits
+                .into_iter()
+                .filter(|hit| {
+                    let hit_is_group = thread_is_group(store, &hit.thread_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| is_group_thread_alias(&hit.thread_id));
+                    cfg.is_thread_allowed_typed(&hit.thread_id, hit_is_group, None)
+                })
+                .collect::<Vec<StoredMessage>>())
+        },
     )
     .await
     {
@@ -1283,6 +1576,9 @@ async fn exec_send_message(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(text) = args.get("text").and_then(Value::as_str) else {
         return ToolResult::err("Missing required argument: text");
     };
+    if let Err(e) = ctx.config.check_thread_allowed(to_id) {
+        return ToolResult::err(e);
+    }
     let is_group = args
         .get("is_group")
         .and_then(Value::as_bool)
@@ -1331,6 +1627,9 @@ async fn exec_schedule_message(ctx: &ToolContext<'_>, args: &Value) -> ToolResul
         .get("is_group")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if let Err(e) = ctx.config.check_thread_allowed(to_id) {
+        return ToolResult::err(e);
+    }
     let now_ts = crate::login::unix_now();
     let deliver_at = match when.parse::<i64>() {
         Ok(ts) if ts > now_ts => ts,
@@ -1377,6 +1676,9 @@ async fn exec_privacy(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     if let Some(reject) = check_thread_bound(&ctx.config.bound_thread, "zalo_privacy", Some(tid)) {
         return reject;
+    }
+    if let Err(e) = ctx.config.check_thread_allowed(tid) {
+        return ToolResult::err(e);
     }
     let action = args
         .get("action")
@@ -1511,8 +1813,14 @@ async fn exec_contact_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> T
                 }
             };
             let q_norm = chat::strip_vn_for_sticker_kw(query);
+            let bound_hint = match resolve_bound_thread_is_group(ctx).await {
+                Ok(h) => h,
+                Err(e) => return ToolResult::err(e),
+            };
             let mut list = list;
-            list.retain(|t| !t.is_group && ctx.config.is_thread_allowed_typed(&t.id, false, None));
+            list.retain(|t| {
+                !t.is_group && ctx.config.is_thread_allowed_typed(&t.id, false, bound_hint)
+            });
             if !q_norm.is_empty() {
                 list.retain(|t| {
                     chat::strip_vn_for_sticker_kw(&t.name).contains(&q_norm)
@@ -1560,8 +1868,14 @@ async fn exec_contact_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> T
                 }
             };
             let q_norm = chat::strip_vn_for_sticker_kw(query);
+            let bound_hint = match resolve_bound_thread_is_group(ctx).await {
+                Ok(h) => h,
+                Err(e) => return ToolResult::err(e),
+            };
             let mut list = list;
-            list.retain(|t| t.is_group && ctx.config.is_thread_allowed_typed(&t.id, true, None));
+            list.retain(|t| {
+                t.is_group && ctx.config.is_thread_allowed_typed(&t.id, true, bound_hint)
+            });
             if !q_norm.is_empty() {
                 list.retain(|t| {
                     chat::strip_vn_for_sticker_kw(&t.name).contains(&q_norm)
@@ -1940,22 +2254,26 @@ async fn exec_message_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> T
             if ctx.db_path.is_empty() {
                 return ToolResult::err("Chưa đăng nhập phiên Zalo");
             }
-            let mid = msg_id.to_string();
-            let sm_opt = match with_history(
-                session_account(ctx.session).await,
-                ctx.db_path,
-                HistoryAccess::ReadMessages,
-                move |store, _| stored_message_by_id(store, &mid),
-            )
-            .await
-            {
-                Ok(res) => res.flatten(),
+            let loaded = match load_stored_message_typed(ctx, msg_id).await {
+                Ok(v) => v,
                 Err(e) => return ToolResult::from_history_err(e, None),
             };
-            let Some(sm) = sm_opt else {
+            let Some((sm, sm_is_group)) = loaded else {
                 return ToolResult::err(format!("Không tìm thấy tin nhắn {msg_id} trong lịch sử"));
             };
-            if let Err(e) = ctx.config.check_thread_allowed(&sm.thread_id) {
+            let hint = match resolve_bound_thread_is_group(ctx).await {
+                Ok(h) => h,
+                Err(e) => return ToolResult::err(e),
+            };
+            if let Err(e) = check_source_message_belonging(
+                ctx.config,
+                "zalo_forward_message",
+                &sm,
+                sm_is_group,
+                None,
+                None,
+                hint,
+            ) {
                 return ToolResult::err(e);
             }
             let cm = stored_message_to_chat_message(&sm);
@@ -2006,24 +2324,25 @@ async fn exec_message_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> T
             let Some(reaction) = str_arg(args, "reaction") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: reaction");
             };
-            let sm_opt = if ctx.db_path.is_empty() {
-                None
-            } else {
-                let mid = msg_id.to_string();
-                match with_history(
-                    session_account(ctx.session).await,
-                    ctx.db_path,
-                    HistoryAccess::ReadMessages,
-                    move |store, _| stored_message_by_id(store, &mid),
-                )
-                .await
-                {
-                    Ok(res) => res.flatten(),
-                    Err(e) => return ToolResult::from_history_err(e, None),
-                }
+            let loaded = match load_stored_message_typed(ctx, msg_id).await {
+                Ok(v) => v,
+                Err(e) => return ToolResult::from_history_err(e, None),
             };
-            if let Some(sm) = sm_opt.as_ref() {
-                if let Err(e) = ctx.config.check_thread_allowed(&sm.thread_id) {
+            let sm_opt = loaded.as_ref().map(|(sm, _)| sm.clone());
+            if let Some((sm, sm_is_group)) = loaded.as_ref() {
+                let hint = match resolve_bound_thread_is_group(ctx).await {
+                    Ok(h) => h,
+                    Err(e) => return ToolResult::err(e),
+                };
+                if let Err(e) = check_source_message_belonging(
+                    ctx.config,
+                    "zalo_react_message",
+                    sm,
+                    *sm_is_group,
+                    Some(tid),
+                    Some(is_group),
+                    hint,
+                ) {
                     return ToolResult::err(e);
                 }
             }
@@ -2066,24 +2385,25 @@ async fn exec_message_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> T
             let Some(msg_id) = str_arg(args, "msg_id") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: msg_id");
             };
-            let sm_opt = if ctx.db_path.is_empty() {
-                None
-            } else {
-                let mid = msg_id.to_string();
-                match with_history(
-                    session_account(ctx.session).await,
-                    ctx.db_path,
-                    HistoryAccess::ReadMessages,
-                    move |store, _| stored_message_by_id(store, &mid),
-                )
-                .await
-                {
-                    Ok(res) => res.flatten(),
-                    Err(e) => return ToolResult::from_history_err(e, None),
-                }
+            let loaded = match load_stored_message_typed(ctx, msg_id).await {
+                Ok(v) => v,
+                Err(e) => return ToolResult::from_history_err(e, None),
             };
-            if let Some(sm) = sm_opt.as_ref() {
-                if let Err(e) = ctx.config.check_thread_allowed(&sm.thread_id) {
+            let sm_opt = loaded.as_ref().map(|(sm, _)| sm.clone());
+            if let Some((sm, sm_is_group)) = loaded.as_ref() {
+                let hint = match resolve_bound_thread_is_group(ctx).await {
+                    Ok(h) => h,
+                    Err(e) => return ToolResult::err(e),
+                };
+                if let Err(e) = check_source_message_belonging(
+                    ctx.config,
+                    "zalo_recall_message",
+                    sm,
+                    *sm_is_group,
+                    Some(tid),
+                    Some(is_group),
+                    hint,
+                ) {
                     return ToolResult::err(e);
                 }
             }
@@ -2147,29 +2467,30 @@ async fn exec_message_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> T
             if local_only && ctx.db_path.is_empty() {
                 return ToolResult::err("Chưa có cơ sở dữ liệu cục bộ để xóa tin nhắn");
             }
-            let sm_opt = if ctx.db_path.is_empty() {
-                None
-            } else {
-                let mid = msg_id.to_string();
-                match with_history(
-                    session_account(ctx.session).await,
-                    ctx.db_path,
-                    HistoryAccess::ReadMessages,
-                    move |store, _| stored_message_by_id(store, &mid),
-                )
-                .await
-                {
-                    Ok(res) => res.flatten(),
-                    Err(e) => return ToolResult::from_history_err(e, None),
-                }
+            let loaded = match load_stored_message_typed(ctx, msg_id).await {
+                Ok(v) => v,
+                Err(e) => return ToolResult::from_history_err(e, None),
             };
+            let sm_opt = loaded.as_ref().map(|(sm, _)| sm.clone());
+            if let Some((sm, sm_is_group)) = loaded.as_ref() {
+                let hint = match resolve_bound_thread_is_group(ctx).await {
+                    Ok(h) => h,
+                    Err(e) => return ToolResult::err(e),
+                };
+                if let Err(e) = check_source_message_belonging(
+                    ctx.config,
+                    "zalo_delete_message",
+                    sm,
+                    *sm_is_group,
+                    Some(tid),
+                    Some(is_group),
+                    hint,
+                ) {
+                    return ToolResult::err(e);
+                }
+            }
             let mut server_resp = Value::Null;
             if !local_only {
-                if let Some(sm) = sm_opt.as_ref() {
-                    if let Err(e) = ctx.config.check_thread_allowed(&sm.thread_id) {
-                        return ToolResult::err(e);
-                    }
-                }
                 let cm = sm_opt
                     .as_ref()
                     .map(stored_message_to_chat_message)
@@ -2427,23 +2748,27 @@ async fn exec_file_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> Tool
                     return ToolResult::err(e);
                 }
             }
-            let expected_is_group = if ctx.config.bound_thread.is_some() {
-                let hint = match resolve_bound_thread_is_group(ctx).await {
+            let bound_hint = if ctx.config.bound_thread.is_some() {
+                match resolve_bound_thread_is_group(ctx).await {
                     Ok(h) => h,
                     Err(e) => return ToolResult::err(e),
-                };
+                }
+            } else {
+                None
+            };
+            let expected_is_group = if ctx.config.bound_thread.is_some() {
                 let eff = explicit_is_group.unwrap_or_else(|| {
                     if thread_id.is_some_and(is_group_thread_alias) {
                         true
                     } else {
-                        hint.unwrap_or(false)
+                        bound_hint.unwrap_or(false)
                     }
                 });
                 if let Err(e) = ctx.config.check_thread_bound_typed_with_hint(
                     "zalo_list_attachments",
                     thread_id,
                     eff,
-                    hint,
+                    bound_hint,
                 ) {
                     return ToolResult::err(e);
                 }
@@ -2480,7 +2805,7 @@ async fn exec_file_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> Tool
                         kind.as_deref(),
                         limit,
                         offset,
-                        |tid, is_group| cfg.is_thread_allowed_typed(tid, is_group, None),
+                        |tid, is_group| cfg.is_thread_allowed_typed(tid, is_group, bound_hint),
                     )
                 },
             )
@@ -2644,6 +2969,13 @@ async fn exec_file_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> Tool
     }
 }
 
+/// Outcome of a scoped scheduled-message cancellation attempt.
+enum ScheduledCancelOutcome {
+    Cancelled,
+    NotFoundOrDisallowed,
+    Sending,
+}
+
 async fn exec_automation_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
     match name {
         "zalo_manage_scheduled" => {
@@ -2664,6 +2996,10 @@ async fn exec_automation_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -
                         }
                     }
                     let tid_query = tid.clone();
+                    let bound_hint = match resolve_bound_thread_is_group(ctx).await {
+                        Ok(h) => h,
+                        Err(e) => return ToolResult::err(e),
+                    };
                     match with_history(
                         session_account(ctx.session).await,
                         ctx.db_path,
@@ -2679,7 +3015,7 @@ async fn exec_automation_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -
                                 ctx.config.is_thread_allowed_typed(
                                     &item.thread_id,
                                     item.is_group,
-                                    None,
+                                    bound_hint,
                                 ) && explicit_is_group.is_none_or(|g| item.is_group == g)
                             });
                             ToolResult::ok_json(json!({ "ok": true, "scheduled": list }))
@@ -2704,24 +3040,55 @@ async fn exec_automation_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -
                     if ctx.db_path.is_empty() {
                         return ToolResult::err("Chưa đăng nhập phiên Zalo");
                     }
+                    let bound_hint = match resolve_bound_thread_is_group(ctx).await {
+                        Ok(h) => h,
+                        Err(e) => return ToolResult::err(e),
+                    };
+                    let cfg = ctx.config.clone();
                     match with_history(
                         session_account(ctx.session).await,
                         ctx.db_path,
                         HistoryAccess::WriteScheduled,
-                        move |st, _| scheduler::cancel_scheduled_message_on(&st.conn, id),
+                        move |st, _| {
+                            let items = scheduler::list_pending_scheduled_on(&st.conn, None)?;
+                            let Some(item) = items.into_iter().find(|item| item.id == id) else {
+                                return Ok(ScheduledCancelOutcome::NotFoundOrDisallowed);
+                            };
+                            if !cfg.is_thread_allowed_typed(
+                                &item.thread_id,
+                                item.is_group,
+                                bound_hint,
+                            ) {
+                                return Ok(ScheduledCancelOutcome::NotFoundOrDisallowed);
+                            }
+                            if item.status == "sending" {
+                                return Ok(ScheduledCancelOutcome::Sending);
+                            }
+                            let cancelled = scheduler::cancel_scheduled_message_on(&st.conn, id)?;
+                            Ok(if cancelled {
+                                ScheduledCancelOutcome::Cancelled
+                            } else {
+                                ScheduledCancelOutcome::NotFoundOrDisallowed
+                            })
+                        },
                     )
                     .await
                     {
-                        Ok(Some(true)) => ToolResult::ok_json(json!({
+                        Ok(Some(ScheduledCancelOutcome::Cancelled)) => ToolResult::ok_json(json!({
                             "ok": true,
                             "id": id,
                             "cancelled": true,
                         })),
-                        Ok(Some(false)) => ToolResult::ok_json(json!({
-                            "ok": true,
-                            "id": id,
-                            "cancelled": false,
-                        })),
+                        Ok(Some(ScheduledCancelOutcome::NotFoundOrDisallowed)) => {
+                            ToolResult::ok_json(json!({
+                                "ok": true,
+                                "id": id,
+                                "cancelled": false,
+                            }))
+                        }
+                        Ok(Some(ScheduledCancelOutcome::Sending)) => {
+                            ToolResult::err("Tin nhắn hẹn giờ đang được gửi, không thể hủy")
+                        }
                         Ok(None) => ToolResult::err("Chưa đăng nhập phiên Zalo"),
                         Err(e) => ToolResult::from_history_err(e, Some("Lỗi hủy lịch hẹn")),
                     }
@@ -2730,6 +3097,349 @@ async fn exec_automation_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -
             }
         }
         _ => ToolResult::err(format!("Unknown tool: {name}")),
+    }
+}
+
+/// Validate the live session against the Zalo server (`valid` / `expired` / `unreachable`).
+async fn exec_validate_session(runtime: &Arc<McpRuntime>) -> ToolResult {
+    use crate::session::SessionStatus;
+    let ctx = runtime.snapshot_session_context().await;
+    let mut s = ctx.session.clone();
+    let status = s.session_status().await;
+    let status_str = match status {
+        SessionStatus::Valid => {
+            if let Ok(resp) = crate::login::get_server_info(&s).await {
+                if let Some(d) = resp.get("data") {
+                    s.apply_server_info(d);
+                    let mut lock = runtime.session.lock().await;
+                    if runtime.current_session_gen() == ctx.gen {
+                        lock.domains = s.domains.clone();
+                    }
+                }
+            }
+            "valid"
+        }
+        SessionStatus::Expired => "expired",
+        SessionStatus::Unreachable => "unreachable",
+    };
+    ToolResult::ok_json(json!({ "ok": status.is_valid(), "status": status_str }))
+}
+
+/// Start a QR login flow, stash it in `runtime.pending_qr`, and return the QR image block.
+async fn exec_login_qr_start(runtime: &Arc<McpRuntime>, args: &Value) -> ToolResult {
+    if runtime.config.bound_thread.is_some() {
+        return ToolResult::err(
+            "wrong_thread: zalo_login_qr_start disabled in bound mode (run unbound --mcp)",
+        );
+    }
+    if runtime.config.single_request {
+        return ToolResult::err(
+            "Đăng nhập QR 2 bước không khả dụng ở chế độ single-request; hãy dùng MCP server/REST liên tục hoặc đăng nhập trước qua TUI",
+        );
+    }
+    if let Err(e) = runtime.config.check_write_allowed("zalo_login_qr_start") {
+        return ToolResult::err(e);
+    }
+    let lang = str_arg(args, "language").unwrap_or("vi");
+    let s = runtime.session.lock().await.clone();
+    match crate::qr::request_qr(&s, lang).await {
+        Ok(q) => {
+            *runtime.pending_qr.lock().await = Some(q.clone());
+            let img_res = if let Some(payload) = q.payload().map(str::to_string) {
+                tokio::task::spawn_blocking(move || encode_qr_png_b64(&payload))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                q.base64_png.as_ref().map(|b64| (b64.clone(), 0))
+            };
+            let meta = json!({
+                "ok": true,
+                "qr_timeout_secs": q.qr_timeout,
+                "qr_payload": q.qr_payload,
+                "message": "Quét mã QR bằng ứng dụng Zalo trên điện thoại rồi gọi zalo_login_qr_complete."
+            });
+            if let Some((b64, side)) = img_res {
+                let mut full_meta = meta;
+                if side > 0 {
+                    full_meta["image_size_px"] = json!(side);
+                }
+                ToolResult::ok_with_image(full_meta, b64, "image/png")
+            } else {
+                ToolResult::ok_json(meta)
+            }
+        }
+        Err(e) => ToolResult::err(format!("Không thể tạo mã QR: {e}")),
+    }
+}
+
+/// Finish the pending QR login flow, persist `session.json`, and install the new session.
+async fn exec_login_qr_complete(runtime: &Arc<McpRuntime>) -> ToolResult {
+    if runtime.config.bound_thread.is_some() {
+        return ToolResult::err(
+            "wrong_thread: zalo_login_qr_complete disabled in bound mode (run unbound --mcp)",
+        );
+    }
+    if runtime.config.single_request {
+        return ToolResult::err(
+            "Đăng nhập QR 2 bước không khả dụng ở chế độ single-request; hãy dùng MCP server/REST liên tục hoặc đăng nhập trước qua TUI",
+        );
+    }
+    if let Err(e) = runtime.config.check_write_allowed("zalo_login_qr_complete") {
+        return ToolResult::err(e);
+    }
+    let Some(q) = runtime.pending_qr.lock().await.clone() else {
+        return ToolResult::err("Chưa có mã QR nào được tạo — hãy gọi zalo_login_qr_start trước");
+    };
+    let mut s = runtime.session.lock().await.clone();
+    let scanned = match crate::qr::wait_for_scan(&s, &q).await {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(format!("Chờ quét QR thất bại: {e}")),
+    };
+    let confirmed = match crate::qr::confirm(&s, &q).await {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(format!("Xác nhận đăng nhập QR thất bại: {e}")),
+    };
+    if let Some(sek) = crate::qr::extract_zpw_sek(&confirmed) {
+        s.set_zpw_sek(sek);
+    }
+    let info = match crate::login::get_login_info(&s).await {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(format!("Lỗi lấy thông tin phiên sau QR: {e}")),
+    };
+    if let Some(sek) = crate::qr::extract_zpw_sek(&info) {
+        s.set_zpw_sek(sek);
+    }
+    if let Some(cfg) = info.get("data") {
+        crate::login::apply_login_config(&mut s, cfg);
+        s.apply_server_info(cfg);
+    } else {
+        return ToolResult::err("getLoginInfo không trả về dữ liệu phiên");
+    }
+    let save_res = {
+        let s_save = s.clone();
+        tokio::task::spawn_blocking(move || s_save.save_to_file("session.json")).await
+    };
+    if let Ok(Err(e)) = save_res {
+        return ToolResult::err(format!(
+            "Đăng nhập thành công nhưng lỗi lưu session.json: {e}"
+        ));
+    }
+    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    if !uin.is_empty() {
+        crate::account_manager::set_active_uin(&uin);
+    }
+    let display_name = s
+        .login
+        .as_ref()
+        .map(|l| l.display_name.clone())
+        .unwrap_or_default();
+    let scanned_name = scanned
+        .get("display_name")
+        .or_else(|| scanned.get("displayName"))
+        .and_then(Value::as_str)
+        .unwrap_or(&display_name)
+        .to_string();
+    runtime.replace_session(s).await;
+    *runtime.pending_qr.lock().await = None;
+    runtime.events.publish(
+        "session_logged_in",
+        None,
+        json!({ "uin": uin, "display_name": display_name }),
+    );
+    ToolResult::ok_json(json!({
+        "ok": true,
+        "uin": uin,
+        "display_name": display_name,
+        "scanned_name": scanned_name,
+    }))
+}
+
+/// List saved accounts or switch the active account (`list` / `switch`).
+async fn exec_accounts(runtime: &Arc<McpRuntime>, args: &Value) -> ToolResult {
+    if runtime.config.bound_thread.is_some() {
+        return ToolResult::err(
+            "wrong_thread: zalo_accounts disabled in bound mode (run unbound --mcp)",
+        );
+    }
+    let action = str_arg(args, "action").unwrap_or("list");
+    let current_uin = {
+        let s = runtime.session.lock().await;
+        s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
+    };
+    match action {
+        "list" => {
+            let accounts = tokio::task::spawn_blocking(move || {
+                crate::account_manager::list_saved_accounts(&current_uin)
+            })
+            .await
+            .unwrap_or_default();
+            ToolResult::ok_json(json!({ "ok": true, "accounts": accounts }))
+        }
+        "switch" => {
+            if let Err(e) = runtime.config.check_write_allowed("zalo_accounts:switch") {
+                return ToolResult::err(e);
+            }
+            let Some(target) = str_arg(args, "target_uin").map(str::to_string) else {
+                return ToolResult::err("Thiếu tham số bắt buộc: target_uin");
+            };
+            let cur = current_uin.clone();
+            let tgt = target.clone();
+            let switch_res = tokio::task::spawn_blocking(move || {
+                crate::account_manager::switch_to_account(&cur, &tgt)
+            })
+            .await;
+            match switch_res {
+                Ok(Ok(())) => {
+                    let mut fresh = {
+                        let s = runtime.session.lock().await;
+                        Session::new(s.verbose, s.dump, s.dump_raw).unwrap_or_else(|_| s.clone())
+                    };
+                    if let Err(e) = fresh.load_from_file("session.json") {
+                        return ToolResult::err(format!(
+                            "Không nạp được session sau khi chuyển tài khoản: {e}"
+                        ));
+                    }
+                    let uin = fresh
+                        .login
+                        .as_ref()
+                        .map(|l| l.uin.clone())
+                        .unwrap_or_default();
+                    if !uin.is_empty() {
+                        crate::account_manager::set_active_uin(&uin);
+                    }
+                    let name = fresh
+                        .login
+                        .as_ref()
+                        .map(|l| l.display_name.clone())
+                        .unwrap_or_default();
+                    runtime.replace_session(fresh).await;
+                    runtime.events.publish(
+                        "account_switched",
+                        None,
+                        json!({ "uin": uin, "display_name": name }),
+                    );
+                    ToolResult::ok_json(json!({
+                        "ok": true,
+                        "switched_to": uin,
+                        "display_name": name,
+                    }))
+                }
+                Ok(Err(e)) => ToolResult::err(e.to_string()),
+                Err(e) => ToolResult::err(format!("Lỗi tác vụ chuyển tài khoản: {e}")),
+            }
+        }
+        other => ToolResult::err(format!("Hành động không hợp lệ: {other}")),
+    }
+}
+
+/// Read buffered events (`wait=false`) or long-poll for new events (`wait=true`), scope-filtered.
+async fn exec_events_tool(runtime: &Arc<McpRuntime>, args: &Value, wait: bool) -> ToolResult {
+    let tool = if wait {
+        "zalo_wait_for_events"
+    } else {
+        "zalo_get_events"
+    };
+    let since_cursor = u64_arg(args, "since_cursor", 0);
+    let limit = u64_arg(args, "limit", if wait { 20 } else { 50 }).clamp(1, 200) as usize;
+    let thread_id = str_arg(args, "thread_id");
+    let explicit_is_group = match args.get("is_group") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return ToolResult::err("Tham số is_group phải là boolean"),
+    };
+    if let Some(tid) = thread_id {
+        if let Err(e) = runtime.config.check_thread_allowed(tid) {
+            return ToolResult::err(e);
+        }
+    }
+    let bound_hint = if runtime.config.bound_thread.is_some() {
+        match runtime.resolve_bound_thread_is_group().await {
+            Ok(h) => h,
+            Err(e) => return ToolResult::err(e),
+        }
+    } else {
+        None
+    };
+    if let Some(tid) = thread_id {
+        if runtime.config.bound_thread.is_some() {
+            let bound_is_explicit_group = runtime
+                .config
+                .bound_thread
+                .as_deref()
+                .is_some_and(is_group_thread_alias);
+            let eff = explicit_is_group.unwrap_or_else(|| {
+                if is_group_thread_alias(tid) {
+                    true
+                } else if bound_is_explicit_group {
+                    false
+                } else {
+                    bound_hint.unwrap_or(false)
+                }
+            });
+            if let Err(e) =
+                runtime
+                    .config
+                    .check_thread_bound_typed_with_hint(tool, Some(tid), eff, bound_hint)
+            {
+                return ToolResult::err(e);
+            }
+        }
+    }
+    let kinds: Option<Vec<String>> = args.get("kinds").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    });
+    if wait {
+        let timeout_ms = u64_arg(args, "timeout_ms", 15_000).min(30_000);
+        let (events, latest_cursor) = runtime
+            .events
+            .wait_for_events_filtered(
+                since_cursor,
+                kinds.as_deref(),
+                thread_id,
+                limit,
+                timeout_ms,
+                |ev| {
+                    runtime.is_event_permitted(ev, bound_hint)
+                        && explicit_is_group.is_none_or(|g| ev.is_group == Some(g))
+                },
+            )
+            .await;
+        let next_cursor = events
+            .last()
+            .map(|ev| ev.cursor)
+            .unwrap_or_else(|| since_cursor.max(latest_cursor));
+        ToolResult::ok_json(json!({
+            "ok": true,
+            "latest_cursor": latest_cursor,
+            "next_cursor": next_cursor,
+            "timed_out": events.is_empty(),
+            "events": events,
+        }))
+    } else {
+        let (events, latest_cursor) = runtime.events.events_since_filtered(
+            since_cursor,
+            kinds.as_deref(),
+            thread_id,
+            limit,
+            |ev| {
+                runtime.is_event_permitted(ev, bound_hint)
+                    && explicit_is_group.is_none_or(|g| ev.is_group == Some(g))
+            },
+        );
+        let next_cursor = events
+            .last()
+            .map(|ev| ev.cursor)
+            .unwrap_or_else(|| since_cursor.max(latest_cursor));
+        ToolResult::ok_json(json!({
+            "ok": true,
+            "latest_cursor": latest_cursor,
+            "next_cursor": next_cursor,
+            "events": events,
+        }))
     }
 }
 

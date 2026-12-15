@@ -4797,6 +4797,8 @@ impl CallBridge {
     }
 
     /// Initiate an outgoing voice or video call (1-on-1 or Group) 100% in pure Rust.
+    ///
+    /// Returns `true` when the command was queued to the call engine.
     pub fn make_call(
         &self,
         partner_id: &str,
@@ -4804,36 +4806,48 @@ impl CallBridge {
         _partner_avatar: Option<&str>,
         is_video: bool,
         is_group: bool,
-    ) {
-        let _ = self.cmd_tx.send(CallEngineCmd::MakeCall {
-            partner_id: partner_id.to_string(),
-            partner_name: partner_name.to_string(),
-            is_video,
-            is_group,
-        });
+    ) -> bool {
+        self.cmd_tx
+            .send(CallEngineCmd::MakeCall {
+                partner_id: partner_id.to_string(),
+                partner_name: partner_name.to_string(),
+                is_video,
+                is_group,
+            })
+            .is_ok()
     }
 
     /// Accept (`true`) or decline (`false`) an incoming VoIP call.
-    pub fn answer_call(&self, accept: bool, cam_start_off: bool) {
-        let _ = self.cmd_tx.send(CallEngineCmd::AnswerCall {
-            accept,
-            cam_start_off,
-        });
+    ///
+    /// Returns `true` when the command was queued to the call engine.
+    pub fn answer_call(&self, accept: bool, cam_start_off: bool) -> bool {
+        self.cmd_tx
+            .send(CallEngineCmd::AnswerCall {
+                accept,
+                cam_start_off,
+            })
+            .is_ok()
     }
 
     /// Update microphone/camera state (`12006` `/api/voicecall/conf`) during an active call.
-    pub fn set_media_state(&self, is_on_mic: bool, is_on_cam: bool) {
-        let _ = self.cmd_tx.send(CallEngineCmd::SetMediaState {
-            is_on_mic,
-            is_on_cam,
-        });
+    ///
+    /// Returns `true` when the command was queued to the call engine.
+    pub fn set_media_state(&self, is_on_mic: bool, is_on_cam: bool) -> bool {
+        self.cmd_tx
+            .send(CallEngineCmd::SetMediaState {
+                is_on_mic,
+                is_on_cam,
+            })
+            .is_ok()
     }
 
     /// Invite additional group members (`12435` `/api/voicecall/group/adduser`) into an active group call.
-    pub fn invite_group_members(&self, user_ids: Vec<String>) {
-        let _ = self
-            .cmd_tx
-            .send(CallEngineCmd::InviteGroupMembers { user_ids });
+    ///
+    /// Returns `true` when the command was queued to the call engine.
+    pub fn invite_group_members(&self, user_ids: Vec<String>) -> bool {
+        self.cmd_tx
+            .send(CallEngineCmd::InviteGroupMembers { user_ids })
+            .is_ok()
     }
 
     /// Process an incoming VoIP control event (`act_type == "voip"`) in pure Rust.
@@ -4842,7 +4856,9 @@ impl CallBridge {
     }
 
     /// Hang up or cancel the current active call in pure Rust (`405` cancel or `409` endcall).
-    pub fn end_call(&self) {
-        let _ = self.cmd_tx.send(CallEngineCmd::EndCall);
+    ///
+    /// Returns `true` when the command was queued to the call engine.
+    pub fn end_call(&self) -> bool {
+        self.cmd_tx.send(CallEngineCmd::EndCall).is_ok()
     }
 }

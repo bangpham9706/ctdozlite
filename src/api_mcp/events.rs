@@ -139,20 +139,27 @@ impl McpEventBus {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(normalize_thread_key);
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let events = guard
-            .ring
+        let (candidates, latest_cursor) = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let candidates = guard
+                .ring
+                .iter()
+                .filter(|ev| ev.cursor > since_cursor)
+                .cloned()
+                .collect::<Vec<McpEvent>>();
+            (candidates, guard.latest_cursor)
+        };
+        let events = candidates
             .iter()
-            .filter(|ev| ev.cursor > since_cursor)
             .filter(|ev| event_matches(ev, kinds, target_tid.as_deref()))
             .filter(|ev| allow_event(ev))
             .take(clamped_limit)
             .cloned()
             .collect();
-        (events, guard.latest_cursor)
+        (events, latest_cursor)
     }
 
     /// Query buffered events strictly newer than `since_cursor` that satisfy `allow_thread`,

@@ -27,7 +27,7 @@ use crate::scheduler;
 use crate::session::Session;
 use crate::store::{self, MessageStore};
 
-use super::config::{normalize_thread_key, McpConfig};
+use super::config::McpConfig;
 use super::events::{McpEvent, McpEventBus};
 
 /// Vietnamese error shown when a SQLite profile belongs to another account or nobody is logged in.
@@ -911,28 +911,30 @@ impl McpRuntime {
         None
     }
 
-    fn call_thread_denied(&self, tool: &str, target: Option<&str>) -> Option<(u16, Value)> {
-        let want = self.config.bound_thread.as_ref()?;
-        let got = target.map(str::trim).filter(|s| !s.is_empty());
-        let matches = got.is_some_and(|got| {
-            got == want.trim() || normalize_thread_key(got) == normalize_thread_key(want)
-        });
-        if matches {
-            return None;
+    /// Fail-closed scope denial for active-call tools whose target thread is unknown.
+    ///
+    /// blocked_on: `CallBridge::active_call_thread(&self) -> Option<(String, bool)>` — until the
+    /// bridge can report the active call's thread, bound mode and allow-list mode deny these
+    /// tools instead of guessing the active call belongs to the permitted scope.
+    fn call_active_scope_denied(&self, tool: &str) -> Option<(u16, Value)> {
+        if self.config.bound_thread.is_some() || self.config.allowed_threads.is_some() {
+            return Some((
+                400,
+                json!({
+                    "error": format!(
+                        "Không thể xác định hội thoại của cuộc gọi đang hoạt động để kiểm tra phạm vi cho phép: từ chối thao tác '{tool}' trong chế độ ràng buộc/danh sách cho phép"
+                    )
+                }),
+            ));
         }
-        Some((
-            400,
-            json!({
-                "error": format!("wrong_thread: công cụ '{tool}' bị khóa vào hội thoại '{want}'")
-            }),
-        ))
+        None
     }
 
     fn call_bridge_unavailable(&self) -> (u16, Value) {
         (503, json!({ "error": CALL_BRIDGE_UNAVAILABLE }))
     }
 
-    fn call_make(&self, args: &Value) -> (u16, Value) {
+    async fn call_make(&self, args: &Value) -> (u16, Value) {
         if let Some(reject) = self.call_write_denied("zalo_call_make") {
             return reject;
         }
@@ -947,9 +949,13 @@ impl McpRuntime {
                 json!({ "error": "Thiếu tham số bắt buộc: partner_id" }),
             );
         };
-        if let Some(reject) = self.call_thread_denied("zalo_call_make", Some(partner_id)) {
-            return reject;
+        if let Err(e) = self.config.check_thread_allowed(partner_id) {
+            return (400, json!({ "error": e }));
         }
+        let hint = match self.resolve_bound_thread_is_group().await {
+            Ok(h) => h,
+            Err(e) => return (400, json!({ "error": e })),
+        };
         let partner_name = args
             .get("partner_name")
             .and_then(Value::as_str)
@@ -961,11 +967,21 @@ impl McpRuntime {
         let is_group = args
             .get("is_group")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or_else(|| super::config::is_group_thread_alias(partner_id));
+        if let Err(e) = self.config.check_thread_bound_typed_with_hint(
+            "zalo_call_make",
+            Some(partner_id),
+            is_group,
+            hint,
+        ) {
+            return (400, json!({ "error": e }));
+        }
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
-        bridge.make_call(partner_id, partner_name, None, is_video, is_group);
+        if !bridge.make_call(partner_id, partner_name, None, is_video, is_group) {
+            return self.call_bridge_unavailable();
+        }
         self.publish_event(
             "call_updated",
             Some(partner_id.to_string()),
@@ -993,6 +1009,9 @@ impl McpRuntime {
         if let Some(reject) = self.call_write_denied("zalo_call_answer") {
             return reject;
         }
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_answer") {
+            return reject;
+        }
         let accept = args.get("accept").and_then(Value::as_bool).unwrap_or(true);
         let cam_start_off = args
             .get("cam_start_off")
@@ -1001,7 +1020,9 @@ impl McpRuntime {
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
-        bridge.answer_call(accept, cam_start_off);
+        if !bridge.answer_call(accept, cam_start_off) {
+            return self.call_bridge_unavailable();
+        }
         self.publish_event(
             "call_updated",
             None,
@@ -1026,6 +1047,9 @@ impl McpRuntime {
         if let Some(reject) = self.call_write_denied("zalo_call_media") {
             return reject;
         }
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_media") {
+            return reject;
+        }
         let Some(mic_on) = args.get("mic_on").and_then(Value::as_bool) else {
             return (
                 400,
@@ -1041,7 +1065,9 @@ impl McpRuntime {
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
-        bridge.set_media_state(mic_on, cam_on);
+        if !bridge.set_media_state(mic_on, cam_on) {
+            return self.call_bridge_unavailable();
+        }
         self.publish_event(
             "call_updated",
             None,
@@ -1061,6 +1087,9 @@ impl McpRuntime {
 
     fn call_invite(&self, args: &Value) -> (u16, Value) {
         if let Some(reject) = self.call_write_denied("zalo_call_invite") {
+            return reject;
+        }
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_invite") {
             return reject;
         }
         let user_ids: Vec<String> = args
@@ -1086,7 +1115,9 @@ impl McpRuntime {
             return self.call_bridge_unavailable();
         };
         let count = user_ids.len();
-        bridge.invite_group_members(user_ids);
+        if !bridge.invite_group_members(user_ids) {
+            return self.call_bridge_unavailable();
+        }
         self.publish_event(
             "call_updated",
             None,
@@ -1107,10 +1138,15 @@ impl McpRuntime {
         if let Some(reject) = self.call_write_denied("zalo_call_end") {
             return reject;
         }
+        if let Some(reject) = self.call_active_scope_denied("zalo_call_end") {
+            return reject;
+        }
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
-        bridge.end_call();
+        if !bridge.end_call() {
+            return self.call_bridge_unavailable();
+        }
         self.publish_event(
             "call_updated",
             None,
@@ -1126,6 +1162,9 @@ impl McpRuntime {
     /// headless base does not expose. blocked_on: `call.rs` `CallBridge` (e.g.
     /// `set_audio_playback(&self, path: &Path)` and `start_call_recording(&self, dir: &Path)`).
     fn call_audio(&self, _args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_audio") {
+            return reject;
+        }
         (
             400,
             json!({
@@ -1138,6 +1177,9 @@ impl McpRuntime {
     /// headless base does not expose. blocked_on: `call.rs` `CallBridge` (e.g.
     /// `set_virtual_media(&self, source: VirtualMediaSource)`).
     fn call_virtual_media(&self, _args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_virtual_media") {
+            return reject;
+        }
         (
             400,
             json!({
@@ -1148,11 +1190,16 @@ impl McpRuntime {
 
     /// Dispatch one call tool by name, returning `None` for tools outside this slice.
     ///
-    /// Mutating tools honor read-only mode; `zalo_call_make` also honors `--thread` binding.
-    /// A process without an injected [`CallBridge`] answers with a Vietnamese unavailable error.
+    /// Mutating tools honor read-only mode. `zalo_call_make` honors the thread allow-list and the
+    /// typed `--thread` binding. The active-call tools (`zalo_call_answer`, `zalo_call_media`,
+    /// `zalo_call_invite`, `zalo_call_end`) fail closed in bound mode and allow-list mode because
+    /// the active call's thread is unknown: blocked_on:
+    /// `CallBridge::active_call_thread(&self) -> Option<(String, bool)>`.
+    /// A process without an injected [`CallBridge`] (or a bridge whose command channel is closed)
+    /// answers with a Vietnamese unavailable error.
     pub async fn execute_call_tool(&self, name: &str, args: &Value) -> Option<(u16, Value)> {
         let out = match name {
-            "zalo_call_make" => self.call_make(args),
+            "zalo_call_make" => self.call_make(args).await,
             "zalo_call_answer" => self.call_answer(args),
             "zalo_call_media" => self.call_media(args),
             "zalo_call_invite" => self.call_invite(args),
