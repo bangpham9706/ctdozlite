@@ -1139,11 +1139,6 @@ impl MessageStore {
                 Self::ensure_fts5_schema(conn)?;
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            if version < 9 {
-                Self::migrate_v9_canonical_group_thread_ids(conn)?;
-            }
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         })();
         match migration {
