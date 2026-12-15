@@ -2927,11 +2927,12 @@ fn decide_incoming_invite(
 
 /// True when an `AnswerCall` carrying `requested` may act on `active_call_id`.
 ///
-/// An empty id keeps the legacy behaviour (act on whatever is active); a
+/// An empty id, or `"0"` (the GUI stringifies an overlay whose call id is
+/// unknown), keeps the legacy behaviour of acting on whatever is active; a
 /// non-empty id must parse and equal the active call id.
 fn answer_call_id_matches(requested: &str, active_call_id: Option<i64>) -> bool {
     let requested = requested.trim();
-    if requested.is_empty() {
+    if requested.is_empty() || requested == "0" {
         return true;
     }
     requested.parse::<i64>().ok() == active_call_id
@@ -3003,13 +3004,28 @@ fn should_offer_video_upgrade(
     is_connected && !is_video && !pending && peer_cam_enabled
 }
 
+/// One user-facing text for a rejected, busy or unanswered outgoing call.
+pub(crate) const CALL_FAILURE_TEXT: &str = "Người nhận bận hoặc đã từ chối cuộc gọi";
+
 /// User-facing reason for a failed outgoing call `answer` status.
-fn call_failure_reason(status: i64) -> &'static str {
+pub(crate) fn call_failure_reason(status: i64) -> &'static str {
     match status {
-        3 => "Người nhận đã từ chối cuộc gọi",
-        5 => "Kết nối thoại bị gián đoạn hoặc người nhận từ chối",
-        _ => "Người nhận bận hoặc không phản hồi",
+        5 => "Kết nối thoại bị gián đoạn",
+        _ => CALL_FAILURE_TEXT,
     }
+}
+
+/// Rejection events in delivery order: the dialog first, then the terminal
+/// state, so the GUI keeps the rejection readable instead of clearing it.
+fn call_rejected_then_terminal(status: i64) -> [GuiEvent; 2] {
+    let reason = call_failure_reason(status);
+    [
+        GuiEvent::CallRejected {
+            code: status,
+            reason: reason.into(),
+        },
+        GuiEvent::CallStateChanged("ended".into()),
+    ]
 }
 
 /// What the relay keepalive learns from the token of one inbound media datagram.
@@ -3900,11 +3916,6 @@ impl CallBridge {
                                         .iter()
                                         .map(|l| (l.partner_id.clone(), l.call_id))
                                         .collect();
-                                    let _ = gui_timeout.send(GuiEvent::StatusUpdate(
-                                        "Người nhận bận hoặc không phản hồi".into(),
-                                    ));
-                                    let _ = gui_timeout
-                                        .send(GuiEvent::CallStateChanged("ended".into()));
                                     let _ = gui_timeout.send(GuiEvent::MessageSent {
                                         client_message_id: String::new(),
                                         thread_id: thread,
@@ -3917,6 +3928,11 @@ impl CallBridge {
                                         },
                                         msg_id: format!("call_{}", crate::login::unix_now()),
                                     });
+                                    let _ = gui_timeout.send(GuiEvent::StatusUpdate(
+                                        "Người nhận bận hoặc không phản hồi".into(),
+                                    ));
+                                    let _ = gui_timeout
+                                        .send(GuiEvent::CallStateChanged("timeout".into()));
                                     ctx_timeout.request_repaint();
                                     tokio::spawn(async move {
                                         let call_type = if is_vid { 3 } else { 1 };
@@ -5413,11 +5429,9 @@ impl CallBridge {
                                     drop(guard);
                                     let reason = call_failure_reason(status);
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate(reason.to_string()));
-                                    let _ = gui_tx.send(GuiEvent::CallStateChanged("ended".into()));
-                                    let _ = gui_tx.send(GuiEvent::CallRejected {
-                                        code: status,
-                                        reason: reason.into(),
-                                    });
+                                    for event in call_rejected_then_terminal(status) {
+                                        let _ = gui_tx.send(event);
+                                    }
                                     if let Some(st) = taken {
                                         let _ = gui_tx.send(GuiEvent::MessageSent {
                                             client_message_id: String::new(),
@@ -6330,6 +6344,8 @@ mod tests {
         assert!(answer_call_id_matches("7", Some(7)));
         assert!(answer_call_id_matches("", Some(7)));
         assert!(answer_call_id_matches("", None));
+        assert!(answer_call_id_matches("0", Some(7)));
+        assert!(answer_call_id_matches("0", None));
     }
 
     #[test]
@@ -6428,10 +6444,24 @@ mod tests {
 
     #[test]
     fn call_failure_reason_names_busy_and_unresponsive() {
-        assert_eq!(call_failure_reason(1), "Người nhận bận hoặc không phản hồi");
-        assert_eq!(call_failure_reason(4), "Người nhận bận hoặc không phản hồi");
-        assert_eq!(call_failure_reason(9), "Người nhận bận hoặc không phản hồi");
-        assert_eq!(call_failure_reason(3), "Người nhận đã từ chối cuộc gọi");
+        assert_eq!(call_failure_reason(1), CALL_FAILURE_TEXT);
+        assert_eq!(call_failure_reason(3), CALL_FAILURE_TEXT);
+        assert_eq!(call_failure_reason(4), CALL_FAILURE_TEXT);
+        assert_eq!(call_failure_reason(9), CALL_FAILURE_TEXT);
+        assert_eq!(call_failure_reason(5), "Kết nối thoại bị gián đoạn");
+    }
+
+    #[test]
+    fn rejection_dialog_is_emitted_before_the_terminal_state() {
+        let events = call_rejected_then_terminal(3);
+        assert!(matches!(
+            &events[0],
+            GuiEvent::CallRejected { code: 3, .. }
+        ));
+        assert!(matches!(
+            &events[1],
+            GuiEvent::CallStateChanged(state) if state == "ended"
+        ));
     }
 
     #[test]

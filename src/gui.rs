@@ -3834,7 +3834,7 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
 }
 
 /// Call states that end the lifecycle: the overlay must not outlive them.
-fn call_state_is_terminal(state: &str) -> bool {
+pub(crate) fn call_state_is_terminal(state: &str) -> bool {
     matches!(
         state,
         "ended"
@@ -3861,25 +3861,64 @@ fn call_rejected_toast(code: i64, reason: &str) -> Option<&'static str> {
     let reason = reason.to_lowercase();
     let busy = matches!(code, 1..=5)
         || reason.contains("bận")
+        || reason.contains("từ chối")
         || reason.contains("không trả lời")
         || reason.contains("không phản hồi");
-    busy.then_some("Người nhận bận hoặc không phản hồi")
+    busy.then(|| crate::call::call_failure_reason(code))
+}
+
+/// What an `IncomingCall` means for the overlay already on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingCallAbsorb {
+    /// No overlay for this call: open the normal ringing window.
+    None,
+    /// Repeated invite: keep the window and only adopt the media kind.
+    Replay,
+    /// Peer camera-on upgrade of a connected voice call: the engine waits for an answer.
+    VideoUpgrade,
 }
 
 /// Absorbs a repeated or voice→video `IncomingCall` for the overlay already on screen:
-/// one window keeps its lifecycle state and only the media kind is upgraded.
+/// one window keeps its lifecycle state and only the media kind is upgraded. The engine
+/// reports the real call id, so a connected outgoing overlay created with id 0 adopts it
+/// here and later matches work; an unconnected id-0 overlay is a different invite and
+/// still rings. A connected overlay is never replaced by a ringing one.
 fn absorb_incoming_call_replay(
     call: &mut ActiveCallOverlay,
     call_id: i64,
+    caller_id: &str,
     is_video: bool,
-) -> bool {
-    if call_id == 0 || call.call_id != call_id || call.error_reason.is_some() {
-        return false;
+) -> IncomingCallAbsorb {
+    if call.error_reason.is_some() {
+        return IncomingCallAbsorb::None;
     }
+    let same_call = call_id != 0 && call.call_id == call_id;
+    let unknown_id_connected_peer =
+        call.call_id == 0 && call_id != 0 && call.connected && call.partner_id == caller_id;
+    if !same_call && !unknown_id_connected_peer {
+        return IncomingCallAbsorb::None;
+    }
+    call.call_id = call_id;
+    let upgrade = is_video && !call.is_video && call.connected && !call.is_incoming_ringing;
     if is_video {
         call.is_video = true;
     }
-    true
+    if upgrade {
+        IncomingCallAbsorb::VideoUpgrade
+    } else {
+        IncomingCallAbsorb::Replay
+    }
+}
+
+/// The engine marks `video_upgrade_pending` and waits for an `AnswerCall`; the GUI
+/// auto-acknowledges it with the camera off so the video media path switches without a
+/// 402/407 or a MediaHandle restart. The user can enable the camera from the in-call dock.
+fn video_upgrade_answer(call_id: i64) -> WorkerCmd {
+    WorkerCmd::AnswerCall {
+        accept: true,
+        cam_start_off: true,
+        call_id: call_id.to_string(),
+    }
 }
 
 /// Pre-connect watchdog: a ringing/connecting call older than this is closed.
@@ -3898,6 +3937,17 @@ fn call_watchdog_timeout(has_error: bool, connected: bool) -> Duration {
     } else {
         CALL_CONNECT_WATCHDOG
     }
+}
+
+/// A genuinely connected call is never torn down by the watchdog: the engine or
+/// the user ends it, so a missed terminal event cannot kill a live call.
+fn call_watchdog_keeps_live_call(has_error: bool, connected: bool) -> bool {
+    connected && !has_error
+}
+
+/// Whether a terminal state must leave a recently shown rejection dialog readable.
+fn terminal_state_keeps_error_dialog(call: Option<&ActiveCallOverlay>) -> bool {
+    call.is_some_and(|c| c.error_reason.is_some() && c.watchdog_elapsed() < CALL_ERROR_WATCHDOG)
 }
 
 /// Build OS reaction notification `(title, body, tag)` payloads, collapsing
@@ -6024,10 +6074,13 @@ impl ZaloGuiApp {
             return;
         };
         let has_error = call.error_reason.is_some();
-        if call.watchdog_elapsed() < call_watchdog_timeout(has_error, call.connected) {
+        let connected = call.connected;
+        if call_watchdog_keeps_live_call(has_error, connected) {
             return;
         }
-        let connected = call.connected;
+        if call.watchdog_elapsed() < call_watchdog_timeout(has_error, connected) {
+            return;
+        }
         if !has_error {
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::EndCall);
@@ -10512,9 +10565,8 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::CallStateChanged(state) => {
                     if call_state_is_terminal(&state) {
-                        let keep_error_dialog = self.active_call.as_ref().is_some_and(|c| {
-                            c.error_reason.is_some() && c.watchdog_elapsed() < CALL_ERROR_WATCHDOG
-                        });
+                        let keep_error_dialog =
+                            terminal_state_keeps_error_dialog(self.active_call.as_ref());
                         clear_call_video_textures(
                             &mut self.sticker_textures,
                             &mut self.texture_lru,
@@ -10574,13 +10626,41 @@ impl ZaloGuiApp {
                         .as_ref()
                         .filter(|c| c.call_id == call_id && call_id != 0 && c.error_reason.is_none())
                         .is_some_and(|c| c.is_video);
-                    let absorbed = self.active_call.as_mut().is_some_and(|existing| {
-                        absorb_incoming_call_replay(existing, call_id, is_video)
-                    });
-                    if absorbed {
-                        if is_video && !was_video {
-                            self.status_msg = "Cuộc gọi đã chuyển sang Video".into();
+                    let absorb = self
+                        .active_call
+                        .as_mut()
+                        .map(|existing| {
+                            absorb_incoming_call_replay(existing, call_id, &caller_id, is_video)
+                        })
+                        .unwrap_or(IncomingCallAbsorb::None);
+                    match absorb {
+                        IncomingCallAbsorb::VideoUpgrade => {
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(video_upgrade_answer(call_id));
+                            }
+                            crate::call::trace_line(
+                                "VIDEO_UPGRADE",
+                                format!("auto-ack call_id={call_id} camera=off"),
+                            );
+                            self.status_msg =
+                                "Đã nhận luồng video từ đối phương (camera vẫn tắt)".into();
+                            ctx.request_repaint();
+                            continue;
                         }
+                        IncomingCallAbsorb::Replay => {
+                            if is_video && !was_video {
+                                self.status_msg = "Cuộc gọi đã chuyển sang Video".into();
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        IncomingCallAbsorb::None => {}
+                    }
+                    if self
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.connected && c.error_reason.is_none())
+                    {
                         ctx.request_repaint();
                         continue;
                     }
@@ -16287,18 +16367,22 @@ mod call_lifecycle_tests {
     }
 
     #[test]
-    fn rejection_codes_map_to_busy_toast() {
+    fn rejection_codes_share_the_failure_mapping() {
         assert_eq!(
             call_rejected_toast(1, ""),
-            Some("Người nhận bận hoặc không phản hồi")
+            Some(crate::call::CALL_FAILURE_TEXT)
         );
         assert_eq!(
             call_rejected_toast(5, "Kết nối thoại bị gián đoạn"),
-            Some("Người nhận bận hoặc không phản hồi")
+            Some("Kết nối thoại bị gián đoạn")
         );
         assert_eq!(
             call_rejected_toast(0, "Người nhận đang bận"),
-            Some("Người nhận bận hoặc không phản hồi")
+            Some(crate::call::CALL_FAILURE_TEXT)
+        );
+        assert_eq!(
+            call_rejected_toast(3, "Người nhận đã từ chối cuộc gọi"),
+            Some(crate::call::CALL_FAILURE_TEXT)
         );
         assert_eq!(call_rejected_toast(0, "boom"), None);
     }
@@ -16316,14 +16400,90 @@ mod call_lifecycle_tests {
     #[test]
     fn repeated_incoming_call_upgrades_without_replacing_state() {
         let mut call = overlay(7, false);
-        assert!(absorb_incoming_call_replay(&mut call, 7, true));
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 7, "u1", true),
+            IncomingCallAbsorb::Replay
+        );
         assert!(call.is_video);
         assert!(call.is_incoming_ringing);
         assert_eq!(call.call_id, 7);
         assert_eq!(call.partner_id, "u1");
-        assert!(!absorb_incoming_call_replay(&mut call, 8, true));
-        assert!(!absorb_incoming_call_replay(&mut call, 0, true));
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 8, "u1", true),
+            IncomingCallAbsorb::None
+        );
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 0, "u1", true),
+            IncomingCallAbsorb::None
+        );
         assert_eq!(call.call_id, 7);
+    }
+
+    #[test]
+    fn outgoing_overlay_adopts_the_engine_call_id_on_first_upgrade() {
+        let mut call = overlay(0, false);
+        call.is_incoming_ringing = false;
+        call.connected = true;
+        let started = call.started_at;
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 7, "u1", true),
+            IncomingCallAbsorb::VideoUpgrade
+        );
+        assert_eq!(call.call_id, 7);
+        assert_eq!(call.started_at, started);
+        assert!(call.connected);
+        assert!(call.is_video);
+        assert_eq!(
+            absorb_incoming_call_replay(&mut call, 7, "u1", true),
+            IncomingCallAbsorb::Replay
+        );
+        let mut dial = overlay(0, false);
+        assert_eq!(
+            absorb_incoming_call_replay(&mut dial, 7, "u1", true),
+            IncomingCallAbsorb::None
+        );
+        dial.connected = true;
+        assert_eq!(
+            absorb_incoming_call_replay(&mut dial, 7, "u1", false),
+            IncomingCallAbsorb::Replay
+        );
+        assert_eq!(dial.call_id, 7);
+    }
+
+    #[test]
+    fn video_upgrade_auto_ack_keeps_the_camera_off() {
+        match video_upgrade_answer(7) {
+            WorkerCmd::AnswerCall {
+                accept,
+                cam_start_off,
+                call_id,
+            } => {
+                assert!(accept);
+                assert!(cam_start_off);
+                assert_eq!(call_id, "7");
+            }
+            _ => panic!("unexpected answer command"),
+        }
+    }
+
+    #[test]
+    fn watchdog_never_ends_a_connected_call() {
+        assert!(call_watchdog_keeps_live_call(false, true));
+        assert!(!call_watchdog_keeps_live_call(true, true));
+        assert!(!call_watchdog_keeps_live_call(false, false));
+    }
+
+    #[test]
+    fn terminal_state_keeps_a_fresh_rejection_dialog() {
+        let mut call = overlay(7, false);
+        assert!(!terminal_state_keeps_error_dialog(Some(&call)));
+        call.error_reason = Some("boom".into());
+        call.error_at = Some(std::time::Instant::now());
+        assert!(terminal_state_keeps_error_dialog(Some(&call)));
+        assert!(!terminal_state_keeps_error_dialog(None));
+        call.error_at =
+            Some(std::time::Instant::now() - CALL_ERROR_WATCHDOG - Duration::from_secs(1));
+        assert!(!terminal_state_keeps_error_dialog(Some(&call)));
     }
 
     #[test]

@@ -812,41 +812,25 @@ pub fn call_bottom_panel_height(has_err: bool, is_incoming_ringing: bool) -> f32
 /// Call state label the shell applies once the engine reports an established call.
 const CALL_CONNECTED_LABEL: &str = "Đang trong cuộc gọi (Pure-Rust VoIP)";
 
-/// Cross-frame memory of the call overlay shown for one call id.
-#[derive(Clone)]
-struct CallOverlaySeen {
-    started_at: std::time::Instant,
-    connected: bool,
-    cam_enabled: bool,
-}
-
-/// Record what the overlay currently shows so a repeated invite can be reconciled.
-fn remember_call_overlay(ctx: &egui::Context, call: &ActiveCallOverlay) {
-    if call.call_id == 0 {
-        return;
-    }
-    let seen = CallOverlaySeen {
-        started_at: call.started_at,
-        connected: call.state_label == CALL_CONNECTED_LABEL,
-        cam_enabled: call.cam_enabled,
-    };
-    ctx.data_mut(|d| d.insert_temp(Id::new(("call_overlay_seen", call.call_id)), seen));
-}
-
-/// Reconcile a repeated invite for the call already on screen (voice → video
-/// upgrade): an established call keeps its connected overlay, camera state and
-/// running timer, and only adopts the new media mode instead of ringing again.
-fn reconcile_upgraded_call(call: &mut ActiveCallOverlay, seen: Option<CallOverlaySeen>) {
-    let Some(seen) = seen else {
-        return;
-    };
-    if !seen.connected || !call.is_incoming_ringing {
-        return;
+/// Declines an invite that arrived for a call already connected: only the video
+/// upgrade is dropped, voice continues and the overlay stays connected. Returns
+/// false for a ringing invite, whose overlay must close as before.
+fn decline_keeps_connected_call(call: &mut ActiveCallOverlay) -> bool {
+    if !call.connected {
+        return false;
     }
     call.is_incoming_ringing = false;
-    call.cam_enabled = seen.cam_enabled;
-    call.started_at = seen.started_at;
+    call.is_video = false;
+    call.cam_enabled = false;
+    call.quick_reply_popover_open = false;
     call.state_label = CALL_CONNECTED_LABEL.to_string();
+    true
+}
+
+/// Answering a video call starts with the camera off: the user asked for
+/// default-off answer semantics and can enable it from the in-call dock.
+fn answer_cam_start_off(is_video: bool) -> bool {
+    is_video
 }
 
 /// Camera readiness for in-call toggles without spawning a probe subprocess on the UI thread.
@@ -10147,10 +10131,6 @@ impl ZaloGuiApp {
             return;
         };
         push_call_devices(&self.settings);
-        let seen = ctx.data(|d| {
-            d.get_temp::<CallOverlaySeen>(Id::new(("call_overlay_seen", call.call_id)))
-        });
-        reconcile_upgraded_call(&mut call, seen);
         // Keep timer and video textures updating smoothly while call window is open
         ctx.request_repaint_after(Duration::from_millis(66));
 
@@ -10434,7 +10414,6 @@ impl ZaloGuiApp {
                             },
                         );
                     });
-                remember_call_overlay(ctx, &call);
                 return;
             }
 
@@ -11116,9 +11095,7 @@ impl ZaloGuiApp {
                                 });
                             });
                         } else if call.is_incoming_ringing {
-                            let n_btns = 2
-                                + usize::from(call.is_video)
-                                + usize::from(can_quick_reply);
+                            let n_btns = 2 + usize::from(can_quick_reply);
                             let (dock_rect, _) =
                                 ui.allocate_exact_size(Vec2::new(max_bot_w, 78.0), Sense::hover());
                             let cols = compute_call_incoming_columns(
@@ -11186,7 +11163,9 @@ impl ZaloGuiApp {
                                         call_id: call.call_id.to_string(),
                                     });
                                 }
-                                self.active_call = None;
+                                if !decline_keeps_connected_call(&mut call) {
+                                    self.active_call = None;
+                                }
                             }
 
                             if can_quick_reply
@@ -11220,33 +11199,6 @@ impl ZaloGuiApp {
                             {
                                 call.quick_reply_popover_open = !call.quick_reply_popover_open;
                                 quick_reply_toggled = true;
-                            }
-
-                            if call.is_video
-                                && draw_incoming_slot(
-                                    ui,
-                                    &mut col_idx,
-                                    "call_in_voice_only",
-                                    pal.bg_elevated,
-                                    Stroke::new(1.2_f32, pal.soft_stroke(pal.primary)),
-                                    lucide::VIDEO_OFF,
-                                    pal.text_primary,
-                                    "Chỉ thoại",
-                                    pal.text_primary,
-                                    "Trả lời không mở camera",
-                                )
-                            {
-                                call.is_incoming_ringing = false;
-                                call.cam_enabled = false;
-                                call.quick_reply_popover_open = false;
-                                call.state_label = "Đang kết nối cuộc gọi…".into();
-                                if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::AnswerCall {
-                                        accept: true,
-                                        cam_start_off: true,
-                                        call_id: call.call_id.to_string(),
-                                    });
-                                }
                             }
 
                             let accept_fg = if pal.is_dark {
@@ -11284,7 +11236,7 @@ impl ZaloGuiApp {
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::AnswerCall {
                                         accept: true,
-                                        cam_start_off: call.is_video,
+                                        cam_start_off: answer_cam_start_off(call.is_video),
                                         call_id: call.call_id.to_string(),
                                     });
                                 }
@@ -11816,7 +11768,9 @@ impl ZaloGuiApp {
                         });
                     }
                     self.show_toast("Đã từ chối và gửi phản hồi nhanh");
-                    self.active_call = None;
+                    if !decline_keeps_connected_call(&mut call) {
+                        self.active_call = None;
+                    }
                 } else if dismiss_quick_reply {
                     call.quick_reply_popover_open = false;
                 }
@@ -12534,8 +12488,6 @@ impl ZaloGuiApp {
                 call.mini_window = true;
             }
         }
-
-        remember_call_overlay(ctx, &call);
 
         if retry_clicked {
             crate::gui::clear_call_video_textures(
@@ -21534,44 +21486,26 @@ mod call_bar_layout_tests {
     }
 
     #[test]
-    fn upgraded_invite_keeps_connected_overlay_and_running_timer() {
+    fn declining_an_upgrade_keeps_the_connected_call() {
         let mut call = overlay(true, true);
-        let started = std::time::Instant::now() - std::time::Duration::from_secs(42);
-        reconcile_upgraded_call(
-            &mut call,
-            Some(CallOverlaySeen {
-                started_at: started,
-                connected: true,
-                cam_enabled: false,
-            }),
-        );
-        assert!(!call.is_incoming_ringing);
-        assert!(call.is_video, "upgrade keeps the video stage");
-        assert_eq!(call.state_label, CALL_CONNECTED_LABEL);
-        assert_eq!(call.started_at, started);
-    }
-
-    #[test]
-    fn ringing_invite_still_rings_before_the_call_connects() {
-        let mut call = overlay(true, true);
+        call.connected = true;
         let started = call.started_at;
-        reconcile_upgraded_call(
-            &mut call,
-            Some(CallOverlaySeen {
-                started_at: started,
-                connected: false,
-                cam_enabled: false,
-            }),
-        );
-        assert!(call.is_incoming_ringing);
+        assert!(decline_keeps_connected_call(&mut call));
+        assert!(call.connected);
+        assert!(!call.is_incoming_ringing);
+        assert!(!call.is_video);
+        assert!(!call.cam_enabled);
         assert_eq!(call.started_at, started);
+        assert_eq!(call.state_label, CALL_CONNECTED_LABEL);
+        let mut ringing = overlay(true, true);
+        assert!(!decline_keeps_connected_call(&mut ringing));
+        assert!(ringing.is_incoming_ringing);
     }
 
     #[test]
-    fn fresh_invite_without_memory_is_left_alone() {
-        let mut call = overlay(false, true);
-        reconcile_upgraded_call(&mut call, None);
-        assert!(call.is_incoming_ringing);
+    fn answer_starts_video_with_the_camera_off() {
+        assert!(answer_cam_start_off(true));
+        assert!(!answer_cam_start_off(false));
     }
 }
 

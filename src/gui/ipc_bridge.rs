@@ -13,7 +13,7 @@
 //! request while attached gets forwarded show/open + `Error{Busy}`.
 
 use super::daemon::Notifier;
-use super::GuiEvent;
+use super::{call_state_is_terminal, GuiEvent};
 use crate::chat::Thread;
 use crate::ipc::{
     self, AccountInfo, ClientMsg, DaemonPrefs, Envelope, ServerMsg, ThreadSummary, WireEvent,
@@ -422,7 +422,7 @@ struct SnapshotCache {
     roster_delta: Option<WireEvent>,
     mute: Option<WireEvent>,
     incoming_call: Option<WireEvent>,
-    /// Latest non-`"free"` call state, replayed after `SnapshotEnd` so a
+    /// Latest non-terminal call state, replayed after `SnapshotEnd` so a
     /// viewer attaching mid-call rebuilds the overlay (with the cached
     /// incoming-call params) instead of receiving video with no call state.
     call_state: Option<WireEvent>,
@@ -676,7 +676,7 @@ impl SnapshotCache {
                 false
             }
             GuiEvent::CallStateChanged(state) => {
-                if state == "free" {
+                if call_state_is_terminal(state) {
                     self.incoming_call = None;
                     self.call_state = None;
                 } else {
@@ -912,6 +912,16 @@ impl SnapshotCache {
             .filter(|t| !t.unread().is_muted())
             .map(|t| t.unread().count())
             .sum();
+    }
+
+    /// Call events replayed after the snapshot, in order: incoming params then
+    /// the latest non-terminal call state. Empty once the call reached a
+    /// terminal state, so a later attach cannot ring for a finished call.
+    fn cached_call_events(&self) -> Vec<WireEvent> {
+        [self.incoming_call.clone(), self.call_state.clone()]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -1902,7 +1912,7 @@ fn probe_connection(
 
 /// Attach connection: claim the single client slot, spawn the writer, replay
 /// the snapshot (HelloAck, Begin, one frame per thread, End, then cached
-/// friends/mute/incoming-call and the latest non-`"free"` call state), then
+/// friends/mute and the replayable call events), then
 /// serve `Cmd`/`Ping` until `Bye`/EOF.
 #[cfg(unix)]
 fn attach_connection(
@@ -1971,7 +1981,7 @@ fn attach_connection(
         return;
     }
 
-    let (account, threads, friends, roster_delta, mute, incoming_call, call_state) = {
+    let (account, threads, friends, roster_delta, mute, cached_call) = {
         let cache = lock(&shared.cache);
         let threads: Vec<Thread> = cache.threads.iter().map(ThreadSummary::to_thread).collect();
         (
@@ -1980,8 +1990,7 @@ fn attach_connection(
             cache.friends.clone(),
             cache.roster_delta.clone(),
             cache.mute.clone(),
-            cache.incoming_call.clone(),
-            cache.call_state.clone(),
+            cache.cached_call_events(),
         )
     };
     let total_threads = threads.len();
@@ -2028,7 +2037,11 @@ fn attach_connection(
             );
         }
         if ok {
-            for cached in [friends, mute, incoming_call, call_state].into_iter().flatten() {
+            for cached in [friends, mute]
+                .into_iter()
+                .flatten()
+                .chain(cached_call)
+            {
                 if !matches!(
                     handle.enqueue_snapshot(ServerMsg::Event(Box::new(cached))),
                     QueueOutcome::Queued(_)
@@ -2781,9 +2794,9 @@ mod tests {
         assert_eq!(seqs, vec![2, 1, 4]);
     }
 
-    /// Mid-call attach state survives answering and clears only on `"free"`.
+    /// Mid-call attach state survives answering and clears on any terminal state.
     #[test]
-    fn call_state_cached_until_free_and_incoming_survives_answer() {
+    fn call_state_cached_until_terminal_and_incoming_survives_answer() {
         let mut cache = SnapshotCache::default();
         cache.apply(&GuiEvent::IncomingCall {
             call_id: 7,
@@ -2798,8 +2811,32 @@ mod tests {
             &cache.call_state,
             Some(WireEvent::CallStateChanged(state)) if state == "incall"
         ));
-        cache.apply(&GuiEvent::CallStateChanged("free".to_string()));
+        assert_eq!(cache.cached_call_events().len(), 2);
+        for terminal in ["free", "ended", "rejected", "timeout"] {
+            cache.apply(&GuiEvent::CallStateChanged(terminal.to_string()));
+            assert!(cache.incoming_call.is_none(), "{terminal} clears the ring");
+            assert!(cache.call_state.is_none(), "{terminal} clears the state");
+            assert!(cache.cached_call_events().is_empty(), "{terminal} replays nothing");
+        }
+    }
+
+    /// A new ring followed by a terminal state must not survive into a later attach.
+    #[test]
+    fn terminal_state_clears_a_new_ring_before_attach() {
+        let mut cache = SnapshotCache::default();
+        cache.apply(&GuiEvent::IncomingCall {
+            call_id: 11,
+            caller_id: "caller-2".to_string(),
+            caller_name: "Binh".to_string(),
+            is_video: false,
+            is_group: false,
+        });
+        cache.apply(&GuiEvent::CallStateChanged("ended".to_string()));
         assert!(cache.incoming_call.is_none());
         assert!(cache.call_state.is_none());
+        assert!(
+            cache.cached_call_events().is_empty(),
+            "a later attach must not ring for a finished call"
+        );
     }
 }
