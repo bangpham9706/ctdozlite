@@ -2002,7 +2002,6 @@ impl ZaloGuiApp {
                     OpenSchedule(usize),
                     DeleteConv(usize, String, String, bool, String),
                     LeaveGroup(usize, String, String),
-                    ReportConv(String),
                     /// Gán/bỏ thread vào Chat Folder (WaveA3).
                     AssignFolder(String, String, bool),
                 }
@@ -2835,15 +2834,6 @@ impl ZaloGuiApp {
                                     ui.close_menu();
                                 }
 
-                                context_menu_divider(ui, pal);
-
-                                if context_menu_item(ui, Some(lucide::BAN), "Báo xấu", pal, false)
-                                    .clicked()
-                                {
-                                    pending_ctx_action =
-                                        Some(ThreadCtxAction::ReportConv(tname_cl.clone()));
-                                    ui.close_menu();
-                                }
                             });
 
                             if row_resp.clicked() {
@@ -3283,11 +3273,6 @@ impl ZaloGuiApp {
                         ThreadCtxAction::LeaveGroup(idx, tid, tname) => {
                             self.pending_leave_group = Some((idx, tid, tname));
                         }
-                        ThreadCtxAction::ReportConv(tname) => {
-                            self.show_toast(format!(
-                                "🚩 Đã gửi báo xấu hội thoại \"{tname}\" tới hệ thống Zalo"
-                            ));
-                        }
                     }
                 }
             });
@@ -3699,7 +3684,7 @@ impl ZaloGuiApp {
                                     );
                                     ui.add_space(10.0);
 
-                                    // Name + Edit Alias Pencil button centered optically by measured text width
+                                    // Alias rename is local-only: it updates the in-memory thread and persists to the local store; no evidenced Zalo rename API exists, so the UI must never imply server sync. Pencil centered optically by measured text width.
                                     let rename_open_id = Id::new(("drw_rename_open", d_id.as_str()));
                                     let rename_buf_id = Id::new(("drw_rename_buf", d_id.as_str()));
                                     let mut is_renaming: bool =
@@ -3760,7 +3745,7 @@ impl ZaloGuiApp {
                                         );
                                         if edit_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text("Đổi tên gợi nhớ")
+                                            .on_hover_text("Đổi tên gợi nhớ (chỉ lưu trên máy)")
                                             .clicked()
                                         {
                                             is_renaming = !is_renaming;
@@ -3809,7 +3794,7 @@ impl ZaloGuiApp {
                                                     }
                                                     self.persist_threads_async();
                                                     self.show_toast(format!(
-                                                        "Đã cập nhật tên hội thoại: {trimmed}"
+                                                        "Đã đổi tên gợi nhớ trên máy: {trimmed} (không đồng bộ lên Zalo)"
                                                     ));
                                                 }
                                                 ui.ctx().data_mut(|d| d.insert_temp(rename_open_id, false));
@@ -5983,7 +5968,7 @@ impl ZaloGuiApp {
                             .show(ui, |ui| {
                                 let danger_col = Color32::from_rgb(220, 38, 38);
 
-                                let rep_resp = clickable_full_row(ui, pal, |ui| {
+                                ui.horizontal(|ui| {
                                     let (warn_r, _) = ui.allocate_exact_size(
                                         Vec2::new(14.0, 14.0),
                                         Sense::hover(),
@@ -5996,16 +5981,11 @@ impl ZaloGuiApp {
                                     );
                                     ui.add_space(8.0);
                                     ui.label(
-                                        RichText::new("Báo xấu")
+                                        RichText::new("Báo xấu (chưa hỗ trợ)")
                                             .size(12.5)
-                                            .color(pal.text_primary),
+                                            .color(pal.text_secondary),
                                     );
                                 });
-                                if rep_resp.clicked() {
-                                    self.show_toast(format!(
-                                        "🚩 Đã gửi báo xấu hội thoại \"{d_name}\" tới hệ thống Zalo"
-                                    ));
-                                }
 
                                 ui.add_space(4.0);
                                 let del_resp = clickable_full_row(ui, pal, |ui| {
