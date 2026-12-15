@@ -2040,14 +2040,14 @@ mod tests {
                 reference.push(incoming.clone());
             }
         }
-        let cache_ids: Vec<&str> = cache.threads.iter().map(|t| t.id.as_str()).collect();
+        let cache_ids: Vec<&str> = cache.threads.iter().map(|t| t.id()).collect();
         let reference_ids: Vec<&str> = reference.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(
             cache_ids, reference_ids,
             "merge order must match the reference"
         );
         for (a, b) in cache.threads.iter().zip(reference.iter()) {
-            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+            assert_eq!(format!("{:?}", a.to_thread()), format!("{b:?}"));
         }
     }
 }

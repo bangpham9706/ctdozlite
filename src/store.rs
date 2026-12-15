@@ -6810,6 +6810,20 @@ mod tests {
         rows.iter().find(|entry| entry.0 == id).cloned()
     }
 
+    /// The persist tests below assert exact `total_changes` counters, so drop
+    /// the FTS sync triggers first: they legitimately inflate the counters and
+    /// the search tests already cover them.
+    fn without_fts_triggers(store: &MessageStore) {
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS messages_fts_ai;
+                 DROP TRIGGER IF EXISTS messages_fts_ad;
+                 DROP TRIGGER IF EXISTS messages_fts_au;",
+            )
+            .unwrap();
+    }
+
     /// Persisting an unchanged snapshot a second time must not touch SQLite:
     /// every thread's fingerprint matches and the whole pass is skipped.
     #[test]
@@ -6849,6 +6863,7 @@ mod tests {
     #[test]
     fn one_changed_thread_persists_alone() {
         let mut store = MessageStore::open(":memory:").unwrap();
+        without_fts_triggers(&store);
         let mut threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
         persist_threads(&mut store, &threads).unwrap();
         let baseline = store.conn.total_changes();
@@ -6875,6 +6890,7 @@ mod tests {
     #[test]
     fn fingerprint_covers_name_read_point_and_messages() {
         let mut store = MessageStore::open(":memory:").unwrap();
+        without_fts_triggers(&store);
         let mut threads = vec![persist_thread("thread-a")];
         persist_threads(&mut store, &threads).unwrap();
 
