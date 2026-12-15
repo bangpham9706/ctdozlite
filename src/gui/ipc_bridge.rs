@@ -289,7 +289,7 @@ impl SnapshotCache {
                     self.account = Some(AccountInfo {
                         uin: uin.clone(),
                         name: name.clone(),
-                        avatar: avatar.clone(),
+                        avatar: avatar.clone().filter(|a| !a.trim().is_empty()),
                         send2me_id: String::new(),
                         is_logged_in: true,
                         expired: false,
@@ -298,8 +298,12 @@ impl SnapshotCache {
                     had_threads
                 } else {
                     let account = self.account.as_mut().expect("checked above");
-                    account.name = name.clone();
-                    account.avatar = avatar.clone();
+                    if !name.trim().is_empty() {
+                        account.name = name.clone();
+                    }
+                    if avatar.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                        account.avatar = avatar.clone();
+                    }
                     account.is_logged_in = true;
                     account.expired = false;
                     account.epoch = account.epoch.max(epoch);
@@ -587,7 +591,7 @@ impl SnapshotCache {
                         if !name.is_empty() {
                             account.name = name.to_string();
                         }
-                        if let Some(avatar) = avatar {
+                        if let Some(avatar) = avatar.map(str::trim).filter(|a| !a.is_empty()) {
                             account.avatar = Some(avatar.to_string());
                         }
                         if !send2me_id.is_empty() {
@@ -608,7 +612,7 @@ impl SnapshotCache {
                     .map(|(n, a, s, logged, exp)| {
                         (
                             n.to_string(),
-                            a.map(str::to_string),
+                            a.map(str::to_string).filter(|a| !a.trim().is_empty()),
                             s.to_string(),
                             logged,
                             exp,
@@ -1835,6 +1839,25 @@ mod tests {
         assert_eq!(account.avatar.as_deref(), Some("a.png"));
         assert_eq!(account.send2me_id, "s2m");
         assert!(account.is_logged_in, "logged-in state is monotone");
+    }
+
+    #[test]
+    fn identity_update_ignores_empty_placeholders() {
+        let mut cache = SnapshotCache::default();
+        cache.ensure_account_with_identity("123", 3, "An", Some("a.png"), "s2m", true, false);
+        cache.ensure_account_with_identity("123", 3, "", Some(""), "", false, false);
+        let account = cache.account.expect("account kept");
+        assert_eq!(account.name, "An");
+        assert_eq!(account.avatar.as_deref(), Some("a.png"));
+        assert_eq!(account.send2me_id, "s2m");
+
+        let mut fresh = SnapshotCache::default();
+        fresh.ensure_account_with_identity("456", 1, "Bình", Some(""), "", true, false);
+        let account = fresh.account.expect("account created");
+        assert_eq!(
+            account.avatar, None,
+            "an empty placeholder is not an avatar"
+        );
     }
 
     #[test]

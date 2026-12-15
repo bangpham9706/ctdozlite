@@ -226,9 +226,12 @@ fn merge_profile_into(dst: &mut SocialUserProfile, src: SocialUserProfile) {
     if dst.username.is_empty() && !src.username.is_empty() {
         dst.username = src.username;
     }
-    if (dst.avatar_url.trim().is_empty() || dst.avatar_url.ends_with("/default"))
-        && !src.avatar_url.trim().is_empty()
+    if !src.avatar_url.trim().is_empty()
         && !src.avatar_url.ends_with("/default")
+        && crate::chat::should_replace_avatar(
+            Some(dst.avatar_url.as_str()),
+            Some(src.avatar_url.as_str()),
+        )
     {
         dst.avatar_url = src.avatar_url;
     }
