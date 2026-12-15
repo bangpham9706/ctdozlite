@@ -7510,21 +7510,33 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if let Ok((status, is_oa)) =
-                                    crate::chat::check_friendship_or_oa(&s, &user_id).await
-                                {
-                                    let online_opt = if is_oa {
-                                        None
-                                    } else {
-                                        crate::chat::get_user_online_status(&s, &user_id).await.ok()
-                                    };
-                                    let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                        user_id,
-                                        status,
-                                        online: online_opt,
-                                        is_oa,
-                                    });
-                                    ctx_clone.request_repaint();
+                                match crate::chat::check_friendship_or_oa(&s, &user_id).await {
+                                    Ok((status, is_oa)) => {
+                                        let online_opt = if is_oa {
+                                            None
+                                        } else {
+                                            crate::chat::get_user_online_status(&s, &user_id)
+                                                .await
+                                                .ok()
+                                        };
+                                        let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
+                                            user_id,
+                                            status,
+                                            online: online_opt,
+                                            is_oa,
+                                        });
+                                        ctx_clone.request_repaint();
+                                    }
+                                    Err(e) => {
+                                        crate::logger::log_error(
+                                            "gui::check_friend_status",
+                                            &format!("check_friendship_or_oa failed: {e}"),
+                                        );
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
+                                            "Không thể kiểm tra trạng thái kết bạn: {e}"
+                                        )));
+                                        ctx_clone.request_repaint();
+                                    }
                                 }
                             });
                         }
@@ -7542,7 +7554,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             online: None,
                                             is_oa: false,
                                         });
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Đã đồng ý kết bạn với {user_name}!"
                                         )));
                                         if let Some(tx) = WORKER_TX.get() {
@@ -7552,7 +7564,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Không thể đồng ý kết bạn với {user_name}: {e}"
                                         )));
                                     }
@@ -7574,7 +7586,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             online: None,
                                             is_oa: false,
                                         });
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Đã từ chối lời mời kết bạn của {user_name}."
                                         )));
                                         if let Some(tx) = WORKER_TX.get() {
@@ -7584,7 +7596,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Không thể từ chối lời mời kết bạn của {user_name}: {e}"
                                         )));
                                     }
@@ -7606,7 +7618,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             online: None,
                                             is_oa: false,
                                         });
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Đã hủy lời mời kết bạn tới {user_name}."
                                         )));
                                         if let Some(tx) = WORKER_TX.get() {
@@ -7616,7 +7628,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Không thể hủy lời mời kết bạn tới {user_name}: {e}"
                                         )));
                                     }
