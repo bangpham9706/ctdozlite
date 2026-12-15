@@ -180,6 +180,12 @@ pub enum WireCmd {
     CancelDownload {
         id: u64,
     },
+    FetchDocPreview {
+        msg_id: String,
+        url: String,
+        file_name: String,
+    },
+    ReadClipboardImage,
 }
 
 impl std::fmt::Debug for WireCmd {
@@ -273,6 +279,17 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("CancelDownload")
                 .field("id", id)
                 .finish(),
+            WireCmd::FetchDocPreview {
+                msg_id,
+                file_name,
+                ..
+            } => f
+                .debug_struct("FetchDocPreview")
+                .field("msg_id", msg_id)
+                .field("url", &"..")
+                .field("file_name", file_name)
+                .finish(),
+            WireCmd::ReadClipboardImage => write!(f, "ReadClipboardImage"),
         }
     }
 }
@@ -432,6 +449,23 @@ pub enum WireEvent {
         category: crate::store::ThreadMediaCategory,
         page: Result<crate::store::ThreadMediaPage, String>,
     },
+    DocPreviewReady {
+        msg_id: String,
+        text: String,
+        thumb: Option<(Vec<u8>, u32, u32)>,
+        total_pages: usize,
+        failed_pages: Vec<u32>,
+        pages: Vec<(usize, Vec<u8>, u32, u32, Vec<u8>)>,
+    },
+    DocPreviewFailed {
+        msg_id: String,
+        err: String,
+    },
+    ClipboardImageReady {
+        path: Option<PathBuf>,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Wire form of [`crate::gui::DownloadOutcome`].
@@ -466,6 +500,35 @@ impl From<WireDownloadOutcome> for crate::gui::DownloadOutcome {
             WireDownloadOutcome::Failed { error } => Self::Failed(error),
         }
     }
+}
+
+/// Raw RGBA bytes and dimensions of a `ColorImage`, for wire transfer without PNG re-encoding.
+fn color_image_raw_rgba(image: &eframe::egui::ColorImage) -> (Vec<u8>, u32, u32) {
+    let width = u32::try_from(image.size[0]).unwrap_or(u32::MAX);
+    let height = u32::try_from(image.size[1]).unwrap_or(u32::MAX);
+    let rgba = image
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.to_array())
+        .collect();
+    (rgba, width, height)
+}
+
+/// Rebuild a `ColorImage` from raw RGBA bytes, or `None` when the buffer size does not match.
+fn raw_rgba_color_image(rgba: &[u8], width: u32, height: u32) -> Option<eframe::egui::ColorImage> {
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = width.checked_mul(height)?.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    Some(eframe::egui::ColorImage::from_rgba_unmultiplied(
+        [width, height],
+        rgba,
+    ))
 }
 
 impl WireEvent {
@@ -718,6 +781,43 @@ impl WireEvent {
                 category: *category,
                 page: page.clone(),
             },
+            GuiEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb,
+                total_pages,
+                failed_pages,
+                pages,
+            } => WireEvent::DocPreviewReady {
+                msg_id: msg_id.clone(),
+                text: text.clone(),
+                thumb: thumb.as_ref().map(|image| {
+                    let (rgba, width, height) = color_image_raw_rgba(image);
+                    (rgba, width, height)
+                }),
+                total_pages: *total_pages,
+                failed_pages: failed_pages.clone(),
+                pages: pages
+                    .iter()
+                    .map(|(index, image, png)| {
+                        let (rgba, width, height) = color_image_raw_rgba(image);
+                        (*index, rgba, width, height, png.as_ref().clone())
+                    })
+                    .collect(),
+            },
+            GuiEvent::DocPreviewFailed { msg_id, err } => WireEvent::DocPreviewFailed {
+                msg_id: msg_id.clone(),
+                err: err.clone(),
+            },
+            GuiEvent::ClipboardImageReady {
+                path,
+                width,
+                height,
+            } => WireEvent::ClipboardImageReady {
+                path: path.clone(),
+                width: *width,
+                height: *height,
+            },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -783,8 +883,6 @@ impl WireEvent {
             | GuiEvent::PrintImageFailed { .. }
             | GuiEvent::ImagePrintFinished { .. }
             | GuiEvent::PrintPageExported { .. }
-            | GuiEvent::DocPreviewReady { .. }
-            | GuiEvent::DocPreviewFailed { .. }
             | GuiEvent::BackgroundAccountActivity(_)
             | GuiEvent::AccountSwitched { .. }
             | GuiEvent::AccountSwitchFailed(_)
@@ -1032,6 +1130,38 @@ impl WireEvent {
                 category,
                 page,
             },
+            WireEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb,
+                total_pages,
+                failed_pages,
+                pages,
+            } => GuiEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb: thumb
+                    .and_then(|(rgba, width, height)| raw_rgba_color_image(&rgba, width, height)),
+                total_pages,
+                failed_pages,
+                pages: pages
+                    .into_iter()
+                    .filter_map(|(index, rgba, width, height, png)| {
+                        raw_rgba_color_image(&rgba, width, height)
+                            .map(|image| (index, image, std::sync::Arc::new(png)))
+                    })
+                    .collect(),
+            },
+            WireEvent::DocPreviewFailed { msg_id, err } => GuiEvent::DocPreviewFailed { msg_id, err },
+            WireEvent::ClipboardImageReady {
+                path,
+                width,
+                height,
+            } => GuiEvent::ClipboardImageReady {
+                path,
+                width,
+                height,
+            },
         }
     }
 
@@ -1072,7 +1202,10 @@ impl WireEvent {
             | WireEvent::CallRejected { .. }
             | WireEvent::DownloadProgress { .. }
             | WireEvent::DownloadFinished { .. }
-            | WireEvent::ThreadMediaPageLoaded { .. } => None,
+            | WireEvent::ThreadMediaPageLoaded { .. }
+            | WireEvent::DocPreviewReady { .. }
+            | WireEvent::DocPreviewFailed { .. }
+            | WireEvent::ClipboardImageReady { .. } => None,
         }
     }
 }
@@ -1165,6 +1298,16 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_cam: *is_on_cam,
         },
         WorkerCmd::CancelDownload { id } => WireCmd::CancelDownload { id: *id },
+        WorkerCmd::FetchDocPreview {
+            msg_id,
+            url,
+            file_name,
+        } => WireCmd::FetchDocPreview {
+            msg_id: msg_id.clone(),
+            url: url.clone(),
+            file_name: file_name.clone(),
+        },
+        WorkerCmd::ReadClipboardImage => WireCmd::ReadClipboardImage,
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1236,7 +1379,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::LoadPrintPreview { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
         | WorkerCmd::ExportPrintPagePng { .. }
-        | WorkerCmd::FetchDocPreview { .. }
         | WorkerCmd::FetchVideoThumbnail { .. }
         | WorkerCmd::SwitchAccount { .. } => return None,
     })
@@ -1323,6 +1465,16 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_cam,
         },
         WireCmd::CancelDownload { id } => WorkerCmd::CancelDownload { id },
+        WireCmd::FetchDocPreview {
+            msg_id,
+            url,
+            file_name,
+        } => WorkerCmd::FetchDocPreview {
+            msg_id,
+            url,
+            file_name,
+        },
+        WireCmd::ReadClipboardImage => WorkerCmd::ReadClipboardImage,
     }
 }
 
@@ -1978,6 +2130,358 @@ mod tests {
         }
     }
 
+    #[test]
+    fn media_wire_conversions_preserve_every_field() {
+        let progress = GuiEvent::DownloadProgress {
+            id: 11,
+            name: "video.mp4".to_string(),
+            downloaded: 2048,
+            total: Some(4096),
+            percent: Some(50),
+        };
+        let wire = WireEvent::from_gui_event(&progress).expect("DownloadProgress maps to wire");
+        match &wire {
+            WireEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            } => {
+                assert_eq!(*id, 11);
+                assert_eq!(name, "video.mp4");
+                assert_eq!(*downloaded, 2048);
+                assert_eq!(*total, Some(4096));
+                assert_eq!(*percent, Some(50));
+            }
+            other => panic!("expected DownloadProgress wire, got {other:?}"),
+        }
+        match wire.into_gui_event() {
+            GuiEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            } => {
+                assert_eq!(id, 11);
+                assert_eq!(name, "video.mp4");
+                assert_eq!(downloaded, 2048);
+                assert_eq!(total, Some(4096));
+                assert_eq!(percent, Some(50));
+            }
+            _ => panic!("expected DownloadProgress gui"),
+        }
+
+        for outcome in [
+            crate::gui::DownloadOutcome::Saved {
+                file_name: "video.mp4".to_string(),
+                path: "/home/user/Downloads/video.mp4".to_string(),
+            },
+            crate::gui::DownloadOutcome::Cancelled,
+            crate::gui::DownloadOutcome::Failed("hết dung lượng".to_string()),
+        ] {
+            let gui = GuiEvent::DownloadFinished {
+                id: 12,
+                outcome: outcome.clone(),
+            };
+            let wire = WireEvent::from_gui_event(&gui).expect("DownloadFinished maps to wire");
+            match &wire {
+                WireEvent::DownloadFinished { id, outcome: wire_outcome } => {
+                    assert_eq!(*id, 12);
+                    match (&outcome, wire_outcome) {
+                        (
+                            crate::gui::DownloadOutcome::Saved {
+                                file_name,
+                                path,
+                            },
+                            WireDownloadOutcome::Saved {
+                                file_name: wire_name,
+                                path: wire_path,
+                            },
+                        ) => {
+                            assert_eq!(wire_name, file_name);
+                            assert_eq!(wire_path, path);
+                        }
+                        (crate::gui::DownloadOutcome::Cancelled, WireDownloadOutcome::Cancelled) => {}
+                        (
+                            crate::gui::DownloadOutcome::Failed(error),
+                            WireDownloadOutcome::Failed { error: wire_error },
+                        ) => assert_eq!(wire_error, error),
+                        _ => panic!("DownloadFinished outcome variant changed"),
+                    }
+                }
+                other => panic!("expected DownloadFinished wire, got {other:?}"),
+            }
+            match wire.into_gui_event() {
+                GuiEvent::DownloadFinished { id, outcome: back } => {
+                    assert_eq!(id, 12);
+                    assert_eq!(back, outcome);
+                }
+                _ => panic!("expected DownloadFinished gui"),
+            }
+        }
+
+        let row = crate::store::ThreadMediaRow {
+            msg_id: "m9".to_string(),
+            url: "https://example.invalid/f.pdf".to_string(),
+            name: "f.pdf".to_string(),
+            ts: 1234,
+            ..Default::default()
+        };
+        let page = crate::store::ThreadMediaPage {
+            category: crate::store::ThreadMediaCategory::Files,
+            rows: vec![row],
+            next_cursor: Some("1234|m9".to_string()),
+            has_more: true,
+        };
+        for page_result in [Ok(page.clone()), Err("lỗi kho".to_string())] {
+            let gui = GuiEvent::ThreadMediaPageLoaded {
+                request_seq: 77,
+                thread_id: "t9".to_string(),
+                category: crate::store::ThreadMediaCategory::Files,
+                page: page_result.clone(),
+            };
+            let wire = WireEvent::from_gui_event(&gui).expect("ThreadMediaPageLoaded maps to wire");
+            match &wire {
+                WireEvent::ThreadMediaPageLoaded {
+                    request_seq,
+                    thread_id,
+                    category,
+                    page: wire_page,
+                } => {
+                    assert_eq!(*request_seq, 77);
+                    assert_eq!(thread_id, "t9");
+                    assert_eq!(*category, crate::store::ThreadMediaCategory::Files);
+                    assert_eq!(wire_page, &page_result);
+                }
+                other => panic!("expected ThreadMediaPageLoaded wire, got {other:?}"),
+            }
+            match wire.into_gui_event() {
+                GuiEvent::ThreadMediaPageLoaded {
+                    request_seq,
+                    thread_id,
+                    category,
+                    page: back_page,
+                } => {
+                    assert_eq!(request_seq, 77);
+                    assert_eq!(thread_id, "t9");
+                    assert_eq!(category, crate::store::ThreadMediaCategory::Files);
+                    assert_eq!(back_page, page_result);
+                }
+                _ => panic!("expected ThreadMediaPageLoaded gui"),
+            }
+        }
+
+        let wire_cmd = worker_cmd_to_wire(&WorkerCmd::CancelDownload { id: 99 })
+            .expect("CancelDownload maps to wire");
+        assert!(matches!(wire_cmd, WireCmd::CancelDownload { id: 99 }));
+        match wire_cmd_to_worker(wire_cmd) {
+            WorkerCmd::CancelDownload { id } => assert_eq!(id, 99),
+            _ => panic!("expected CancelDownload worker"),
+        }
+
+        for cursor in [Some("1000|m1".to_string()), None] {
+            let worker = WorkerCmd::LoadThreadMediaPage {
+                thread_id: "t1".to_string(),
+                category: crate::store::ThreadMediaCategory::PhotosVideos,
+                cursor: cursor.clone(),
+                limit: 30,
+                request_seq: 55,
+            };
+            let wire_cmd = worker_cmd_to_wire(&worker).expect("LoadThreadMediaPage maps to wire");
+            match &wire_cmd {
+                WireCmd::LoadThreadMediaPage {
+                    thread_id,
+                    category,
+                    cursor: wire_cursor,
+                    limit,
+                    request_seq,
+                } => {
+                    assert_eq!(thread_id, "t1");
+                    assert_eq!(*category, crate::store::ThreadMediaCategory::PhotosVideos);
+                    assert_eq!(wire_cursor, &cursor);
+                    assert_eq!(*limit, 30);
+                    assert_eq!(*request_seq, 55);
+                }
+                other => panic!("expected LoadThreadMediaPage wire, got {other:?}"),
+            }
+            match wire_cmd_to_worker(wire_cmd) {
+                WorkerCmd::LoadThreadMediaPage {
+                    thread_id,
+                    category,
+                    cursor: back_cursor,
+                    limit,
+                    request_seq,
+                } => {
+                    assert_eq!(thread_id, "t1");
+                    assert_eq!(category, crate::store::ThreadMediaCategory::PhotosVideos);
+                    assert_eq!(back_cursor, cursor);
+                    assert_eq!(limit, 30);
+                    assert_eq!(request_seq, 55);
+                }
+                _ => panic!("expected LoadThreadMediaPage worker"),
+            }
+        }
+
+        let worker = WorkerCmd::FetchDocPreview {
+            msg_id: "m1".to_string(),
+            url: "https://example.invalid/doc.pdf".to_string(),
+            file_name: "doc.pdf".to_string(),
+        };
+        let wire_cmd = worker_cmd_to_wire(&worker).expect("FetchDocPreview maps to wire");
+        match &wire_cmd {
+            WireCmd::FetchDocPreview {
+                msg_id,
+                url,
+                file_name,
+            } => {
+                assert_eq!(msg_id, "m1");
+                assert_eq!(url, "https://example.invalid/doc.pdf");
+                assert_eq!(file_name, "doc.pdf");
+            }
+            other => panic!("expected FetchDocPreview wire, got {other:?}"),
+        }
+        match wire_cmd_to_worker(wire_cmd) {
+            WorkerCmd::FetchDocPreview {
+                msg_id,
+                url,
+                file_name,
+            } => {
+                assert_eq!(msg_id, "m1");
+                assert_eq!(url, "https://example.invalid/doc.pdf");
+                assert_eq!(file_name, "doc.pdf");
+            }
+            _ => panic!("expected FetchDocPreview worker"),
+        }
+
+        let wire_cmd =
+            worker_cmd_to_wire(&WorkerCmd::ReadClipboardImage).expect("ReadClipboardImage maps");
+        assert!(matches!(wire_cmd, WireCmd::ReadClipboardImage));
+        assert!(matches!(
+            wire_cmd_to_worker(wire_cmd),
+            WorkerCmd::ReadClipboardImage
+        ));
+
+        let thumb_rgba = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let page0_rgba = vec![0, 255, 0, 255, 255, 255, 0, 255];
+        let gui = GuiEvent::DocPreviewReady {
+            msg_id: "m1".to_string(),
+            text: "nội dung".to_string(),
+            thumb: Some(eframe::egui::ColorImage::from_rgba_unmultiplied(
+                [2, 1],
+                &thumb_rgba,
+            )),
+            total_pages: 4,
+            failed_pages: vec![1, 3],
+            pages: vec![
+                (
+                    0,
+                    eframe::egui::ColorImage::from_rgba_unmultiplied([1, 2], &page0_rgba),
+                    std::sync::Arc::new(vec![9, 8, 7]),
+                ),
+                (
+                    2,
+                    eframe::egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+                    std::sync::Arc::new(vec![1]),
+                ),
+            ],
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("DocPreviewReady maps to wire");
+        assert_eq!(wire.account_epoch(), None);
+        match &wire {
+            WireEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb,
+                total_pages,
+                failed_pages,
+                pages,
+            } => {
+                assert_eq!(msg_id, "m1");
+                assert_eq!(text, "nội dung");
+                assert_eq!(thumb, &Some((thumb_rgba.clone(), 2, 1)));
+                assert_eq!(*total_pages, 4);
+                assert_eq!(failed_pages, &vec![1, 3]);
+                assert_eq!(pages.len(), 2);
+                assert_eq!(pages[0], (0, page0_rgba.clone(), 1, 2, vec![9, 8, 7]));
+                assert_eq!(
+                    pages[1],
+                    (2, vec![255, 255, 255, 255], 1, 1, vec![1])
+                );
+            }
+            other => panic!("expected DocPreviewReady wire, got {other:?}"),
+        }
+        match wire.into_gui_event() {
+            GuiEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb,
+                total_pages,
+                failed_pages,
+                pages,
+            } => {
+                assert_eq!(msg_id, "m1");
+                assert_eq!(text, "nội dung");
+                let thumb = thumb.expect("thumb survives");
+                assert_eq!(thumb.size, [2, 1]);
+                assert_eq!(thumb.pixels, eframe::egui::ColorImage::from_rgba_unmultiplied([2, 1], &thumb_rgba).pixels);
+                assert_eq!(total_pages, 4);
+                assert_eq!(failed_pages, vec![1, 3]);
+                assert_eq!(pages.len(), 2);
+                assert_eq!(pages[0].0, 0);
+                assert_eq!(pages[0].1.size, [1, 2]);
+                assert_eq!(pages[0].1.pixels, eframe::egui::ColorImage::from_rgba_unmultiplied([1, 2], &page0_rgba).pixels);
+                assert_eq!(*pages[0].2, vec![9, 8, 7]);
+                assert_eq!(pages[1].0, 2);
+                assert_eq!(pages[1].1.size, [1, 1]);
+                assert_eq!(*pages[1].2, vec![1]);
+            }
+            _ => panic!("expected DocPreviewReady gui"),
+        }
+
+        let gui = GuiEvent::DocPreviewFailed {
+            msg_id: "m2".to_string(),
+            err: "quá lớn".to_string(),
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("DocPreviewFailed maps to wire");
+        assert!(matches!(&wire, WireEvent::DocPreviewFailed { msg_id, err } if msg_id == "m2" && err == "quá lớn"));
+        assert!(matches!(wire.into_gui_event(), GuiEvent::DocPreviewFailed { ref msg_id, ref err } if msg_id == "m2" && err == "quá lớn"));
+
+        for (path, width, height) in [(Some(PathBuf::from("/tmp/clip.png")), 640, 480), (None, 0, 0)] {
+            let gui = GuiEvent::ClipboardImageReady {
+                path: path.clone(),
+                width,
+                height,
+            };
+            let wire = WireEvent::from_gui_event(&gui).expect("ClipboardImageReady maps to wire");
+            match &wire {
+                WireEvent::ClipboardImageReady {
+                    path: wire_path,
+                    width: wire_width,
+                    height: wire_height,
+                } => {
+                    assert_eq!(wire_path, &path);
+                    assert_eq!(*wire_width, width);
+                    assert_eq!(*wire_height, height);
+                }
+                other => panic!("expected ClipboardImageReady wire, got {other:?}"),
+            }
+            match wire.into_gui_event() {
+                GuiEvent::ClipboardImageReady {
+                    path: back_path,
+                    width: back_width,
+                    height: back_height,
+                } => {
+                    assert_eq!(back_path, path);
+                    assert_eq!(back_width, width);
+                    assert_eq!(back_height, height);
+                }
+                _ => panic!("expected ClipboardImageReady gui"),
+            }
+        }
+    }
+
     fn sample_thread(id: &str) -> Thread {
         Thread {
             id: id.to_string(),
@@ -2147,6 +2651,23 @@ mod tests {
                     has_more: true,
                 }),
             },
+            WireEvent::DocPreviewReady {
+                msg_id: "m1".to_string(),
+                text: "nội dung".to_string(),
+                thumb: Some((vec![255, 0, 0, 255], 1, 1)),
+                total_pages: 3,
+                failed_pages: vec![2],
+                pages: vec![(0, vec![0, 255, 0, 255], 1, 1, vec![137, 80, 78, 71])],
+            },
+            WireEvent::DocPreviewFailed {
+                msg_id: "m1".to_string(),
+                err: "lỗi tải".to_string(),
+            },
+            WireEvent::ClipboardImageReady {
+                path: Some(PathBuf::from("/tmp/clipboard_1.png")),
+                width: 640,
+                height: 480,
+            },
         ]
     }
 
@@ -2200,6 +2721,12 @@ mod tests {
                 is_on_cam: false,
             },
             WireCmd::CancelDownload { id: 7 },
+            WireCmd::FetchDocPreview {
+                msg_id: "m1".to_string(),
+                url: "https://example.invalid/doc.pdf".to_string(),
+                file_name: "doc.pdf".to_string(),
+            },
+            WireCmd::ReadClipboardImage,
         ]
     }
 
@@ -2240,7 +2767,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 29, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 32, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2249,7 +2776,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 13, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 15, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
