@@ -23,7 +23,6 @@ fn rpc_profile_or_param(msg: String) -> (i64, String) {
     }
 }
 
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 const LOG_LEVELS: &[&str] = &[
     "debug",
@@ -123,16 +122,10 @@ async fn handle_single_request(runtime: &Arc<McpRuntime>, req: &Value) -> Option
 
     match method {
         "initialize" => {
-            let requested_ver = params.get("protocolVersion").and_then(Value::as_str);
-            let negotiated = match requested_ver {
-                Some(ver) if SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) => ver,
-                Some(_) => LEGACY_PROTOCOL_VERSION,
-                None => LEGACY_PROTOCOL_VERSION,
-            };
             Some(rpc_ok(
                 id,
                 json!({
-                    "protocolVersion": negotiated,
+                    "protocolVersion": LEGACY_PROTOCOL_VERSION,
                     "capabilities": {
                         "tools": { "listChanged": false },
                         "resources": { "subscribe": true, "listChanged": false },
@@ -553,7 +546,7 @@ async fn read_resource(runtime: &Arc<McpRuntime>, uri: &str) -> Result<Value, (i
         }
         other => {
             let Some((tid, kind, query)) = parse_thread_resource_uri(other) else {
-                return Err((-32602, format!("Resource không tồn tại: {other}")));
+                return Ok(json!({ "error": format!("Unknown resource URI: {other}") }));
             };
             runtime
                 .config
