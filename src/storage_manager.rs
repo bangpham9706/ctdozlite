@@ -96,6 +96,10 @@ pub struct ThreadMediaDeleteResult {
     pub thread_id: String,
     pub freed_bytes: u64,
     pub deleted_files: usize,
+    /// Set when the deletion never ran (missing account, missing or unreadable
+    /// database); `freed_bytes` and `deleted_files` are then zero and must not
+    /// be shown as a successful zero-file cleanup.
+    pub error: Option<String>,
 }
 
 /// Maintenance requests served by the storage worker thread.
@@ -363,13 +367,22 @@ pub fn finalize_part_file(
             }
         };
         let dest_path = target_dir.join(&final_name);
-        if dest_path.exists() {
-            continue;
-        }
-        match std::fs::rename(part_path, &dest_path) {
-            Ok(()) => return Ok((final_name, dest_path.display().to_string())),
+        match std::fs::hard_link(part_path, &dest_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part_path);
+                return Ok((final_name, dest_path.display().to_string()));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Không thể hoàn tất tập tin: {e}")),
+            Err(_) => {
+                if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
+                    continue;
+                }
+                match std::fs::rename(part_path, &dest_path) {
+                    Ok(()) => return Ok((final_name, dest_path.display().to_string())),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("Không thể hoàn tất tập tin: {e}")),
+                }
+            }
         }
     }
     Err("Không thể tạo tên tập tin duy nhất sau 10000 lần thử".to_string())
@@ -648,7 +661,7 @@ pub fn clear_all_caches() -> u64 {
     let legacy_shared = cwd.join("stickers_cache");
     if legacy_shared.is_dir() {
         freed += clear_dir_contents(&legacy_shared);
-        let _ = std::fs::remove_dir_all(&legacy_shared);
+        let _ = std::fs::remove_dir(&legacy_shared);
     }
     let accounts = cwd.join("accounts");
     if let Ok(entries) = std::fs::read_dir(&accounts) {
@@ -656,7 +669,7 @@ pub fn clear_all_caches() -> u64 {
             let legacy_mc = entry.path().join("media_cache");
             if legacy_mc.is_dir() {
                 freed += clear_dir_contents(&legacy_mc);
-                let _ = std::fs::remove_dir_all(&legacy_mc);
+                let _ = std::fs::remove_dir(&legacy_mc);
             }
         }
     }
@@ -673,6 +686,9 @@ pub fn prune_cache_to_budget(max_bytes: u64) -> u64 {
     let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut total = 0u64;
     for root in [cache_root(), media_root()] {
+        if is_symlink_path(&root) {
+            continue;
+        }
         if root.is_dir() {
             collect_cache_files(&root, &mut files, &mut total);
         }
@@ -731,7 +747,17 @@ fn collect_cache_files(
     }
 }
 
+/// True when `path` itself is a symbolic link, regardless of its target.
+fn is_symlink_path(path: &Path) -> bool {
+    path.symlink_metadata()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn clear_dir_contents(dir: &Path) -> u64 {
+    if is_symlink_path(dir) {
+        return 0;
+    }
     let mut freed = 0u64;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -743,6 +769,13 @@ fn clear_dir_contents(dir: &Path) -> u64 {
                 freed += clear_dir_contents(&path);
                 let _ = std::fs::remove_dir(&path);
             } else if meta.is_file() {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_protected_cache_file)
+                {
+                    continue;
+                }
                 let len = meta.len();
                 if std::fs::remove_file(&path).is_ok() {
                     freed += len;
@@ -1047,6 +1080,24 @@ fn publish_thread_media_sizes(result: ThreadMediaSizes) {
     }
 }
 
+/// Publish the outcome of one thread cache deletion so the UI can tell a real
+/// zero-file cleanup apart from a deletion that never ran.
+fn publish_thread_media_delete_result(
+    thread_id: &str,
+    freed_bytes: u64,
+    deleted_files: usize,
+    error: Option<String>,
+) {
+    if let Ok(mut slot) = LAST_THREAD_MEDIA_DELETE.lock() {
+        *slot = Some(ThreadMediaDeleteResult {
+            thread_id: thread_id.to_string(),
+            freed_bytes,
+            deleted_files,
+            error,
+        });
+    }
+}
+
 fn thread_media_error(message: &str) -> ThreadMediaSizes {
     ThreadMediaSizes {
         error: Some(message.to_string()),
@@ -1090,42 +1141,62 @@ fn run_compute_thread_media_sizes(account_uin: &str) {
 
 fn run_delete_thread_media_cache(account_uin: &str, thread_id: &str) {
     if account_uin.is_empty() || thread_id.is_empty() {
+        publish_thread_media_sizes(thread_media_error("Chưa đăng nhập tài khoản"));
+        publish_thread_media_delete_result(
+            thread_id,
+            0,
+            0,
+            Some("Chưa đăng nhập tài khoản".to_string()),
+        );
         THREAD_MEDIA_BUSY.store(false, Ordering::Release);
         return;
     }
     let db = crate::store::db_path_for_account(account_uin);
     if !Path::new(&db).is_file() {
+        publish_thread_media_sizes(thread_media_error("Chưa có cơ sở dữ liệu hội thoại"));
+        publish_thread_media_delete_result(
+            thread_id,
+            0,
+            0,
+            Some("Chưa có cơ sở dữ liệu hội thoại".to_string()),
+        );
         THREAD_MEDIA_BUSY.store(false, Ordering::Release);
         return;
     }
     let loaded = crate::chat::with_account_storage_lock(|| {
         let store = crate::store::MessageStore::open_no_migrate(&db).ok()?;
-        let urls = store.media_urls_for_thread(thread_id).unwrap_or_default();
+        let urls = store.media_urls_for_thread(thread_id);
         let all = store.media_urls_by_thread().ok();
         Some((urls, all))
     });
     let mut freed = 0u64;
     let mut deleted = 0usize;
-    if let Some((urls, _)) = &loaded {
-        let (f, d) = delete_thread_media_files(account_uin, urls);
-        freed = f;
-        deleted = d;
+    let mut delete_error: Option<String> = None;
+    match &loaded {
+        Some((Ok(urls), _)) => {
+            let (f, d) = delete_thread_media_files(account_uin, urls);
+            freed = f;
+            deleted = d;
+        }
+        Some((Err(err), _)) => {
+            delete_error = Some(format!("Không đọc được dữ liệu hội thoại: {err}"));
+        }
+        None => {
+            delete_error = Some("Không mở được cơ sở dữ liệu hội thoại".to_string());
+        }
     }
     match loaded {
         Some((_, Some(thread_urls))) => {
             publish_thread_media_sizes(compute_thread_media_sizes(account_uin, &thread_urls));
         }
         _ => {
-            publish_thread_media_sizes(thread_media_error("Không đọc được dữ liệu hội thoại"));
+            let message = delete_error
+                .clone()
+                .unwrap_or_else(|| "Không đọc được dữ liệu hội thoại".to_string());
+            publish_thread_media_sizes(thread_media_error(&message));
         }
     }
-    if let Ok(mut slot) = LAST_THREAD_MEDIA_DELETE.lock() {
-        *slot = Some(ThreadMediaDeleteResult {
-            thread_id: thread_id.to_string(),
-            freed_bytes: freed,
-            deleted_files: deleted,
-        });
-    }
+    publish_thread_media_delete_result(thread_id, freed, deleted, delete_error);
     trigger_scan();
     THREAD_MEDIA_BUSY.store(false, Ordering::Release);
 }
@@ -1556,6 +1627,32 @@ mod tests {
         assert!(!dir.join(&matched_name).exists());
         assert!(dir.join(&unmatched_name).exists());
         assert!(dir.join(&backup_name).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_dir_contents_preserves_protected_backup_files() {
+        let dir = unique_temp_dir("clear-protected");
+        let protected_top = "thumb_backup_3_ffffffffffffffffffffffffffffffff.png";
+        let normal_top = "hd_ffffffffffffffffffffffffffffffff.png";
+        let protected_sub = "hd_backup_7_0123456789abcdef0123456789abcdef.png";
+        let normal_sub = "vid_0123456789abcdef0123456789abcdef.png";
+        std::fs::write(dir.join(protected_top), vec![7u8; 16]).unwrap();
+        std::fs::write(dir.join(normal_top), vec![7u8; 16]).unwrap();
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(protected_sub), vec![7u8; 8]).unwrap();
+        std::fs::write(sub.join(normal_sub), vec![7u8; 8]).unwrap();
+
+        let freed = clear_dir_contents(&dir);
+
+        assert_eq!(freed, 24);
+        assert!(dir.join(protected_top).exists());
+        assert!(!dir.join(normal_top).exists());
+        assert!(sub.join(protected_sub).exists());
+        assert!(!sub.join(normal_sub).exists());
+        let _ = std::fs::remove_dir(&sub);
+        assert!(sub.exists(), "directory holding a protected survivor must stay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

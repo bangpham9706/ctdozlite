@@ -8407,8 +8407,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             download_dir,
                             backup_scope,
                         } => {
-                            let admission =
-                                downloads().admit(download_dedup_key(&url, &download_dir));
+                            let admission = downloads().admit(download_dedup_key(
+                                &url,
+                                &download_dir,
+                                Some(&backup_scope),
+                            ));
                             let (id, generation, ticket) = match admission {
                                 DownloadAdmission::Started {
                                     id,
@@ -8450,10 +8453,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &backup_id,
                                                 &file_name,
                                                 &dir,
+                                                &generation,
+                                                ticket,
                                             )
                                         });
                                     let outcome = download_outcome(&result);
-                                    let _ = tx.send(GuiEvent::FileDownloaded(result));
+                                    if outcome != DownloadOutcome::Cancelled {
+                                        let _ = tx.send(GuiEvent::FileDownloaded(result));
+                                    }
                                     guard.settle(outcome);
                                     ctx.request_repaint();
                                 });
@@ -8493,8 +8500,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 Some(path) if url.is_empty() => path.display().to_string(),
                                 _ => url.clone(),
                             };
-                            let admission =
-                                downloads().admit(download_dedup_key(&source, &download_dir));
+                            let admission = downloads().admit(download_dedup_key(
+                                &source,
+                                &download_dir,
+                                Some(&backup_scope),
+                            ));
                             let (id, generation, ticket) = match admission {
                                 DownloadAdmission::Started {
                                     id,
@@ -8642,6 +8652,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 if let Some(backup_id) =
                                     url.strip_prefix("backup-media:").map(str::to_owned)
                                 {
+                                    let backup_generation = generation.clone();
+                                    let backup_ticket = ticket;
                                     let result = tokio::task::spawn_blocking(move || {
                                         crate::storage_manager::ensure_writable_download_dir(
                                             &download_dir,
@@ -8652,6 +8664,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &backup_id,
                                                 &file_name,
                                                 &dir,
+                                                &backup_generation,
+                                                backup_ticket,
                                             )
                                         })
                                     })
@@ -8910,26 +8924,54 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             let fetch_sem = media_fetch_sem.clone();
                             let vthumb_sem = video_thumb_sem.clone();
+                            let decode_sem = media_decode_sem.clone();
                             tokio::spawn(async move {
                                 let cache_path = crate::account_manager::ensure_media_cache_dir()
                                     .join(format!("{key}.png"));
-                                if let Ok(cached_bytes) = std::fs::read(&cache_path) {
-                                    if let Ok(dyn_img) = image::load_from_memory(&cached_bytes) {
-                                        let rgba = dyn_img.to_rgba8();
-                                        let size = [rgba.width() as usize, rgba.height() as usize];
-                                        let pixels = rgba.as_flat_samples();
-                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                            size,
-                                            pixels.as_slice(),
-                                        );
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
-                                            key,
-                                            image: color_img,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
-                                    }
-                                    let _ = std::fs::remove_file(&cache_path);
+                                let cached_rgba = if !cache_path.is_file() {
+                                    None
+                                } else if let Ok(_decode_permit) =
+                                    decode_sem.acquire_owned().await
+                                {
+                                    let hit_path = cache_path.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let _permit_guard = _decode_permit;
+                                        match std::fs::read(&hit_path) {
+                                            Ok(cached_bytes) => {
+                                                match image::load_from_memory(&cached_bytes) {
+                                                    Ok(dyn_img) => Some(dyn_img.to_rgba8()),
+                                                    Err(_) => {
+                                                        let _ = std::fs::remove_file(&hit_path);
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => None,
+                                        }
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key: key.clone(),
+                                        permanent: false,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
+                                if let Some(rgba) = cached_rgba {
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                        size,
+                                        rgba.as_raw(),
+                                    );
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
+                                        key,
+                                        image: color_img,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
                                 }
                                 if !crate::media::is_ffmpeg_available() {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
@@ -9692,9 +9734,61 @@ fn download_outcome(result: &Result<(String, String), String>) -> DownloadOutcom
     }
 }
 
-/// Dedup key of one download request: its source (media URL or cached path) plus target directory.
-fn download_dedup_key(source: &str, download_dir: &str) -> String {
-    format!("{source}\u{1f}{download_dir}")
+/// Lexically normalized absolute form of a configured download directory string.
+fn normalized_download_dir(download_dir: &str) -> String {
+    use std::path::Component;
+    let raw = std::path::Path::new(download_dir.trim());
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(raw)
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out.to_string_lossy().into_owned()
+}
+
+/// Shared identity of one download: its source, the normalized target
+/// directory, and for restored backup media the owning account and cache
+/// generation so two accounts never coalesce or share a partial file.
+fn download_identity(
+    source: &str,
+    download_dir: &str,
+    backup_scope: Option<&BackupMediaScope>,
+) -> String {
+    let dir = normalized_download_dir(download_dir);
+    if source.starts_with("backup-media:") {
+        let (account, generation) = backup_scope
+            .map(|scope| (scope.account_id.as_str(), scope.generation))
+            .unwrap_or(("", 0));
+        format!("{source}\u{1f}{dir}\u{1f}backup:{account}:{generation}")
+    } else {
+        format!("{source}\u{1f}{dir}")
+    }
+}
+
+/// Dedup key of one download request, derived from [`download_identity`].
+fn download_dedup_key(
+    source: &str,
+    download_dir: &str,
+    backup_scope: Option<&BackupMediaScope>,
+) -> String {
+    download_identity(source, download_dir, backup_scope)
 }
 
 /// Completed percentage clamped to 0..=100, present only when the total size is known.
@@ -9703,17 +9797,67 @@ fn download_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
     Some((downloaded.min(total) as u128 * 100 / total as u128) as u8)
 }
 
-/// FNV-1a 64-bit: stable across processes and Rust releases, unlike `DefaultHasher`.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+/// `.part` sidecar name of one download: the MD5 of its download identity
+/// keeps two different sources that sanitize to the same file name from
+/// sharing a partial file, and survives process restarts.
+fn part_file_name(identity: &str) -> String {
+    format!("zalo-download-{}.part", crate::crypto::md5_hex(identity))
 }
 
-/// `.part` sidecar name of one download: a stable URL hash keeps two different media URLs that
-/// sanitize to the same file name from sharing a partial file, and survives process restarts.
-fn part_file_name(url: &str) -> String {
-    format!("zalo-download-{:016x}.part", fnv1a(url.as_bytes()))
+/// Static Vietnamese message for a failed download request, carrying only the
+/// error kind or HTTP status so a signed URL inside the reqwest error text
+/// never reaches logs or UI toasts.
+fn reqwest_download_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("Máy chủ trả về mã HTTP {status}");
+    }
+    if err.is_timeout() {
+        return "Không thể tải tập tin: hết thời gian chờ".to_string();
+    }
+    if err.is_connect() {
+        return "Không thể kết nối máy chủ tải tập tin".to_string();
+    }
+    "Không thể tải tập tin".to_string()
+}
+
+/// Static Vietnamese message for a failed download body read, carrying only
+/// the error kind or HTTP status for the same signed-URL reason.
+fn reqwest_stream_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("Máy chủ trả về mã HTTP {status}");
+    }
+    if err.is_timeout() {
+        return "Lỗi đọc dữ liệu tập tin: hết thời gian chờ".to_string();
+    }
+    "Lỗi đọc dữ liệu tập tin".to_string()
+}
+
+/// True when the streamed byte count disagrees with any known expectation:
+/// the `Content-Range` end, the `Content-Range` total, or the response
+/// `Content-Length` on top of the resumed prefix.
+fn download_length_mismatch(
+    downloaded: u64,
+    resume_from: u64,
+    expected_end: Option<u64>,
+    expected_total: Option<u64>,
+    response_len: Option<u64>,
+) -> bool {
+    if let Some(end) = expected_end {
+        if downloaded != end.saturating_add(1) {
+            return true;
+        }
+    }
+    if let Some(total) = expected_total {
+        if downloaded != total {
+            return true;
+        }
+    }
+    if let Some(len) = response_len {
+        if downloaded != resume_from.saturating_add(len) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parses `bytes <start>-<end>/<total|*>` from a `Content-Range` header.
@@ -9782,12 +9926,18 @@ async fn stream_download_with_resume(
         .check(ticket)
         .map_err(|_| crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string())?;
 
-    let part_path = target_dir.join(part_file_name(url));
+    let identity = download_identity(url, &target_dir.to_string_lossy(), None);
+    let part_path = target_dir.join(part_file_name(&identity));
     let part_path_probe = part_path.clone();
     let existing = tokio::task::spawn_blocking(move || {
-        std::fs::metadata(&part_path_probe)
-            .map(|meta| meta.len())
-            .unwrap_or(0)
+        match std::fs::symlink_metadata(&part_path_probe) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = std::fs::remove_file(&part_path_probe);
+                0
+            }
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => 0,
+        }
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ kiểm tra tập tin tạm: {e}"))?;
@@ -9795,6 +9945,9 @@ async fn stream_download_with_resume(
     let mut resume_from = existing;
     let mut restarted = false;
     let total: Option<u64>;
+    let expected_end: Option<u64>;
+    let expected_response_len: Option<u64>;
+    let accepted_resume_from: u64;
     let mut response = loop {
         generation
             .check(ticket)
@@ -9805,6 +9958,11 @@ async fn stream_download_with_resume(
         }
         match request.send().await {
             Ok(resp) if resp.status().is_success() => {
+                if resume_from > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    restarted = true;
+                    resume_from = 0;
+                    continue;
+                }
                 if resume_from > 0 {
                     let content_range = resp
                         .headers()
@@ -9812,8 +9970,17 @@ async fn stream_download_with_resume(
                         .and_then(|value| value.to_str().ok())
                         .and_then(parse_content_range);
                     match content_range {
-                        Some((start, _, full_total)) if start == resume_from => {
+                        Some((start, end, full_total))
+                            if start == resume_from
+                                && full_total.is_none_or(|full| end < full)
+                                && resp
+                                    .content_length()
+                                    .is_none_or(|len| len == end - start + 1) =>
+                        {
                             total = full_total;
+                            expected_end = Some(end);
+                            expected_response_len = resp.content_length();
+                            accepted_resume_from = resume_from;
                             break resp;
                         }
                         _ => {
@@ -9829,6 +9996,9 @@ async fn stream_download_with_resume(
                     );
                 } else {
                     total = resp.content_length();
+                    expected_end = None;
+                    expected_response_len = total;
+                    accepted_resume_from = 0;
                     break resp;
                 }
             }
@@ -9847,7 +10017,7 @@ async fn stream_download_with_resume(
                     resume_from = 0;
                     continue;
                 }
-                return Err(format!("Không thể tải tập tin: {err}"));
+                return Err(reqwest_download_error(&err));
             }
         }
     };
@@ -9865,6 +10035,17 @@ async fn stream_download_with_resume(
     let append = resume_from > 0;
     let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
         use std::io::Write;
+        let append = append
+            && !matches!(
+                std::fs::symlink_metadata(&writer_part),
+                Ok(meta) if meta.file_type().is_symlink()
+            );
+        if std::fs::symlink_metadata(&writer_part)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&writer_part);
+        }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true);
         if append {
@@ -9915,7 +10096,7 @@ async fn stream_download_with_resume(
                 break;
             }
             Err(err) => {
-                stream_err = Some(format!("Lỗi đọc dữ liệu tập tin: {err}"));
+                stream_err = Some(reqwest_stream_error(&err));
                 break;
             }
         }
@@ -9936,6 +10117,21 @@ async fn stream_download_with_resume(
     if let Err(err) = writer_res {
         remove_part_file(part_path).await;
         return Err(err);
+    }
+    if generation.check(ticket).is_err() {
+        remove_part_file(part_path).await;
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
+    if download_length_mismatch(
+        downloaded,
+        accepted_resume_from,
+        expected_end,
+        total,
+        expected_response_len,
+    ) {
+        return Err(
+            "Tải xuống chưa hoàn tất: kích thước tập tin không khớp".to_string(),
+        );
     }
     progress.flush();
 
@@ -10740,9 +10936,38 @@ mod streaming_download_tests {
 
     #[test]
     fn part_names_are_stable_per_url_and_distinct_across_urls() {
-        let a = part_file_name("https://example/media/1");
-        assert_eq!(a, part_file_name("https://example/media/1"));
-        assert_ne!(a, part_file_name("https://example/media/2"));
+        let dir_a = normalized_download_dir("/tmp/downloads");
+        let identity_a = download_identity("https://example/media/1", &dir_a, None);
+        let a = part_file_name(&identity_a);
+        assert_eq!(a, part_file_name(&identity_a));
+        let identity_b = download_identity("https://example/media/2", &dir_a, None);
+        assert_ne!(a, part_file_name(&identity_b));
+        assert_eq!(
+            a,
+            format!("zalo-download-{}.part", crate::crypto::md5_hex(&identity_a))
+        );
+    }
+
+    #[test]
+    fn dedup_keys_normalize_dir_and_separate_backup_scopes() {
+        let first = download_dedup_key("https://example/media/1", "/tmp/downloads/", None);
+        let second = download_dedup_key("https://example/media/1", "/tmp/./downloads", None);
+        assert_eq!(first, second);
+        let parent =
+            download_dedup_key("https://example/media/1", "/tmp/other/../downloads", None);
+        assert_eq!(first, parent);
+        let other_dir = download_dedup_key("https://example/media/1", "/tmp/other", None);
+        assert_ne!(first, other_dir);
+    }
+
+    #[test]
+    fn length_mismatch_detects_short_and_long_bodies() {
+        assert!(!download_length_mismatch(200, 0, None, Some(200), Some(200)));
+        assert!(download_length_mismatch(100, 0, None, Some(200), Some(200)));
+        assert!(download_length_mismatch(300, 0, None, Some(200), Some(200)));
+        assert!(!download_length_mismatch(200, 100, Some(199), Some(200), Some(100)));
+        assert!(download_length_mismatch(150, 100, Some(199), Some(200), Some(100)));
+        assert!(!download_length_mismatch(50, 0, None, None, None));
     }
 
     #[test]
@@ -10838,7 +11063,8 @@ mod streaming_download_tests {
         )
         .await;
         assert!(first.is_err(), "truncated body must fail");
-        let part = dir.join(part_file_name(&url));
+        let part_identity = download_identity(&url, &dir.to_string_lossy(), None);
+        let part = dir.join(part_file_name(&part_identity));
         let partial_len = std::fs::metadata(&part).unwrap().len();
         assert!(
             partial_len > 0 && partial_len <= half as u64,
@@ -11013,10 +11239,15 @@ fn save_backup_media(
     msg_id: &str,
     file_name: &str,
     dir: &std::path::Path,
+    generation: &crate::media_resources::RequestGeneration,
+    ticket: u64,
 ) -> Result<(String, String), String> {
     if !scope.is_current() {
         return Err("Tài khoản đã thay đổi".into());
     }
+    generation
+        .check(ticket)
+        .map_err(|_| crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string())?;
     let store = crate::store::MessageStore::open_for_backup_account(&scope.account_id)
         .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
     let extension: String = store
@@ -11035,8 +11266,16 @@ fn save_backup_media(
         name.push('.');
         name.push_str(&extension);
     }
+    if generation.check(ticket).is_err() {
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
     let (mut file, chosen, dest) =
         crate::storage_manager::create_unique_file_atomic(dir, &name)?;
+    if generation.check(ticket).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
+    }
     if crate::backup::copy_backup_media(&store, msg_id, &mut file)
         .and_then(|_| file.sync_all().map_err(Into::into))
         .is_err()
@@ -11044,6 +11283,11 @@ fn save_backup_media(
         drop(file);
         let _ = std::fs::remove_file(&dest);
         return Err("Không thể lưu tệp đã khôi phục".to_string());
+    }
+    if generation.check(ticket).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err(crate::storage_manager::DOWNLOAD_CANCELLED_MSG.to_string());
     }
     Ok((chosen, dest.to_string_lossy().into_owned()))
 }
