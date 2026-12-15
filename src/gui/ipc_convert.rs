@@ -3,8 +3,36 @@
 //! The wire protocol lives in [`crate::ipc`]; the types it converts to and from
 //! are GUI types, so the mapping lives here in the GUI layer.
 
-use super::{GuiEvent, WorkerCmd};
-use crate::ipc::{SnapshotKind, WireCmd, WireEvent};
+use super::{DownloadOutcome, GuiEvent, WorkerCmd};
+use crate::ipc::{
+    SnapshotKind, WireCmd, WireDownloadOutcome, WireEvent, color_image_raw_rgba,
+    raw_rgba_color_image,
+};
+
+impl From<&DownloadOutcome> for WireDownloadOutcome {
+    fn from(outcome: &DownloadOutcome) -> Self {
+        match outcome {
+            DownloadOutcome::Saved { file_name, path } => Self::Saved {
+                file_name: file_name.clone(),
+                path: path.clone(),
+            },
+            DownloadOutcome::Cancelled => Self::Cancelled,
+            DownloadOutcome::Failed(error) => Self::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+}
+
+impl From<WireDownloadOutcome> for DownloadOutcome {
+    fn from(outcome: WireDownloadOutcome) -> Self {
+        match outcome {
+            WireDownloadOutcome::Saved { file_name, path } => Self::Saved { file_name, path },
+            WireDownloadOutcome::Cancelled => Self::Cancelled,
+            WireDownloadOutcome::Failed { error } => Self::Failed(error),
+        }
+    }
+}
 use std::collections::HashSet;
 
 impl WireEvent {
@@ -252,6 +280,71 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
+            GuiEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            } => WireEvent::DownloadProgress {
+                id: *id,
+                name: name.clone(),
+                downloaded: *downloaded,
+                total: *total,
+                percent: *percent,
+            },
+            GuiEvent::DownloadFinished { id, outcome } => WireEvent::DownloadFinished {
+                id: *id,
+                outcome: outcome.into(),
+            },
+            GuiEvent::ThreadMediaPageLoaded {
+                request_seq,
+                thread_id,
+                category,
+                page,
+            } => WireEvent::ThreadMediaPageLoaded {
+                request_seq: *request_seq,
+                thread_id: thread_id.clone(),
+                category: *category,
+                page: page.clone(),
+            },
+            GuiEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb,
+                total_pages,
+                failed_pages,
+                pages,
+            } => WireEvent::DocPreviewReady {
+                msg_id: msg_id.clone(),
+                text: text.clone(),
+                thumb: thumb.as_ref().map(|image| {
+                    let (rgba, width, height) = color_image_raw_rgba(image);
+                    (rgba, width, height)
+                }),
+                total_pages: *total_pages,
+                failed_pages: failed_pages.clone(),
+                pages: pages
+                    .iter()
+                    .map(|(index, image, png)| {
+                        let (rgba, width, height) = color_image_raw_rgba(image);
+                        (*index, rgba, width, height, png.as_ref().clone())
+                    })
+                    .collect(),
+            },
+            GuiEvent::DocPreviewFailed { msg_id, err } => WireEvent::DocPreviewFailed {
+                msg_id: msg_id.clone(),
+                err: err.clone(),
+            },
+            GuiEvent::ClipboardImageReady {
+                path,
+                width,
+                height,
+            } => WireEvent::ClipboardImageReady {
+                path: path.clone(),
+                width: *width,
+                height: *height,
+            },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -317,8 +410,6 @@ impl WireEvent {
             | GuiEvent::PrintImageFailed { .. }
             | GuiEvent::ImagePrintFinished { .. }
             | GuiEvent::PrintPageExported { .. }
-            | GuiEvent::DocPreviewReady { .. }
-            | GuiEvent::DocPreviewFailed { .. }
             | GuiEvent::BackgroundAccountActivity(_)
             | GuiEvent::AccountSwitched { .. }
             | GuiEvent::AccountSwitchFailed(_)
@@ -699,6 +790,66 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            } => GuiEvent::DownloadProgress {
+                id,
+                name,
+                downloaded,
+                total,
+                percent,
+            },
+            WireEvent::DownloadFinished { id, outcome } => GuiEvent::DownloadFinished {
+                id,
+                outcome: outcome.into(),
+            },
+            WireEvent::ThreadMediaPageLoaded {
+                request_seq,
+                thread_id,
+                category,
+                page,
+            } => GuiEvent::ThreadMediaPageLoaded {
+                request_seq,
+                thread_id,
+                category,
+                page,
+            },
+            WireEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb,
+                total_pages,
+                failed_pages,
+                pages,
+            } => GuiEvent::DocPreviewReady {
+                msg_id,
+                text,
+                thumb: thumb
+                    .and_then(|(rgba, width, height)| raw_rgba_color_image(&rgba, width, height)),
+                total_pages,
+                failed_pages,
+                pages: pages
+                    .into_iter()
+                    .filter_map(|(index, rgba, width, height, png)| {
+                        raw_rgba_color_image(&rgba, width, height)
+                            .map(|image| (index, image, std::sync::Arc::new(png)))
+                    })
+                    .collect(),
+            },
+            WireEvent::DocPreviewFailed { msg_id, err } => GuiEvent::DocPreviewFailed { msg_id, err },
+            WireEvent::ClipboardImageReady {
+                path,
+                width,
+                height,
+            } => GuiEvent::ClipboardImageReady {
+                path,
+                width,
+                height,
+            },
         }
     }
 }
@@ -720,6 +871,19 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_group: *is_group,
             have: *have,
             user_initiated: *user_initiated,
+        },
+        WorkerCmd::LoadThreadMediaPage {
+            thread_id,
+            category,
+            cursor,
+            limit,
+            request_seq,
+        } => WireCmd::LoadThreadMediaPage {
+            thread_id: thread_id.clone(),
+            category: *category,
+            cursor: cursor.clone(),
+            limit: *limit,
+            request_seq: *request_seq,
         },
         WorkerCmd::SendMessage {
             to_id,
@@ -771,6 +935,17 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::CancelDownload { id } => WireCmd::CancelDownload { id: *id },
+        WorkerCmd::FetchDocPreview {
+            msg_id,
+            url,
+            file_name,
+        } => WireCmd::FetchDocPreview {
+            msg_id: msg_id.clone(),
+            url: url.clone(),
+            file_name: file_name.clone(),
+        },
+        WorkerCmd::ReadClipboardImage => WireCmd::ReadClipboardImage,
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -842,7 +1017,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::LoadPrintPreview { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
         | WorkerCmd::ExportPrintPagePng { .. }
-        | WorkerCmd::FetchDocPreview { .. }
         | WorkerCmd::FetchVideoThumbnail { .. }
         | WorkerCmd::SwitchAccount { .. } => return None,
     })
@@ -864,6 +1038,19 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_group,
             have,
             user_initiated,
+        },
+        WireCmd::LoadThreadMediaPage {
+            thread_id,
+            category,
+            cursor,
+            limit,
+            request_seq,
+        } => WorkerCmd::LoadThreadMediaPage {
+            thread_id,
+            category,
+            cursor,
+            limit,
+            request_seq,
         },
         WireCmd::SendMessage {
             to_id,
@@ -915,5 +1102,16 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_mic,
             is_on_cam,
         },
+        WireCmd::CancelDownload { id } => WorkerCmd::CancelDownload { id },
+        WireCmd::FetchDocPreview {
+            msg_id,
+            url,
+            file_name,
+        } => WorkerCmd::FetchDocPreview {
+            msg_id,
+            url,
+            file_name,
+        },
+        WireCmd::ReadClipboardImage => WorkerCmd::ReadClipboardImage,
     }
 }

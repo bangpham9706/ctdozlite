@@ -1,4 +1,5 @@
 use super::*;
+use super::messages::AnnotateOp;
 
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     if pal.is_dark {
@@ -688,6 +689,36 @@ pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32)
     let steps = total.trunc();
     let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
     (new_zoom, total - steps)
+}
+
+fn paint_rotated_texture(
+    painter: &egui::Painter,
+    tex: &egui::TextureHandle,
+    center: Pos2,
+    size: Vec2,
+    quarter_turns: u8,
+    tint: Color32,
+) {
+    let angle = (quarter_turns % 4) as f32 * std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = angle.sin_cos();
+    let half = size * 0.5;
+    let corners = [
+        (Vec2::new(-half.x, -half.y), Pos2::new(0.0, 0.0)),
+        (Vec2::new(half.x, -half.y), Pos2::new(1.0, 0.0)),
+        (Vec2::new(half.x, half.y), Pos2::new(1.0, 1.0)),
+        (Vec2::new(-half.x, half.y), Pos2::new(0.0, 1.0)),
+    ];
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    for (offset, uv) in corners {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center + Vec2::new(offset.x * cos - offset.y * sin, offset.x * sin + offset.y * cos),
+            uv,
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2575,6 +2606,240 @@ impl ZaloGuiApp {
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 
+    /// Small downloads panel fed by the download manager's progress events: per-row progress,
+    /// cancel for active rows, reveal-in-file-manager for saved ones.
+    pub(super) fn render_downloads_panel(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if self.downloads.is_empty() {
+            return;
+        }
+        let mut rows: Vec<DownloadRow> = self.downloads.values().cloned().collect();
+        rows.sort_by(|a, b| {
+            b.is_active()
+                .cmp(&a.is_active())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let total_downloads = rows.len();
+        rows.truncate(8);
+        let hidden_downloads = total_downloads.saturating_sub(rows.len());
+        let has_finished = rows.iter().any(|row| !row.is_active());
+        let mut cancel_id: Option<u64> = None;
+        let mut reveal_path: Option<String> = None;
+        let mut dismiss_id: Option<u64> = None;
+        let mut clear_finished = false;
+        egui::Area::new(Id::new("downloads_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -96.0))
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(Rounding::same(12.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 3.0),
+                        blur: 10.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 90 } else { 28 }),
+                    })
+                    .inner_margin(Margin {
+                        left: 12.0,
+                        right: 10.0,
+                        top: 10.0,
+                        bottom: 10.0,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(300.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}  Tải xuống", lucide::DOWNLOAD))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if has_finished
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lucide::TRASH_2)
+                                                    .size(12.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Xoá các mục đã xong")
+                                        .clicked()
+                                {
+                                    clear_finished = true;
+                                }
+                            });
+                        });
+                        for row in &rows {
+                            ui.add_space(4.0);
+                            ui.horizontal_top(|ui| {
+                                let (icon, tone) = match &row.state {
+                                    DownloadRowState::Active => {
+                                        (lucide::DOWNLOAD, pal.primary_hover)
+                                    }
+                                    DownloadRowState::Saved { .. } => {
+                                        (lucide::CHECK, pal.accent_online)
+                                    }
+                                    DownloadRowState::Failed { .. } => {
+                                        (lucide::BAN, pal.danger_text)
+                                    }
+                                    DownloadRowState::Cancelled => (lucide::X, pal.text_muted),
+                                };
+                                ui.label(RichText::new(icon).size(13.0).color(tone));
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(210.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&row.name)
+                                                .size(11.8)
+                                                .color(pal.text_primary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&row.name);
+                                    match &row.state {
+                                        DownloadRowState::Active => {
+                                            let fraction = row.fraction().unwrap_or(0.0);
+                                            ui.add(
+                                                egui::ProgressBar::new(fraction)
+                                                    .desired_width(200.0)
+                                                    .desired_height(4.0)
+                                                    .fill(tone),
+                                            );
+                                            let detail = match (row.percent, row.total) {
+                                                (Some(percent), Some(total)) => format!(
+                                                    "{} / {} • {percent}%",
+                                                    crate::storage_manager::format_bytes(
+                                                        row.downloaded
+                                                    ),
+                                                    crate::storage_manager::format_bytes(total),
+                                                ),
+                                                _ => crate::storage_manager::format_bytes(
+                                                    row.downloaded,
+                                                ),
+                                            };
+                                            ui.label(
+                                                RichText::new(detail)
+                                                    .size(10.5)
+                                                    .color(pal.text_secondary),
+                                            );
+                                        }
+                                        DownloadRowState::Saved { .. } => {
+                                            ui.label(
+                                                RichText::new("Đã lưu")
+                                                    .size(10.5)
+                                                    .color(pal.text_secondary),
+                                            );
+                                        }
+                                        DownloadRowState::Failed { error } => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(error)
+                                                        .size(10.5)
+                                                        .color(pal.danger_text),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(error);
+                                        }
+                                        DownloadRowState::Cancelled => {
+                                            ui.label(
+                                                RichText::new("Đã huỷ")
+                                                    .size(10.5)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                    match &row.state {
+                                        DownloadRowState::Active => {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lucide::X)
+                                                            .size(12.0)
+                                                            .color(pal.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Huỷ tải xuống")
+                                                .clicked()
+                                            {
+                                                cancel_id = Some(row.id);
+                                            }
+                                        }
+                                        DownloadRowState::Saved { path } => {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lucide::FOLDER_OPEN)
+                                                            .size(12.0)
+                                                            .color(pal.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Mở thư mục chứa tập tin")
+                                                .clicked()
+                                            {
+                                                reveal_path = Some(path.clone());
+                                            }
+                                        }
+                                        DownloadRowState::Failed { .. }
+                                        | DownloadRowState::Cancelled => {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lucide::X)
+                                                            .size(12.0)
+                                                            .color(pal.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Bỏ mục này")
+                                                .clicked()
+                                            {
+                                                dismiss_id = Some(row.id);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                        if hidden_downloads > 0 {
+                            ui.label(
+                                RichText::new(format!("+{hidden_downloads} mục nữa"))
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            );
+                        }
+                    });
+            });
+        if let Some(id) = cancel_id {
+            if let Some(tx) = worker::WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::CancelDownload { id });
+            }
+        }
+        if let Some(path) = reveal_path {
+            super::reveal_in_file_manager(&path);
+        }
+        if let Some(id) = dismiss_id {
+            self.downloads.remove(&id);
+        }
+        if clear_finished {
+            self.downloads.retain(|_, row| row.is_active());
+        }
+    }
+
     pub(super) fn render_phone_lookup_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.phone_modal_open {
             return;
@@ -3046,7 +3311,6 @@ impl ZaloGuiApp {
         let mut pick_dl_dir = false;
         let mut open_dl_dir = false;
         let mut pick_storage_root = false;
-        let mut clear_cache_now = false;
         let mut open_storage_dir: Option<std::path::PathBuf> = None;
         let mut pick_migrate_file = false;
         let mut pick_migrate_dir = false;
@@ -3057,6 +3321,8 @@ impl ZaloGuiApp {
         let mut export_autoreply_tpl = false;
         let mut do_logout = false;
         let mut lock_now_requested = false;
+        let mut cache_clear_queue_failed = false;
+        let mut thread_delete_queue_failed = false;
         let mut switch_to_uin: Option<String> = None;
         let mut add_new_account = false;
 
@@ -4727,8 +4993,12 @@ impl ZaloGuiApp {
                                                                         ui.label(RichText::new("Dữ liệu tạm để tăng tốc ứng dụng, có thể dọn dẹp an toàn").color(pal.text_muted).size(11.5));
                                                                     });
                                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                                        let (tr_r, tr_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                                                                        if tr_resp.hovered() {
+                                                                        let clearing = crate::storage_manager::is_cache_clear_running();
+                                                                        let (tr_r, tr_resp) = ui.allocate_exact_size(
+                                                                            Vec2::splat(28.0),
+                                                                            if clearing { Sense::hover() } else { Sense::click() },
+                                                                        );
+                                                                        if tr_resp.hovered() && !clearing {
                                                                             ui.painter().rect_filled(tr_r, Rounding::same(6.0), pal.soft_tint(pal.danger));
                                                                         }
                                                                         draw_lucide_icon(
@@ -4736,21 +5006,308 @@ impl ZaloGuiApp {
                                                                             tr_r.center(),
                                                                             lucide::TRASH_2,
                                                                             15.0,
-                                                                            if tr_resp.hovered() { pal.danger_text } else { pal.text_secondary },
+                                                                            if clearing {
+                                                                                pal.text_muted
+                                                                            } else if tr_resp.hovered() {
+                                                                                pal.danger_text
+                                                                            } else {
+                                                                                pal.text_secondary
+                                                                            },
                                                                         );
-                                                                        if tr_resp
-                                                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                                                            .on_hover_text("Dọn dẹp bộ nhớ đệm")
-                                                                            .clicked()
+                                                                        if !clearing
+                                                                            && tr_resp
+                                                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                                                .on_hover_text("Dọn dẹp bộ nhớ đệm")
+                                                                                .clicked()
                                                                         {
-                                                                            clear_cache_now = true;
+                                                                            if !crate::storage_manager::request_clear_all_caches() {
+                                                                                cache_clear_queue_failed = true;
+                                                                            }
                                                                         }
                                                                         ui.add_space(6.0);
-                                                                        ui.label(RichText::new(crate::storage_manager::format_bytes(snap.cache_bytes)).color(pal.text_primary).size(13.5).strong());
+                                                                        if clearing {
+                                                                            ui.add(egui::Spinner::new().size(14.0).color(pal.text_secondary));
+                                                                            ui.label(RichText::new("Đang dọn…").color(pal.text_secondary).size(11.8));
+                                                                        } else {
+                                                                            ui.label(RichText::new(crate::storage_manager::format_bytes(snap.cache_bytes)).color(pal.text_primary).size(13.5).strong());
+                                                                        }
                                                                     });
                                                                 });
                                                             });
 
+                                                            ui.add_space(10.0);
+                                                            let thread_sizes = crate::storage_manager::latest_thread_media_sizes();
+                                                            let thread_busy = crate::storage_manager::is_thread_media_busy();
+                                                            let thread_expanded_id =
+                                                                egui::Id::new("storage_thread_media_expanded");
+                                                            let thread_delete_armed_id =
+                                                                egui::Id::new("storage_thread_media_delete_armed");
+                                                            let mut thread_expanded = ui
+                                                                .ctx()
+                                                                .data(|d| d.get_temp::<bool>(thread_expanded_id))
+                                                                .unwrap_or(false);
+                                                            egui::Frame::none()
+                                                                .fill(pal.bg_elevated)
+                                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                                .rounding(Rounding::same(10.0))
+                                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_min_width(inner_w - 28.0);
+                                                                    let header_resp =
+                                                                        clickable_full_row(ui, pal, |ui| {
+                                                                            let (ic_r, _) = ui.allocate_exact_size(
+                                                                                Vec2::splat(28.0),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                            draw_lucide_icon(
+                                                                                ui.painter(),
+                                                                                ic_r.center(),
+                                                                                lucide::MESSAGE_SQUARE,
+                                                                                17.0,
+                                                                                pal.text_secondary,
+                                                                            );
+                                                                            ui.add_space(4.0);
+                                                                            ui.vertical(|ui| {
+                                                                                ui.set_max_width(
+                                                                                    (inner_w - 170.0).max(140.0),
+                                                                                );
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        "Dung lượng theo hội thoại",
+                                                                                    )
+                                                                                    .color(pal.text_primary)
+                                                                                    .size(13.5)
+                                                                                    .strong(),
+                                                                                );
+                                                                                ui.add_space(2.0);
+                                                                                ui.label(
+                                                                                    RichText::new("Ảnh, video và file trong bộ nhớ đệm, tính theo từng hội thoại")
+                                                                                        .color(pal.text_secondary)
+                                                                                        .size(11.8),
+                                                                                );
+                                                                            });
+                                                                            ui.with_layout(
+                                                                                Layout::right_to_left(
+                                                                                    Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    let chev = if thread_expanded {
+                                                                                        lucide::CHEVRON_DOWN
+                                                                                    } else {
+                                                                                        lucide::CHEVRON_RIGHT
+                                                                                    };
+                                                                                    let (ch_r, _) = ui
+                                                                                        .allocate_exact_size(
+                                                                                            Vec2::splat(24.0),
+                                                                                            Sense::hover(),
+                                                                                        );
+                                                                                    draw_lucide_icon(
+                                                                                        ui.painter(),
+                                                                                        ch_r.center(),
+                                                                                        chev,
+                                                                                        15.0,
+                                                                                        pal.text_secondary,
+                                                                                    );
+                                                                                    ui.add_space(6.0);
+                                                                                    if thread_busy {
+                                                                                        ui.add(
+                                                                                            egui::Spinner::new()
+                                                                                                .size(14.0)
+                                                                                                .color(pal.text_secondary),
+                                                                                        );
+                                                                                    } else if let Some(sizes) =
+                                                                                        &thread_sizes
+                                                                                    {
+                                                                                        if sizes.account_uin.is_empty()
+                                                                                            || sizes.account_uin
+                                                                                                == active_uin
+                                                                                        {
+                                                                                            ui.label(
+                                                                                                RichText::new(
+                                                                                                    crate::storage_manager::format_bytes(
+                                                                                                        sizes.matched_bytes,
+                                                                                                    ),
+                                                                                                )
+                                                                                                .color(pal.text_primary)
+                                                                                                .size(14.5)
+                                                                                                .strong(),
+                                                                                            );
+                                                                                        }
+                                                                                    }
+                                                                                },
+                                                                            );
+                                                                        });
+                                                                    if header_resp.clicked() {
+                                                                        thread_expanded = !thread_expanded;
+                                                                        ui.ctx().data_mut(|d| {
+                                                                            d.insert_temp(
+                                                                                thread_expanded_id,
+                                                                                thread_expanded,
+                                                                            )
+                                                                        });
+                                                                    }
+                                                                    if thread_expanded {
+                                                                        ui.add_space(8.0);
+                                                                        ui.separator();
+                                                                        ui.add_space(6.0);
+                                                                        ui.horizontal(|ui| {
+                                                                            if thread_busy {
+                                                                                ui.add(
+                                                                                    egui::Spinner::new()
+                                                                                        .size(14.0)
+                                                                                        .color(pal.text_secondary),
+                                                                                );
+                                                                                ui.label(
+                                                                                    RichText::new("Đang tính dung lượng…")
+                                                                                        .color(pal.text_secondary)
+                                                                                        .size(11.8),
+                                                                                );
+                                                                            } else if settings_btn_secondary(
+                                                                                ui,
+                                                                                "Tính dung lượng",
+                                                                                pal,
+                                                                            )
+                                                                            .on_hover_text("Quét bộ nhớ đệm và khớp với dữ liệu từng hội thoại")
+                                                                            .clicked()
+                                                                            {
+                                                                                crate::storage_manager::request_thread_media_sizes(&active_uin);
+                                                                            }
+                                                                        });
+                                                                        if let Some(sizes) = thread_sizes
+                                                                            .as_ref()
+                                                                            .filter(|s| {
+                                                                                s.account_uin.is_empty()
+                                                                                    || s.account_uin == active_uin
+                                                                            })
+                                                                        {
+                                                                            if let Some(err) = &sizes.error {
+                                                                                ui.add_space(4.0);
+                                                                                ui.label(
+                                                                                    RichText::new(err)
+                                                                                        .color(pal.danger_text)
+                                                                                        .size(11.8),
+                                                                                );
+                                                                            } else if sizes.threads.is_empty() {
+                                                                                ui.add_space(4.0);
+                                                                                ui.label(
+                                                                                    RichText::new("Không có tệp đệm nào khớp với hội thoại.")
+                                                                                        .color(pal.text_muted)
+                                                                                        .size(11.8),
+                                                                                );
+                                                                            } else {
+                                                                                ui.add_space(6.0);
+                                                                                egui::ScrollArea::vertical()
+                                                                                    .max_height(230.0)
+                                                                                    .auto_shrink([false, true])
+                                                                                    .show(ui, |ui| {
+                                                                                        for t in &sizes.threads {
+                                                                                            ui.horizontal(|ui| {
+                                                                                                let display_name = if t.thread_name.chars().count() > 46 {
+                                                                                                    format!(
+                                                                                                        "{}…",
+                                                                                                        t.thread_name
+                                                                                                            .chars()
+                                                                                                            .take(46)
+                                                                                                            .collect::<String>()
+                                                                                                    )
+                                                                                                } else {
+                                                                                                    t.thread_name.clone()
+                                                                                                };
+                                                                                                ui.label(
+                                                                                                    RichText::new(display_name)
+                                                                                                        .color(pal.text_primary)
+                                                                                                        .size(12.2),
+                                                                                                );
+                                                                                                ui.with_layout(
+                                                                                                    Layout::right_to_left(Align::Center),
+                                                                                                    |ui| {
+                                                                                                        let armed = ui
+                                                                                                            .ctx()
+                                                                                                            .data(|d| {
+                                                                                                                d.get_temp::<String>(thread_delete_armed_id)
+                                                                                                            })
+                                                                                                            .unwrap_or_default()
+                                                                                                            == t.thread_id;
+                                                                                                        let label = if armed {
+                                                                                                            "Chắc chắn?"
+                                                                                                        } else {
+                                                                                                            "Xoá"
+                                                                                                        };
+                                                                                                        let del_btn = egui::Button::new(
+                                                                                                            RichText::new(label)
+                                                                                                                .size(11.2)
+                                                                                                                .color(pal.danger_text),
+                                                                                                        )
+                                                                                                        .fill(pal.soft_tint(pal.danger))
+                                                                                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)))
+                                                                                                        .rounding(Rounding::same(6.0))
+                                                                                                        .min_size(Vec2::new(0.0, 24.0));
+                                                                                                        if ui
+                                                                                                            .add_enabled(!thread_busy, del_btn)
+                                                                                                            .on_hover_text("Chỉ xoá tệp đệm khớp chính xác với hội thoại này")
+                                                                                                            .clicked()
+                                                                                                        {
+                                                                                                            if armed {
+                                                                                                                ui.ctx().data_mut(|d| {
+                                                                                                                    d.insert_temp(
+                                                                                                                        thread_delete_armed_id,
+                                                                                                                        String::new(),
+                                                                                                                    )
+                                                                                                                });
+                                                                                                                if !crate::storage_manager::request_delete_thread_media_cache(&active_uin, &t.thread_id) {
+                                                                                                                    thread_delete_queue_failed = true;
+                                                                                                                }
+                                                                                                            } else {
+                                                                                                                ui.ctx().data_mut(|d| {
+                                                                                                                    d.insert_temp(
+                                                                                                                        thread_delete_armed_id,
+                                                                                                                        t.thread_id.clone(),
+                                                                                                                    )
+                                                                                                                });
+                                                                                                            }
+                                                                                                        }
+                                                                                                        ui.add_space(8.0);
+                                                                                                        ui.label(
+                                                                                                            RichText::new(
+                                                                                                                crate::storage_manager::format_bytes(t.bytes),
+                                                                                                            )
+                                                                                                            .color(pal.text_secondary)
+                                                                                                            .size(12.2)
+                                                                                                            .strong(),
+                                                                                                        );
+                                                                                                    },
+                                                                                                );
+                                                                                            });
+                                                                                            ui.add_space(2.0);
+                                                                                        }
+                                                                                    });
+                                                                            }
+                                                                            if sizes.error.is_none() {
+                                                                                ui.add_space(4.0);
+                                                                                ui.label(
+                                                                                    RichText::new(format!(
+                                                                                        "Tệp đệm không khớp hội thoại nào: {}",
+                                                                                        crate::storage_manager::format_bytes(
+                                                                                            sizes.unmatched_bytes
+                                                                                        ),
+                                                                                    ))
+                                                                                    .color(pal.text_muted)
+                                                                                    .size(11.5),
+                                                                                );
+                                                                                if !sizes.computed_at_label.is_empty() {
+                                                                                    ui.label(
+                                                                                        RichText::new(format!(
+                                                                                            "Cập nhật lúc {}",
+                                                                                            sizes.computed_at_label,
+                                                                                        ))
+                                                                                        .color(pal.text_muted)
+                                                                                        .size(11.5),
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
                                                             ui.add_space(10.0);
                                                             settings_card_frame(pal).show(ui, |ui| {
                                                                 ui.set_min_width(card_w);
@@ -6428,6 +6985,22 @@ impl ZaloGuiApp {
                                                         );
                                                     });
                                                 });
+                                                ui.add_space(10.0);
+                                                ui.horizontal(|ui| {
+                                                    let (b_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                                                    ui.painter().circle_filled(b_rect.center(), 15.0, Color32::from_rgb(189, 116, 63));
+                                                    draw_lucide_icon(ui.painter(), b_rect.center(), lucide::FILM, 15.5, Color32::WHITE);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_max_width(util_label_w);
+                                                        ui.label(RichText::new("Phát video trong ứng dụng").color(pal.text_primary).size(13.2).strong());
+                                                        ui.label(RichText::new("Xem video trong cửa sổ trình phát riêng (cần ffmpeg); tắt để dùng trình phát hệ thống").color(pal.text_secondary).size(11.8));
+                                                    });
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if render_toggle_switch(ui, &mut self.settings.in_app_video_player, pal).changed() {
+                                                            self.settings.save();
+                                                        }
+                                                    });
+                                                });
                                             });
                                             ui.add_space(16.0);
 
@@ -7056,13 +7629,35 @@ impl ZaloGuiApp {
                 });
             });
         }
-        if clear_cache_now {
-            let freed = crate::storage_manager::clear_all_caches();
+        if let Some(freed) = crate::storage_manager::take_cache_clear_freed() {
             crate::storage_manager::trigger_scan();
             self.show_toast(format!(
                 "🗑 Đã dọn bộ nhớ đệm (giải phóng {})",
                 crate::storage_manager::format_bytes(freed)
             ));
+        }
+        if cache_clear_queue_failed {
+            self.show_toast(
+                "⚠️ Không gửi được yêu cầu dọn bộ nhớ đệm.".to_string(),
+            );
+        }
+        if thread_delete_queue_failed {
+            self.show_toast(
+                "⚠️ Không gửi được yêu cầu xoá bộ nhớ đệm hội thoại.".to_string(),
+            );
+        }
+        if let Some(deleted) = crate::storage_manager::take_thread_media_delete_result() {
+            if let Some(err) = deleted.error.as_deref().filter(|err| !err.is_empty()) {
+                self.show_toast(format!(
+                    "⚠️ Không xoá được bộ nhớ đệm hội thoại: {err}"
+                ));
+            } else {
+                self.show_toast(format!(
+                    "🗑 Đã xoá bộ nhớ đệm hội thoại ({} tệp, {})",
+                    deleted.deleted_files,
+                    crate::storage_manager::format_bytes(deleted.freed_bytes)
+                ));
+            }
         }
         if let Some(dir) = open_storage_dir {
             crate::storage_manager::open_in_file_manager(&dir);
@@ -10955,6 +11550,7 @@ impl ZaloGuiApp {
         };
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.doc_viewer = None;
+            self.doc_viewer_source_url = None;
             self.doc_viewer_textures = None;
             crate::mem_compact::trim_process_memory(false);
             return;
@@ -10964,40 +11560,56 @@ impl ZaloGuiApp {
         let is_code = crate::doc_preview::is_code_ext(&ext);
         let is_archive = crate::doc_preview::is_archive_ext(&ext)
             && text.starts_with("=== [Archive:");
-        let needs_decode = self.doc_preview_blobs.contains_key(&msg_id)
-            && self
-                .doc_viewer_textures
-                .as_ref()
-                .is_none_or(|(id, _)| id != &msg_id);
-        if needs_decode {
-            if let Some(blobs) = self.doc_preview_blobs.get(&msg_id) {
-                let handles: Vec<TextureHandle> = blobs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, png)| {
-                        let rgba = image::load_from_memory(png).ok()?.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            size,
-                            rgba.as_flat_samples().as_slice(),
-                        );
-                        Some(ctx.load_texture(
-                            format!("docview_{msg_id}_{i}"),
-                            img,
-                            TextureOptions::LINEAR,
-                        ))
-                    })
-                    .collect();
-                self.doc_viewer_textures = Some((msg_id.clone(), handles));
-            }
+        let page_id = egui::Id::new("doc_viewer_page").with(&msg_id);
+        let mut page_index = ctx.data(|d| d.get_temp::<usize>(page_id)).unwrap_or(0);
+        let total_pages = self
+            .doc_preview_blobs
+            .get(&msg_id)
+            .map(|e| e.total)
+            .unwrap_or(0);
+        if total_pages > 0 {
+            page_index = page_index.min(total_pages - 1);
         }
-        let visual_pages: Vec<TextureHandle> = self
+        let failed_pages: Vec<u32> = self
+            .doc_preview_blobs
+            .get(&msg_id)
+            .map(|e| e.failed_pages.clone())
+            .unwrap_or_default();
+        let page_u32 = u32::try_from(page_index).unwrap_or(u32::MAX);
+        let current_page_failed = failed_pages.contains(&page_u32);
+        let current_png: Option<std::sync::Arc<Vec<u8>>> = self
+            .doc_preview_blobs
+            .get(&msg_id)
+            .and_then(|e| e.pages.get(page_index))
+            .and_then(|p| p.as_ref())
+            .map(|p| p.png.clone());
+        let stale = self
             .doc_viewer_textures
             .as_ref()
-            .filter(|(id, _)| id == &msg_id)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        let has_visual = !visual_pages.is_empty();
+            .is_none_or(|(id, idx, _)| id != &msg_id || *idx != page_index);
+        if stale {
+            let new_texture = self
+                .doc_preview_blobs
+                .get(&msg_id)
+                .and_then(|e| e.pages.get(page_index))
+                .and_then(|p| p.as_ref())
+                .map(|page| {
+                    ctx.load_texture(
+                        format!("docview_{msg_id}_{page_index}"),
+                        page.image.clone(),
+                        TextureOptions::LINEAR,
+                    )
+                });
+            if let Some(texture) = new_texture {
+                self.doc_viewer_textures = Some((msg_id.clone(), page_index, texture));
+            }
+        }
+        let current_texture: Option<TextureHandle> = self
+            .doc_viewer_textures
+            .as_ref()
+            .filter(|(id, idx, _)| id == &msg_id && *idx == page_index)
+            .map(|(_, _, texture)| texture.clone());
+        let has_visual = total_pages > 0;
         let search_id = egui::Id::new("doc_viewer_search").with(&msg_id);
         let sheet_id = egui::Id::new("doc_viewer_sheet").with(&msg_id);
         let mode_id = egui::Id::new("doc_viewer_text_mode").with(&msg_id);
@@ -11026,6 +11638,8 @@ impl ZaloGuiApp {
 
         let mut open = true;
         let mut close = false;
+        let mut print_page = false;
+        let mut download_doc = false;
         let title = format!("📄 {}", truncate_chars(&file_name, 52));
         egui::Window::new(title)
             .open(&mut open)
@@ -11046,7 +11660,7 @@ impl ZaloGuiApp {
                     if has_visual {
                         if settings_pill_btn(
                             ui,
-                            &format!("Xem trực quan ({} trang)", visual_pages.len()),
+                            &format!("Xem trực quan ({total_pages} trang)"),
                             !text_mode,
                             pal,
                         )
@@ -11074,6 +11688,30 @@ impl ZaloGuiApp {
                             }
                             if settings_btn_secondary(ui, "Vừa", pal).clicked() {
                                 zoom = 1.0;
+                            }
+                            ui.add_space(8.0);
+                            let mut prev_clicked = false;
+                            ui.add_enabled_ui(page_index > 0, |ui| {
+                                if settings_btn_secondary(ui, "◀", pal).clicked() {
+                                    prev_clicked = true;
+                                }
+                            });
+                            if prev_clicked {
+                                page_index = page_index.saturating_sub(1);
+                            }
+                            ui.label(
+                                RichText::new(format!("{}/{}", page_index + 1, total_pages))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            );
+                            let mut next_clicked = false;
+                            ui.add_enabled_ui(page_index + 1 < total_pages, |ui| {
+                                if settings_btn_secondary(ui, "▶", pal).clicked() {
+                                    next_clicked = true;
+                                }
+                            });
+                            if next_clicked && page_index + 1 < total_pages {
+                                page_index += 1;
                             }
                         }
                     } else {
@@ -11152,7 +11790,7 @@ impl ZaloGuiApp {
                         .show(ui, |ui| {
                             let base_w = (ui.available_width() - 24.0).max(240.0);
                             ui.vertical_centered(|ui| {
-                                for (p_idx, tex) in visual_pages.iter().enumerate() {
+                                if let Some(tex) = &current_texture {
                                     let [tw, th] = tex.size();
                                     let aspect = (th.max(1) as f32) / (tw.max(1) as f32);
                                     let draw_w = (base_w * zoom).max(200.0);
@@ -11168,18 +11806,32 @@ impl ZaloGuiApp {
                                                     .rounding(Rounding::same(8.0)),
                                             );
                                         });
-                                    ui.add_space(4.0);
+                                } else if current_page_failed {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Trang {} / {}",
-                                            p_idx + 1,
-                                            visual_pages.len()
+                                            "Không tải được trang {}. Hãy thử mở lại tài liệu.",
+                                            page_index + 1
                                         ))
-                                        .size(11.5)
-                                        .color(pal.text_muted),
+                                        .size(12.5)
+                                        .color(pal.danger_text),
                                     );
-                                    ui.add_space(12.0);
+                                } else {
+                                    ui.label(
+                                        RichText::new("Đang chuẩn bị trang…")
+                                            .size(12.5)
+                                            .color(pal.text_muted),
+                                    );
                                 }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Trang {} / {}",
+                                        page_index + 1,
+                                        total_pages
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                                );
                             });
                         });
                 } else if let Some(s) = &sheets {
@@ -11463,21 +12115,104 @@ impl ZaloGuiApp {
                         {
                             close = true;
                         }
+                        if ui
+                            .add_enabled(
+                                current_png.is_some(),
+                                egui::Button::new(
+                                    RichText::new("🖨 In trang")
+                                        .size(12.5)
+                                        .color(pal.text_secondary),
+                                )
+                                .min_size(Vec2::new(104.0, 30.0)),
+                            )
+                            .on_hover_text("In trang đang xem qua máy in hệ thống")
+                            .clicked()
+                        {
+                            print_page = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("⬇ Lưu tài liệu")
+                                        .size(12.5)
+                                        .color(pal.text_secondary),
+                                )
+                                .min_size(Vec2::new(124.0, 30.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Lưu tập tin gốc về máy tính")
+                            .clicked()
+                        {
+                            download_doc = true;
+                        }
                     });
                 });
             });
+
+        if print_page {
+            if let Some(png) = current_png.clone() {
+                self.print_doc_page(png, file_name.clone());
+            }
+        }
+        if download_doc {
+            let carried_url = self
+                .doc_viewer_source_url
+                .as_ref()
+                .filter(|(id, _)| id == &msg_id)
+                .map(|(_, url)| url.clone())
+                .filter(|url| !url.is_empty());
+            match carried_url.or_else(|| self.doc_source_url(&msg_id)) {
+                Some(url) => self.save_media(url, file_name.clone()),
+                None => self.show_toast("Không tìm thấy đường dẫn tải tài liệu.".to_string()),
+            }
+        }
 
         ctx.data_mut(|d| {
             d.insert_temp(search_id, query);
             d.insert_temp(sheet_id, active_sheet);
             d.insert_temp(mode_id, text_mode);
             d.insert_temp(zoom_id, zoom);
+            d.insert_temp(page_id, page_index);
         });
         if !open || close {
             self.doc_viewer = None;
+            self.doc_viewer_source_url = None;
             self.doc_viewer_textures = None;
             crate::mem_compact::trim_process_memory(false);
         }
+    }
+
+    /// Send one decoded document page through the existing image print pipeline.
+    fn print_doc_page(&mut self, png: std::sync::Arc<Vec<u8>>, doc_name: String) {
+        self.next_print_request_id = self.next_print_request_id.wrapping_add(1).max(1);
+        let request_id = self.next_print_request_id;
+        let mut options = self.settings.print_options.clone();
+        options.copies = options.clamped_copies();
+        options.scale_percent = options.clamped_scale_percent();
+        let dispatched = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::ExecuteImagePrint {
+                request_id,
+                image_bytes: png,
+                doc_name,
+                options,
+            })
+            .is_ok()
+        });
+        if dispatched {
+            self.show_toast("Đang gửi lệnh in trang tài liệu…".to_string());
+        } else {
+            self.show_toast("Không thể gửi lệnh in.".to_string());
+        }
+    }
+
+    /// Attachment URL of the document behind `msg_id`, for the viewer's save action.
+    fn doc_source_url(&self, msg_id: &str) -> Option<String> {
+        self.threads
+            .iter()
+            .flat_map(|t| t.messages.iter())
+            .find(|m| m.id == msg_id)
+            .and_then(crate::gui::messages::attachment_download_target)
+            .map(str::to_string)
     }
 
     fn excel_col_label(mut idx: usize) -> String {
@@ -12999,17 +13734,47 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_image_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let rot_id = Id::new("image_viewer_rotation");
+        let fs_id = Id::new("image_viewer_fullscreen");
+        let accum_id = Id::new("image_viewer_wheel_zoom_accum");
         let Some(mut viewer) = self.image_viewer.clone() else {
+            if ctx.data(|d| d.get_temp::<bool>(fs_id).unwrap_or(false)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            ctx.data_mut(|d| {
+                d.remove_temp::<u8>(rot_id);
+                d.remove_temp::<bool>(fs_id);
+                d.remove_temp::<f32>(accum_id);
+            });
             return;
         };
 
+        let mut rotation = ctx.data(|d| d.get_temp::<u8>(rot_id).unwrap_or(0)) % 4;
+        let mut fullscreen = ctx
+            .input(|i| i.viewport().fullscreen)
+            .unwrap_or_else(|| ctx.data(|d| d.get_temp::<bool>(fs_id).unwrap_or(false)));
+        let set_fullscreen = |ctx: &egui::Context, on: bool| {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            ctx.data_mut(|d| d.insert_temp(fs_id, on));
+        };
+
+        if ctx.input(|i| i.key_pressed(Key::F)) {
+            fullscreen = !fullscreen;
+            set_fullscreen(ctx, fullscreen);
+        }
+
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if let Some(ref hk) = viewer.hd_tex_key {
-                self.sticker_textures.remove(hk);
-                self.texture_lru.remove(hk);
+            if fullscreen {
+                fullscreen = false;
+                set_fullscreen(ctx, false);
+            } else {
+                if let Some(ref hk) = viewer.hd_tex_key {
+                    self.sticker_textures.remove(hk);
+                    self.texture_lru.remove(hk);
+                }
+                self.image_viewer = None;
+                return;
             }
-            self.image_viewer = None;
-            return;
         }
         let mut open_print_from_shortcut =
             !viewer.full_url.is_empty() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
@@ -13111,7 +13876,12 @@ impl ZaloGuiApp {
             let [tw, th] = tex.size();
             let tw_f = (tw.max(1)) as f32;
             let th_f = (th.max(1)) as f32;
-            let fit_scale = (max_stage_w / tw_f).min(max_stage_h / th_f).min(1.5);
+            let (fit_w, fit_h) = if rotation % 2 == 1 {
+                (th_f, tw_f)
+            } else {
+                (tw_f, th_f)
+            };
+            let fit_scale = (max_stage_w / fit_w).min(max_stage_h / fit_h).min(1.5);
             (tw_f * fit_scale, th_f * fit_scale, Some((tw, th)))
         } else {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
@@ -13137,10 +13907,15 @@ impl ZaloGuiApp {
 
         let disp_w = (base_w * viewer.zoom).max(48.0);
         let disp_h = (base_h * viewer.zoom).max(48.0);
+        let (view_w, view_h) = if rotation % 2 == 1 {
+            (disp_h, disp_w)
+        } else {
+            (disp_w, disp_h)
+        };
 
         // Clamp pan so the image stays centered when <= stage size, and pans within bounds when enlarged
-        let max_pan_x = ((disp_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);
-        let max_pan_y = ((disp_h - stage_area_rect.height() + 40.0) * 0.5).max(0.0);
+        let max_pan_x = ((view_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);
+        let max_pan_y = ((view_h - stage_area_rect.height() + 40.0) * 0.5).max(0.0);
         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
         viewer.pan.y = viewer.pan.y.clamp(-max_pan_y, max_pan_y);
 
@@ -13161,13 +13936,15 @@ impl ZaloGuiApp {
                 painter.rect_filled(bg_rect, Rounding::ZERO, bg_col);
 
                 let img_center = bg_rect.center() + viewer.pan;
-                let img_rect = Rect::from_center_size(img_center, Vec2::new(disp_w, disp_h));
+                let img_rect = Rect::from_center_size(img_center, Vec2::new(view_w, view_h));
 
                 if let Some(ref tex) = active_tex {
-                    painter.image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    paint_rotated_texture(
+                        &painter,
+                        tex,
+                        img_center,
+                        Vec2::new(disp_w, disp_h),
+                        rotation,
                         Color32::WHITE,
                     );
                     painter.rect_stroke(img_rect, Rounding::ZERO, Stroke::new(1.0_f32, pal.border));
@@ -13683,14 +14460,62 @@ impl ZaloGuiApp {
                                         viewer.pan = Vec2::ZERO;
                                     }
                                 }
+
+                                for (icon, tip, delta) in [
+                                    (lucide::ROTATE_CCW, "Xoay trái 90°", 3u8),
+                                    (lucide::ROTATE_CW, "Xoay phải 90°", 1u8),
+                                ] {
+                                    let rot_btn = egui::Button::new(
+                                        RichText::new(icon).size(12.5).color(pal.text_secondary),
+                                    )
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(28.0, 28.0));
+                                    if ui
+                                        .add(rot_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        rotation = (rotation + delta) % 4;
+                                    }
+                                }
+
+                                let fs_btn = egui::Button::new(
+                                    RichText::new(lucide::FRAME).size(12.5).color(if fullscreen {
+                                        pal.primary_hover
+                                    } else {
+                                        pal.text_secondary
+                                    }),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(28.0, 28.0));
+                                if ui
+                                    .add(fs_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(if fullscreen {
+                                        "Thoát toàn màn hình (F)"
+                                    } else {
+                                        "Toàn màn hình (F)"
+                                    })
+                                    .clicked()
+                                {
+                                    fullscreen = !fullscreen;
+                                    set_fullscreen(ctx, fullscreen);
+                                }
                             });
                         });
                     });
             });
 
         if let Some(idx) = go_to.filter(|_| !should_close) {
+            rotation = 0;
             self.show_gallery_photo(&mut viewer, idx);
         }
+        ctx.data_mut(|d| d.insert_temp(rot_id, rotation));
         if open_print_from_shortcut && !should_close {
             let fallback = viewer
                 .gallery
@@ -13700,6 +14525,9 @@ impl ZaloGuiApp {
             self.open_image_print_modal(viewer.full_url.clone(), fallback, viewer.title.clone());
         }
         if should_close {
+            if fullscreen {
+                set_fullscreen(ctx, false);
+            }
             if let Some(ref hk) = viewer.hd_tex_key {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
@@ -14082,6 +14910,16 @@ impl ZaloGuiApp {
         }
     }
 
+    pub(super) fn render_annotate_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        while let Some(item) = super::messages::take_screenshot_inbox() {
+            match item {
+                super::messages::ScreenshotInbox::Notice(msg) => self.show_toast(msg),
+                super::messages::ScreenshotInbox::Snip(rgba) => open_annotate_state(ctx, rgba),
+            }
+        }
+        render_annotate_card(ctx, pal);
+    }
+
     pub(super) fn render_map_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let Some(mut viewer) = self.map_viewer.clone() else {
             return;
@@ -14432,12 +15270,189 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Start in-app playback for `path`, replacing any previous session. A
+    /// missing ffmpeg surfaces as a decode error that falls back to the OS player.
+    pub(super) fn start_video_playback(
+        &mut self,
+        path: std::path::PathBuf,
+        title: String,
+        duration_ms: Option<u64>,
+    ) {
+        self.stop_video_playback();
+        self.video_playback = Some(video_playback::start(path, title, duration_ms));
+    }
+
+    /// Stop in-app playback; the decode threads see the stop flag and exit.
+    pub(super) fn stop_video_playback(&mut self) {
+        if let Some(pb) = self.video_playback.take() {
+            pb.stop();
+        }
+    }
+
+    /// Poll the playback engine from the UI thread: it only drains the bounded
+    /// channel, uploads the next due frame as a texture, and schedules repaints.
+    pub(super) fn poll_video_playback(&mut self, ctx: &egui::Context) {
+        let error = match self.video_playback.as_mut() {
+            Some(pb) => pb.poll(ctx),
+            None => return,
+        };
+        if let Some(error) = error {
+            let path = self
+                .video_playback
+                .as_ref()
+                .map(|pb| pb.path().to_path_buf())
+                .unwrap_or_default();
+            self.show_toast(format!("⚠️ Không phát được video: {error}"));
+            self.stop_video_playback();
+            let opened = open_external_url(path.to_str().unwrap_or_default());
+            self.show_toast(super::messages::external_video_open_toast(opened));
+        }
+    }
+
+    /// Draw the in-app player in its own egui viewport: a real OS window on
+    /// desktop backends, embedded when the backend has no multi-viewport support.
+    pub(super) fn render_video_playback_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
+        let Some(pb) = self.video_playback.as_ref() else {
+            return;
+        };
+        let vp_id = egui::ViewportId::from_hash_of("ctdozlite_video_playback");
+        let title = if pb.title().trim().is_empty() {
+            "Trình phát video - ctdozlite".to_string()
+        } else {
+            format!("▶ {} - ctdozlite", pb.title())
+        };
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([
+                video_playback::FRAME_W as f32 + 24.0,
+                video_playback::FRAME_H as f32 + 108.0,
+            ])
+            .with_min_inner_size([420.0, 300.0])
+            .with_resizable(true);
+        let texture = pb.texture().cloned();
+        let paused = pb.is_paused();
+        let ended = pb.ended();
+        let position_ms = pb.position_ms();
+        let total_ms = pb.total_ms();
+        let path = pb.path().to_path_buf();
+        let mut close = false;
+        let mut toggle_pause = false;
+        let mut open_external = false;
+        let anim_enabled = self.settings.animations_enabled;
+        let anim_speed = self.settings.normalized_animation_speed();
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            pal.apply_to_ctx_with_anim(vp_ctx, anim_enabled, anim_speed);
+            vp_ctx.request_repaint_after(Duration::from_millis(16));
+            if vp_ctx.input(|i| i.key_pressed(Key::Escape))
+                || vp_ctx.input(|i| i.viewport().close_requested())
+            {
+                close = true;
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(10, 11, 15))
+                        .inner_margin(Margin::same(10.0)),
+                )
+                .show(vp_ctx, |ui| {
+                    let stage_h = (ui.available_height() - 84.0).max(120.0);
+                    let stage_w = ui.available_width();
+                    let fit = (stage_w / video_playback::FRAME_W as f32)
+                        .min(stage_h / video_playback::FRAME_H as f32);
+                    let scale = fit.max(0.05);
+                    let size = Vec2::new(
+                        video_playback::FRAME_W as f32 * scale,
+                        video_playback::FRAME_H as f32 * scale,
+                    );
+                    match &texture {
+                        Some(tex) => {
+                            ui.add(egui::Image::new(tex).fit_to_exact_size(size));
+                        }
+                        None => {
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            ui.painter()
+                                .rect_filled(rect, Rounding::same(8.0), Color32::BLACK);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Đang giải mã khung hình đầu tiên…",
+                                FontId::proportional(14.0),
+                                Color32::LIGHT_GRAY,
+                            );
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let pause_label = if ended {
+                            "⏹ Đã phát xong"
+                        } else if paused {
+                            "▶ Tiếp tục"
+                        } else {
+                            "⏸ Tạm dừng"
+                        };
+                        if ui
+                            .add_enabled(!ended, egui::Button::new(pause_label))
+                            .clicked()
+                        {
+                            toggle_pause = true;
+                        }
+                        if ui.button("✕ Đóng").clicked() {
+                            close = true;
+                        }
+                        if ui
+                            .button(format!(
+                                "{} Mở bằng trình phát hệ thống",
+                                lucide::EXTERNAL_LINK
+                            ))
+                            .clicked()
+                        {
+                            open_external = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    video_playback::format_playback_time(Some(position_ms)),
+                                    video_playback::format_playback_time(total_ms)
+                                ))
+                                .size(12.0)
+                                .color(Color32::GRAY),
+                            );
+                        });
+                    });
+                    let fraction = total_ms
+                        .filter(|&total| total > 0)
+                        .map(|total| (position_ms as f32 / total as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()));
+                });
+        });
+        if toggle_pause {
+            if let Some(pb) = self.video_playback.as_mut() {
+                pb.toggle_pause();
+            }
+        }
+        if open_external {
+            let opened = open_external_url(path.to_str().unwrap_or_default());
+            self.show_toast(super::messages::external_video_open_toast(opened));
+        }
+        if close {
+            self.stop_video_playback();
+        }
+    }
+
     pub(super) fn render_video_player_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let Some(mut viewer) = self.video_player.clone() else {
             return;
         };
 
+        self.poll_video_playback(ctx);
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.stop_video_playback();
             self.video_player = None;
             return;
         }
@@ -14459,29 +15474,38 @@ impl ZaloGuiApp {
         );
         let mut should_close = false;
         let mut trigger_play = ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
+        let mut trigger_external = false;
 
-        // Check if video file has finished downloading to media/videos dir
+        let mut retry_requested = false;
         if !viewer.is_downloaded {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            let hash = crate::crypto::md5_hex(&viewer.url);
-            let temp_file = crate::storage_manager::ensure_media_category_dir(
-                &self.user_uin,
-                crate::storage_manager::MediaCategory::Videos,
-            )
-            .join(format!("zlite_video_{hash}.mp4"));
-            if temp_file.exists()
-                && std::fs::metadata(&temp_file).map(|m| m.len() > 0).unwrap_or(false)
-            {
-                viewer.cached_path = Some(temp_file.clone());
-                viewer.is_downloaded = true;
-                viewer.is_downloading = false;
-                if viewer.play_on_download {
-                    viewer.play_on_download = false;
-                    let _ = open_external_url(temp_file.to_str().unwrap_or(&viewer.url));
-                    self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
+            match super::workspace::video_cache_outcome(&viewer.url) {
+                Some(super::workspace::VideoCacheOutcome::Ready(path)) => {
+                    viewer.cached_path = Some(path.clone());
+                    viewer.is_downloaded = true;
+                    viewer.is_downloading = false;
+                    if viewer.play_on_download {
+                        viewer.play_on_download = false;
+                        if self.settings.in_app_video_player {
+                            self.start_video_playback(path, viewer.title.clone(), None);
+                        } else {
+                            let opened =
+                                open_external_url(path.to_str().unwrap_or(&viewer.url));
+                            self.show_toast(super::messages::external_video_open_toast(opened));
+                        }
+                    }
+                }
+                Some(super::workspace::VideoCacheOutcome::Failed(_)) => {
+                    viewer.is_downloading = false;
+                }
+                None => {
+                    if viewer.is_downloading {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    }
                 }
             }
         }
+        let cache_failure = super::workspace::video_cache_failure(&viewer.url)
+            .filter(|_| !viewer.is_downloaded);
 
         let active_tex = viewer
             .thumb_key
@@ -14558,7 +15582,13 @@ impl ZaloGuiApp {
                     painter.text(
                         hint_pos,
                         egui::Align2::CENTER_CENTER,
-                        if viewer.is_downloading { "⏳ Đang tải video…" } else { "▶ Bấm để phát video" },
+                        if cache_failure.is_some() {
+                            "Không tải được video"
+                        } else if viewer.is_downloading {
+                            "⏳ Đang tải video…"
+                        } else {
+                            "▶ Bấm để phát video"
+                        },
                         FontId::proportional(13.0),
                         Color32::WHITE,
                     );
@@ -14585,7 +15615,13 @@ impl ZaloGuiApp {
                     painter.text(
                         video_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        if viewer.is_downloading { "⏳ Đang tải video…" } else { "▶ Bấm để phát video" },
+                        if cache_failure.is_some() {
+                            "Không tải được video"
+                        } else if viewer.is_downloading {
+                            "⏳ Đang tải video…"
+                        } else {
+                            "▶ Bấm để phát video"
+                        },
                         FontId::proportional(14.0),
                         pal.text_primary,
                     );
@@ -14615,10 +15651,23 @@ impl ZaloGuiApp {
                         ui.set_min_size(Vec2::new(controls_w - 28.0, controls_h - 12.0));
                         ui.set_max_size(Vec2::new(controls_w - 28.0, controls_h - 12.0));
                         ui.horizontal_centered(|ui| {
-                            let play_label = if viewer.is_downloading {
+                            let in_app = self.settings.in_app_video_player;
+                            let play_label = if cache_failure.is_some() {
+                                "Không tải được video"
+                            } else if viewer.is_downloading {
                                 "⏳ Đang tải video…"
+                            } else if in_app {
+                                "▶  Phát trong ứng dụng"
                             } else {
                                 "▶  Phát video"
+                            };
+                            let play_hint = if in_app {
+                                "Phát video trong ứng dụng".to_string()
+                            } else {
+                                format!(
+                                    "Phát video đầy đủ âm thanh và hình ảnh ({})",
+                                    super::messages::external_video_player_name()
+                                )
                             };
                             let play_btn = egui::Button::new(
                                 RichText::new(play_label)
@@ -14633,7 +15682,7 @@ impl ZaloGuiApp {
                             if ui
                                 .add(play_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Phát video đầy đủ âm thanh và hình ảnh (Windows Media Player)")
+                                .on_hover_text(play_hint)
                                 .clicked()
                             {
                                 trigger_play = true;
@@ -14641,16 +15690,36 @@ impl ZaloGuiApp {
 
                             ui.add_space(8.0);
 
-                            let status_text = if viewer.is_downloaded {
-                                "✅ Đã tải về bộ nhớ đệm"
+                            if cache_failure.is_some() {
+                                let retry_btn = egui::Button::new(
+                                    RichText::new("Thử tải lại")
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(14.0))
+                                .min_size(Vec2::new(96.0, 28.0));
+                                if ui
+                                    .add(retry_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Tải lại video từ máy chủ")
+                                    .clicked()
+                                {
+                                    retry_requested = true;
+                                }
                             } else {
-                                "⏳ Đang kết nối máy chủ…"
-                            };
-                            ui.label(
-                                RichText::new(status_text)
-                                    .size(12.0)
-                                    .color(pal.text_muted),
-                            );
+                                let status_text = if viewer.is_downloaded {
+                                    "✅ Đã tải về bộ nhớ đệm"
+                                } else {
+                                    "⏳ Đang kết nối máy chủ…"
+                                };
+                                ui.label(
+                                    RichText::new(status_text)
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                );
+                            }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -14688,33 +15757,49 @@ impl ZaloGuiApp {
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    trigger_play = true;
+                                    trigger_external = true;
                                 }
                             });
                         });
                     });
             });
 
-        // Handle Play request (from click, space, enter, dock)
-        if trigger_play {
-            if let Some(ref cp) = viewer.cached_path {
-                let _ = open_external_url(cp.to_str().unwrap_or(&viewer.url));
-                self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
-            } else {
-                let hash = crate::crypto::md5_hex(&viewer.url);
-                let temp_path = crate::storage_manager::ensure_media_category_dir(
-                    &self.user_uin,
-                    crate::storage_manager::MediaCategory::Videos,
-                )
-                .join(format!("zlite_video_{hash}.mp4"));
-                if temp_path.exists()
-                    && std::fs::metadata(&temp_path).map(|m| m.len() > 0).unwrap_or(false)
-                {
-                    viewer.cached_path = Some(temp_path.clone());
-                    viewer.is_downloaded = true;
-                    viewer.is_downloading = false;
-                    let _ = open_external_url(temp_path.to_str().unwrap_or(&viewer.url));
-                    self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
+        if retry_requested {
+            if let Some(cp) = viewer.cached_path.clone() {
+                viewer.is_downloading = true;
+                viewer.play_on_download = true;
+                super::workspace::retry_video_cache_download(viewer.url.clone(), cp);
+                self.show_toast("⏳ Đang tải video để phát…");
+            }
+        }
+
+        if trigger_play || trigger_external {
+            let in_app = self.settings.in_app_video_player && !trigger_external;
+            if self.video_playback.is_none() {
+                let source_is_http =
+                    viewer.url.starts_with("http://") || viewer.url.starts_with("https://");
+                if viewer.is_downloaded {
+                    if let Some(ref cp) = viewer.cached_path {
+                        if in_app {
+                            self.start_video_playback(cp.clone(), viewer.title.clone(), None);
+                        } else {
+                            let opened = open_external_url(cp.to_str().unwrap_or(&viewer.url));
+                            self.show_toast(super::messages::external_video_open_toast(opened));
+                        }
+                    }
+                } else if cache_failure.is_some() {
+                    viewer.play_on_download = false;
+                    if trigger_external && source_is_http {
+                        let opened = open_external_url(&viewer.url);
+                        self.show_toast(super::messages::external_video_open_toast(opened));
+                    } else if !trigger_external {
+                        self.show_toast("Không tải được video — hãy thử tải lại.");
+                    }
+                } else if trigger_external {
+                    if source_is_http {
+                        let opened = open_external_url(&viewer.url);
+                        self.show_toast(super::messages::external_video_open_toast(opened));
+                    }
                 } else {
                     viewer.play_on_download = true;
                     self.show_toast("⏳ Đang tải video để phát… Vui lòng đợi trong giây lát");
@@ -14863,8 +15948,10 @@ impl ZaloGuiApp {
             });
 
         if should_close {
+            self.stop_video_playback();
             self.video_player = None;
         } else {
+            self.render_video_playback_viewport(ctx, pal);
             self.video_player = Some(viewer);
         }
     }
@@ -17239,6 +18326,351 @@ impl ZaloGuiApp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnnotateTool {
+    Pen,
+    Rect,
+    Line,
+    Arrow,
+    Blur,
+}
+
+struct AnnotateState {
+    base: image::RgbaImage,
+    texture: egui::TextureHandle,
+    tool: AnnotateTool,
+    color: Color32,
+    width: f32,
+    ops: Vec<AnnotateOp>,
+    draft: Option<AnnotateOp>,
+}
+
+thread_local! {
+    static ANNOTATE_STATE: std::cell::RefCell<Option<AnnotateState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// True while the screenshot annotate modal is open (used to block chat interactions).
+pub(super) fn annotate_modal_open() -> bool {
+    ANNOTATE_STATE.with(|slot| slot.borrow().is_some())
+}
+
+fn open_annotate_state(ctx: &egui::Context, rgba: image::RgbaImage) {
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let texture = ctx.load_texture("screenshot_annotate", color, egui::TextureOptions::LINEAR);
+    ANNOTATE_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(AnnotateState {
+            base: rgba,
+            texture,
+            tool: AnnotateTool::Pen,
+            color: Color32::from_rgb(239, 68, 68),
+            width: 4.0,
+            ops: Vec::new(),
+            draft: None,
+        });
+    });
+}
+
+fn annotate_color(rgba: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+fn paint_annotate_op(painter: &egui::Painter, rect: Rect, scale: f32, op: &AnnotateOp) {
+    let map = |p: [f32; 2]| Pos2::new(rect.min.x + p[0] * scale, rect.min.y + p[1] * scale);
+    match op {
+        AnnotateOp::Stroke {
+            points,
+            color,
+            width,
+        } => {
+            let stroke = Stroke::new((width * scale).max(1.0), annotate_color(*color));
+            for pair in points.windows(2) {
+                painter.line_segment([map(pair[0]), map(pair[1])], stroke);
+            }
+            if points.len() == 1 {
+                painter.circle_filled(map(points[0]), stroke.width * 0.5, stroke.color);
+            }
+        }
+        AnnotateOp::Rect {
+            from,
+            to,
+            color,
+            width,
+        } => {
+            painter.rect_stroke(
+                Rect::from_two_pos(map(*from), map(*to)),
+                Rounding::ZERO,
+                Stroke::new((width * scale).max(1.0), annotate_color(*color)),
+            );
+        }
+        AnnotateOp::Line {
+            from,
+            to,
+            color,
+            width,
+            arrow,
+        } => {
+            let stroke = Stroke::new((width * scale).max(1.0), annotate_color(*color));
+            painter.line_segment([map(*from), map(*to)], stroke);
+            if *arrow {
+                let a = map(*from);
+                let b = map(*to);
+                let dir = b - a;
+                let unit = dir / dir.length().max(1.0);
+                let head = (width * scale * 4.0).max(14.0);
+                for sign in [-1.0_f32, 1.0] {
+                    let (sin, cos) = (0.5 * sign).sin_cos();
+                    let h = Vec2::new(unit.x * cos - unit.y * sin, unit.x * sin + unit.y * cos);
+                    painter.line_segment([b, b - h * head], stroke);
+                }
+            }
+        }
+        AnnotateOp::Blur { from, to } => {
+            let r = Rect::from_two_pos(map(*from), map(*to));
+            painter.rect_filled(r, Rounding::ZERO, Color32::from_rgba_unmultiplied(90, 90, 90, 150));
+            painter.rect_stroke(r, Rounding::ZERO, Stroke::new(1.0_f32, Color32::WHITE));
+        }
+    }
+}
+
+fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
+    let Some(mut state) = ANNOTATE_STATE.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    let mut decision: Option<bool> = None;
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        decision = Some(false);
+    }
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("annotate_screenshot_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_dark { 165 } else { 105 }),
+            );
+        });
+
+    let card_w = (screen.width() - 64.0).clamp(420.0, 1080.0);
+    egui::Area::new(Id::new("annotate_screenshot_card"))
+        .order(egui::Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(pal.bg_elevated)
+                .rounding(Rounding::same(14.0))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .shadow(egui::epaint::Shadow {
+                    offset: Vec2::new(0.0, 8.0),
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if pal.is_dark { 120 } else { 40 }),
+                })
+                .inner_margin(Margin::symmetric(18.0, 14.0))
+                .show(ui, |ui| {
+                    let inner_w = card_w - 36.0;
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Chú thích ảnh chụp màn hình")
+                                .size(15.5)
+                                .color(pal.text_primary)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button("✕")
+                                .on_hover_text("Huỷ (Esc)")
+                                .clicked()
+                            {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (tool, label, hint) in [
+                            (AnnotateTool::Pen, "✏ Bút", "Vẽ nét tự do"),
+                            (AnnotateTool::Rect, "▭ Khung", "Khoanh vùng"),
+                            (AnnotateTool::Line, "╱ Đường", "Kẻ đường thẳng"),
+                            (AnnotateTool::Arrow, "➤ Mũi tên", "Chỉ mũi tên"),
+                            (AnnotateTool::Blur, "▦ Làm mờ", "Che thông tin nhạy cảm"),
+                        ] {
+                            if ui
+                                .selectable_label(state.tool == tool, label)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                state.tool = tool;
+                            }
+                        }
+                        ui.separator();
+                        for rgb in [
+                            (239u8, 68u8, 68u8),
+                            (250, 204, 21),
+                            (34, 197, 94),
+                            (59, 130, 246),
+                            (255, 255, 255),
+                            (17, 24, 39),
+                        ] {
+                            let color = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            ui.painter().circle_filled(rect.center(), 7.0, color);
+                            if state.color == color {
+                                ui.painter().circle_stroke(
+                                    rect.center(),
+                                    9.0,
+                                    Stroke::new(1.5_f32, pal.text_primary),
+                                );
+                            }
+                            if resp.clicked() {
+                                state.color = color;
+                            }
+                        }
+                        ui.separator();
+                        ui.add(
+                            egui::DragValue::new(&mut state.width)
+                                .range(1.0..=16.0)
+                                .speed(0.2)
+                                .prefix("Độ dày "),
+                        );
+                        if ui.button("↶ Hoàn tác").clicked() {
+                            state.ops.pop();
+                        }
+                        if ui.button("Xoá hết").clicked() {
+                            state.ops.clear();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let iw = state.base.width().max(1) as f32;
+                    let ih = state.base.height().max(1) as f32;
+                    let avail_h = (screen.height() - 330.0).max(160.0);
+                    let scale = (inner_w / iw).min(avail_h / ih).min(1.0);
+                    let disp = Vec2::new(iw * scale, ih * scale);
+                    ui.horizontal(|ui| {
+                        ui.add_space(((inner_w - disp.x) * 0.5).max(0.0));
+                        let (rect, resp) = ui.allocate_exact_size(disp, Sense::drag());
+                        let resp = resp.on_hover_cursor(CursorIcon::Crosshair);
+                        let painter = ui.painter_at(rect);
+                        painter.image(
+                            state.texture.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        for op in state.ops.iter().chain(state.draft.iter()) {
+                            paint_annotate_op(&painter, rect, scale, op);
+                        }
+                        let to_image = |p: Pos2| {
+                            [
+                                ((p.x - rect.min.x) / scale).clamp(0.0, iw),
+                                ((p.y - rect.min.y) / scale).clamp(0.0, ih),
+                            ]
+                        };
+                        if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let p = to_image(pos);
+                                let color = state.color.to_srgba_unmultiplied();
+                                let width = state.width / scale;
+                                state.draft = Some(match state.tool {
+                                    AnnotateTool::Pen => AnnotateOp::Stroke {
+                                        points: vec![p],
+                                        color,
+                                        width,
+                                    },
+                                    AnnotateTool::Rect => AnnotateOp::Rect {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                    },
+                                    AnnotateTool::Line => AnnotateOp::Line {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                        arrow: false,
+                                    },
+                                    AnnotateTool::Arrow => AnnotateOp::Line {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                        arrow: true,
+                                    },
+                                    AnnotateTool::Blur => AnnotateOp::Blur { from: p, to: p },
+                                });
+                            }
+                        }
+                        if resp.dragged() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let p = to_image(pos);
+                                if let Some(draft) = state.draft.as_mut() {
+                                    match draft {
+                                        AnnotateOp::Stroke { points, .. } => {
+                                            let last = points.last().copied().unwrap_or(p);
+                                            let (dx, dy) = (last[0] - p[0], last[1] - p[1]);
+                                            if dx * dx + dy * dy >= 1.0 {
+                                                points.push(p);
+                                            }
+                                        }
+                                        AnnotateOp::Rect { to, .. }
+                                        | AnnotateOp::Blur { to, .. }
+                                        | AnnotateOp::Line { to, .. } => *to = p,
+                                    }
+                                }
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            if let Some(draft) = state.draft.take() {
+                                state.ops.push(draft);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Kéo chuột trên ảnh để chú thích. Bấm Xác nhận để đính kèm ảnh đã chỉnh sửa, Huỷ để bỏ.",
+                        )
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Xác nhận").color(Color32::WHITE),
+                                    )
+                                    .fill(pal.primary),
+                                )
+                                .clicked()
+                            {
+                                decision = Some(true);
+                            }
+                            if ui.button("Huỷ").clicked() {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+                });
+        });
+
+    match decision {
+        Some(true) => super::messages::export_annotated_screenshot(state.base, state.ops),
+        Some(false) => {}
+        None => ANNOTATE_STATE.with(|slot| *slot.borrow_mut() = Some(state)),
+    }
+}
+
 /// Fit a single feed photo inside `(max_w, max_h)` while preserving its aspect ratio.
 fn feed_single_image_size(
     tex_size: Option<Vec2>,
@@ -18913,4 +20345,33 @@ fn render_image_print_settings_pane(
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_viewer_wheel_zooms_one_quarter_step_per_notch() {
+        let notch = 40.0;
+        assert_eq!(IMAGE_VIEWER_WHEEL_ZOOM_STEP, 0.25);
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, notch, notch);
+        assert_eq!((zoom, accum), (1.25, 0.0));
+        let (zoom, _) = image_viewer_wheel_zoom(zoom, accum, -notch, notch);
+        assert_eq!(zoom, 1.0);
+
+        assert_eq!(image_viewer_wheel_zoom(1.5, 0.0, 0.0, notch), (1.5, 0.0));
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, 15.0, notch);
+        assert_eq!(zoom, 1.0);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+        assert_eq!(zoom, 1.0);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+        assert_eq!(zoom, 1.25);
+        assert!((accum - 0.125).abs() < 1e-6);
+
+        assert_eq!(image_viewer_wheel_zoom(0.25, 0.0, -notch, notch).0, 0.25);
+        assert_eq!(image_viewer_wheel_zoom(8.0, 0.0, notch * 3.0, notch).0, 8.0);
+    }
 }

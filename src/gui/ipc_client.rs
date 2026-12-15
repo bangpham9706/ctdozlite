@@ -139,7 +139,10 @@ impl ReaderGui {
 /// receipt on thread open, invisible by design) and `LoadLocalHistory`
 /// (automatic deep hydration on thread open) are ambient too: toasting on
 /// every thread open while detached would be noise, and the disconnect toast
-/// already explains the state.
+/// already explains the state. `LoadThreadMediaPage` is silent only for that
+/// disconnected drain: it is wire-mapped, so a connected client forwards it,
+/// and the connected-unmapped drop site forces it loud (see
+/// `drop_cmd_msg_connected`).
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -169,12 +172,36 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchGroupMembers { .. }
             | WorkerCmd::SendSeen { .. }
             | WorkerCmd::LoadLocalHistory(..)
+            | WorkerCmd::LoadThreadMediaPage { .. }
     )
 }
 
 /// Drop a command that cannot be forwarded, toasting `msg` unless silent.
 fn drop_cmd_msg(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str) {
-    if !is_silent(cmd) {
+    drop_cmd_msg_inner(gui_tx, cmd, msg, false);
+}
+
+/// Drop a command the connected daemon does not support.
+///
+/// `LoadThreadMediaPage` is wire-mapped today, so a connected client
+/// forwards it; the silent classification must never swallow it at this
+/// site if that mapping regresses, because a silent drop strands the
+/// gallery page with no answer event.
+fn drop_cmd_msg_connected(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str) {
+    drop_cmd_msg_inner(gui_tx, cmd, msg, true);
+}
+
+fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unmapped: bool) {
+    if let WorkerCmd::FetchDocPreview { msg_id, .. } = cmd {
+        let _ = gui_tx.send(GuiEvent::DocPreviewFailed {
+            msg_id: msg_id.clone(),
+            err: msg.to_string(),
+        });
+        return;
+    }
+    let force_loud =
+        connected_unmapped && matches!(cmd, WorkerCmd::LoadThreadMediaPage { .. });
+    if force_loud || !is_silent(cmd) {
         let _ = gui_tx.send(GuiEvent::StatusUpdate(msg.to_string()));
     }
 }
@@ -425,7 +452,8 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                                 ipc::write_envelope(&mut write_half, &frame).is_err()
                             }
                             None => {
-                                drop_cmd_msg(&gui_tx, &cmd, UNSUPPORTED_MSG);
+                                // Unmapped in remote mode: toast, don't send.
+                                drop_cmd_msg_connected(&gui_tx, &cmd, UNSUPPORTED_MSG);
                                 false
                             }
                         };

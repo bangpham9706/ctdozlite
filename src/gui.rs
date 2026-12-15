@@ -1243,6 +1243,20 @@ pub enum GuiEvent {
         url: String,
         result: Result<(String, String), String>,
     },
+    /// Throttled byte counter for one download-manager transfer; `id` is stable per row and
+    /// `percent` is present only when the total size is known.
+    DownloadProgress {
+        id: u64,
+        name: String,
+        downloaded: u64,
+        total: Option<u64>,
+        percent: Option<u8>,
+    },
+    /// Terminal event for one download-manager transfer.
+    DownloadFinished {
+        id: u64,
+        outcome: DownloadOutcome,
+    },
     /// Decoded preview texture + original image payload + OS printer list for print dialog.
     PrintImageReady {
         request_id: u64,
@@ -1267,17 +1281,39 @@ pub enum GuiEvent {
         request_id: u64,
         result: Result<(String, String), String>,
     },
-    /// Worker đã tải + trích text xem trước tài liệu (session-only).
+    /// Worker finished downloading and extracting the document preview (session-only).
     DocPreviewReady {
         msg_id: String,
+        /// Extracted text; empty on a page update.
         text: String,
         thumb: Option<egui::ColorImage>,
-        pages_png: Vec<Box<[u8]>>,
+        /// Total visual pages rendered for this document (bounded by `MAX_PREVIEW_PAGES`).
+        total_pages: usize,
+        /// Page indices whose PNG decode failed on the worker (wire field `failed_pages`).
+        failed_pages: Vec<u32>,
+        /// Visual pages decoded off the UI thread as `(index, RGBA image, source PNG)`.
+        pages: Vec<(usize, egui::ColorImage, std::sync::Arc<Vec<u8>>)>,
     },
     /// Worker báo lỗi xem trước tài liệu (quá lớn / định dạng cũ / lỗi mạng).
     DocPreviewFailed {
         msg_id: String,
         err: String,
+    },
+    /// Worker read an image from the clipboard off the UI thread.
+    ///
+    /// `path` is `None` when the clipboard holds no image; `width`/`height`
+    /// are the original pixel dimensions when an image was found.
+    ClipboardImageReady {
+        path: Option<std::path::PathBuf>,
+        width: u32,
+        height: u32,
+    },
+    /// Worker finished one `LoadThreadMediaPage` request for the thread-info drawer.
+    ThreadMediaPageLoaded {
+        request_seq: u64,
+        thread_id: String,
+        category: crate::store::ThreadMediaCategory,
+        page: Result<crate::store::ThreadMediaPage, String>,
     },
     LoggedOut,
     HistoryReachedStart {
@@ -1381,6 +1417,52 @@ pub enum GuiEvent {
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
     ForgotLockSignedOut,
+}
+
+/// Terminal state of one download-manager transfer, mirrored to every coalesced row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    /// Saved to disk: the final file name and its full path.
+    Saved { file_name: String, path: String },
+    /// The user cancelled it; its partial file was removed.
+    Cancelled,
+    /// The transfer failed; `error` is a user-facing Vietnamese message.
+    Failed(String),
+}
+
+/// Where one downloads-panel row stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadRowState {
+    Active,
+    Saved { path: String },
+    Failed { error: String },
+    Cancelled,
+}
+
+/// One row of the downloads panel, fed by [`GuiEvent::DownloadProgress`] and
+/// [`GuiEvent::DownloadFinished`].
+#[derive(Clone, Debug)]
+pub struct DownloadRow {
+    pub id: u64,
+    pub name: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub percent: Option<u8>,
+    pub state: DownloadRowState,
+    pub updated_at: std::time::Instant,
+}
+
+impl DownloadRow {
+    /// True while the transfer behind this row still runs.
+    pub fn is_active(&self) -> bool {
+        self.state == DownloadRowState::Active
+    }
+
+    /// Fraction 0..=1 for a progress bar; `None` when the total size is unknown.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.filter(|t| *t > 0)?;
+        Some((self.downloaded as f32 / total as f32).clamp(0.0, 1.0))
+    }
 }
 
 /// Returns `(has_error, has_warning)` from the latest completed phone sync report.
@@ -1755,6 +1837,50 @@ struct ImageViewerModal {
     gallery_index: usize,
 }
 
+/// One visual document page decoded on the worker thread.
+///
+/// `image` is ready for texture upload and `png` is kept so Print can reuse
+/// `ExecuteImagePrint` without re-encoding pixels on the UI thread.
+pub(super) struct DocPreviewPageImage {
+    pub image: egui::ColorImage,
+    pub png: std::sync::Arc<Vec<u8>>,
+}
+
+impl DocPreviewPageImage {
+    /// Heap bytes of the decoded pixels plus the encoded PNG.
+    fn heap_bytes(&self) -> usize {
+        self.image
+            .size
+            .iter()
+            .fold(4usize, |acc, side| acc.saturating_mul(*side))
+            .saturating_add(self.png.len())
+    }
+}
+
+/// Visual pages of one document preview: the total page count plus the pages
+/// the worker has decoded so far, indexed by page number.
+pub(super) struct DocPreviewPages {
+    pub total: usize,
+    pub pages: Vec<Option<DocPreviewPageImage>>,
+    /// Page indices whose decode failed on the worker (current page renders an error line).
+    pub failed_pages: Vec<u32>,
+}
+
+impl DocPreviewPages {
+    fn heap_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .flatten()
+            .map(DocPreviewPageImage::heap_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                self.pages
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<DocPreviewPageImage>>()),
+            )
+    }
+}
+
 struct ImagePrintModal {
     request_id: u64,
     needs_focus: bool,
@@ -1818,6 +1944,556 @@ pub(crate) struct VideoPlayerModal {
     pub is_downloading: bool,
     pub play_on_download: bool,
     pub cached_path: Option<std::path::PathBuf>,
+}
+
+/// Local in-app video playback: an ffmpeg decode pipeline on blocking threads
+/// with bounded channels, driven from the video player modal.
+///
+/// Nothing here runs on the UI thread: ffmpeg subprocesses are spawned and read
+/// on dedicated threads, frames travel over a bounded `sync_channel`, and the UI
+/// thread only uploads a ready frame as an egui texture and draws it. Playback is
+/// local to this process on purpose: the decoded file already lives in the local
+/// cache, so it needs no daemon round-trip and no remote wire pair. Audio reuses
+/// the `cpal` stack that `audio.rs` already depends on (that file only exposes
+/// capture, so the output stream lives here).
+pub(crate) mod video_playback {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    /// Fixed decoded frame width. Frames are letterboxed to this size so one
+    /// texture is reused for the whole file and memory per frame is constant.
+    pub(crate) const FRAME_W: usize = 854;
+    /// Fixed decoded frame height (see [`FRAME_W`]).
+    pub(crate) const FRAME_H: usize = 480;
+    /// Decode rate cap: ffmpeg renders at most this many frames per second.
+    pub(crate) const FRAME_FPS: u32 = 24;
+    /// Bounded transport capacity. The decoder thread waits while this many
+    /// frames are queued, applying backpressure to ffmpeg instead of growing.
+    pub(crate) const FRAME_QUEUE_CAP: usize = 3;
+    /// UI-side buffer cap. Received-but-not-shown frames above this drop the
+    /// oldest one so playback stays near real time.
+    pub(crate) const UI_FRAME_BUFFER_CAP: usize = 4;
+    /// Audio ring bound in seconds: the feeder waits past this instead of
+    /// dropping samples, so audio stays continuous while memory stays bounded.
+    pub(crate) const AUDIO_RING_SECS: usize = 1;
+
+    static NEXT_PLAYBACK_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// One decoded frame with its presentation timestamp.
+    pub(crate) struct VideoFrame {
+        pts_ms: u64,
+        image: egui::ColorImage,
+    }
+
+    /// State shared with the decode threads.
+    #[derive(Default)]
+    pub(crate) struct PlaybackShared {
+        stop: AtomicBool,
+        paused: AtomicBool,
+        /// Total length in milliseconds, probed off the UI thread; 0 = unknown.
+        duration_ms: AtomicU64,
+        error: Mutex<Option<String>>,
+    }
+
+    impl PlaybackShared {
+        fn stop(&self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+
+        fn is_stopped(&self) -> bool {
+            self.stop.load(Ordering::Relaxed)
+        }
+
+        fn take_error(&self) -> Option<String> {
+            self.error.lock().ok().and_then(|mut g| g.take())
+        }
+
+        fn set_error(&self, message: impl Into<String>) {
+            if let Ok(mut g) = self.error.lock() {
+                g.get_or_insert(message.into());
+            }
+        }
+    }
+
+    /// UI-side playback handle kept in [`ZaloGuiApp`].
+    pub(crate) struct VideoPlayback {
+        id: u64,
+        path: std::path::PathBuf,
+        title: String,
+        duration_ms: Option<u64>,
+        frame_rx: mpsc::Receiver<VideoFrame>,
+        pending: VecDeque<VideoFrame>,
+        shared: Arc<PlaybackShared>,
+        texture: Option<TextureHandle>,
+        started: std::time::Instant,
+        paused_at: Option<std::time::Instant>,
+        paused_total: std::time::Duration,
+        position_ms: u64,
+        source_done: bool,
+        ended: bool,
+    }
+
+    impl VideoPlayback {
+        /// Wall-clock position, excluding paused time.
+        fn elapsed_ms(&self) -> u64 {
+            let paused = self.paused_total
+                + self.paused_at.map(|at| at.elapsed()).unwrap_or_default();
+            self.started.elapsed().saturating_sub(paused).as_millis() as u64
+        }
+
+        pub(crate) fn is_paused(&self) -> bool {
+            self.paused_at.is_some()
+        }
+
+        pub(crate) fn toggle_pause(&mut self) {
+            if let Some(at) = self.paused_at.take() {
+                self.paused_total += at.elapsed();
+                self.shared.paused.store(false, Ordering::Relaxed);
+            } else {
+                self.paused_at = Some(std::time::Instant::now());
+                self.shared.paused.store(true, Ordering::Relaxed);
+            }
+        }
+
+        pub(crate) fn stop(&self) {
+            self.shared.stop();
+        }
+
+        pub(crate) fn texture(&self) -> Option<&TextureHandle> {
+            self.texture.as_ref()
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        pub(crate) fn title(&self) -> &str {
+            &self.title
+        }
+
+        pub(crate) fn ended(&self) -> bool {
+            self.ended
+        }
+
+        pub(crate) fn position_ms(&self) -> u64 {
+            self.position_ms
+        }
+
+        /// Effective total length: the caller's duration first, else the value
+        /// the decoder thread probed from the file.
+        pub(crate) fn total_ms(&self) -> Option<u64> {
+            self.duration_ms.or_else(|| match self.shared.duration_ms.load(Ordering::Relaxed) {
+                0 => None,
+                ms => Some(ms),
+            })
+        }
+
+        /// Drain the bounded channel into the UI buffer and upload the next
+        /// frame due on the wall clock as an egui texture. Returns a decode
+        /// error for the caller to toast and fall back on.
+        pub(crate) fn poll(&mut self, ctx: &egui::Context) -> Option<String> {
+            let error = self.shared.take_error();
+            if !self.is_paused() && !self.ended {
+                for _ in 0..8 {
+                    match self.frame_rx.try_recv() {
+                        Ok(frame) => {
+                            push_bounded(&mut self.pending, frame, UI_FRAME_BUFFER_CAP);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.source_done = true;
+                            break;
+                        }
+                    }
+                }
+                let elapsed = self.elapsed_ms();
+                while self
+                    .pending
+                    .front()
+                    .is_some_and(|frame| frame.pts_ms <= elapsed + 40)
+                {
+                    if let Some(frame) = self.pending.pop_front() {
+                        self.position_ms = frame.pts_ms;
+                        match self.texture.take() {
+                            Some(mut tex) => {
+                                tex.set(frame.image, egui::TextureOptions::LINEAR);
+                                self.texture = Some(tex);
+                            }
+                            None => {
+                                self.texture = Some(ctx.load_texture(
+                                    format!("video_frame_{}", self.id),
+                                    frame.image,
+                                    egui::TextureOptions::LINEAR,
+                                ))
+                            }
+                        }
+                    }
+                }
+                if self.source_done && self.pending.is_empty() {
+                    self.ended = true;
+                }
+            }
+            if self.ended {
+                self.stop();
+            } else if self.is_paused() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            error
+        }
+    }
+
+    /// Start decoding `path` on two blocking threads: video frames into the
+    /// bounded transport and audio samples into the cpal output ring.
+    pub(crate) fn start(
+        path: std::path::PathBuf,
+        title: String,
+        duration_ms: Option<u64>,
+    ) -> VideoPlayback {
+        let id = NEXT_PLAYBACK_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(PlaybackShared::default());
+        let (tx, frame_rx) = mpsc::sync_channel(FRAME_QUEUE_CAP);
+        spawn_video_decoder(path.clone(), tx, shared.clone());
+        spawn_audio_feeder(path.clone(), shared.clone());
+        VideoPlayback {
+            id,
+            path,
+            title,
+            duration_ms,
+            frame_rx,
+            pending: VecDeque::new(),
+            shared,
+            texture: None,
+            started: std::time::Instant::now(),
+            paused_at: None,
+            paused_total: std::time::Duration::ZERO,
+            position_ms: 0,
+            source_done: false,
+            ended: false,
+        }
+    }
+
+    /// Push `item`, dropping the oldest entry past `cap`. Returns true when an
+    /// entry was dropped.
+    pub(crate) fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, cap: usize) -> bool {
+        let mut dropped = false;
+        if cap > 0 && buf.len() >= cap {
+            buf.pop_front();
+            dropped = true;
+        }
+        buf.push_back(item);
+        dropped
+    }
+
+    /// `mm:ss` or `h:mm:ss` for player chrome; `--:--` when unknown.
+    pub(crate) fn format_playback_time(ms: Option<u64>) -> String {
+        let Some(ms) = ms else {
+            return "--:--".to_string();
+        };
+        let total = ms / 1000;
+        let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+        if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m:02}:{s:02}")
+        }
+    }
+
+    fn spawn_video_decoder(
+        path: std::path::PathBuf,
+        tx: mpsc::SyncSender<VideoFrame>,
+        shared: Arc<PlaybackShared>,
+    ) {
+        let spawned = std::thread::Builder::new()
+            .name("video-decode".into())
+            .spawn(move || {
+                let (duration_ms, _, _) = crate::chat::probe_video_metadata(&path);
+                if duration_ms > 0 {
+                    shared.duration_ms.store(duration_ms, Ordering::Relaxed);
+                }
+                let path_str = path.to_string_lossy().into_owned();
+                let filter = format!(
+                    "fps={FRAME_FPS},scale={FRAME_W}:{FRAME_H}:force_original_aspect_ratio=decrease,pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2"
+                );
+                let mut cmd = crate::media::ffmpeg_command();
+                cmd.args([
+                    "-v",
+                    "error",
+                    "-i",
+                    path_str.as_str(),
+                    "-an",
+                    "-vf",
+                    filter.as_str(),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "pipe:1",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+                let Ok(mut child) = cmd.spawn() else {
+                    shared.set_error(
+                        "Máy chưa có ffmpeg nên không phát video trong ứng dụng được. Cài ffmpeg rồi thử lại, hoặc dùng trình phát hệ thống.",
+                    );
+                    return;
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+                let mut bytes = vec![0u8; FRAME_W * FRAME_H * 4];
+                let mut index: u64 = 0;
+                'decode: loop {
+                    if shared.is_stopped() {
+                        break;
+                    }
+                    if std::io::Read::read_exact(&mut stdout, &mut bytes).is_err() {
+                        break;
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied([FRAME_W, FRAME_H], &bytes);
+                    let mut frame = VideoFrame {
+                        pts_ms: index.saturating_mul(1000) / u64::from(FRAME_FPS),
+                        image,
+                    };
+                    index += 1;
+                    loop {
+                        if shared.is_stopped() {
+                            break 'decode;
+                        }
+                        match tx.try_send(frame) {
+                            Ok(()) => break,
+                            Err(mpsc::TrySendError::Full(returned)) => {
+                                frame = returned;
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => break 'decode,
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let status = child.wait();
+                if index == 0
+                    && !shared.is_stopped()
+                    && status.map(|st| !st.success()).unwrap_or(true)
+                {
+                    shared.set_error(
+                        "Không giải mã được video (ffmpeg lỗi hoặc định dạng không hỗ trợ)",
+                    );
+                }
+            });
+        if let Err(err) = spawned {
+            crate::logger::log_error("gui::video_playback", &err.to_string());
+        }
+    }
+
+    fn spawn_audio_feeder(path: std::path::PathBuf, shared: Arc<PlaybackShared>) {
+        let spawned = std::thread::Builder::new()
+            .name("video-audio".into())
+            .spawn(move || {
+                use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+                let host = cpal::default_host();
+                let Some(device) = host.default_output_device() else {
+                    return;
+                };
+                let Ok(default_cfg) = device.default_output_config() else {
+                    return;
+                };
+                let sample_format = default_cfg.sample_format();
+                let stream_cfg: cpal::StreamConfig = default_cfg.into();
+                let rate = stream_cfg.sample_rate.0.max(1);
+                let channels = usize::from(stream_cfg.channels).max(1);
+                let ring_cap = rate as usize * channels * AUDIO_RING_SECS;
+                let ring: Arc<Mutex<VecDeque<f32>>> =
+                    Arc::new(Mutex::new(VecDeque::with_capacity(ring_cap)));
+
+                fn ignore_err(_err: cpal::StreamError) {}
+
+                fn fill(ring: &Arc<Mutex<VecDeque<f32>>>, out: &mut [f32]) {
+                    if let Ok(mut q) = ring.lock() {
+                        for slot in out.iter_mut() {
+                            *slot = q.pop_front().unwrap_or(0.0);
+                        }
+                    } else {
+                        out.fill(0.0);
+                    }
+                }
+
+                let stream = match sample_format {
+                    cpal::SampleFormat::F32 => {
+                        let ring = ring.clone();
+                        let sh = shared.clone();
+                        device.build_output_stream(
+                            &stream_cfg,
+                            move |data: &mut [f32], _| {
+                                if sh.paused.load(Ordering::Relaxed) {
+                                    data.fill(0.0);
+                                } else {
+                                    fill(&ring, data);
+                                }
+                            },
+                            ignore_err,
+                            None,
+                        )
+                    }
+                    cpal::SampleFormat::I16 => {
+                        let ring = ring.clone();
+                        let sh = shared.clone();
+                        device.build_output_stream(
+                            &stream_cfg,
+                            move |data: &mut [i16], _| {
+                                let mut tmp = vec![0.0f32; data.len()];
+                                if sh.paused.load(Ordering::Relaxed) {
+                                    tmp.fill(0.0);
+                                } else {
+                                    fill(&ring, &mut tmp);
+                                }
+                                for (slot, sample) in data.iter_mut().zip(tmp) {
+                                    *slot = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                }
+                            },
+                            ignore_err,
+                            None,
+                        )
+                    }
+                    cpal::SampleFormat::U16 => {
+                        let ring = ring.clone();
+                        let sh = shared.clone();
+                        device.build_output_stream(
+                            &stream_cfg,
+                            move |data: &mut [u16], _| {
+                                let mut tmp = vec![0.0f32; data.len()];
+                                if sh.paused.load(Ordering::Relaxed) {
+                                    tmp.fill(0.0);
+                                } else {
+                                    fill(&ring, &mut tmp);
+                                }
+                                for (slot, sample) in data.iter_mut().zip(tmp) {
+                                    *slot =
+                                        ((sample.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                                }
+                            },
+                            ignore_err,
+                            None,
+                        )
+                    }
+                    _ => return,
+                };
+                let Ok(stream) = stream else {
+                    return;
+                };
+                if stream.play().is_err() {
+                    return;
+                }
+
+                let mut cmd = crate::media::ffmpeg_command();
+                let path_str = path.to_string_lossy().into_owned();
+                let rate_str = rate.to_string();
+                let channels_str = channels.to_string();
+                cmd.args([
+                    "-v",
+                    "error",
+                    "-i",
+                    path_str.as_str(),
+                    "-vn",
+                    "-f",
+                    "f32le",
+                    "-ac",
+                    channels_str.as_str(),
+                    "-ar",
+                    rate_str.as_str(),
+                    "pipe:1",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+                let Ok(mut child) = cmd.spawn() else {
+                    return;
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    if shared.is_stopped() {
+                        break;
+                    }
+                    let Ok(n) = std::io::Read::read(&mut stdout, &mut buf) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let samples: Vec<f32> = buf[..n]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    let mut pushed = 0;
+                    while pushed < samples.len() {
+                        if shared.is_stopped() {
+                            break;
+                        }
+                        match ring.lock() {
+                            Ok(mut q) => {
+                                let space = ring_cap.saturating_sub(q.len());
+                                let take = space.min(samples.len() - pushed);
+                                q.extend(&samples[pushed..pushed + take]);
+                                pushed += take;
+                            }
+                            Err(_) => break,
+                        }
+                        if pushed < samples.len() {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let drain_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs(AUDIO_RING_SECS as u64 + 1);
+                while !shared.is_stopped() && std::time::Instant::now() < drain_deadline {
+                    let empty = ring.lock().map(|q| q.is_empty()).unwrap_or(true);
+                    if empty {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                drop(stream);
+            });
+        if let Err(err) = spawned {
+            crate::logger::log_error("gui::video_playback", &err.to_string());
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn playback_time_formats_minutes_and_hours() {
+            assert_eq!(format_playback_time(None), "--:--");
+            assert_eq!(format_playback_time(Some(0)), "00:00");
+            assert_eq!(format_playback_time(Some(65_000)), "01:05");
+            assert_eq!(format_playback_time(Some(3_725_000)), "1:02:05");
+        }
+
+        #[test]
+        fn push_bounded_drops_oldest_at_cap() {
+            let mut buf = VecDeque::new();
+            assert!(!push_bounded(&mut buf, 1, 2));
+            assert!(!push_bounded(&mut buf, 2, 2));
+            assert!(push_bounded(&mut buf, 3, 2));
+            assert_eq!(buf.into_iter().collect::<Vec<_>>(), vec![2, 3]);
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedModalTab {
@@ -2015,6 +2691,9 @@ pub(crate) struct AppSettings {
     suggest_mentions: bool,
     enable_gif_search: bool,
     enable_sticker_keyword_search: bool,
+    /// Play videos in the in-app ffmpeg player instead of the OS player.
+    #[serde(default = "settings_default_true")]
+    pub(crate) in_app_video_player: bool,
     selected_mic_device: String,
     selected_camera_device: String,
     mic_gain_percent: u32,
@@ -2124,6 +2803,7 @@ impl Default for AppSettings {
             suggest_mentions: true,
             enable_gif_search: true,
             enable_sticker_keyword_search: true,
+            in_app_video_player: true,
             selected_mic_device: String::new(),
             selected_camera_device: String::new(),
             mic_gain_percent: 100,
@@ -2752,6 +3432,8 @@ pub struct ZaloGuiApp {
     next_print_request_id: u64,
     map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
+    /// In-app video player session (local ffmpeg decode; see `video_playback`).
+    pub(crate) video_playback: Option<video_playback::VideoPlayback>,
 
     info_drawer_open: bool,
     sidebar_collapsed: bool,
@@ -2896,17 +3578,30 @@ pub struct ZaloGuiApp {
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
     doc_previews: crate::mem_compact::CompressedTextCache,
     memory_compact_ticks: u32,
-    doc_preview_blobs: crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
+    /// Visual pages per document (`msg_id` → decoded pages); the worker decodes PNGs.
+    doc_preview_blobs: crate::mem_compact::BoundedCache<String, DocPreviewPages>,
     doc_preview_thumbs: crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
-    doc_viewer_textures: Option<(String, Vec<TextureHandle>)>,
+    /// Texture of the page shown in the document viewer: `(msg_id, page index, texture)`.
+    doc_viewer_textures: Option<(String, usize, TextureHandle)>,
     /// msg_id đang tải xem trước (tránh gửi trùng mỗi frame).
     doc_preview_loading: HashSet<String>,
     /// Media URLs being saved to Downloads, so repeated clicks do not save duplicates.
     saving_media: HashSet<String>,
+    /// Downloads-panel rows keyed by the download-manager id.
+    pub(crate) downloads: HashMap<u64, DownloadRow>,
     /// msg_id xem trước lỗi (msg_id → message): hiện lỗi + cho thử lại.
     doc_preview_errors: HashMap<String, String>,
     /// Popup xem đầy đủ text tài liệu (msg_id, file_name, text).
     doc_viewer: Option<(String, String, String)>,
+    /// Source URL carried alongside `doc_viewer` as `(msg_id, url)`.
+    ///
+    /// The `msg_id` guard makes a stale entry from a previous document
+    /// harmless: the viewer only uses it when it matches the open document.
+    /// Gallery paths set this from the media row URL; the viewer falls back
+    /// to a RAM lookup by `msg_id` when it is absent.
+    pub(crate) doc_viewer_source_url: Option<(String, String)>,
+    /// Gallery document whose preview was requested and should auto-open the viewer on `DocPreviewReady`.
+    pub(crate) pending_gallery_doc_preview: Option<String>,
     user_online_map: HashMap<String, (bool, String)>,
     allow_quit: bool,
     #[cfg(windows)]
@@ -3399,6 +4094,7 @@ impl ZaloGuiApp {
             next_print_request_id: 0,
             map_viewer: None,
             video_player: None,
+            video_playback: None,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
             info_drawer_open: loaded_settings.info_drawer_open,
             sidebar_collapsed: false,
@@ -3512,13 +4208,16 @@ impl ZaloGuiApp {
             polls: HashMap::new(),
             doc_previews: crate::mem_compact::CompressedTextCache::new(32, 1024 * 1024),
             memory_compact_ticks: 0,
-            doc_preview_blobs: crate::mem_compact::BoundedCache::new(4, 4 * 1024 * 1024),
+            doc_preview_blobs: crate::mem_compact::BoundedCache::new(2, 32 * 1024 * 1024),
             doc_preview_thumbs: crate::mem_compact::BoundedCache::new(6, 3 * 1024 * 1024),
             doc_viewer_textures: None,
             doc_preview_loading: HashSet::new(),
             saving_media: HashSet::new(),
+            downloads: HashMap::new(),
             doc_preview_errors: HashMap::new(),
             doc_viewer: None,
+            doc_viewer_source_url: None,
+            pending_gallery_doc_preview: None,
             user_online_map: HashMap::new(),
             allow_quit: false,
             #[cfg(windows)]
@@ -4493,6 +5192,27 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Caps the downloads panel: the oldest completed rows are dropped first, active rows never.
+    fn prune_download_rows(&mut self) {
+        const MAX_DOWNLOAD_ROWS: usize = 12;
+        if self.downloads.len() <= MAX_DOWNLOAD_ROWS {
+            return;
+        }
+        let mut terminal: Vec<(u64, std::time::Instant)> = self
+            .downloads
+            .values()
+            .filter(|row| !row.is_active())
+            .map(|row| (row.id, row.updated_at))
+            .collect();
+        terminal.sort_by_key(|(_, at)| *at);
+        for (id, _) in terminal
+            .into_iter()
+            .take(self.downloads.len() - MAX_DOWNLOAD_ROWS)
+        {
+            self.downloads.remove(&id);
+        }
+    }
+
     /// Queues a worker download for a sticker/avatar/thumbnail once retry backoff allows it.
     pub(super) fn request_sticker_image(&mut self, key: String, url: String) {
         queue_sticker_fetch(
@@ -5069,8 +5789,11 @@ impl ZaloGuiApp {
         self.image_viewer = None;
         self.image_print_modal = None;
         self.map_viewer = None;
+        self.stop_video_playback();
         self.video_player = None;
         self.doc_viewer = None;
+        self.doc_viewer_source_url = None;
+        self.pending_gallery_doc_preview = None;
         self.doc_viewer_textures = None;
         self.forward_msg = None;
         self.forward_selected_ids.clear();
@@ -5459,6 +6182,8 @@ impl ZaloGuiApp {
         self.doc_previews.clear();
         self.doc_preview_blobs.clear();
         self.doc_preview_thumbs.clear();
+        self.doc_viewer_source_url = None;
+        self.pending_gallery_doc_preview = None;
         self.doc_viewer_textures = None;
         self.script_list_cache.clear();
         self.script_editing_id = None;
@@ -8879,6 +9604,43 @@ impl ZaloGuiApp {
                         Err(e) => self.show_toast(format!("Lỗi tải về: {e}")),
                     }
                 }
+                GuiEvent::DownloadProgress {
+                    id,
+                    name,
+                    downloaded,
+                    total,
+                    percent,
+                } => {
+                    let now = std::time::Instant::now();
+                    let row = self.downloads.entry(id).or_insert_with(|| DownloadRow {
+                        id,
+                        name: name.clone(),
+                        downloaded: 0,
+                        total: None,
+                        percent: None,
+                        state: DownloadRowState::Active,
+                        updated_at: now,
+                    });
+                    row.name = name;
+                    row.downloaded = downloaded;
+                    row.total = total;
+                    row.percent = percent;
+                    row.updated_at = now;
+                    self.prune_download_rows();
+                }
+                GuiEvent::DownloadFinished { id, outcome } => {
+                    if let Some(row) = self.downloads.get_mut(&id) {
+                        row.state = match outcome {
+                            DownloadOutcome::Saved { path, .. } => {
+                                row.percent = Some(100);
+                                DownloadRowState::Saved { path }
+                            }
+                            DownloadOutcome::Cancelled => DownloadRowState::Cancelled,
+                            DownloadOutcome::Failed(error) => DownloadRowState::Failed { error },
+                        };
+                        row.updated_at = std::time::Instant::now();
+                    }
+                }
                 GuiEvent::PrintImageReady {
                     request_id,
                     printers,
@@ -8942,6 +9704,13 @@ impl ZaloGuiApp {
                                 self.show_toast(format!("Lỗi in ảnh: {err}"));
                             }
                         }
+                    } else {
+                        match result {
+                            Ok(printer) => {
+                                self.show_toast(format!("Đã gửi lệnh in tới {printer}"))
+                            }
+                            Err(err) => self.show_toast(format!("Lỗi in ảnh: {err}")),
+                        }
                     }
                 }
                 GuiEvent::PrintPageExported { request_id, result } => {
@@ -8967,21 +9736,58 @@ impl ZaloGuiApp {
                     msg_id,
                     text,
                     thumb,
-                    pages_png,
+                    total_pages,
+                    failed_pages,
+                    pages: ready_pages,
                 } => {
                     self.doc_preview_loading.remove(&msg_id);
                     self.doc_preview_errors.remove(&msg_id);
-                    let page_count = pages_png.len();
-                    if !pages_png.is_empty() {
-                        let total_png_bytes: usize =
-                            pages_png.iter().map(|b| b.len()).sum();
-                        self.doc_preview_blobs
-                            .insert(msg_id.clone(), pages_png, total_png_bytes);
+                    let is_initial = ready_pages.is_empty() && failed_pages.is_empty();
+                    if total_pages > 0 || !ready_pages.is_empty() || !failed_pages.is_empty() {
+                        let mut pages = if is_initial && total_pages > 0 {
+                            DocPreviewPages {
+                                total: total_pages,
+                                pages: Vec::new(),
+                                failed_pages: Vec::new(),
+                            }
+                        } else {
+                            self.doc_preview_blobs.remove(&msg_id).unwrap_or(DocPreviewPages {
+                                total: total_pages,
+                                pages: Vec::new(),
+                                failed_pages: Vec::new(),
+                            })
+                        };
+                        pages.total = pages.total.max(total_pages);
+                        if pages.pages.len() < pages.total {
+                            pages.pages.resize_with(pages.total, || None);
+                        }
+                        for failed in failed_pages {
+                            if !pages.failed_pages.contains(&failed) {
+                                pages.failed_pages.push(failed);
+                            }
+                        }
+                        pages.failed_pages.sort_unstable();
+                        for (index, image, png) in ready_pages {
+                            if index >= pages.pages.len() {
+                                pages.pages.resize_with(index + 1, || None);
+                                pages.total = pages.total.max(index + 1);
+                            }
+                            if let Some(slot) = pages.pages.get_mut(index) {
+                                *slot = Some(DocPreviewPageImage { image, png });
+                            }
+                            if let Some(pos) = pages
+                                .failed_pages
+                                .iter()
+                                .position(|failed| *failed as usize == index)
+                            {
+                                pages.failed_pages.remove(pos);
+                            }
+                        }
+                        let bytes = pages.heap_bytes();
+                        self.doc_preview_blobs.insert(msg_id.clone(), pages, bytes);
                     }
                     if let Some(img) = thumb {
-                        let thumb_bytes = img.size[0]
-                            .saturating_mul(img.size[1])
-                            .saturating_mul(4);
+                        let thumb_bytes = img.size[0].saturating_mul(img.size[1]).saturating_mul(4);
                         let handle = ctx.load_texture(
                             format!("docthumb_{msg_id}"),
                             img,
@@ -8989,15 +9795,101 @@ impl ZaloGuiApp {
                         );
                         self.doc_preview_thumbs.insert(
                             msg_id.clone(),
-                            (handle, page_count.max(1)),
+                            (handle, total_pages.max(1)),
                             thumb_bytes,
                         );
                     }
-                    self.doc_previews.insert(msg_id, &text);
+                    if is_initial || !text.is_empty() {
+                        self.doc_previews.insert(msg_id.clone(), &text);
+                    }
+                    if self.pending_gallery_doc_preview.as_deref() == Some(msg_id.as_str()) {
+                        self.pending_gallery_doc_preview = None;
+                        let viewer_text = if text.is_empty() {
+                            self.doc_previews.get_text(&msg_id).unwrap_or_default()
+                        } else {
+                            text.clone()
+                        };
+                        let mut file_name = String::from("Tài liệu");
+                        let mut source_url: Option<String> = self
+                            .doc_viewer_source_url
+                            .as_ref()
+                            .filter(|(id, _)| id == &msg_id)
+                            .map(|(_, url)| url.clone())
+                            .filter(|url| !url.is_empty());
+                        for thread in &self.threads {
+                            if let Some(msg) = thread.messages.iter().find(|m| m.id == msg_id) {
+                                let url = msg.link_url.clone().unwrap_or_default();
+                                let resolved = crate::chat::resolve_attachment_file_name(
+                                    msg.link_title.as_deref(),
+                                    &msg.text,
+                                    &url,
+                                );
+                                if !resolved.trim().is_empty() {
+                                    file_name = resolved;
+                                }
+                                if source_url.is_none() {
+                                    source_url = messages::attachment_download_target(msg)
+                                        .map(str::to_string)
+                                        .filter(|u| !u.is_empty());
+                                }
+                                break;
+                            }
+                        }
+                        if let Some(url) = source_url {
+                            self.doc_viewer_source_url = Some((msg_id.clone(), url));
+                        }
+                        self.doc_viewer = Some((msg_id, file_name, viewer_text));
+                    }
                 }
                 GuiEvent::DocPreviewFailed { msg_id, err } => {
                     self.doc_preview_loading.remove(&msg_id);
-                    self.doc_preview_errors.insert(msg_id, err);
+                    let was_pending =
+                        self.pending_gallery_doc_preview.as_deref() == Some(msg_id.as_str());
+                    if was_pending {
+                        self.pending_gallery_doc_preview = None;
+                    }
+                    self.doc_preview_errors.insert(msg_id, err.clone());
+                    if was_pending {
+                        self.show_toast(format!("Không xem trước được tài liệu: {err}"));
+                    }
+                }
+                GuiEvent::ClipboardImageReady {
+                    path,
+                    width,
+                    height,
+                } => match path {
+                    Some(path) => {
+                        self.queue_attachments_with_dims(
+                            ctx,
+                            vec![attachments::PreparedAttachment {
+                                path,
+                                preview: None,
+                            }],
+                            0,
+                            Some((width, height)),
+                        );
+                        self.status_msg =
+                            format!("Đã dán ảnh từ clipboard ({width}×{height} px)");
+                    }
+                    None => {
+                        self.show_toast(
+                            "Không tìm thấy hình ảnh hoặc tệp nào trong Clipboard".to_string(),
+                        );
+                    }
+                },
+                GuiEvent::ThreadMediaPageLoaded {
+                    request_seq,
+                    thread_id,
+                    category,
+                    page,
+                } => {
+                    workspace::apply_thread_media_page(
+                        ctx,
+                        request_seq,
+                        &thread_id,
+                        category,
+                        page,
+                    );
                 }
                 GuiEvent::GroupSummaryReady { message } => {
                     self.show_toast(message);
@@ -9633,6 +10525,7 @@ impl ZaloGuiApp {
             self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ctx, &pal);
+            self.render_downloads_panel(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
@@ -11921,6 +12814,17 @@ impl ZaloGuiApp {
         items: Vec<attachments::PreparedAttachment>,
         truncated: usize,
     ) {
+        self.queue_attachments_with_dims(ctx, items, truncated, None);
+    }
+
+    /// Queue attachments, keeping `dims_hint` for preview-less items (path-only clipboard images).
+    fn queue_attachments_with_dims(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<attachments::PreparedAttachment>,
+        truncated: usize,
+        dims_hint: Option<(u32, u32)>,
+    ) {
         let mut queued_paths: Vec<std::path::PathBuf> =
             self.pending_attachments.iter().map(|a| a.path.clone()).collect();
         let mut rejected = truncated;
@@ -11945,7 +12849,7 @@ impl ZaloGuiApp {
                     );
                     (Some((w, h)), Some(tex))
                 }
-                None => (None, None),
+                None => (dims_hint, None),
             };
             self.pending_attachments.push(attachments::PendingAttachment {
                 path: item.path,
@@ -11969,7 +12873,7 @@ impl ZaloGuiApp {
     }
 
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
-    /// otherwise a raw bitmap. Returns `false` when there is nothing attachable.
+    /// otherwise an image read on the worker. Returns `false` when there is nothing attachable.
     fn paste_clipboard_attachments(&mut self, ctx: &egui::Context) -> bool {
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
@@ -11978,13 +12882,18 @@ impl ZaloGuiApp {
             }
             return true;
         }
-        match read_clipboard_image_to_png() {
-            Some((path, w, h, image)) => {
-                self.queue_decoded_image(ctx, path, w, h, image);
-                true
-            }
-            None => false,
+        let has_text_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()))
+        });
+        if has_text_paste {
+            return false;
         }
+        if let Some(tx) = WORKER_TX.get() {
+            return tx.send(WorkerCmd::ReadClipboardImage).is_ok();
+        }
+        false
     }
 
     /// Queue an image already decoded on the UI thread (raw clipboard bitmap, screenshot).
@@ -12662,5 +13571,39 @@ mod avatar_freshness_tests {
             Some(AVATAR_V2),
             Some(AVATAR_V1),
         ));
+    }
+}
+
+#[cfg(test)]
+mod doc_preview_pages_tests {
+    use super::*;
+
+    #[test]
+    fn heap_bytes_counts_pixels_png_and_slots() {
+        let pages = DocPreviewPages {
+            total: 2,
+            pages: vec![
+                Some(DocPreviewPageImage {
+                    image: egui::ColorImage::new([4, 2], egui::Color32::WHITE),
+                    png: std::sync::Arc::new(vec![0u8; 10]),
+                }),
+                None,
+            ],
+            failed_pages: vec![1],
+        };
+        let expected = 4 * 2 * 4
+            + 10
+            + pages.pages.capacity() * std::mem::size_of::<Option<DocPreviewPageImage>>();
+        assert_eq!(pages.heap_bytes(), expected);
+    }
+
+    #[test]
+    fn heap_bytes_is_zero_for_an_empty_page_list() {
+        let pages = DocPreviewPages {
+            total: 0,
+            pages: Vec::new(),
+            failed_pages: Vec::new(),
+        };
+        assert_eq!(pages.heap_bytes(), 0);
     }
 }
