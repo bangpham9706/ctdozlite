@@ -1,7 +1,8 @@
 //! Modular Model Context Protocol (MCP) server, local HTTP REST API, and headless Zalo runtime.
 //!
-//! Module ownership: `config`, `protocol`, and `transport` belong to the transport slice;
-//! `tools`, `runtime`, and `events` are wiring seams filled by the tools and runtime slices.
+//! Module ownership: `config`, `protocol`, and `transport` own configuration, the
+//! JSON-RPC dispatcher, and the stdio/HTTP/SSE transports; `tools` owns the tool catalog
+//! and dispatch, `runtime` owns session/history/call state, and `events` owns the event bus.
 //! The legacy single-file public API stays available through the re-exports below.
 
 pub mod config;
@@ -27,13 +28,14 @@ pub use config::{
 pub use events::{McpEvent, McpEventBus};
 pub use protocol::handle_mcp_message;
 pub use runtime::{
-    autoreply_rules_path_for_account, edit_autoreply_rules, edit_autoreply_rules_at,
-    load_account_threads, load_account_threads_for_export,
+    autoreply_rules_path_for_account, call_tool_definitions, edit_autoreply_rules,
+    edit_autoreply_rules_at, is_call_tool, load_account_threads, load_account_threads_for_export,
     load_account_threads_for_export_on_store, load_account_threads_on_store, load_autoreply_rules,
     load_autoreply_rules_strict, load_autoreply_rules_strict_from, match_autoreply_rule,
     replace_autoreply_rules, replace_autoreply_rules_at, resolve_db_for_uin,
     resolve_db_for_uin_with_fallback, save_autoreply_rules, validate_autoreply_rule, AutoReplyRule,
-    DownloadHook, HistoryAccess, McpRuntime, SessionContext, AUTOREPLY_FILE, DEFAULT_API_PORT,
+    DownloadHook, HistoryAccess, McpRuntime, PollSyncOutcome, SessionContext, AUTOREPLY_FILE,
+    CALL_BRIDGE_UNAVAILABLE, DEFAULT_API_PORT,
 };
 pub use tools::{execute_tool, list_tool_definitions, ToolResult};
 pub use transport::{
