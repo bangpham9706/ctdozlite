@@ -7838,6 +7838,7 @@ impl ZaloGuiApp {
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
         self.reset_archived_chat_state(None);
+        attachments::reset_upload_registry();
         self.reset_qr_loading("Đang xin mã QR mới…");
         self.status_msg = "Đã đăng xuất".into();
         self.clear_workspace_caches();
@@ -9398,6 +9399,7 @@ impl ZaloGuiApp {
                     self.selected_thread_index = 0;
                     self.local_history_request = None;
                     self.local_history_failed = false;
+                    attachments::reset_upload_registry();
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
@@ -10070,7 +10072,6 @@ impl ZaloGuiApp {
                     );
                 }
                 GuiEvent::UploadProgress { progress } => {
-                    self.status_msg = progress.summary_vi();
                     crate::gui::attachments::apply_remote_upload_progress(progress);
                 }
                 GuiEvent::ScreenshotCaptured {
@@ -10502,7 +10503,12 @@ impl ZaloGuiApp {
                         };
                     }
                     self.mark_send_failed(&thread_id, &text, &error);
-                    self.status_msg = format!("Không gửi được: {error}");
+                    let toast_text = if error.starts_with('⚠') {
+                        error
+                    } else {
+                        format!("❌ Không gửi được: {error}")
+                    };
+                    self.show_toast(toast_text);
                 }
                 GuiEvent::CallStateChanged(state) => {
                     if call_state_is_terminal(&state) {
@@ -10663,11 +10669,17 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::StatusUpdate(msg) => {
-                    self.status_msg = match msg.strip_prefix("Thu hồi thất bại trên máy chủ: ")
-                    {
-                        Some(raw) => format!("Thu hồi thất bại: {}", recall_failure_text(raw)),
-                        None => msg,
-                    };
+                    if msg.starts_with("⏹ Đã hủy gửi") {
+                        self.show_toast(msg);
+                    } else {
+                        self.status_msg =
+                            match msg.strip_prefix("Thu hồi thất bại trên máy chủ: ") {
+                                Some(raw) => {
+                                    format!("Thu hồi thất bại: {}", recall_failure_text(raw))
+                                }
+                                None => msg,
+                            };
+                    }
                 }
                 GuiEvent::Toast(msg) => {
                     self.show_toast(msg);

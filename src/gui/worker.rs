@@ -9381,7 +9381,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .to_string();
                                 let batch_paths: Vec<_> =
                                     items.iter().map(|it| it.path.clone()).collect();
-                                let cancel = super::attachments::begin_upload_batch(&batch_paths);
+                                let batch = super::attachments::begin_upload_batch(&batch_paths);
+                                let generation = batch.generation;
+                                let cancel = batch.cancel;
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
                                 for (idx, item) in items.into_iter().enumerate() {
@@ -9442,7 +9444,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let ctx = ctx_clone.clone();
                                             let fname = fname.clone();
                                             move |p: crate::chat::UploadChunkProgress| {
-                                                super::attachments::report_upload_chunk(idx, p);
+                                                super::attachments::report_upload_chunk(
+                                                    generation, idx, p,
+                                                );
                                                 if let Some(progress) =
                                                     super::attachments::upload_progress()
                                                 {
@@ -9483,6 +9487,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     match result {
                                         Ok((_resp, mut cm)) => {
                                             super::attachments::finish_upload_file(
+                                                generation,
                                                 idx,
                                                 super::attachments::UploadFileState::Sent,
                                             );
@@ -9513,6 +9518,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .is_some()
                                             {
                                                 super::attachments::finish_upload_file(
+                                                    generation,
                                                     idx,
                                                     super::attachments::UploadFileState::Cancelled,
                                                 );
@@ -9529,6 +9535,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 break;
                                             }
                                             super::attachments::finish_upload_file(
+                                                generation,
                                                 idx,
                                                 super::attachments::UploadFileState::Failed,
                                             );
@@ -9554,7 +9561,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                                 let cancelled =
                                     cancel.load(std::sync::atomic::Ordering::SeqCst);
-                                super::attachments::finish_upload_batch(cancelled);
+                                super::attachments::finish_upload_batch(generation, cancelled);
                                 if let Some(progress) =
                                     super::attachments::upload_progress()
                                 {

@@ -3705,7 +3705,7 @@ pub fn read_file_chunk(
 }
 
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
-const FILE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+pub(crate) const FILE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// How long an unclaimed `file_done` event is kept for a waiter that registers late.
 const FILE_DONE_EARLY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
