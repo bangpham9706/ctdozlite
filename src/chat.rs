@@ -2012,6 +2012,14 @@ fn dedupe_entry_matches(
 ///
 /// Single pass with a keyed index: the first already-merged entry that matches wins,
 /// exactly as the former linear scan did, but without rescanning every merged entry.
+///
+/// Worst case is O(N·C), where C is the largest candidate set for one key: when
+/// every thread shares a key (same display name, no avatar) each one probes every
+/// merged entry. Bucketing by the full match predicate would bound that, but the
+/// predicate depends on merge-time state (authoritative ids, avatar timestamps)
+/// that changes after every merge, so buckets would go stale and could change
+/// which entry wins. The honest bound stays until a semantics-preserving index
+/// exists.
 pub fn deduplicate_threads(
     threads: &mut Vec<Thread>,
     authoritative_ids: Option<&std::collections::HashSet<String>>,
@@ -2311,6 +2319,17 @@ fn quarantine_corrupt_snapshot_at(
     unix_ts: i64,
 ) -> Option<std::path::PathBuf> {
     let file_name = path.file_name()?.to_string_lossy().to_string();
+    let finish = |target: std::path::PathBuf| -> Option<std::path::PathBuf> {
+        crate::logger::log_error(
+            "chat::quarantine_snapshot",
+            &format!("corrupt snapshot preserved at {}", target.display()),
+        );
+        push_snapshot_notice(format!(
+            "Bản lưu hội thoại bị hỏng đã được giữ lại tại {}",
+            target.display()
+        ));
+        Some(target)
+    };
     for attempt in 0..1000u32 {
         let candidate = if attempt == 0 {
             format!("{file_name}.corrupt-{unix_ts}")
@@ -2318,25 +2337,34 @@ fn quarantine_corrupt_snapshot_at(
             format!("{file_name}.corrupt-{unix_ts}-{attempt}")
         };
         let target = path.with_file_name(candidate);
-        if target.symlink_metadata().is_ok() {
-            continue;
-        }
-        match std::fs::rename(path, &target) {
+        // Hard link, not rename: link() fails atomically with AlreadyExists, so a
+        // quarantine created by another process between check and move can never
+        // be overwritten (rename replaces the destination on Unix).
+        match std::fs::hard_link(path, &target) {
             Ok(()) => {
-                crate::logger::log_error(
-                    "chat::quarantine_snapshot",
-                    &format!("corrupt snapshot preserved at {}", target.display()),
-                );
-                push_snapshot_notice(format!(
-                    "Bản lưu hội thoại bị hỏng đã được giữ lại tại {}",
-                    target.display()
-                ));
-                return Some(target);
+                let _ = std::fs::remove_file(path);
+                return finish(target);
             }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(err) => {
-                crate::logger::log_error("chat::quarantine_snapshot", &err.to_string());
-                return None;
+            Err(_) => {
+                // Filesystem without hard links: the per-process suffix makes
+                // the rename target unique among live processes.
+                let target = path.with_file_name(format!(
+                    "{file_name}.corrupt-{unix_ts}-{}-{attempt}",
+                    std::process::id()
+                ));
+                if target.symlink_metadata().is_ok() {
+                    continue;
+                }
+                match std::fs::rename(path, &target) {
+                    Ok(()) => return finish(target),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(err) => {
+                        crate::logger::log_error("chat::quarantine_snapshot", &err.to_string());
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -2365,6 +2393,10 @@ fn parse_thread_snapshot_or_quarantine(
 /// Ingest one startup snapshot source; a corrupt source is quarantined and
 /// reported as absent instead of aborting startup. Returns the restored
 /// summaries together with the number of carried messages.
+///
+/// Only parse/deserialization failures (and a corrupt database) quarantine the
+/// file. A store error such as busy, I/O or disk-full keeps the pending file so
+/// the next startup retries the import instead of losing the snapshot.
 fn ingest_snapshot_or_quarantine(
     store: &mut crate::store::MessageStore,
     source: &std::path::Path,
@@ -2377,11 +2409,14 @@ fn ingest_snapshot_or_quarantine(
                     "chat::load_gui_thread_summaries",
                     &err.to_string(),
                 );
-                if quarantine_corrupt_snapshot(source).is_some() {
-                    Ok(None)
-                } else {
-                    Err(err)
+                if err.is_corrupt_source() {
+                    if quarantine_corrupt_snapshot(source).is_some() {
+                        return Ok(None);
+                    }
                 }
+                // Store errors keep the file for the next startup; a quarantine
+                // that could not rename is reported to the caller as well.
+                Err(err.into())
             }
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -2484,8 +2519,11 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
 ///
 /// The snapshot is rewritten only when the pending file actually carried
 /// messages; a metadata-only pending import leaves the snapshot bytes and
-/// mtime untouched. The pending marker is cleared either way once the import
-/// committed, since the SQLite store already holds every imported thread.
+/// mtime untouched. When the pending file carried nothing and no snapshot
+/// exists (startup renamed the only copy to the pending path), it is renamed
+/// back instead of deleted, so the user's thread list is never lost. The
+/// pending marker is cleared either way once the import committed, since the
+/// SQLite store already holds every imported thread.
 fn commit_startup_snapshot(
     snapshot: &std::path::Path,
     pending: &std::path::Path,
@@ -2495,6 +2533,12 @@ fn commit_startup_snapshot(
     if pending_messages > 0 {
         let compact = serde_json::to_vec(summaries)?;
         crate::data_dir::write_private_atomic(snapshot, &compact)?;
+    } else if !snapshot.exists() {
+        match std::fs::rename(pending, snapshot) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     std::fs::remove_file(pending)?;
     Ok(())
@@ -2552,6 +2596,26 @@ mod startup_snapshot_tests {
             );
             assert!(!pending.exists());
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The startup path renames the only snapshot to the pending name; when the
+    /// pending import carried no messages the rename must be undone, not the
+    /// file deleted.
+    #[test]
+    fn startup_snapshot_without_pending_messages_is_renamed_back() {
+        let dir = temp_snapshot_dir("rename_back");
+        let snapshot = dir.join("100_threads.json");
+        let pending = dir.join("100_threads.startup-migration");
+        let original = b"[{\"id\":\"kept\"}]".to_vec();
+        std::fs::write(&pending, &original).unwrap();
+        assert!(!snapshot.exists());
+        let summaries = vec![summary("new")];
+
+        commit_startup_snapshot(&snapshot, &pending, &summaries, 0).unwrap();
+
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

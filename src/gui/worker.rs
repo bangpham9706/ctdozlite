@@ -2022,7 +2022,7 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
 }
 
 fn load_available_gui_threads(uin: &str, cloud_id: &str, gui_tx: &GuiTx) -> Vec<Thread> {
-    match crate::chat::load_gui_thread_summaries(uin, cloud_id) {
+    let threads = match crate::chat::load_gui_thread_summaries(uin, cloud_id) {
         Ok(threads) => threads,
         Err(_) => {
             let _ = gui_tx.send(GuiEvent::StatusUpdate(
@@ -2039,7 +2039,13 @@ fn load_available_gui_threads(uin: &str, cloud_id: &str, gui_tx: &GuiTx) -> Vec<
             });
             threads
         }
+    };
+    // Quarantine notices are process-local: forward them over the worker bridge
+    // as well so a GUI attached by IPC sees them; the TUI keeps its local drain.
+    for notice in crate::chat::take_snapshot_notices() {
+        let _ = gui_tx.send(GuiEvent::StatusUpdate(notice));
     }
+    threads
 }
 
 fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<Thread> {
@@ -2068,6 +2074,39 @@ fn send_client_id(retry_cli: Option<&str>) -> u64 {
     retry_cli
         .and_then(|cli| cli.parse::<u64>().ok())
         .unwrap_or_else(crate::chat::next_client_message_id)
+}
+
+/// Append the durable outbox rows of `thread` as Failed bubbles.
+///
+/// The `pending_sends` row is the only owner of an unacknowledged send (the
+/// messages table never stores optimistic bubbles), so without this a restart
+/// hides the message. `client_message_id` carries the stored cli id, which
+/// makes a retry reuse it instead of allocating a new one.
+fn append_failed_send_bubbles(store: &crate::store::MessageStore, thread: &mut Thread) {
+    let Ok(rows) = store.failed_pending_sends_for_thread(&thread.id) else {
+        return;
+    };
+    let ts = (crate::login::unix_now() * 1000) as i64;
+    for row in rows {
+        if row.kind != crate::store::PendingSendKind::Text {
+            continue;
+        }
+        thread.messages.push(ChatMessage {
+            id: if row.cli_msg_id.is_empty() {
+                format!("out_failed_{}", row.id)
+            } else {
+                format!("out_{}", row.cli_msg_id)
+            },
+            client_message_id: row.cli_msg_id,
+            sender: "Tôi".into(),
+            text: row.text,
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts,
+            delivery: crate::message_model::DeliveryState::Failed,
+            ..Default::default()
+        });
+    }
 }
 
 /// Run one durable-outbox operation on the blocking pool, never on the UI thread.
@@ -2579,11 +2618,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let scheduled =
                                     crate::scheduler::recover_stale_sending_messages(&db_path)
                                         .unwrap_or(0);
-                                let outbox = crate::store::MessageStore::open(&db_path)
-                                    .and_then(|mut st| st.recover_pending_sends())
-                                    .unwrap_or(0);
+                                let (outbox, unresolved) = crate::store::MessageStore::open(&db_path)
+                                    .map(|mut st| {
+                                        let recovered = st.recover_pending_sends().unwrap_or(0);
+                                        let unresolved = st.unresolved_pending_sends().unwrap_or_default();
+                                        (recovered, unresolved)
+                                    })
+                                    .unwrap_or((0, Vec::new()));
                                 if scheduled > 0 || outbox > 0 {
                                     let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                    ctx_sched.request_repaint();
+                                }
+                                if !unresolved.is_empty() {
+                                    // Goes over the worker bridge too, so a GUI attached
+                                    // by IPC sees it, not only the daemon's local state.
+                                    let _ = gui_tx_sched.send(GuiEvent::StatusUpdate(format!(
+                                        "Có {} tin nhắn chưa gửi được; mở hội thoại để xem và thử lại.",
+                                        unresolved.len()
+                                    )));
                                     ctx_sched.request_repaint();
                                 }
                             }
@@ -5230,8 +5282,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     &mut thread,
                                                     crate::store::MessageStore::PRELOAD_MSGS,
                                                 )
-                                                .ok()
-                                                .map(|_| thread)
+                                                .ok()?;
+                                            // Failed sends live only in the outbox: show
+                                            // them again when the thread is opened.
+                                            append_failed_send_bubbles(&store, &mut thread);
+                                            Some(thread)
                                         });
                                     LocalPageOutcome::Loaded(loaded)
                                 })
@@ -6116,33 +6171,41 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
                                 let db = outbox_db(&uin);
-                                let retry_cli = match &db {
+                                // Claim a failed row for this thread+text atomically:
+                                // two concurrent retries can no longer take the same
+                                // cli_msg_id (the loser allocates a fresh one).
+                                let claimed = match &db {
                                     Some(db) => {
                                         let (thread, body) = (to_id.clone(), text.clone());
                                         outbox_store(db.clone(), move |store| {
-                                            store.find_failed_pending_send(&thread, &body)
+                                            store.claim_pending_send_for_retry(&thread, &body)
                                         })
                                         .await
                                         .flatten()
-                                        .map(|row| row.cli_msg_id)
                                     }
                                     None => None,
                                 };
-                                let client_id = send_client_id(retry_cli.as_deref());
-                                if let Some(db) = &db {
-                                    let row = crate::store::PendingSend {
-                                        thread_id: to_id.clone(),
-                                        kind: crate::store::PendingSendKind::Text,
-                                        text: text.clone(),
-                                        cli_msg_id: client_id.to_string(),
-                                        is_group,
-                                        ..Default::default()
-                                    };
-                                    let _ = outbox_store(db.clone(), move |store| {
-                                        store.queue_pending_send(&row)?;
-                                        store.mark_pending_send_sending(&row.cli_msg_id)
-                                    })
-                                    .await;
+                                let client_id = match &claimed {
+                                    Some(row) => send_client_id(Some(&row.cli_msg_id)),
+                                    None => send_client_id(None),
+                                };
+                                if claimed.is_none() {
+                                    if let Some(db) = &db {
+                                        let row = crate::store::PendingSend {
+                                            thread_id: to_id.clone(),
+                                            kind: crate::store::PendingSendKind::Text,
+                                            text: text.clone(),
+                                            cli_msg_id: client_id.to_string(),
+                                            is_group,
+                                            ..Default::default()
+                                        };
+                                        // Queue + mark sending in one transaction: a crash
+                                        // can never leave the row stuck in Pending.
+                                        let _ = outbox_store(db.clone(), move |store| {
+                                            store.queue_pending_send_sending(&row)
+                                        })
+                                        .await;
+                                    }
                                 }
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
@@ -7510,8 +7573,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ..Default::default()
                                     };
                                     let _ = outbox_store(db.clone(), move |store| {
-                                        store.queue_pending_send(&row)?;
-                                        store.mark_pending_send_sending(&row.cli_msg_id)
+                                        store.queue_pending_send_sending(&row)
                                     })
                                     .await;
                                 }
@@ -9934,6 +9996,9 @@ pub fn request_db_vacuum(uin: &str) {
                 }
                 let before = store.page_stats()?;
                 store.vacuum()?;
+                // VACUUM writes through the WAL; truncate it before measuring so
+                // the after-stats describe the compacted file, not stale WAL pages.
+                store.checkpoint_wal_truncate()?;
                 let after = store.page_stats()?;
                 Ok((before, after))
             },
@@ -9984,6 +10049,8 @@ pub struct DiagnosticsInput {
     pub freelist_count: i64,
     pub page_size: i64,
     pub integrity: String,
+    /// Why the database could not be measured, empty when it could.
+    pub db_error: String,
     pub error_log_lines: Vec<String>,
     pub crash_log_lines: Vec<String>,
 }
@@ -10010,6 +10077,12 @@ pub fn build_diagnostics_report(input: &DiagnosticsInput, generated_at_unix: i64
     out.push_str(&format!("page_size: {}\n", input.page_size));
     out.push_str(&format!("reclaimable_bytes: {reclaimable}\n"));
     out.push_str(&format!("integrity_check: {}\n", input.integrity));
+    if !input.db_error.is_empty() {
+        out.push_str(&format!(
+            "db_error: {}\n",
+            crate::logger::redact_for_export(&input.db_error)
+        ));
+    }
     out.push_str("--- error log tail ---\n");
     for line in &input.error_log_lines {
         out.push_str(&crate::logger::redact_for_export(line));
@@ -10024,7 +10097,23 @@ pub fn build_diagnostics_report(input: &DiagnosticsInput, generated_at_unix: i64
 }
 
 fn build_and_write_diagnostics(uin: &str) -> anyhow::Result<std::path::PathBuf> {
-    let measured = measure_db_maintenance(uin)?;
+    // Best effort: an unreadable database must still produce a bundle with the
+    // log tails, with the measurement failure recorded inside it.
+    let db_path = crate::store::db_path_for_account(uin);
+    let (measured, db_error) = match measure_db_maintenance(uin) {
+        Ok(measured) => (measured, String::new()),
+        Err(err) => (
+            DbMaintenanceState {
+                uin: uin.to_string(),
+                db_path: db_path.clone(),
+                main_bytes: file_len(&db_path),
+                wal_bytes: file_len(&format!("{db_path}-wal")),
+                shm_bytes: file_len(&format!("{db_path}-shm")),
+                ..DbMaintenanceState::default()
+            },
+            err.to_string(),
+        ),
+    };
     let trace_enabled = std::env::var("CTDOZLITE_STARTUP_TRACE")
         .map(|value| {
             let value = value.trim().to_ascii_lowercase();
@@ -10042,6 +10131,7 @@ fn build_and_write_diagnostics(uin: &str) -> anyhow::Result<std::path::PathBuf> 
         freelist_count: measured.freelist_count,
         page_size: measured.page_size,
         integrity: measured.integrity.unwrap_or_else(|| "unknown".to_string()),
+        db_error,
         error_log_lines: crate::logger::error_tail_for_export(50),
         crash_log_lines: crate::logger::crash_log_tail(
             std::path::Path::new("crash.log"),
@@ -10512,6 +10602,7 @@ mod db_maintenance_tests {
             freelist_count: 3,
             page_size: 4096,
             integrity: "ok".into(),
+            db_error: String::new(),
             error_log_lines: vec!["ctx: boom".into()],
             crash_log_lines: vec!["[1] PANIC: nope".into()],
         }
@@ -10552,6 +10643,16 @@ mod db_maintenance_tests {
         assert!(!report.contains("abc"));
         assert!(!report.contains("another-secret"));
         assert!(report.contains("zpw_sek=[redacted]"));
+    }
+
+    #[test]
+    fn diagnostics_report_carries_a_database_error_but_still_writes_log_tails() {
+        let mut input = sample_input();
+        input.db_error = "unable to open database file".into();
+        let report = build_diagnostics_report(&input, 9);
+        assert!(report.contains("db_error: unable to open database file"));
+        assert!(report.contains("ctx: boom"));
+        assert!(report.contains("[1] PANIC: nope"));
     }
 
     #[test]

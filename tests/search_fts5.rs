@@ -1,4 +1,4 @@
-//! FTS5 message search: index sync, migration, LIKE fallback and Vietnamese folding.
+//! FTS5 message search: index sync, migration, completeness fallback and Vietnamese folding.
 
 use zalo_rust::store::{MessageStore, StoredMessage};
 
@@ -28,6 +28,9 @@ fn corpus() -> Vec<StoredMessage> {
         message("m4", "Lê Đức", "substring ở giữa", 4000),
         message("m5", "Lê Đức", "hello world", 5000),
         message("m6", "Phạm", "banana", 6000),
+        message("m7", "Phạm", "hảo hảo", 7000),
+        message("m8", "Phạm", "chao", 8000),
+        message("m9", "Phạm", "thoáng", 9000),
     ]
 }
 
@@ -40,6 +43,9 @@ fn store_with(messages: &[StoredMessage]) -> MessageStore {
 }
 
 /// Vietnamese letter groups: every variant folds to the base character.
+///
+/// Written out independently of the store's own folding table so a change in
+/// production cannot silently change the oracle too.
 const VN_GROUPS: &[(&str, char)] = &[
     ("aàáạảãâầấậẩẫăằắặẳẵ", 'a'),
     ("eèéẹẻẽêềếệểễ", 'e'),
@@ -63,44 +69,19 @@ fn reference_fold(input: &str) -> String {
         .collect()
 }
 
-fn reference_has_prefix(m: &StoredMessage, token: &str) -> bool {
-    [m.text.as_str(), m.sender_name.as_str()].iter().any(|field| {
-        reference_fold(field)
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| word.starts_with(token))
-    })
-}
-
-fn reference_substring(m: &StoredMessage, query: &str) -> bool {
-    let q = query.to_lowercase();
-    m.text.to_lowercase().contains(&q) || m.sender_name.to_lowercase().contains(&q)
-}
-
-/// Independent scan of the documented semantics: whole-token prefix matching for
-/// queries FTS can answer, raw substring otherwise.
+/// Independent plain reference: fold both sides, then a plain substring check
+/// (the semantics of `LIKE '%query%'` on folded text), newest first.
 fn reference_search(corpus: &[StoredMessage], query: &str, limit: usize) -> Vec<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let tokens: Vec<String> = reference_fold(trimmed)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .collect();
-    let fts_mode = !tokens.is_empty()
-        && tokens.iter().all(|t| t.chars().count() >= 3)
-        && corpus
-            .iter()
-            .any(|m| tokens.iter().all(|t| reference_has_prefix(m, t)));
+    let needle = reference_fold(trimmed);
     let mut hits: Vec<(i64, String)> = corpus
         .iter()
         .filter(|m| {
-            if fts_mode {
-                tokens.iter().all(|t| reference_has_prefix(m, t))
-            } else {
-                reference_substring(m, trimmed)
-            }
+            reference_fold(&m.text).contains(&needle)
+                || reference_fold(&m.sender_name).contains(&needle)
         })
         .map(|m| (m.ts, m.msg_id.clone()))
         .collect();
@@ -139,12 +120,28 @@ fn normal_token_query_uses_fts_and_short_or_midword_uses_like() {
 }
 
 #[test]
+fn prefix_fts_hit_does_not_drop_midword_like_hits() {
+    let corpus = [
+        message("m1", "S", "hảo hảo", 2000),
+        message("m2", "S", "chao", 1000),
+        message("m3", "S", "thoáng", 3000),
+        message("m4", "S", "hoa hồng", 4000),
+    ];
+    let store = store_with(&corpus);
+    // "hao" is a token prefix in m1 (FTS) and a mid-word substring in "chao" (LIKE only).
+    assert_eq!(ids(store.search_messages("hao", 10).unwrap()), ["m1", "m2"]);
+    // "hoa" is a token prefix in m4 (FTS) and a mid-word substring in "thoáng" (LIKE only).
+    assert_eq!(ids(store.search_messages("hoa", 10).unwrap()), ["m4", "m3"]);
+}
+
+#[test]
 fn vietnamese_folding_parity_matches_reference_scan() {
     let corpus = corpus();
     let store = store_with(&corpus);
     let queries = [
         "dep", "đẹp", "ĐẸP", "nguyen", "nguyễn", "an", "chao", "chào", "sang", "sáng",
         "ubstr", "bstr", "he", "o", "ban", "xyz", "dep qua", "Đức", "duc", "buổi",
+        "hao", "hoa", "thoang",
     ];
     for query in queries {
         let got = ids(store.search_messages(query, 25).unwrap());
