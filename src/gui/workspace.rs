@@ -2787,6 +2787,7 @@ impl ZaloGuiApp {
                             if row_resp.clicked() {
                                 // In rail mode the avatar is the whole row, so it keeps selecting the thread.
                                 let on_avatar = !sidebar_is_rail
+                                    && avatar_viewer_target(t.avatar.as_deref()).is_some()
                                     && row_resp.interact_pointer_pos().is_some_and(|p| {
                                         (p - avatar_center).length() <= av_radius
                                     });
@@ -2853,9 +2854,15 @@ impl ZaloGuiApp {
                                     &self.sticker_textures,
                                     &mut self.loading_stickers,
                                 );
-                                if avatar_click_overlay(ui, ("thread_hit", *t_idx), av_c, 16.0)
-                                    .clicked()
-                                {
+                                let avatar_clicked = avatar_click_overlay(
+                                    ui,
+                                    ("thread_hit", *t_idx),
+                                    av_c,
+                                    16.0,
+                                    hit_ava,
+                                )
+                                .is_some_and(|resp| resp.clicked());
+                                if avatar_clicked {
                                     avatar_open = Some((
                                         t_name.clone(),
                                         hit_ava.unwrap_or_default().to_string(),
@@ -2885,11 +2892,11 @@ impl ZaloGuiApp {
                                     FontId::proportional(11.8),
                                     pal.primary_hover,
                                 );
-                                if r_resp
+                                let row_clicked = r_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(m_text)
-                                    .clicked()
-                                {
+                                    .clicked();
+                                if row_clicked && !avatar_clicked {
                                     clicked_msg_hit = Some((*t_idx, query.clone()));
                                 }
                             }
@@ -4371,8 +4378,9 @@ impl ZaloGuiApp {
                                                             ("member_row", m.id.as_str()),
                                                             av_r.center(),
                                                             13.0,
+                                                            m.avatar.as_deref(),
                                                         )
-                                                        .clicked()
+                                                        .is_some_and(|resp| resp.clicked())
                                                         {
                                                             open_member_avatar = Some((
                                                                 m.name.clone(),
@@ -5314,6 +5322,7 @@ impl ZaloGuiApp {
                                                                     time: String::new(),
                                                                     zoom: 1.0,
                                                                     pan: Vec2::ZERO,
+                                                                    wheel_accum: 0.0,
                                                                     gallery: Vec::new(),
                                                                     gallery_index: 0,
                                                                 });
@@ -6308,8 +6317,9 @@ impl ZaloGuiApp {
                                     ("chat_header", thread_id.as_str()),
                                     av_rect.center(),
                                     20.0,
+                                    thread_avatar.as_deref(),
                                 )
-                                .clicked()
+                                .is_some_and(|resp| resp.clicked())
                                 {
                                     self.open_avatar_image_viewer(
                                         &thread_name,
@@ -8442,6 +8452,7 @@ impl ZaloGuiApp {
                                         time,
                                         zoom: 1.0,
                                         pan: Vec2::ZERO,
+                                        wheel_accum: 0.0,
                                         gallery: Vec::new(),
                                         gallery_index: 0,
                                     });
@@ -8573,6 +8584,9 @@ impl ZaloGuiApp {
                                         &name,
                                     );
                                     self.mention_profile_sheet = Some(sheet);
+                                }
+                                BubbleAction::OpenAvatar { name, avatar } => {
+                                    self.open_avatar_image_viewer(&name, Some(&avatar));
                                 }
                                 BubbleAction::FetchDocPreview { url, file_name, msg_id } => {
                                     // Chặn gửi trùng khi user bấm liên tục.

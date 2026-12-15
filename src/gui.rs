@@ -1725,6 +1725,9 @@ struct ImageViewerModal {
     time: String,
     zoom: f32,
     pan: Vec2,
+    /// Wheel delta accumulated toward the next zoom step; reset whenever zoom/pan reset so
+    /// a leftover partial notch cannot bleed into the next photo or viewer session.
+    wheel_accum: f32,
     /// Every photo of the open conversation, oldest first, for prev/next browsing.
     /// Filled lazily by the viewer on its first frame (empty = not built yet).
     gallery: Vec<GalleryPhoto>,
@@ -2922,6 +2925,9 @@ pub struct ZaloGuiApp {
     feed_avatars: Vec<crate::feed::FeedMedia>,
     feed_avatars_error: Option<String>,
     feed_loading_timeline: bool,
+    /// Last timeline sync error, kept apart from `feed_profile_error` so a failed feed load
+    /// is not shown (or retried) as a failed profile fetch.
+    feed_timeline_error: Option<String>,
     feed_items: Vec<crate::feed::FeedItem>,
     feed_friend_profiles: Vec<crate::feed::SocialUserProfile>,
     feed_search_query: String,
@@ -3524,6 +3530,7 @@ impl ZaloGuiApp {
             feed_avatars: Vec::new(),
             feed_avatars_error: None,
             feed_loading_timeline: false,
+            feed_timeline_error: None,
             feed_items: Vec::new(),
             feed_friend_profiles: Vec::new(),
             feed_search_query: String::new(),
@@ -4325,6 +4332,7 @@ impl ZaloGuiApp {
             time: String::new(),
             zoom: 1.0,
             pan: Vec2::ZERO,
+            wheel_accum: 0.0,
             gallery: Vec::new(),
             gallery_index: 0,
         });
@@ -5259,9 +5267,10 @@ impl ZaloGuiApp {
         self.backup_status.clear();
     }
 
-    /// Drop per-account workspace caches: group notes/watch/stats, doc previews and scripts.
-    /// Called when the account changes or its thread list is reloaded.
+    /// Drop per-account workspace caches: group notes/watch/stats/member identities, doc
+    /// previews and scripts. Called when the account changes or its thread list is reloaded.
     fn clear_workspace_caches(&mut self) {
+        self.group_members_map.clear();
         self.group_note_drafts.clear();
         self.group_note_loaded.clear();
         self.group_note_edited_at.clear();
@@ -5533,12 +5542,29 @@ impl ZaloGuiApp {
                                 self.selected_thread_index = 0;
                                 self.thread_list_cache = None;
                                 self.incoming_popup = None;
+                                self.mention_profile_sheet = None;
+                                self.feed_profile = None;
+                                self.feed_profile_error = None;
+                                self.feed_timeline_error = None;
+                                self.feed_target_uid.clear();
+                                self.feed_loading_profile = false;
                                 self.reaction_inbox =
                                     crate::reactions::ReactionInbox::default();
                             }
                             self.user_uin = account.clone();
                             self.user_name = name.clone();
+                            let old_own_avatar = self.user_avatar.clone();
                             self.user_avatar = avatar.clone().filter(|a| !a.trim().is_empty());
+                            invalidate_avatar_texture_for_fresher_url(
+                                &mut self.sticker_textures,
+                                &mut self.texture_lru,
+                                &mut self.last_frame_textures,
+                                &mut self.pending_texture_uploads,
+                                &mut self.loading_stickers,
+                                &mut self.failed_stickers,
+                                old_own_avatar.as_deref(),
+                                self.user_avatar.as_deref(),
+                            );
                             self.send2me_id = send2me_id.clone();
                             if self.send2me_id.is_empty() {
                                 if let Some(cloud) = threads.iter().find(|t| {
@@ -5882,9 +5908,20 @@ impl ZaloGuiApp {
                         self.settings.save();
                     }
                     let incoming_avatar = avatar.filter(|a| !a.trim().is_empty());
+                    let old_own_avatar = self.user_avatar.clone();
                     if !is_refresh || incoming_avatar.is_some() {
                         self.user_avatar = incoming_avatar;
                     }
+                    invalidate_avatar_texture_for_fresher_url(
+                        &mut self.sticker_textures,
+                        &mut self.texture_lru,
+                        &mut self.last_frame_textures,
+                        &mut self.pending_texture_uploads,
+                        &mut self.loading_stickers,
+                        &mut self.failed_stickers,
+                        old_own_avatar.as_deref(),
+                        self.user_avatar.as_deref(),
+                    );
                     if !is_refresh {
                         self.threads.clear();
                         self.friend_ids.clear();
@@ -6605,7 +6642,18 @@ impl ZaloGuiApp {
                     self.notified_msg_ids.clear();
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
+                    let old_own_avatar = self.user_avatar.clone();
                     self.user_avatar = avatar.filter(|a| !a.trim().is_empty());
+                    invalidate_avatar_texture_for_fresher_url(
+                        &mut self.sticker_textures,
+                        &mut self.texture_lru,
+                        &mut self.last_frame_textures,
+                        &mut self.pending_texture_uploads,
+                        &mut self.loading_stickers,
+                        &mut self.failed_stickers,
+                        old_own_avatar.as_deref(),
+                        self.user_avatar.as_deref(),
+                    );
                     self.threads = threads;
                     self.refresh_vanish_watch();
                     self.selected_thread_index = 0;
@@ -6628,6 +6676,12 @@ impl ZaloGuiApp {
                     self.input_message.clear();
                     self.replying_to = None;
                     self.incoming_popup = None;
+                    self.mention_profile_sheet = None;
+                    self.feed_profile = None;
+                    self.feed_profile_error = None;
+                    self.feed_timeline_error = None;
+                    self.feed_target_uid.clear();
+                    self.feed_loading_profile = false;
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
                     let switched_uin = self.user_uin.clone();
                     self.reset_archived_chat_state(Some(&switched_uin));
@@ -8051,9 +8105,10 @@ impl ZaloGuiApp {
                         Ok((profiles, items)) => {
                             self.feed_friend_profiles = profiles;
                             self.feed_items = items;
+                            self.feed_timeline_error = None;
                         }
                         Err(e) => {
-                            self.feed_profile_error = Some(e);
+                            self.feed_timeline_error = Some(e);
                         }
                     }
                 }
@@ -11202,12 +11257,16 @@ impl ZaloGuiApp {
         self.account_menu_accounts = crate::account_manager::list_saved_accounts(&self.user_uin);
         for account in &mut self.account_menu_accounts {
             if account.uin == self.user_uin {
-                account.display_name = crate::account_manager::account_label(
-                    &account.uin,
-                    &self.user_name,
-                    &account.phone,
-                );
-                account.avatar = self.user_avatar.clone().filter(|a| !a.trim().is_empty());
+                if !self.user_name.trim().is_empty() {
+                    account.display_name = crate::account_manager::account_label(
+                        &account.uin,
+                        &self.user_name,
+                        &account.phone,
+                    );
+                }
+                if let Some(avatar) = self.user_avatar.clone().filter(|a| !a.trim().is_empty()) {
+                    account.avatar = Some(avatar);
+                }
             }
         }
         self.has_saved_credentials_cached = self.is_logged_in
@@ -11221,8 +11280,11 @@ impl ZaloGuiApp {
         if uid.is_empty() {
             return;
         }
+        let send2me_id = self.send2me_id.clone();
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == uid) {
-            crate::chat::adopt_profile_thread_name(thread, name);
+            if !crate::chat::is_cloud_thread(thread, &send2me_id) {
+                crate::chat::adopt_profile_thread_name(thread, name);
+            }
             let old_avatar = thread.avatar.clone();
             if crate::chat::should_replace_avatar(thread.avatar.as_deref(), avatar)
                 || crate::chat::avatar_url_is_fresher(thread.avatar.as_deref(), avatar)
@@ -12092,6 +12154,22 @@ mod avatar_freshness_tests {
             avatar_texture_key(Some("https://cdn.example.com/default")),
             None
         );
+    }
+
+    #[test]
+    fn avatar_viewer_target_reuses_the_paint_texture_key() {
+        let key = avatar_texture_key(Some(AVATAR_V1)).expect("key");
+        assert_eq!(
+            avatar_viewer_target(Some(AVATAR_V1)),
+            Some((key, AVATAR_V1.to_string()))
+        );
+        assert_eq!(avatar_viewer_target(Some("multi:An|https://x/y.jpg")), None);
+        assert_eq!(
+            avatar_viewer_target(Some("https://cdn.example.com/default")),
+            None
+        );
+        assert_eq!(avatar_viewer_target(Some("local:///tmp/a.png")), None);
+        assert_eq!(avatar_viewer_target(None), None);
     }
 
     #[test]
