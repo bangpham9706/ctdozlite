@@ -407,6 +407,22 @@ pub fn image_viewer_fetch_exhausted(
     has_any && thumb_done && hd_done
 }
 
+/// Zoom change per wheel notch in the image viewer, the same step the toolbar buttons use.
+pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
+
+/// Applies one frame of wheel input to the image viewer zoom.
+///
+/// `scroll_y` is the raw wheel delta in points and `notch` the points one wheel notch produces
+/// (`line_scroll_speed`). Each full notch moves the zoom by
+/// [`IMAGE_VIEWER_WHEEL_ZOOM_STEP`] within 25%..800%; partial trackpad deltas are carried in the
+/// returned accumulator until they add up to a notch.
+pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32) -> (f32, f32) {
+    let total = accum + scroll_y / notch.max(1.0);
+    let steps = total.trunc();
+    let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
+    (new_zoom, total - steps)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhoneSyncUiAction {
     None,
@@ -11928,18 +11944,16 @@ impl ZaloGuiApp {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
 
-        // Mouse-wheel zoom (zooms smoothly around cursor without clamping disp_w/disp_h to max_stage)
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
-        });
-        if scroll_y.abs() > 0.1 {
+        // Wheel zoom around the cursor, raw delta only: `smooth_scroll_delta` replays one notch
+        // across several frames and would apply it many times.
+        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+        let notch = ctx.options(|o| o.line_scroll_speed);
+        let accum_id = Id::new("image_viewer_wheel_zoom_accum");
+        let accum = ctx.data(|d| d.get_temp::<f32>(accum_id).unwrap_or(0.0));
+        let (new_zoom, accum) = image_viewer_wheel_zoom(viewer.zoom, accum, scroll_y, notch);
+        ctx.data_mut(|d| d.insert_temp(accum_id, accum));
+        if new_zoom != viewer.zoom {
             let old_zoom = viewer.zoom;
-            let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if stage_area_rect.contains(ptr) {
                     let rel = ptr - (stage_area_rect.center() + viewer.pan);
@@ -11986,6 +12000,30 @@ impl ZaloGuiApp {
                     );
                     painter.rect_stroke(img_rect, Rounding::ZERO, Stroke::new(1.0_f32, pal.border));
 
+                    let hd_pending = viewer.hd_tex_key.as_ref().is_some_and(|hk| {
+                        !hk.is_empty()
+                            && !self.sticker_textures.contains_key(hk)
+                            && !image_viewer_fetch_exhausted(Some(hk), "", &self.failed_stickers)
+                    });
+                    if hd_pending {
+                        let pill = Rect::from_min_size(
+                            Pos2::new(bg_rect.left() + 14.0, bg_rect.top() + 14.0),
+                            Vec2::new(172.0, 28.0),
+                        );
+                        painter.rect_filled(
+                            pill,
+                            Rounding::same(14.0),
+                            Color32::from_black_alpha(150),
+                        );
+                        painter.text(
+                            pill.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Đang tải bản đầy đủ…",
+                            FontId::proportional(12.0),
+                            Color32::WHITE,
+                        );
+                    }
+
                     if bg_resp.dragged_by(egui::PointerButton::Primary) {
                         viewer.pan += bg_resp.drag_delta();
                         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
@@ -11999,7 +12037,8 @@ impl ZaloGuiApp {
 
                     if bg_resp.double_clicked() {
                         if (viewer.zoom - 1.0).abs() < 0.05 {
-                            viewer.zoom = 2.0;
+                            viewer.zoom =
+                                (1.0 + 4.0 * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
                         } else {
                             viewer.zoom = 1.0;
                             viewer.pan = Vec2::ZERO;
@@ -12424,7 +12463,8 @@ impl ZaloGuiApp {
                                     .on_hover_text("Phóng to (+25%)")
                                     .clicked()
                                 {
-                                    viewer.zoom = (viewer.zoom + 0.25).min(8.0);
+                                    viewer.zoom = (viewer.zoom + IMAGE_VIEWER_WHEEL_ZOOM_STEP)
+                                        .clamp(0.25, 8.0);
                                 }
 
                                 let zoom_pct = format!("{:.0}%", viewer.zoom * 100.0);
@@ -12463,7 +12503,8 @@ impl ZaloGuiApp {
                                     .on_hover_text("Thu nhỏ (-25%)")
                                     .clicked()
                                 {
-                                    viewer.zoom = (viewer.zoom - 0.25).max(0.25);
+                                    viewer.zoom = (viewer.zoom - IMAGE_VIEWER_WHEEL_ZOOM_STEP)
+                                        .clamp(0.25, 8.0);
                                     if viewer.zoom <= 1.0 {
                                         viewer.pan = Vec2::ZERO;
                                     }

@@ -1928,6 +1928,7 @@ impl ZaloGuiApp {
 
                 let mut clicked_thread: Option<(usize, String, bool)> = None;
                 let mut clicked_msg_hit: Option<(usize, String)> = None;
+                let mut avatar_open: Option<(String, String)> = None;
                 #[derive(Clone)]
                 enum ThreadCtxAction {
                     TogglePin(String, bool, bool),
@@ -2784,7 +2785,19 @@ impl ZaloGuiApp {
                             });
 
                             if row_resp.clicked() {
-                                clicked_thread = Some((i, t.id.clone(), t.is_group));
+                                // In rail mode the avatar is the whole row, so it keeps selecting the thread.
+                                let on_avatar = !sidebar_is_rail
+                                    && row_resp.interact_pointer_pos().is_some_and(|p| {
+                                        (p - avatar_center).length() <= av_radius
+                                    });
+                                if on_avatar {
+                                    avatar_open = Some((
+                                        t.name.clone(),
+                                        t.avatar.clone().unwrap_or_default(),
+                                    ));
+                                } else {
+                                    clicked_thread = Some((i, t.id.clone(), t.is_group));
+                                }
                             }
                         }
                         if !stranger_box_drawn {
@@ -2840,6 +2853,14 @@ impl ZaloGuiApp {
                                     &self.sticker_textures,
                                     &mut self.loading_stickers,
                                 );
+                                if avatar_click_overlay(ui, ("thread_hit", *t_idx), av_c, 16.0)
+                                    .clicked()
+                                {
+                                    avatar_open = Some((
+                                        t_name.clone(),
+                                        hit_ava.unwrap_or_default().to_string(),
+                                    ));
+                                }
                                 let tl = r_rect.left() + 50.0;
                                 ui.painter().text(
                                     Pos2::new(tl, r_rect.top() + 9.0),
@@ -2903,6 +2924,9 @@ impl ZaloGuiApp {
                         }
                     });
 
+                if let Some((name, avatar)) = avatar_open {
+                    self.open_avatar_image_viewer(&name, Some(avatar.as_str()));
+                }
                 if let Some((idx, q_str)) = clicked_msg_hit {
                     self.selected_thread_index = idx;
                     self.in_chat_search_open = true;
@@ -3221,6 +3245,7 @@ impl ZaloGuiApp {
             .is_some_and(|t| self.is_thread_hidden_locked(&t.id, t.presentation.hidden));
 
         let mut open_chat_member: Option<crate::chat::SidebarMember> = None;
+        let mut open_member_avatar: Option<(String, String)> = None;
         let mut view_profile_member: Option<String> = None;
         if is_compact_w && self.info_drawer_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.info_drawer_open = false;
@@ -4341,6 +4366,19 @@ impl ZaloGuiApp {
                                                             &self.sticker_textures,
                                                             &mut self.loading_stickers,
                                                         );
+                                                        if avatar_click_overlay(
+                                                            ui,
+                                                            ("member_row", m.id.as_str()),
+                                                            av_r.center(),
+                                                            13.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            open_member_avatar = Some((
+                                                                m.name.clone(),
+                                                                m.avatar.clone().unwrap_or_default(),
+                                                            ));
+                                                        }
 
                                                         ui.add_space(4.0);
                                                         ui.vertical(|ui| {
@@ -6101,6 +6139,10 @@ impl ZaloGuiApp {
             }
         }
 
+        if let Some((name, avatar)) = open_member_avatar {
+            self.open_avatar_image_viewer(&name, Some(avatar.as_str()));
+        }
+
         if let Some(m) = open_chat_member {
             if let Some(idx) = self.threads.iter().position(|t| t.id == m.id) {
                 self.selected_thread_index = idx;
@@ -6261,6 +6303,19 @@ impl ZaloGuiApp {
                                     &self.sticker_textures,
                                     &mut self.loading_stickers,
                                 );
+                                if avatar_click_overlay(
+                                    ui,
+                                    ("chat_header", thread_id.as_str()),
+                                    av_rect.center(),
+                                    20.0,
+                                )
+                                .clicked()
+                                {
+                                    self.open_avatar_image_viewer(
+                                        &thread_name,
+                                        thread_avatar.as_deref(),
+                                    );
+                                }
                                 let cur_onl = self.user_online_map.get(&thread_id);
                                 if !is_group
                                     && cur_onl.map(|(onl, _)| *onl).unwrap_or(false)

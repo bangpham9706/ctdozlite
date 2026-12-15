@@ -767,6 +767,40 @@ fn paint_single_circle_avatar(
     );
 }
 
+/// Avatar URL + existing `avt_` cache key the image viewer opens at full resolution, or `None`
+/// for composite (`multi:`), default, empty and non-`http(s)` avatars that must not open it.
+pub(super) fn avatar_viewer_target(avatar_url: Option<&str>) -> Option<(String, String)> {
+    let url = avatar_url.map(str::trim).filter(|u| {
+        !u.is_empty()
+            && !u.starts_with("multi:")
+            && !u.ends_with("/default")
+            && !u.contains("default_avatar")
+            && !u.contains("avatar_default")
+            && (u.starts_with("http://") || u.starts_with("https://"))
+    })?;
+    let file_or_base = crate::chat::avatar_file_key(Some(url))
+        .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
+    let key = format!("avt_{}", crate::crypto::md5_hex(&file_or_base));
+    Some((key, url.to_string()))
+}
+
+/// Invisible click target over a painted avatar; `paint_user_avatar` stays painter-only so every
+/// callsite keeps working and only the ones that want the image viewer add this overlay.
+pub(super) fn avatar_click_overlay(
+    ui: &egui::Ui,
+    id: impl std::hash::Hash,
+    center: Pos2,
+    radius: f32,
+) -> egui::Response {
+    ui.interact(
+        Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+        ui.id().with(("avatar_open", id)),
+        Sense::click(),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+    .on_hover_text("Xem ảnh đại diện")
+}
+
 /// Paint a circular user or group avatar:
 /// - For 1-1 contacts or groups with a custom uploaded group photo (`http(s)://...`), renders the circular image.
 /// - For groups without a single custom photo (`multi:...` or `None`), renders Zalo PC's `zavatar-multi`
