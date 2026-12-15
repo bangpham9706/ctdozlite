@@ -3094,6 +3094,9 @@ impl ZaloGuiApp {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
                             }
+                            if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+                                th.unread.marked_unread = unread;
+                            }
                             let total_unread: usize = self.unread_counts.values().sum();
                             let title = if total_unread > 0 {
                                 format!("({total_unread}) ctdozlite")

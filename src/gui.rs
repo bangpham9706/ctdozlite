@@ -838,6 +838,23 @@ pub(crate) const REMOTE_ACCOUNT_GATE_MSG: &str =
 pub(crate) const REMOTE_UNSUPPORTED_MSG: &str =
     "⚠️ Không hỗ trợ thao tác này khi đang xem qua tiến trình nền.";
 
+/// Which thread flag a [`GuiEvent::ThreadFlagReconciled`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadFlagKind {
+    Pin,
+    MarkUnread,
+    Hide,
+}
+
+/// Authoritative snapshot refetched right after a thread flag mutation.
+#[derive(Clone, Debug)]
+pub enum ThreadFlagSnapshot {
+    /// `/api/pinconvers/list` pinned conversation ids.
+    Pinned(Vec<String>),
+    /// `/api/conv/getUnreadMark` manual unread marks.
+    ManualUnread(Vec<crate::unread::ManualUnreadMark>),
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -1141,6 +1158,19 @@ pub enum GuiEvent {
         account: String,
         epoch: u64,
         pinned_ids: Vec<String>,
+    },
+    /// Outcome of a pin/mark-unread/hide mutation plus the snapshot refetched
+    /// afterwards, so the GUI rolls back an optimistic update on failure and
+    /// reconciles to server truth instead of keeping the guess.
+    ThreadFlagReconciled {
+        account: String,
+        epoch: u64,
+        kind: ThreadFlagKind,
+        thread_id: String,
+        desired: bool,
+        ok: bool,
+        error: Option<String>,
+        snapshot: Option<ThreadFlagSnapshot>,
     },
     MuteEventsReceived {
         account: String,
@@ -5059,6 +5089,97 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Reconcile one pin/mark-unread/hide mutation outcome: re-assert the
+    /// server-confirmed state on success, or revert the optimistic update with
+    /// a Vietnamese toast naming the failed action. A snapshot carried by the
+    /// same event is applied afterwards, so server truth wins over both.
+    fn reconcile_thread_flag(
+        &mut self,
+        ctx: &egui::Context,
+        kind: ThreadFlagKind,
+        tid: &str,
+        desired: bool,
+        ok: bool,
+        error: Option<&str>,
+    ) {
+        if ok {
+            if kind == ThreadFlagKind::Hide {
+                self.apply_hidden_flag_state(tid, desired);
+            }
+            return;
+        }
+        let action = match (kind, desired) {
+            (ThreadFlagKind::Pin, true) => "Ghim hội thoại",
+            (ThreadFlagKind::Pin, false) => "Bỏ ghim hội thoại",
+            (ThreadFlagKind::MarkUnread, true) => "Đánh dấu chưa đọc",
+            (ThreadFlagKind::MarkUnread, false) => "Đánh dấu đã đọc",
+            (ThreadFlagKind::Hide, true) => "Ẩn trò chuyện",
+            (ThreadFlagKind::Hide, false) => "Bỏ ẩn trò chuyện",
+        };
+        let detail = error.map(|e| format!(": {e}")).unwrap_or_default();
+        self.show_toast(format!("❌ {action} thất bại{detail}"));
+        match kind {
+            ThreadFlagKind::Pin => {
+                if desired {
+                    self.settings.pinned_threads.retain(|x| x != tid);
+                } else if !self.settings.pinned_threads.iter().any(|x| x == tid) {
+                    self.settings.pinned_threads.push(tid.to_string());
+                }
+                if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    th.presentation.pinned = !desired;
+                }
+                self.thread_list_cache = None;
+                self.settings.save();
+                self.persist_threads_async();
+            }
+            ThreadFlagKind::MarkUnread => {
+                if desired {
+                    self.unread_counts.remove(tid);
+                } else {
+                    self.unread_counts.insert(tid.to_string(), 1);
+                }
+                if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    th.unread.marked_unread = !desired;
+                }
+                self.persist_threads_async();
+                let total_unread: usize = self.unread_counts.values().sum();
+                let title = if total_unread > 0 {
+                    format!("({total_unread}) ctdozlite")
+                } else {
+                    "ctdozlite".to_string()
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            }
+            ThreadFlagKind::Hide => self.apply_hidden_flag_state(tid, !desired),
+        }
+    }
+
+    /// Set the hidden flag of one thread without sending a worker command.
+    fn apply_hidden_flag_state(&mut self, tid: &str, hidden: bool) {
+        if hidden {
+            self.settings.hidden_threads.insert(tid.to_string());
+        } else {
+            self.settings.hidden_threads.remove(tid);
+        }
+        self.unlocked_hidden_threads.remove(tid);
+        if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+            th.presentation.hidden = hidden;
+        }
+        self.thread_list_cache = None;
+        self.settings.save();
+        self.persist_threads_async();
+    }
+
+    /// Replace local pinned-thread state with an authoritative server list.
+    fn apply_pinned_snapshot(&mut self, pinned_ids: &[String]) {
+        let sanitized = crate::chat::sanitize_pinned_thread_ids(pinned_ids);
+        self.settings.pinned_threads = sanitized;
+        crate::chat::apply_pinned_threads(&mut self.threads, &self.settings.pinned_threads);
+        self.thread_list_cache = None;
+        self.settings.save();
+        self.persist_threads_async();
+    }
+
     pub(super) fn check_search_query_matches_hidden_pin(&mut self, query: &str) -> bool {
         if !self.settings.has_hidden_chat_pin() {
             return false;
@@ -5637,6 +5758,34 @@ impl ZaloGuiApp {
                         account,
                         epoch,
                         pinned_ids,
+                    }
+                }
+                GuiEvent::ThreadFlagReconciled {
+                    account,
+                    epoch,
+                    kind,
+                    thread_id,
+                    desired,
+                    ok,
+                    error,
+                    snapshot,
+                } => {
+                    if !event_matches_active
+                        || self.user_uin != account
+                        || self.active_account_epoch != epoch
+                        || cur_epoch != epoch
+                    {
+                        continue;
+                    }
+                    GuiEvent::ThreadFlagReconciled {
+                        account,
+                        epoch,
+                        kind,
+                        thread_id,
+                        desired,
+                        ok,
+                        error,
+                        snapshot,
                     }
                 }
                 GuiEvent::MuteEventsReceived {
@@ -7928,15 +8077,34 @@ impl ZaloGuiApp {
                     self.persist_threads_async();
                 }
                 GuiEvent::PinnedSnapshotSynced { pinned_ids, .. } => {
-                    let sanitized = crate::chat::sanitize_pinned_thread_ids(&pinned_ids);
-                    self.settings.pinned_threads = sanitized;
-                    crate::chat::apply_pinned_threads(
-                        &mut self.threads,
-                        &self.settings.pinned_threads,
+                    self.apply_pinned_snapshot(&pinned_ids);
+                }
+                GuiEvent::ThreadFlagReconciled {
+                    kind,
+                    thread_id,
+                    desired,
+                    ok,
+                    error,
+                    snapshot,
+                    ..
+                } => {
+                    self.reconcile_thread_flag(
+                        ctx,
+                        kind,
+                        &thread_id,
+                        desired,
+                        ok,
+                        error.as_deref(),
                     );
-                    self.thread_list_cache = None;
-                    self.settings.save();
-                    self.persist_threads_async();
+                    if let Some(snapshot) = snapshot {
+                        match snapshot {
+                            ThreadFlagSnapshot::Pinned(ids) => self.apply_pinned_snapshot(&ids),
+                            ThreadFlagSnapshot::ManualUnread(marks) => {
+                                crate::unread::merge_manual_unread_marks(&mut self.threads, &marks);
+                                self.persist_threads_async();
+                            }
+                        }
+                    }
                 }
                 GuiEvent::MuteEventsReceived { events, .. } => {
                     if apply_mute_events_to_state(

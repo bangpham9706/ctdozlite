@@ -658,6 +658,7 @@ impl WireEvent {
             | GuiEvent::SocialAvatarsLoaded(_)
             | GuiEvent::SocialTimelineLoaded(_)
             | GuiEvent::PinnedSnapshotSynced { .. }
+            | GuiEvent::ThreadFlagReconciled { .. }
             | GuiEvent::MuteEventsReceived { .. }
             | GuiEvent::ArchivedChatStatusSynced { .. }
             | GuiEvent::ArchivedChatStatusUpdated { .. }
