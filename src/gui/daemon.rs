@@ -35,6 +35,70 @@ fn dnd_expiry_active(dnd_until: i64, now_unix: i64) -> bool {
     dnd_until > now_unix
 }
 
+/// Provenance gate for a synced DND expiry against a tray-set one: a sync
+/// replaces the tray expiry only when it arrived after the tray set it with
+/// a newer GUI epoch, or when its expiry is later than the tray's. A stale
+/// sync (expiry `0` or older and not newer) never regresses a future tray
+/// DND, while an explicit later GUI preset (newer epoch) still clears it.
+fn gate_synced_dnd(
+    synced_dnd: u64,
+    synced_at: i64,
+    synced_epoch: Option<u64>,
+    tray_until: i64,
+    tray_set_at: i64,
+    tray_epoch: Option<u64>,
+    now_unix: i64,
+) -> u64 {
+    if tray_set_at == 0 || tray_until <= now_unix {
+        return synced_dnd;
+    }
+    if (synced_dnd.min(i64::MAX as u64) as i64) > tray_until {
+        return synced_dnd;
+    }
+    let epoch_newer = match (synced_epoch, tray_epoch) {
+        (Some(synced), Some(tray)) => synced > tray,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if synced_at > tray_set_at && epoch_newer {
+        synced_dnd
+    } else {
+        tray_until.max(0) as u64
+    }
+}
+
+/// OS banners for one snapshot after the tray bubble mode: `Off` sends
+/// none, `Simple` collapses to one generic count banner keeping the first
+/// thread's click tag, `Full` sends the per-thread banners unchanged.
+fn tray_bubble_banners(
+    mode: super::TrayBubbleMode,
+    banners: &[(String, String, Option<String>)],
+) -> Vec<(String, String, Option<String>)> {
+    match mode {
+        super::TrayBubbleMode::Off => Vec::new(),
+        super::TrayBubbleMode::Simple => banners
+            .first()
+            .map(|(_, _, tag)| {
+                vec![(
+                    "ctdozlite".to_owned(),
+                    super::format_simple_tray_notification(banners.len()),
+                    tag.clone(),
+                )]
+            })
+            .unwrap_or_default(),
+        super::TrayBubbleMode::Full => banners.to_vec(),
+    }
+}
+
+/// Call id of the call currently ringing in this process, `0` when none.
+/// Banner answer/reject actions whose id differs are dropped as stale.
+static CURRENT_RINGING_CALL_ID: AtomicI64 = AtomicI64::new(0);
+
+/// Whether `call_id` is the call currently tracked as ringing here.
+fn ringing_call_matches(call_id: i64) -> bool {
+    CURRENT_RINGING_CALL_ID.load(Ordering::Acquire) == call_id
+}
+
 /// Run the app without a window until the tray (or a second launch) asks for it.
 ///
 /// The worker gets a plain egui context: headless needs no window or renderer.
@@ -62,9 +126,12 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let shared_prefs = Arc::new(super::ipc_bridge::SharedDaemonPrefs::new(
         initial_prefs.clone(),
     ));
+    let prefs_cell = shared_prefs.clone();
     let notifier = Notifier::new(initial_prefs, shared_prefs.clone());
     let show_requested = Arc::new(AtomicBool::new(false));
     let open_thread: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let reply_thread: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     {
         // Notification click: end the ring, remember the conversation, ask
@@ -80,7 +147,11 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             }
             show.store(true, Ordering::Release);
         });
-        register_banner_actions(show_requested.clone(), open_thread.clone());
+        register_banner_actions(
+            show_requested.clone(),
+            open_thread.clone(),
+            reply_thread.clone(),
+        );
     }
     let mut instance_guard = instance_guard;
     // The bridge is the sole consumer of the event channel and binds IPC only
@@ -137,9 +208,17 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             latch_show
         };
         if let Some(thread) = chosen {
+            let reply_focus = !from_probe
+                && thread.is_some()
+                && reply_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    == thread;
             // Forward to the viewer, else spawn a GUI; the daemon keeps
             // running and keeps the instance lock either way (D1).
-            let shown = bridge.request_show(thread.as_deref()) || launch_gui(thread.clone());
+            let shown = bridge.request_show(thread.as_deref(), reply_focus)
+                || launch_gui(thread.clone());
             if shown {
                 failing = None;
                 if from_probe {
@@ -152,6 +231,12 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                     if valid_open_thread(slot.clone()) == thread {
                         *slot = None;
                         show_requested.store(false, Ordering::Release);
+                        let mut reply_slot = reply_thread
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if *reply_slot == thread {
+                            *reply_slot = None;
+                        }
                     }
                     latch_intent = None;
                 }
@@ -160,10 +245,12 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                 let attempts = match &failing {
                     Some((failed, count)) if *failed == key => count + 1,
                     _ => {
-                        crate::os_notify::notify(
-                            "ctdozlite",
-                            "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
-                        );
+                        if prefs_cell.notifications_active() {
+                            crate::os_notify::notify(
+                                "ctdozlite",
+                                "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
+                            );
+                        }
                         1
                     }
                 };
@@ -178,6 +265,12 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                         if valid_open_thread(slot.clone()) == key.1 {
                             *slot = None;
                             show_requested.store(false, Ordering::Release);
+                            let mut reply_slot = reply_thread
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if *reply_slot == key.1 {
+                                *reply_slot = None;
+                            }
                         }
                         latch_intent = None;
                     }
@@ -208,11 +301,13 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                 };
                 SHARED_DND_UNTIL.store(dnd_until, Ordering::Release);
                 persist_dnd_until(dnd_until);
+                prefs_cell.note_tray_dnd(dnd_until, now_s);
             }
             if dnd_until != 0 && !dnd_expiry_active(dnd_until, now_s) {
                 dnd_until = 0;
                 SHARED_DND_UNTIL.store(0, Ordering::Release);
                 persist_dnd_until(0);
+                prefs_cell.note_tray_dnd(0, now_s);
             }
             if let Some(tray) = tray_handle.as_mut() {
                 tray.set_state(
@@ -231,16 +326,23 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
 
 /// Daemon prefs as loaded from settings at daemon start: only the
 /// pre-attach baseline, replaced live by an attached GUI's
-/// `SyncDaemonPrefs`. The preview-hidden set starts as the hidden set (see
+/// `SyncDaemonPrefs`. The preview-hidden set starts as the explicit
+/// preview-hidden setting unioned with the hidden set, and `dnd_until`
+/// carries the still-active settings expiry (see
 /// [`crate::ipc::DaemonPrefs`] for the derivation the GUI uses live).
 fn initial_daemon_prefs(settings: &super::AppSettings) -> DaemonPrefs {
+    let now_unix = crate::login::unix_now();
     DaemonPrefs {
         enable_notifications: settings.enable_notifications,
         sound: settings.play_notification_sound,
         tray_bubble_mode: settings.tray_bubble_mode,
         muted_threads: settings.muted_threads.clone(),
         hidden_threads: settings.hidden_threads.iter().cloned().collect(),
-        preview_hidden_threads: settings.hidden_threads.iter().cloned().collect(),
+        preview_hidden_threads: settings
+            .hidden_threads
+            .union(&settings.preview_hidden_threads)
+            .cloned()
+            .collect(),
         privacy_blockers: crate::ipc::PrivacyBlockers {
             typing: settings.block_typing,
             delivered: settings.block_delivered,
@@ -248,7 +350,11 @@ fn initial_daemon_prefs(settings: &super::AppSettings) -> DaemonPrefs {
         },
         app_locked: false,
         hide_when_locked: initial_hide_when_locked(),
-        dnd_until: 0,
+        dnd_until: if settings.dnd_active_at(now_unix) {
+            settings.dnd_until.max(0) as u64
+        } else {
+            0
+        },
     }
 }
 
@@ -330,21 +436,34 @@ fn launch_gui(thread: Option<String>) -> bool {
 fn register_banner_actions(
     show_requested: Arc<AtomicBool>,
     open_thread: Arc<std::sync::Mutex<Option<String>>>,
+    reply_thread: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     crate::os_notify::set_banner_action_callback(move |action| {
         use crate::os_notify::BannerAction;
         let call_command = banner_call_command(&action);
+        let action_call_id = match &action {
+            BannerAction::AnswerCall { call_id, .. }
+            | BannerAction::RejectCall { call_id, .. } => Some(*call_id),
+            BannerAction::Reply { .. } => None,
+        };
         match action {
             BannerAction::Reply { thread_id } => {
+                *reply_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread_id.clone());
                 *open_thread
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread_id);
                 show_requested.store(true, Ordering::Release);
             }
             BannerAction::AnswerCall { .. } | BannerAction::RejectCall { .. } => {
-                stop_ringing();
-                if let (Some(tx), Some(command)) = (super::WORKER_TX.get(), call_command) {
-                    let _ = tx.send(command);
+                if action_call_id.is_some_and(ringing_call_matches) {
+                    stop_ringing();
+                    if let (Some(tx), Some(command)) =
+                        (super::WORKER_TX.get(), call_command)
+                    {
+                        let _ = tx.send(command);
+                    }
                 }
             }
         }
@@ -472,11 +591,31 @@ impl Notifier {
     /// them) and stops an active ring when alerts are turned off. Publishes
     /// the DND expiry to [`SHARED_DND_UNTIL`] so the tray and the ring check
     /// see the synced value at once.
+    ///
+    /// Tray-set DND provenance wins over a stale sync: the synced expiry is
+    /// folded through [`gate_synced_dnd`] against the tray record in the
+    /// shared cell, so a future tray expiry is never regressed by an older
+    /// GUI snapshot, while a newer explicit GUI preset still clears it.
     pub(super) fn apply_prefs(&mut self, prefs: &DaemonPrefs) {
-        self.prefs = prefs.clone();
-        prefs.apply_process_state();
-        SHARED_DND_UNTIL.store(prefs.dnd_until.min(i64::MAX as u64) as i64, Ordering::Release);
-        if !prefs.notifications_active() || !prefs.sound {
+        let (tray_until, tray_set_at, tray_epoch, _) = self.shared_prefs.tray_provenance();
+        let (sync_epoch, synced_at) = self.shared_prefs.sync_provenance();
+        let mut accepted = prefs.clone();
+        accepted.dnd_until = gate_synced_dnd(
+            prefs.dnd_until,
+            synced_at,
+            sync_epoch,
+            tray_until,
+            tray_set_at,
+            tray_epoch,
+            crate::login::unix_now(),
+        );
+        self.prefs = accepted.clone();
+        accepted.apply_process_state();
+        SHARED_DND_UNTIL.store(
+            accepted.dnd_until.min(i64::MAX as u64) as i64,
+            Ordering::Release,
+        );
+        if !accepted.notifications_active() || !accepted.sound {
             stop_ringing();
         }
     }
@@ -518,9 +657,21 @@ impl Notifier {
                 caller_id,
                 caller_name,
                 is_video,
-                ..
+                is_group,
             } => {
-                if self.prefs.notifications_active() {
+                CURRENT_RINGING_CALL_ID.store(*call_id, Ordering::Release);
+                let now_unix = crate::login::unix_now();
+                let caller_muted = crate::unread::active_mute_until(
+                    &self.prefs.muted_threads,
+                    caller_id,
+                    *is_group,
+                    now_unix,
+                )
+                .is_some();
+                if !caller_muted
+                    && self.prefs.enable_notifications
+                    && !self.dnd_active_at(now_unix)
+                {
                     // Ring unless a viewer is attached and rings in-app; the
                     // OS call banner still sends (ADR 0005, D7).
                     if self.prefs.sound && !super::ipc_bridge::gui_attached() {
@@ -528,7 +679,8 @@ impl Notifier {
                     }
                     let is_video = *is_video;
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
-                    if self.prefs.masked_when_locked() {
+                    let caller_hidden = self.prefs.hidden_threads.contains(caller_id);
+                    if self.prefs.masked_when_locked() || caller_hidden {
                         crate::os_notify::notify(
                             "Cuộc gọi đến",
                             &format!("Mở ctdozlite để trả lời cuộc {kind}."),
@@ -543,11 +695,18 @@ impl Notifier {
                     }
                 }
             }
-            GuiEvent::SessionExpired(_) => crate::os_notify::notify(
-                "ctdozlite",
-                "Phiên đăng nhập đã hết hạn. Mở ctdozlite để đăng nhập lại.",
-            ),
-            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => stop_ringing(),
+            GuiEvent::SessionExpired(_) => {
+                if self.prefs.notifications_active() {
+                    crate::os_notify::notify(
+                        "ctdozlite",
+                        "Phiên đăng nhập đã hết hạn. Mở ctdozlite để đăng nhập lại.",
+                    );
+                }
+            }
+            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => {
+                CURRENT_RINGING_CALL_ID.store(0, Ordering::Release);
+                stop_ringing();
+            }
             _ => {}
         }
     }
@@ -589,7 +748,10 @@ impl Notifier {
             if self.prefs.sound {
                 crate::media::play_notification_chime();
             }
-            crate::os_notify::notify_chat_batch_tagged(&banners);
+            let banners = tray_bubble_banners(self.prefs.tray_bubble_mode, &banners);
+            if !banners.is_empty() {
+                crate::os_notify::notify_chat_batch_tagged(&banners);
+            }
         }
     }
 
@@ -819,6 +981,90 @@ mod tests {
         assert!(!body.contains("bí mật"));
         assert_eq!(tag, Some("t1".to_string()));
         assert!(n.dnd_active_at(now));
+    }
+
+    #[test]
+    fn initial_prefs_union_preview_and_carry_active_dnd() {
+        let mut settings = super::super::AppSettings::default();
+        settings
+            .preview_hidden_threads
+            .insert("explicit-only".to_string());
+        settings.hidden_threads.insert("hidden-locked".to_string());
+        settings.dnd_until = crate::login::unix_now() + 3600;
+        let prefs = initial_daemon_prefs(&settings);
+        assert!(prefs.preview_hidden_threads.contains("explicit-only"));
+        assert!(prefs.preview_hidden_threads.contains("hidden-locked"));
+        assert_eq!(prefs.dnd_until, settings.dnd_until as u64);
+        settings.dnd_until = 1;
+        assert_eq!(initial_daemon_prefs(&settings).dnd_until, 0);
+    }
+
+    #[test]
+    fn tray_gate_keeps_future_tray_dnd_against_stale_syncs() {
+        assert_eq!(
+            gate_synced_dnd(0, 100, Some(1), 1000, 200, Some(5), 300),
+            1000,
+            "a sync older than the tray set never regresses it"
+        );
+        assert_eq!(
+            gate_synced_dnd(0, 300, Some(6), 1000, 200, Some(5), 300),
+            0,
+            "a newer explicit GUI preset still clears"
+        );
+        assert_eq!(
+            gate_synced_dnd(2000, 100, Some(1), 1000, 200, Some(5), 300),
+            2000,
+            "a later synced expiry wins outright"
+        );
+        assert_eq!(gate_synced_dnd(0, 300, Some(6), 1000, 0, None, 300), 0);
+    }
+
+    #[test]
+    fn tray_provenance_blocks_stale_then_allows_explicit_off() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let tray_until = now + 3600;
+        let shared = Arc::new(super::super::ipc_bridge::SharedDaemonPrefs::new(prefs()));
+        let mut n = Notifier::new(prefs(), shared.clone());
+        shared.note_tray_dnd(tray_until, now - 10);
+        assert!(shared.offer_at(1, prefs(), now - 20));
+        n.refresh_shared_prefs();
+        assert_eq!(n.prefs.dnd_until, tray_until as u64);
+        assert!(shared.offer_at(2, prefs(), now));
+        n.refresh_shared_prefs();
+        assert_eq!(n.prefs.dnd_until, 0);
+    }
+
+    #[test]
+    fn tray_bubble_modes_shape_daemon_banners() {
+        let banners = vec![
+            ("An".to_string(), "hi".to_string(), Some("t1".to_string())),
+            ("Bình".to_string(), "yo".to_string(), Some("t2".to_string())),
+        ];
+        assert!(
+            tray_bubble_banners(super::super::TrayBubbleMode::Off, &banners).is_empty(),
+            "Off sends no OS banner"
+        );
+        assert_eq!(
+            tray_bubble_banners(super::super::TrayBubbleMode::Simple, &banners),
+            vec![(
+                "ctdozlite".to_string(),
+                "Có 2 tin nhắn mới".to_string(),
+                Some("t1".to_string())
+            )]
+        );
+        assert_eq!(
+            tray_bubble_banners(super::super::TrayBubbleMode::Full, &banners),
+            banners
+        );
+    }
+
+    #[test]
+    fn ringing_call_match_uses_tracked_call_id() {
+        CURRENT_RINGING_CALL_ID.store(7, Ordering::Release);
+        assert!(ringing_call_matches(7));
+        assert!(!ringing_call_matches(8));
+        CURRENT_RINGING_CALL_ID.store(0, Ordering::Release);
     }
 
     #[test]

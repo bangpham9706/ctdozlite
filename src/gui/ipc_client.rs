@@ -732,8 +732,16 @@ fn reader_loop(
                             leave_background_mode(&ctx);
                         }
                     }
-                    ServerMsg::OpenThread { thread_id } => {
+                    ServerMsg::OpenThread {
+                        thread_id,
+                        reply_focus,
+                    } => {
                         if gui.live() {
+                            if reply_focus {
+                                crate::os_notify::request_banner_reply_focus(
+                                    thread_id.clone(),
+                                );
+                            }
                             request_open_thread(thread_id);
                             leave_background_mode(&ctx);
                         }
