@@ -1,5 +1,14 @@
 use super::*;
 
+/// Next pinned-strip cycle position, wrapping through `pin_count` entries (0 when nothing to cycle).
+fn next_pinned_cursor(cursor: usize, pin_count: usize) -> usize {
+    if pin_count <= 1 {
+        0
+    } else {
+        (cursor + 1) % pin_count
+    }
+}
+
 /// Computes the vertical height reserved for the central chat message ScrollArea
 /// so the composer toolbar and optional sticker picker remain visible on compact windows (e.g. 480x360).
 pub(crate) fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -> f32 {
@@ -7042,50 +7051,129 @@ impl ZaloGuiApp {
                                 }
                             });
                     }
-                    // 1b. Pinned Message Banner (hidden: parked until server sync is fully supported to avoid mock display)
-                    let pinned_msg_info: Option<(usize, String, String)> = None;
-
+                    let mut pinned_strip_jump: Option<(usize, BubbleAction)> = None;
                     let mut unpin_idx: Option<usize> = None;
-                    if let Some((pidx, psender, ptext)) = pinned_msg_info {
+                    let pinned_indices: Vec<usize> = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .map(|t| {
+                            t.messages
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, m)| m.is_pinned)
+                                .map(|(i, _)| i)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !pinned_indices.is_empty() {
+                        if self.pinned_strip_cursor.0 != thread_id {
+                            self.pinned_strip_cursor = (thread_id.clone(), 0);
+                        }
+                        let pin_count = pinned_indices.len();
+                        let cursor = self.pinned_strip_cursor.1.min(pin_count - 1);
+                        self.pinned_strip_cursor.1 = cursor;
+                        let shown_idx = pinned_indices[pin_count - 1 - cursor];
+                        let (psender, ptext) = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .and_then(|t| t.messages.get(shown_idx))
+                            .map(|m| {
+                                let text = if m.text.trim().is_empty() {
+                                    "tin nhắn".to_string()
+                                } else {
+                                    m.text.clone()
+                                };
+                                (m.sender.clone(), text)
+                            })
+                            .unwrap_or_default();
+                        let pin_lbl = if pin_count > 1 {
+                            format!("{pin_count} tin ghim")
+                        } else {
+                            "Tin ghim".to_string()
+                        };
                         egui::Frame::none()
                             .fill(pal.bg_elevated)
                             .stroke(Stroke::new(1.0_f32, pal.primary.linear_multiply(0.4)))
                             .inner_margin(Margin::symmetric(14.0, 7.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{} Tin ghim:", lucide::PIN))
-                                            .size(12.5)
-                                            .color(pal.primary)
-                                            .strong(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{psender}: {ptext}"))
-                                            .size(12.5)
-                                            .color(pal.text_primary),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .small_button(format!("Bỏ ghim {}", lucide::X))
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            unpin_idx = Some(pidx);
-                                        }
-                                    });
+                                    let label_w = (ui.available_width() - 110.0).max(80.0);
+                                    let strip_resp = ui
+                                        .allocate_ui_with_layout(
+                                            Vec2::new(label_w, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} {pin_lbl}: {psender}: {}",
+                                                            lucide::PIN,
+                                                            truncate_chars(&ptext, 60)
+                                                        ))
+                                                        .size(12.5)
+                                                        .color(pal.text_primary),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                )
+                                            },
+                                        )
+                                        .inner;
+                                    if strip_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Nhảy tới tin nhắn đã ghim")
+                                        .clicked()
+                                    {
+                                        let next_cursor = next_pinned_cursor(cursor, pin_count);
+                                        self.pinned_strip_cursor.1 = next_cursor;
+                                        let next_idx = pinned_indices[pin_count - 1 - next_cursor];
+                                        let next_ref = self
+                                            .threads
+                                            .get(self.selected_thread_index)
+                                            .and_then(|t| t.messages.get(next_idx))
+                                            .map(|m| {
+                                                if m.id.is_empty() {
+                                                    m.client_message_id.clone()
+                                                } else {
+                                                    m.id.clone()
+                                                }
+                                            })
+                                            .unwrap_or_default();
+                                        pinned_strip_jump =
+                                            Some((next_idx, BubbleAction::JumpToQuoted(next_ref)));
+                                    }
+                                    if ui
+                                        .small_button(format!("Bỏ ghim {}", lucide::X))
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Bỏ ghim tin nhắn này")
+                                        .clicked()
+                                    {
+                                        unpin_idx = Some(shown_idx);
+                                    }
                                 });
                             });
                     }
                     if let Some(uidx) = unpin_idx {
+                        let mut unpin_cmd: Option<(crate::chat::ChatMessage, String)> = None;
                         if let Some(real) = self
                             .threads
                             .get_mut(self.selected_thread_index)
                             .and_then(|t| t.messages.get_mut(uidx))
                         {
                             real.is_pinned = false;
+                            unpin_cmd = Some((real.clone(), real.board_topic_id.clone()));
+                        }
+                        if let (Some((msg, topic_id)), Some(tx)) = (unpin_cmd, WORKER_TX.get()) {
+                            let _ = tx.send(WorkerCmd::PinMessage {
+                                thread_id: thread_id.clone(),
+                                is_group,
+                                msg,
+                                pin: false,
+                                topic_id,
+                            });
                         }
                         self.persist_threads_async();
-                        self.status_msg = "Đã bỏ ghim tin nhắn".into();
+                        self.show_toast("Đã bỏ ghim tin nhắn");
                     }
 
                     // 1c-0. GitHub Release Update Available Notification Banner
@@ -7544,7 +7632,7 @@ impl ZaloGuiApp {
                             })
                             + (if has_sched_banner { 36.0 } else { 0.0 })
                     };
-                    let mut pending_action: Option<(usize, BubbleAction)> = None;
+                    let mut pending_action: Option<(usize, BubbleAction)> = pinned_strip_jump;
                     let mut poll_actions: Vec<(String, PollCardAction)> = Vec::new();
                     let mut poll_fetches: Vec<(String, i64)> = Vec::new();
                     let mut load_older_clicked = false;
@@ -12245,5 +12333,19 @@ impl ZaloGuiApp {
                 self.reminder_modal_open = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pinned_strip_tests {
+    use super::next_pinned_cursor;
+
+    #[test]
+    fn next_pinned_cursor_wraps_and_handles_single() {
+        assert_eq!(next_pinned_cursor(0, 0), 0);
+        assert_eq!(next_pinned_cursor(0, 1), 0);
+        assert_eq!(next_pinned_cursor(0, 3), 1);
+        assert_eq!(next_pinned_cursor(1, 3), 2);
+        assert_eq!(next_pinned_cursor(2, 3), 0);
     }
 }

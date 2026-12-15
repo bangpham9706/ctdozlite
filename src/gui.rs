@@ -2329,6 +2329,12 @@ impl QuoteJump {
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
 
+/// Minimum interval between two pinned-board refresh attempts for the same thread.
+///
+/// The server pinned-list API is parked (see `maybe_refresh_board_pins`), so this currently
+/// bounds only throttle bookkeeping; the pinned strip renders local `is_pinned` state.
+const BOARD_PINS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
 #[derive(Clone)]
@@ -2987,6 +2993,10 @@ pub struct ZaloGuiApp {
     local_history_sequence: u64,
     local_history_failed: bool,
     quote_jump: Option<QuoteJump>,
+    /// Pinned-strip cycle for the open thread: `(thread id, offset from the newest pin)`.
+    pinned_strip_cursor: (String, usize),
+    /// Last pinned-board refresh attempt per thread, bounded by `BOARD_PINS_REFRESH_INTERVAL`.
+    last_board_pins_refresh: Option<(String, std::time::Instant)>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
     ime_active: bool,
@@ -3578,6 +3588,8 @@ impl ZaloGuiApp {
             local_history_sequence: 0,
             local_history_failed: false,
             quote_jump: None,
+            pinned_strip_cursor: (String::new(), 0),
+            last_board_pins_refresh: None,
             color_emoji: Default::default(),
             ime_active: false,
             ime_just_committed: false,
@@ -4755,12 +4767,38 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Re-read the pinned board of the open thread, throttled.
+    /// Re-read the pinned board of the open thread, throttled to one attempt per
+    /// `BOARD_PINS_REFRESH_INTERVAL` per thread.
     ///
-    /// Parked for now: `friendboard/list` rejects the request shapes we can build (error 114), so
-    /// polling only produced a toast on every thread switch. The read-back will come from the
-    /// socket control events (`pin_message` / `unpin_topic`) instead.
-    fn maybe_refresh_board_pins(&mut self) {}
+    /// Parked: no verified server list path exists. `friendboard/list` rejects the request shapes
+    /// we can build (error 114), so this only advances the throttle timer and sends nothing. The
+    /// pinned strip therefore renders local `is_pinned` state only and makes no server-sync
+    /// claim. Once a capture verifies a list shape, send the existing
+    /// `WorkerCmd::RefreshBoardPins { thread_id, is_group }` here (its
+    /// `GuiEvent::BoardPinsUpdated` handler already stays silent on error); the read-back may
+    /// also arrive from socket control events (`pin_message` / `unpin_topic`).
+    fn maybe_refresh_board_pins(&mut self) {
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let throttled = self
+            .last_board_pins_refresh
+            .as_ref()
+            .is_some_and(|(last_thread, last_at)| {
+                *last_thread == thread_id
+                    && now.saturating_duration_since(*last_at) < BOARD_PINS_REFRESH_INTERVAL
+            });
+        if throttled {
+            return;
+        }
+        self.last_board_pins_refresh = Some((thread_id, now));
+    }
 
     fn persist_threads_async(&self) {
         self.publish_known_threads();
