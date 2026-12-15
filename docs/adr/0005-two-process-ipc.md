@@ -274,11 +274,18 @@ daemon runs → refused; (f) `--logout` while daemon runs → refused;
 The decisions above stand. Where the implementation refined the frozen
 sketch during the fix wave, this appendix is authoritative. The protocol
 version stays `1`; the `Busy`/`UnsupportedProtocol` wire values are
-unchanged, and `ERR_UNKNOWN_MESSAGE` is new in the fix wave (see the
-`ERR_*` bullet below).
+unchanged.
 
+- **A second `--daemon` never pops a window (D3 restated).** With a daemon
+  ACK and no viewer attached, a bare `--daemon` (no `--open-thread`) exits
+  silently: its probe show intent has no recipient, and it must not fall
+  through to a visible remote viewer (autostart at login can race a daemon
+  that is already up). `--daemon --open-thread X` does fall through as a
+  remote viewer, so that conversation opens. The `--hidden`, `--logout` and
+  `--standalone` refusals still come first.
 - **`Hello.want_show` and `probe_daemon(timeout, open_thread, want_show)`.**
-  `ClientMsg::Hello` gains `want_show: bool`. A bare probe
+  `ClientMsg::Hello` gains `want_show: bool` (`#[serde(default)]`, so an
+  older peer's hello without it reads as `false`, a silent probe). A bare probe
   (`wants_snapshot: false`, `want_show: false`, no `open_thread`) stays a
   silent no-op (e.g. `--daemon --hidden`, `--logout` checks) and never pops
   the attached window. The two show paths differ. On a probe
@@ -313,13 +320,16 @@ unchanged, and `ERR_UNKNOWN_MESSAGE` is new in the fix wave (see the
   constants in `src/ipc.rs` (`ERR_BUSY`, `ERR_UNSUPPORTED_PROTOCOL`,
   `ERR_UNKNOWN_MESSAGE`) instead of scattered string literals. The
   `Busy`/`UnsupportedProtocol` wire values (`"Busy"`,
-  `"UnsupportedProtocol"`) are unchanged; `ERR_UNKNOWN_MESSAGE`
-  (`"UnknownMessage"`) is new in the fix wave — the bridge constructs/
-  sends it on a recoverable decode failure (reply-and-keep-connection)
-  at its new `ipc_bridge` sites. The bridge constructs/sends all three
-  constants; the client and the probe compare only `ERR_BUSY` —
-  `ERR_UNSUPPORTED_PROTOCOL` and `ERR_UNKNOWN_MESSAGE` are never
-  compared.
+  `"UnsupportedProtocol"`) are unchanged. `ERR_UNKNOWN_MESSAGE`
+  (`"UnknownMessage"`) already existed at `5b2193e`; what is new in the
+  fix wave is the bridge replying with it on a recoverable decode failure
+  while keeping the connection (reply-and-keep-sending) at its
+  `ipc_bridge` sites. The bridge constructs/sends all three constants.
+  The probe compares only `ERR_BUSY` (any other error code falls into its
+  `Incompatible` catch-all); the client additionally treats
+  `ERR_UNSUPPORTED_PROTOCOL` as terminal. `ERR_UNKNOWN_MESSAGE` is never
+  compared: the client shows its message as a status update and keeps the
+  connection.
 - **`read_envelope` error contract.** Framing violations are fatal: an
   oversize length prefix yields `io::ErrorKind::InvalidInput` and the
   caller must close the connection. Payload decode failures are

@@ -14,26 +14,28 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the loop waits between flag checks. Worker events no longer wake
 /// this loop: the IPC bridge consumer thread owns the event channel.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 
+/// A show intent is dropped after this many failed spawns, so a permanently
+/// failing request cannot block newer ones behind it.
+const MAX_SHOW_ATTEMPTS: u32 = 3;
+
 /// Run the app without a window until the tray (or a second launch) asks for it.
+///
+/// The worker gets a plain egui context: headless needs no window or renderer.
 pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()> {
-    // A plain egui context: the worker only uses it to request repaints and to
-    // reach the UI channel, which needs no window and no renderer.
     let ctx = egui::Context::default();
     let (tx, rx) = mpsc::channel::<GuiEvent>();
     let gui_tx = GuiTx::new(tx, ctx.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        // Nothing on screen to keep fluid: one worker is enough for polling.
         .worker_threads(1)
         .enable_all()
         .build()?;
-    // Keeps the runtime alive for the worker; the loop below stays synchronous.
     let _runtime = runtime.enter();
 
     let settings = super::AppSettings::load();
@@ -52,13 +54,11 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             .unwrap_or(0),
     };
     let show_requested = Arc::new(AtomicBool::new(false));
-    // Conversation the clicked banner was about, opened by the new GUI.
     let open_thread: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     {
-        // Activating a notification asks for the window (forwarded to an
-        // attached viewer, or a new GUI process), like the tray does, and
-        // ends the ring: the user has seen the call.
+        // Notification click: end the ring, remember the conversation, ask
+        // for the window.
         let show = show_requested.clone();
         let open_thread = open_thread.clone();
         crate::os_notify::set_open_callback(move |tag| {
@@ -72,24 +72,21 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         });
     }
     let mut instance_guard = instance_guard;
-    // The bridge takes over the event channel (sole consumer): it runs the
-    // notifier, maintains the snapshot cache and watch-lists, and serves GUI
-    // viewers over IPC. Binding happens here, after the caller has taken the
-    // instance lock, so a stale socket file can only be a dead daemon's.
+    // The bridge is the sole consumer of the event channel and binds IPC only
+    // now that the instance lock is held, so a stale socket is a dead daemon's.
     let initial_account = initial_account_info(&session);
     let bridge = super::ipc_bridge::start(rx, notifier, initial_account);
-    // A second launch writes its "show" request to the legacy socket; without
-    // this listener the request would go nowhere and the GUI would never open.
-    // Register it only when the IPC listener bound: without IPC a GUI spawned
-    // from this latch cannot attach as a viewer and falls back to
-    // `notify_running`, re-latching the show request about once a second
-    // forever. With IPC bound the spawned GUI attaches lock-free instead.
+    // Serve the legacy show socket only when IPC bound: otherwise a spawned
+    // GUI cannot attach and would re-latch through `notify_running` forever.
     if bridge.listener_bound() {
         let show_requested = show_requested.clone();
         instance_guard.spawn_show_listener(move || show_requested.store(true, Ordering::Release));
+    } else {
+        // No close API for the guard's bound socket, so unlink it:
+        // `notify_running` then fails honestly instead of writing into a
+        // backlog nobody serves.
+        let _ = std::fs::remove_file(crate::single_instance::SOCKET_FILE);
     }
-    // The tray is the Linux tray (ksni). On Windows the GUI's own tray is the
-    // place to open or quit, reached by launching the app again.
     #[cfg(target_os = "linux")]
     let mut tray_handle = super::tray::spawn_background(show_requested.clone());
     super::worker::spawn_session_worker(session, gui_tx, ctx);
@@ -97,42 +94,48 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         let _ = tx.send(super::WorkerCmd::RefreshThreads);
     }
 
-    // Target of the last failure toast, so a request that keeps failing is
-    // not re-notified every tick while it waits for a successful retry.
-    let mut show_failure_for: Option<Option<String>> = None;
+    // Pending show intents with their first-seen time: the newest user request
+    // wins, and one that keeps failing is rotated out (`MAX_SHOW_ATTEMPTS`).
+    let mut probe_intent: Option<(Option<String>, Instant)> = None;
+    let mut latch_intent: Option<(Option<String>, Instant)> = None;
+    let mut failing: Option<((bool, Option<String>), u32)> = None;
     loop {
-        // Show requests arrive from two sources, both peeked (never taken)
-        // until one succeeds: the tray/banner/show-socket latch with its
-        // `open_thread`, and a probe's recorded `want_show` intent.
         let probe_show = bridge.pending_show();
-        let latch_requested = show_requested.load(Ordering::Acquire);
-        if probe_show.is_some() || latch_requested {
-            // Show: forward to the attached viewer when there is one; else
-            // spawn a GUI process on the conversation the banner was about.
-            // The daemon keeps running and keeps the instance lock either way.
-            let from_probe = probe_show.is_some();
-            let thread = if from_probe {
-                probe_show.clone().unwrap_or(None)
-            } else {
-                valid_open_thread(
-                    open_thread
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone(),
-                )
-            };
+        let latch_show = show_requested.load(Ordering::Acquire).then(|| {
+            valid_open_thread(
+                open_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            )
+        });
+        let now = Instant::now();
+        if probe_intent.as_ref().map(|(value, _)| value) != probe_show.as_ref() {
+            probe_intent = probe_show.clone().map(|value| (value, now));
+        }
+        if latch_intent.as_ref().map(|(value, _)| value) != latch_show.as_ref() {
+            latch_intent = latch_show.clone().map(|value| (value, now));
+        }
+        let from_probe = match (&probe_intent, &latch_intent) {
+            (Some((_, probe_seen)), Some((_, latch_seen))) => probe_seen >= latch_seen,
+            (probe_pending, latch_pending) => probe_pending.is_some() && latch_pending.is_none(),
+        };
+        let chosen = if from_probe {
+            probe_show.clone()
+        } else {
+            latch_show
+        };
+        if let Some(thread) = chosen {
+            // Forward to the viewer, else spawn a GUI; the daemon keeps
+            // running and keeps the instance lock either way (D1).
             let shown = bridge.request_show(thread.as_deref()) || launch_gui(thread.clone());
             if shown {
-                show_failure_for = None;
+                failing = None;
                 if from_probe {
-                    // Only the probe source was consumed; a latched tray
-                    // request is separate and is handled next tick.
                     bridge.clear_pending_show(&probe_show);
+                    probe_intent = None;
                 } else {
-                    // Clear the latch and its thread only now that the show
-                    // succeeded, and only if no newer request replaced the
-                    // target meanwhile (the store happens under the lock, so
-                    // a concurrent callback cannot lose its own latch).
+                    // Clear only if no newer request replaced the target.
                     let mut slot = open_thread
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -140,15 +143,41 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                         *slot = None;
                         show_requested.store(false, Ordering::Release);
                     }
+                    latch_intent = None;
                 }
-            } else if show_failure_for != Some(thread.clone()) {
-                show_failure_for = Some(thread);
-                crate::os_notify::notify(
-                    "ctdozlite",
-                    "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
-                );
+            } else {
+                let key = (from_probe, thread);
+                let attempts = match &failing {
+                    Some((failed, count)) if *failed == key => count + 1,
+                    _ => {
+                        crate::os_notify::notify(
+                            "ctdozlite",
+                            "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
+                        );
+                        1
+                    }
+                };
+                if attempts >= MAX_SHOW_ATTEMPTS {
+                    if from_probe {
+                        bridge.clear_pending_show(&probe_show);
+                        probe_intent = None;
+                    } else {
+                        let mut slot = open_thread
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if valid_open_thread(slot.clone()) == key.1 {
+                            *slot = None;
+                            show_requested.store(false, Ordering::Release);
+                        }
+                        latch_intent = None;
+                    }
+                    failing = None;
+                } else {
+                    failing = Some((key, attempts));
+                }
             }
-            // On failure both sources stay pending for the next tick.
+        } else {
+            failing = None;
         }
         #[cfg(target_os = "linux")]
         if super::tray::take_quit_request() {
@@ -162,7 +191,6 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             tray.set_state(bridge.unread_total(), !bridge.client_attached());
         }
         std::thread::sleep(IDLE_WAIT);
-        // Nothing is drawn here, so anything that became free goes back to the OS.
         crate::mem_compact::trim_process_memory(false);
     }
     drop(instance_guard);
@@ -190,13 +218,12 @@ fn valid_open_thread(thread: Option<String>) -> Option<String> {
 }
 
 /// Start the normal (visible) GUI on this data folder, optionally opening
-/// `thread` first.
+/// `thread` first. No `--takeover`: the GUI attaches over IPC as a lock-free
+/// viewer (ADR 0005, D1/D2).
 ///
 /// Returns whether the process could be started.
 fn launch_gui(thread: Option<String>) -> bool {
     let mut command = std::process::Command::new(crate::background::launch_program());
-    // No `--takeover`: the daemon keeps the instance lock and this GUI
-    // attaches over IPC as a lock-free viewer (ADR 0005, D1/D2).
     if let Ok(dir) = std::env::current_dir() {
         command.arg("--data-dir").arg(dir);
     }
@@ -230,7 +257,6 @@ pub(super) fn start_ringing() {
         .spawn(move || {
             while RING_GENERATION.load(Ordering::Acquire) == generation {
                 crate::media::play_notification_chime();
-                // Small steps, so a call that ends stops the ring at once.
                 for _ in 0..30 {
                     if RING_GENERATION.load(Ordering::Acquire) != generation {
                         return;
@@ -305,9 +331,8 @@ impl Notifier {
                 ..
             } => {
                 if self.enabled {
-                    // Ring like an incoming call, not like a chat message —
-                    // unless a GUI viewer is attached and rings in-app; the
-                    // OS call banner below still sends (ADR 0005, D7).
+                    // Ring unless a viewer is attached and rings in-app; the
+                    // OS call banner still sends (ADR 0005, D7).
                     if self.sound && !super::ipc_bridge::gui_attached() {
                         start_ringing();
                     }
@@ -323,7 +348,6 @@ impl Notifier {
                 "ctdozlite",
                 "Phiên đăng nhập đã hết hạn. Mở ctdozlite để đăng nhập lại.",
             ),
-            // The call is no longer ringing: answer, reject or hang-up all end it.
             GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => stop_ringing(),
             _ => {}
         }
@@ -336,14 +360,11 @@ impl Notifier {
             let Some(last) = thread.messages.last() else {
                 continue;
             };
-            // Stored timestamps are raw wire values: normalize before comparing
-            // them with each other (some payloads use seconds).
+            // Raw wire timestamps: normalize before comparing.
             let last_ts = crate::clock::normalize_ts_ms(last.ts);
             if !self.primed {
-                // Startup replays the history: everything here is baseline.
-                // Outgoing local echoes carry the local clock, so they are not
-                // part of it. A summary-only snapshot has no messages at all and
-                // must not prime anything (baseline would stay 0).
+                // Startup replay is baseline, not news; outgoing echoes carry
+                // the local clock and a summary-only snapshot must not prime.
                 if !last.is_outgoing {
                     self.baseline_ts = self.baseline_ts.max(last_ts);
                     self.seen.insert(thread.id.clone(), last_ts);
@@ -351,24 +372,21 @@ impl Notifier {
                 }
                 continue;
             }
-            // Outgoing local echoes carry the local clock, not server time: they
-            // must not raise the floor or a reply stamped behind it is dropped.
+            // Outgoing echoes carry the local clock: never raise the floor.
             if last.is_outgoing {
                 continue;
             }
-            // Newest message timestamp known for this thread, kept monotone:
-            // snapshots are partial, so an older one must not lower it.
+            // Keep the per-thread floor monotone; snapshots are partial.
             let previous = self.seen.get(&thread.id).copied();
             let floor = previous.unwrap_or(self.baseline_ts);
             self.seen.insert(thread.id.clone(), floor.max(last_ts));
-            // A first-seen thread is judged against the baseline too, so the
-            // first message of a brand-new conversation still notifies. A
-            // message without a timestamp is treated as fresh.
+            // First-seen threads are judged against the baseline too, so a
+            // brand-new conversation still notifies; no timestamp = fresh.
             if last_ts > 0 && last_ts <= floor {
                 continue;
             }
-            // Startup snapshots are partial, so the baseline alone is not
-            // enough: anything well before this daemon started is catch-up.
+            // Partial startup snapshots: anything well before daemon start is
+            // catch-up, whatever the baseline.
             if last_ts > 0 && self.since_ms > 0 && last_ts < self.since_ms - 300_000 {
                 continue;
             }
@@ -380,7 +398,6 @@ impl Notifier {
             if crate::unread::is_thread_muted(&self.muted, thread, now) {
                 continue;
             }
-            // A hidden conversation stays hidden even in a banner.
             if self.hidden.contains(&thread.id) {
                 banners.push((
                     "ctdozlite".to_owned(),
@@ -400,7 +417,6 @@ impl Notifier {
             self.primed = true;
         }
         if self.enabled && !banners.is_empty() {
-            // The GUI chimes for chat alerts too; one chime per batch.
             if self.sound {
                 crate::media::play_notification_chime();
             }

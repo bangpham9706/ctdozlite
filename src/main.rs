@@ -30,32 +30,26 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 }
 
 fn main() -> Result<()> {
-    // Before any thread allocates: a small arena cap keeps a process with dozens
-    // of threads from holding on to freed memory (see `tune_allocator`).
+    // Small arena cap before any thread allocates (see `tune_allocator`).
     mem_compact::tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `--hidden` starts with no window on screen, so chat notifications keep
-    // arriving while the user works; the OS autostart entry launches this way.
-    // macOS has no tray and its Dock only activates the running process, so a
-    // hidden window there could not be brought back: it starts visible.
+    // `--hidden`: no window on screen (macOS stays visible: no tray).
     let hidden = args
         .iter()
         .any(|a| a == background::HIDDEN_FLAG || a == "--background")
         && !cfg!(target_os = "macos");
-    // `--daemon`: background mode without a window at all (see the GUI branch).
     let daemon_role = args.iter().any(|a| a == "--daemon");
-    // `--standalone`: refuse to attach to a running daemon (probe below, D2).
+    // `--standalone`: refuse to attach to a running daemon (D2).
     let standalone = args.iter().any(|a| a == "--standalone");
-    // `--takeover`: started by a handing-over process; the lock is being
-    // released, so wait for it instead of concluding another instance is up.
+    // `--takeover`: the lock is being released; wait for it.
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
     // `--open-thread <id>`: a notification asked for that conversation.
-    // A following flag (`--open-thread --gui`) is not an id: treat as missing.
+    // A following flag is not an id, and empty/"0" name nothing.
     let open_thread = args
         .iter()
         .position(|a| a == "--open-thread")
         .and_then(|index| args.get(index + 1))
-        .filter(|value| !value.starts_with('-'))
+        .filter(|value| !value.starts_with('-') && !value.is_empty() && value.as_str() != "0")
         .cloned();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
@@ -143,12 +137,11 @@ fn main() -> Result<()> {
     let force_qr = args.iter().any(|a| a == "--qr");
     let force_logout = args.iter().any(|a| a == "--logout");
     let force_mcp = args.iter().any(|a| a == "--mcp");
-    // --auth status|set <key>|clear : manage the LLM API key (own auth, never opencode's).
+    // Manage the LLM API key (own auth, never opencode's).
     if let Some(i) = args.iter().position(|a| a == "--auth") {
         let sub = args.get(i + 1).cloned().unwrap_or_else(|| "status".into());
         match sub.as_str() {
             "status" => {
-                // settings key for source display: read raw file (no GUI loaded here)
                 let set_key = std::fs::read_to_string("app_settings.json")
                     .ok()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -221,10 +214,9 @@ fn main() -> Result<()> {
                 .find_map(|a| a.strip_prefix("--proxy=").map(str::to_string))
         });
 
-    // Only flips a flag; set early so single-instance errors below are logged in dev mode.
     logger::init(dev_mode);
 
-    // Checked before `--logout` so a second launch cannot delete the running GUI's session.
+    // Before `--logout`, so a second launch cannot delete the running GUI's session.
     let headless_api = api_port.is_some() && args.iter().any(|a| a == "--api-only");
     let launches_gui = LaunchFlags {
         gui: force_gui,
@@ -240,12 +232,8 @@ fn main() -> Result<()> {
     }
     .launches_gui();
 
-    // Ownership probe (ADR 0005 D2/D3/D10), before the instance lock and any
-    // session load: ask a running daemon whether it owns this data dir.
-    // `--takeover` launches never probe (the handing-over process is still
-    // releasing the lock), and neither do the agent/Telegram/MCP/headless
-    // modes, which never reach the GUI. A bare `--logout` probes too, so it
-    // cannot delete files under a running daemon.
+    // Ownership probe (ADR 0005 D2/D3/D10), before the lock and session load.
+    // `--takeover` and headless modes never probe; a bare `--logout` does.
     let mut remote = false;
     let probe_eligible = !takeover
         && !agent_mode
@@ -254,25 +242,17 @@ fn main() -> Result<()> {
         && !headless_api
         && (launches_gui || force_logout);
     if probe_eligible {
-        // The probe carries this launch's show intent: silent launches
-        // (`--hidden`, `--daemon --hidden`, `--logout`, `--standalone`)
-        // pass `want_show: false` and stay no-ops, while a normal launch
-        // and `--daemon` without `--hidden` ask the daemon to show its
-        // attached window (the bridge routes that through the daemon
-        // loop's `request_show` path, never a direct detach).
+        // Carries this launch's show intent; silent launches pass false.
         let want_show = !hidden && !force_logout && !standalone;
-        let probe_open_thread =
-            open_thread.clone().filter(|id| !id.is_empty() && id != "0");
         let probe = ipc::probe_daemon(
             std::time::Duration::from_millis(500),
-            probe_open_thread,
+            open_thread.clone(),
             want_show,
         );
         match probe {
             ipc::ProbeResult::Absent => {}
             ipc::ProbeResult::Incompatible => {
-                // A daemon answered but speaks another protocol: falling back
-                // to standalone would double-poll the same account (D2).
+                // Another protocol: falling back would double-poll (D2).
                 eprintln!(
                     "ctdozlite: tiến trình nền đang chạy phiên bản không tương thích. \
                      Hãy nâng cấp ctdozlite hoặc khởi động lại tiến trình nền rồi thử lại."
@@ -293,43 +273,29 @@ fn main() -> Result<()> {
                     std::process::exit(1);
                 }
                 if hidden {
-                    // A daemon ACK (free or busy) already is the background
-                    // instance this launch wanted: exit silently before any
-                    // GUI exists. Falling through as a remote viewer would
-                    // pop a visible window (no local login to hide behind)
-                    // when the daemon has no viewer attached. The
-                    // `--logout`/`--standalone` refusals above still fire
-                    // first; the probe already carried `want_show: false`.
+                    // The daemon ACK already is the background instance wanted.
                     return Ok(());
                 }
-                if daemon_role && !force_gui && busy {
-                    // A second `--daemon` never opens a window itself (D3):
-                    // the probe asked the running daemon to show the
-                    // attached one. With no viewer attached (`Available`)
-                    // that intent was never delivered, so fall through as a
-                    // lock-free remote viewer instead of returning here.
-                    println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
-                    return Ok(());
+                if daemon_role && !force_gui {
+                    if busy {
+                        println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
+                        return Ok(());
+                    }
+                    if open_thread.is_none() {
+                        // D3: a second --daemon never opens a window. With no
+                        // viewer attached and no conversation named there is
+                        // nothing to show (autostart can race a live daemon).
+                        return Ok(());
+                    }
+                    // --open-thread: fall through as a viewer so it opens.
                 }
                 if busy {
-                    // Reaching here means a `Busy` daemon ACK that was
-                    // neither a hidden launch (returned silently above) nor
-                    // a bare `--daemon` launch (returned by the
-                    // `daemon_role && !force_gui && busy` gate above): a
-                    // plain second GUI launch or `--daemon --gui`. The
-                    // probe already asked the daemon to show the attached
-                    // window, so just say so and exit. (`!hidden` below is
-                    // now redundant, kept as a guard.)
                     if !hidden {
                         println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                     }
                     return Ok(());
                 }
-                // `--daemon --gui` with a free daemon falls through: the
-                // GUI branch's daemon gate is likewise `!force_gui`, so
-                // this launch opens a visible remote window instead.
-                // Daemon ACK and no client attached: attach as a lock-free
-                // remote viewer instead of loading the session ourselves.
+                // No client attached: attach as a lock-free remote viewer.
                 remote = true;
             }
         }
@@ -337,28 +303,22 @@ fn main() -> Result<()> {
 
     // Held until exit; the kernel releases the lock when this process ends.
     let mut instance_guard = None;
-    // `--logout` also probes the lock, even in a headless mode, so it never deletes the
-    // session of a GUI that is running on the same data folder.
+    // `--logout` probes the lock too, so it never deletes a running GUI's session.
     if (launches_gui || force_logout) && !remote {
         let here = std::path::Path::new(".");
         match single_instance::acquire(here) {
-            // A probe-only launch drops the guard at once, releasing the lock.
             Ok(single_instance::Acquired::Primary(guard)) => {
                 if launches_gui {
                     instance_guard = Some(guard);
                 }
             }
             Ok(single_instance::Acquired::AlreadyRunning) if !launches_gui => {
-                // Refused (a bare `--logout` against a running instance):
-                // a non-zero exit, like the daemon-probe refusal above, so
-                // scripts/callers can tell the logout did not happen.
+                // Refused: non-zero so callers know the logout did not happen.
                 eprintln!("ctdozlite đang chạy: hãy thoát ứng dụng trước khi đăng xuất.");
                 std::process::exit(1);
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // A process handing over releases the lock as it exits, so a
-                // takeover launch waits briefly for it. Any other launch just
-                // asks the running instance to show its window.
+                // A handing-over process releases the lock as it exits: wait.
                 if hidden || takeover {
                     for _ in 0..60 {
                         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -376,12 +336,11 @@ fn main() -> Result<()> {
                     }
                 }
                 if instance_guard.is_none() {
-                    // A background launch never forces the window open: at login a
-                    // second autostart entry must not pop up the hidden GUI.
+                    // A background launch never forces the window open.
                     if hidden {
                         return Ok(());
                     }
-                    // This process exits right away, so the in-memory log would lose it.
+                    // Exits right away: the in-memory log would lose this.
                     match single_instance::notify_running(here) {
                         Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
                         Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
@@ -403,7 +362,7 @@ fn main() -> Result<()> {
         }
     }
 
-    // MCP stdio mode: stdout is JSON-RPC only — human logs go to stderr.
+    // MCP stdio: stdout is JSON-RPC only; human logs go to stderr.
     macro_rules! user_msg {
         ($($arg:tt)*) => {
             if force_mcp {
@@ -432,9 +391,8 @@ fn main() -> Result<()> {
         }
     }
 
-    // Attempt to restore persistent session from disk. A remote viewer never
-    // loads it: the daemon owns the session, and loading can rewrite a legacy
-    // plaintext file (see `Session::load_from_file`).
+    // A remote viewer never loads the session: the daemon owns it, and
+    // loading can rewrite a legacy plaintext file.
     let session_restored = if !force_logout && !remote {
         if let Ok(_) = s.load_from_file("session.json") {
             if let Some(li) = &s.login {
@@ -458,7 +416,6 @@ fn main() -> Result<()> {
         false
     };
 
-    // `--agent --thread <id>`: per-thread autonomous loop (dry-run unless --agent-send).
     if agent_mode {
         let Some(tid) = thread_arg.clone() else {
             anyhow::bail!("--agent yêu cầu --thread <id>");
@@ -467,7 +424,6 @@ fn main() -> Result<()> {
         return run_async(agent::run_agent_loop(s, db, tid, agent_poll, agent_send));
     }
 
-    // `--tg-bridge --tg-map "<tg_chat>[/topic]:<zalo_tid>[,...]" [--tg-owner ID] [--dry-run]`.
     if tg_bridge {
         let map = tg_bridge::parse_topic_map(&tg_map);
         if map.is_empty() {
@@ -485,8 +441,7 @@ fn main() -> Result<()> {
             tg_media,
         ));
     }
-    // If `--mcp` is requested, run the Model Context Protocol JSON-RPC 2.0 server over stdio (#35).
-    // `--thread <id>` locks thread-scoped tools to one thread (per-thread agent session).
+    // `--thread <id>` locks thread-scoped MCP tools to one thread.
     let cli_uin = s
         .login
         .as_ref()
@@ -504,8 +459,8 @@ fn main() -> Result<()> {
         || hidden
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
-    // If `--api-port <PORT>` is set without `--gui`/`--tui`, run headless REST + MCP server if `--api-only` is passed;
-    // otherwise spawn the REST server inside the worker (GUI) or TUI async runtime (#35).
+    // `--api-only` runs the REST + MCP server headless; otherwise the GUI or
+    // TUI worker hosts it.
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
@@ -518,29 +473,20 @@ fn main() -> Result<()> {
         }
     }
 
-    // Resolve the notification desktop id before the event loop: notifying must
-    // not read the application directories on the UI thread, and no banner may be
-    // sent before the id is known. It sits after the headless modes that return
-    // above, so a server-only run does no desktop-file scan.
+    // Resolve the notification desktop id before the event loop, off the UI
+    // thread and after the headless modes that return above.
     os_notify::prewarm();
 
-    // If `--gui` is specified (or default when not `--tui` / `--qr` / `--phone`):
-    // Open the native GUI window IMMEDIATELY without blocking on network requests!
-    // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
+    // Open the GUI immediately; the worker does the network work.
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
-        // Keep the OS autostart entry in step with the saved setting. The write
-        // happens on its own thread; startup must not wait for the disk.
+        // Keep the OS autostart entry in step; the write runs off-thread.
         background::apply_setting(gui::autostart_on_boot_setting());
-        // X11 (XWayland) does not inherit GNOME's cursor theme; without this the
-        // pointer is the tiny black default there.
+        // X11 (XWayland) needs GNOME's cursor theme passed through.
         #[cfg(target_os = "linux")]
         os_theme::apply_cursor_env();
-        // `--daemon` runs the headless background mode (no window, no GL), gated
-        // on `!force_gui`: an explicit `--daemon --gui` opens a window instead.
-        // On Wayland a `--hidden` launch needs it too: winit cannot hide a Wayland
-        // window, so there is no window to hide - the only way to run in the
-        // background there is to have none. On X11 `--hidden` keeps the GUI.
+        // `--daemon` runs headless (no window, no GL), gated on `!force_gui`.
+        // On Wayland `--hidden` needs it too: winit cannot hide a window there.
         #[cfg(target_os = "linux")]
         let _hidden_wants_daemon = hidden && background::on_wayland();
         #[cfg(not(target_os = "linux"))]
@@ -555,10 +501,7 @@ fn main() -> Result<()> {
                 return gui::run_daemon(s, guard);
             }
         }
-        // The app stays on Wayland when the session is Wayland: a hidden launch
-        // becomes the daemon above (no window to hide), and a normal launch has
-        // a window it cannot hide, so closing quits there.
-        // Warm the OS-theme watcher while the window is created, off the UI thread.
+        // Warm the OS-theme watcher while the window is created, off-thread.
         os_theme::prewarm();
         #[cfg(target_os = "windows")]
         if dev_mode {
@@ -576,13 +519,10 @@ fn main() -> Result<()> {
             .with_inner_size(background::RESTORE_WINDOW_SIZE)
             .with_min_inner_size(background::RESTORE_MIN_WINDOW_SIZE)
             .with_title("ctdozlite");
-        if (hidden && s.login.is_some() && !s.is_expired_marked()) || remote {
-            // The window is mapped for the one frame eframe paints before the app
-            // hides it (see `ZaloGuiApp::update`), so it starts 1x1: that frame is
-            // not noticeable, and the window stays small while hidden. Without a
-            // session the window must stay visible for QR login — except a
-            // remote viewer, which has no local login to gate on (`|| remote`)
-            // and sizes/restores through the same hidden path.
+        // A hidden launch starts 1x1: eframe maps the window for one frame
+        // before hiding it. Without a session it stays visible for QR login,
+        // and a visible remote viewer keeps the normal restore size.
+        if hidden && !s.is_expired_marked() && (s.login.is_some() || remote) {
             viewport = viewport
                 .with_inner_size(background::HIDDEN_WINDOW_SIZE)
                 .with_min_inner_size(background::HIDDEN_WINDOW_SIZE);
@@ -606,8 +546,7 @@ fn main() -> Result<()> {
         if let Some(thread_id) = open_thread {
             gui::request_open_thread(thread_id);
         }
-        // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
-        // A remote viewer holds no lock and has no show socket to listen on.
+        // Borrowed: the guard (and lock) must outlive the creator closure.
         let show_target = if remote { None } else { instance_guard.as_mut() };
         let res = eframe::run_native(
             "ctdozlite",
@@ -657,7 +596,6 @@ fn main() -> Result<()> {
             let _ = api_mcp::run_local_http_server(shared, port, api_db).await;
         });
     }
-    // 1. Initial server info check for TUI mode (skipped offline).
     if !offline_mode {
         if let Ok(resp) = login::get_server_info(&s).await {
         if let Some(d) = resp.get("data") {
@@ -672,16 +610,13 @@ fn main() -> Result<()> {
         }
     }
 
-    // Otherwise, run in TUI mode:
     println!("🖥️ Khởi chạy chế độ dòng lệnh TUI…");
 
-    // Validate the stored session, but never destroy it for anything but a server
-    // verdict: only `600` / `-102` mean the credentials are gone (#21).
+    // Only a server verdict (`600`/`-102`) may destroy the session (#21).
     let mut session_restored = session_restored;
     let mut server_ok = false;
     if session_restored && s.is_expired_marked() {
-        // A previous run already read `600` / `-102`; the file still holds the old
-        // credentials until a new login replaces them.
+        // Already marked expired; credentials stay until a new login.
         println!(
             "⚠️ Phiên trong session.json đã bị máy chủ từ chối ở lần chạy trước. Cần đăng nhập lại."
         );
@@ -693,8 +628,7 @@ fn main() -> Result<()> {
                 println!(
                     "⚠️ Phiên đăng nhập đã hết hạn (máy chủ từ chối zpw_sek). Cần đăng nhập lại."
                 );
-                // Keep every credential and only record the verdict; the file is not
-                // replaced until a fresh login succeeds.
+                // Record the verdict only; the file is replaced after login.
                 s.mark_expired();
                 if let Err(e) = s.save_to_file("session.json") {
                     eprintln!("! Không ghi được dấu hết hạn vào session.json: {e}");
@@ -702,8 +636,7 @@ fn main() -> Result<()> {
                 session_restored = false;
             }
             session::SessionStatus::Unreachable => {
-                // Offline: keep the session and start with cached threads and local
-                // history. `r` retries inside the TUI; no QR, no logout.
+                // Offline: keep the session, run on cached threads/history.
                 println!(
                     "⚠️ Không kết nối được máy chủ Zalo — giữ nguyên phiên, chạy tiếp với dữ liệu cục bộ. Bấm 'r' để thử lại."
                 );
@@ -711,7 +644,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Login via QR or credentials if not already restored
     let mut logged_in_now = false;
     if offline_mode && !session_restored {
         println!("📴 Chế độ offline: chạy với dữ liệu cục bộ, không kết nối máy chủ.");
@@ -755,15 +687,13 @@ fn main() -> Result<()> {
     }
 
     if logged_in_now {
-        // First moment the previous `session.json` may be replaced (#21). `qr::login_via_qr`
-        // already saved once; the password path never persisted before this.
+        // First moment the old `session.json` may be replaced (#21).
         if let Err(e) = s.save_to_file("session.json") {
             eprintln!("! Không lưu được session.json: {e}");
         }
         server_ok = true;
     }
 
-    // Fetch initial threads and hydrate with local SQLite history
     let mut initial_threads = chat::load_threads_cache();
     let tui_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
     let tui_db = store::db_path_for_account(tui_uin);
