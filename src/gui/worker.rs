@@ -7537,7 +7537,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 match crate::chat::accept_friend_request(&s, &user_id).await {
                                     Ok(_) => {
                                         let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                            user_id,
+                                            user_id: user_id.clone(),
                                             status: crate::chat::FriendshipStatus::Friend,
                                             online: None,
                                             is_oa: false,
@@ -7545,6 +7545,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                             "Đã đồng ý kết bạn với {user_name}!"
                                         )));
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                                                user_id: user_id.clone(),
+                                            });
+                                        }
                                     }
                                     Err(e) => {
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
@@ -7561,21 +7566,30 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if crate::chat::reject_friend_request(&s, &user_id)
-                                    .await
-                                    .is_ok()
-                                {
-                                    let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                        user_id,
-                                        status: crate::chat::FriendshipStatus::Stranger,
-                                        online: None,
-                                        is_oa: false,
-                                    });
-                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                        "Đã từ chối lời mời kết bạn của {user_name}."
-                                    )));
-                                    ctx_clone.request_repaint();
+                                match crate::chat::reject_friend_request(&s, &user_id).await {
+                                    Ok(_) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
+                                            user_id: user_id.clone(),
+                                            status: crate::chat::FriendshipStatus::Stranger,
+                                            online: None,
+                                            is_oa: false,
+                                        });
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                            "Đã từ chối lời mời kết bạn của {user_name}."
+                                        )));
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                                                user_id: user_id.clone(),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                            "Không thể từ chối lời mời kết bạn của {user_name}: {e}"
+                                        )));
+                                    }
                                 }
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::UndoFriend { user_id, user_name } => {
@@ -7584,18 +7598,30 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if crate::chat::undo_friend_request(&s, &user_id).await.is_ok() {
-                                    let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                        user_id,
-                                        status: crate::chat::FriendshipStatus::Stranger,
-                                        online: None,
-                                        is_oa: false,
-                                    });
-                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                        "Đã hủy lời mời kết bạn tới {user_name}."
-                                    )));
-                                    ctx_clone.request_repaint();
+                                match crate::chat::undo_friend_request(&s, &user_id).await {
+                                    Ok(_) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
+                                            user_id: user_id.clone(),
+                                            status: crate::chat::FriendshipStatus::Stranger,
+                                            online: None,
+                                            is_oa: false,
+                                        });
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                            "Đã hủy lời mời kết bạn tới {user_name}."
+                                        )));
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                                                user_id: user_id.clone(),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                            "Không thể hủy lời mời kết bạn tới {user_name}: {e}"
+                                        )));
+                                    }
                                 }
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::AddFriend { user_id, user_name } => {
