@@ -2162,6 +2162,9 @@ fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<
     })
 }
 
+/// Membership delta `(added_friends, removed_friends, added_groups, removed_groups)`.
+type RosterDelta = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
 /// One diff-only roster resync: fetch membership ids through the existing roster
 /// calls, diff them against the SQLite roster cache, persist only the deltas, and
 /// emit `RosterUpdated` so the GUI refreshes contacts/thread-list caches.
@@ -2188,7 +2191,7 @@ async fn resync_roster_once(s: Session, gui_tx: GuiTx) {
     let store_uin = uin.clone();
     let persisted = tokio::task::spawn_blocking(move || {
         crate::chat::with_account_storage_lock(
-            || -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> {
+            || -> anyhow::Result<RosterDelta> {
                 let mut store = crate::store::MessageStore::open(&db_path)?;
                 store.ensure_storage_owner(&store_uin)?;
                 let (cached_friends, cached_groups) = store.roster_cache_load();

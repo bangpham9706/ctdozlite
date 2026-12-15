@@ -11525,6 +11525,7 @@ fn merge_media_items<T>(
 /// Returns the stored rows loaded so far for this tab; the caller merges them with the
 /// RAM list. State lives in egui temp data keyed by `state_id`, so no new app field is
 /// needed and the page survives frames until the thread changes.
+#[allow(clippy::too_many_arguments)]
 fn media_history_page(
     ui: &mut egui::Ui,
     state_id: Id,

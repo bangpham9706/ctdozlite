@@ -14480,6 +14480,7 @@ impl ZaloGuiApp {
 
     /// One Contacts-page row. The more-actions menu only offers actions that really run
     /// for this contact kind (open the conversation, copy the id) - no painted dead items.
+    #[allow(clippy::too_many_arguments)]
     fn render_contact_row(
         &mut self,
         ui: &mut egui::Ui,
