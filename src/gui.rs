@@ -9893,7 +9893,6 @@ impl ZaloGuiApp {
                     );
                 }
                 GuiEvent::UploadProgress { progress } => {
-                    self.status_msg = progress.summary_vi();
                     crate::gui::attachments::apply_remote_upload_progress(progress);
                 }
                 GuiEvent::ScreenshotCaptured {

@@ -614,11 +614,6 @@ pub fn upload_progress() -> Option<UploadBatchProgress> {
     })
 }
 
-/// Hide the finished batch panel.
-pub fn dismiss_upload_progress() {
-    *upload_registry() = None;
-}
-
 /// Ask the active batch to stop. Only flips the shared token: the upload loop
 /// observes it between chunks and files, never mid-request.
 pub fn request_upload_cancel() {
@@ -1348,8 +1343,6 @@ mod tests {
         assert!(!snapshot.active);
         assert_eq!(snapshot.files[0].state, UploadFileState::Cancelled);
         assert_eq!(snapshot.files[1].state, UploadFileState::Cancelled);
-        dismiss_upload_progress();
-        assert!(upload_progress().is_none());
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
     }
