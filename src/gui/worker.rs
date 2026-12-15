@@ -709,14 +709,14 @@ pub enum WorkerCmd {
     PrepareAttachments {
         paths: Vec<std::path::PathBuf>,
     },
-    /// Upload and send queued files one after another. Still photos are moved together to
-    /// the first photo's position (see `attachments::album_send_order`) so they form one
-    /// album; everything else keeps its order. `caption` goes on the first photo, or, when
-    /// the queue has no photo, is sent as a text message after the files.
+    /// Upload and send queued items one after another. Album photos are moved together to
+    /// the first photo's position (see `attachments::album_send_order_for`) so they form one
+    /// album; everything else keeps its order. `caption` goes on the first photo or video,
+    /// or, when the queue has neither, is sent as a text message after the files.
     SendAttachments {
         to_id: String,
         is_group: bool,
-        paths: Vec<std::path::PathBuf>,
+        items: Vec<crate::chat::SendAttachmentItem>,
         caption: String,
         original_hd: bool,
     },
@@ -7282,7 +7282,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         WorkerCmd::SendAttachments {
                             to_id,
                             is_group,
-                            paths,
+                            items,
                             caption,
                             original_hd,
                         } => {
@@ -7290,16 +7290,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                let paths = super::attachments::album_send_order(paths);
-                                let total = paths.len();
+                                let items = super::attachments::album_send_order_for(items);
+                                let total = items.len();
                                 // Two or more still photos go out as one album; GIFs, videos
                                 // and files are sent standalone (same split as Zalo Web).
-                                let album_slots = super::attachments::plan_album_slots(&paths);
+                                let album_slots = super::attachments::plan_album_slots_for(&items);
                                 // Only photo sends carry a description; for a queue without
                                 // photos the caption goes out as its own text message.
-                                let caption_idx = paths.iter().position(|p| {
-                                    super::attachments::is_image_path(p)
-                                        || super::attachments::is_video_path(p)
+                                let caption_idx = items.iter().position(|it| {
+                                    matches!(
+                                        super::attachments::effective_send_kind(&it.path, it.kind),
+                                        crate::chat::SendKind::Photo | crate::chat::SendKind::Video
+                                    )
                                 });
                                 let album_id = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -7308,8 +7310,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .to_string();
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
-                                for (idx, path) in paths.into_iter().enumerate() {
-                                    let fname = path
+                                for (idx, item) in items.into_iter().enumerate() {
+                                    let fname = item
+                                        .path
                                         .file_name()
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("tập tin")
@@ -7326,22 +7329,59 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
+                                    let mut send_item = item.clone();
+                                    let mut compressed = None;
+                                    if !original_hd
+                                        && super::attachments::effective_send_kind(
+                                            &item.path,
+                                            item.kind,
+                                        ) == crate::chat::SendKind::Photo
+                                    {
+                                        let source = item.path.clone();
+                                        let item_id = item.id;
+                                        if let Ok(Some((tmp, before, after))) =
+                                            tokio::task::spawn_blocking(move || {
+                                                super::attachments::recompress_non_hd(
+                                                    &source, item_id,
+                                                )
+                                            })
+                                            .await
+                                        {
+                                            send_item.path = tmp;
+                                            compressed = Some((before, after));
+                                        }
+                                    }
                                     let s = session_clone.lock().await.clone();
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
-                                    match crate::chat::send_attachment_in_layout(
+                                    let result = crate::chat::send_attachment_item(
                                         &s,
                                         &to_id,
                                         is_group,
-                                        &path,
+                                        &send_item,
                                         item_caption,
                                         original_hd,
                                         layout.as_ref(),
+                                        None,
                                     )
-                                    .await
-                                    {
-                                        Ok((_resp, cm)) => {
+                                    .await;
+                                    if send_item.path != item.path {
+                                        let temp = send_item.path.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            std::fs::remove_file(temp)
+                                        })
+                                        .await;
+                                    }
+                                    match result {
+                                        Ok((_resp, mut cm)) => {
+                                            if let Some((before, after)) = compressed {
+                                                cm.link_title = Some(format!(
+                                                    "{fname} · nén {} → {}",
+                                                    crate::chat::format_file_size(before),
+                                                    crate::chat::format_file_size(after)
+                                                ));
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id.clone(),
                                                 msg: cm,
