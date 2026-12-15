@@ -6,6 +6,9 @@
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ctdozlite_native_video_ingress::fanout::{
+    VideoAu as FanoutVideoAu, VideoFanout, VideoFanoutRx,
+};
 use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket;
@@ -15,6 +18,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use crate::gui::{CallParticipant, CallVideoAu, GuiEvent, GuiTx};
 
 pub const SAMPLE_RATE: u32 = 16000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
@@ -25,13 +29,87 @@ pub const CAPTURE_TARGET_SAMPLES: usize = FRAME_SAMPLES * 2;
 
 static SELECTED_MIC_DEVICE: Mutex<String> = Mutex::new(String::new());
 static SELECTED_CAMERA_DEVICE: Mutex<String> = Mutex::new(String::new());
+static SELECTED_SPEAKER_DEVICE: Mutex<String> = Mutex::new(String::new());
 static CACHED_DEVICES: Mutex<Option<(Vec<String>, Vec<String>)>> = Mutex::new(None);
+static CACHED_SPEAKER_DEVICES: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
+static SPEAKER_DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
+/// Latest device selection pushed over IPC plus its generation number.
+/// Every media loop applies a generation once, so one request reaches all call legs.
+static CALL_DEVICE_REQUEST: Mutex<(u64, CallDeviceSelection)> = Mutex::new((
+    0,
+    CallDeviceSelection {
+        mic: String::new(),
+        camera: String::new(),
+        speaker: String::new(),
+        gain: 100,
+    },
+));
 static SHARED_CAM_H264: Mutex<(u64, Vec<u8>, Vec<u8>)> = Mutex::new((0, Vec::new(), Vec::new()));
+static CACHED_NATIVE_CAMERAS: Mutex<Option<Vec<ctdozlite_native_video_capture::CameraDevice>>> =
+    Mutex::new(None);
+static NATIVE_CAMERA_CAPTURE_OVERRIDE: Mutex<Option<bool>> = Mutex::new(None);
 static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static CALL_ADAPT_LADDER_ENABLED: AtomicBool = AtomicBool::new(false);
+static CALL_NOISE_SUPPRESSION_ENABLED: AtomicBool = AtomicBool::new(false);
+static VIDEO_TARGET_BPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(750_000);
+static VIDEO_TARGET_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(24);
+
+/// Enable or disable the sender adaptation ladder (default off pending live-call validation).
+pub fn set_call_adaptation_enabled(enabled: bool) {
+    CALL_ADAPT_LADDER_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the sender adaptation ladder is active.
+pub fn call_adaptation_enabled() -> bool {
+    CALL_ADAPT_LADDER_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable RNNoise-style noise suppression on the capture path.
+pub fn set_noise_suppression_enabled(enabled: bool) {
+    CALL_NOISE_SUPPRESSION_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether noise suppression runs before Opus encode.
+pub fn noise_suppression_enabled() -> bool {
+    CALL_NOISE_SUPPRESSION_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Current outbound video bitrate target in bits/s (set by the adaptation ladder).
+pub fn video_target_bps() -> u32 {
+    VIDEO_TARGET_BPS.load(Ordering::Relaxed)
+}
+
+/// Current outbound video frame rate target (set by the adaptation ladder).
+pub fn video_target_fps() -> u32 {
+    VIDEO_TARGET_FPS.load(Ordering::Relaxed)
+}
+
+fn set_video_target_bps(bps: u32) {
+    VIDEO_TARGET_BPS.store(bps.max(100_000), Ordering::Relaxed);
+}
+
+fn set_video_target_fps(fps: u32) {
+    VIDEO_TARGET_FPS.store(fps.clamp(1, 30), Ordering::Relaxed);
+}
+
+/// Reset outbound video targets to the level-0 profile values at media-loop start.
+///
+/// A previous call on the ladder-on path may have stepped the process-wide
+/// atomics down (for example 300 kbit/s at 12 fps) while `applied_profile`
+/// for the new loop is freshly level 0; without this reset the encoder
+/// would keep the stale targets and the in-loop ladder-off branch, which is
+/// guarded on `applied_profile.level != 0`, would never correct them. In a
+/// fresh process the atomics already hold these level-0 values, so the
+/// reset is a no-op there and the ladder-off path stays unchanged.
+fn reset_video_targets_to_level0() {
+    let profile = SenderProfile::for_level(0);
+    set_video_target_fps(profile.video_fps);
+    set_video_target_bps(profile.video_bps);
+}
 
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).
 pub fn set_mic_gain_percent(pct: u32) {
@@ -56,6 +134,153 @@ pub fn set_mic_level_from_peak(peak: f32) {
 /// Whether remote peer audio is currently above the speaking threshold.
 pub fn is_remote_speaking() -> bool {
     REMOTE_AUDIO_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Per-SSRC media activity of one remote group-call participant.
+#[derive(Default, Clone)]
+struct ParticipantActivity {
+    level_permille: u16,
+    last_audio: Option<std::time::Instant>,
+    last_video: Option<std::time::Instant>,
+}
+
+/// Group-call member identity by SSRC (the low 32 bits of the member uid):
+/// `(uid, display name)`. Filled by the call engine, read when reporting.
+///
+/// The media loop cannot refresh this map from a room update: the
+/// `CMD_ZAVI_ROOM_UPDATED` payload parsed in the media loop is only a sequence
+/// of 4-byte LE ids (also truncated to the same 32 bits the SSRC key uses),
+/// with no display names and no wider uid string. Partners who join after
+/// call setup therefore stay unmapped here instead of receiving a fabricated
+/// uid derived from the truncated id. Resolving the SSRC-as-uid placeholder
+/// emitted by `participant_snapshot` to a full uid/name is left to the
+/// GUI/bridge side, which owns the profile and roster data media lacks.
+static PARTICIPANT_NAMES: Mutex<BTreeMap<u32, (String, String)>> = Mutex::new(BTreeMap::new());
+/// Live per-SSRC media activity observed on the RTP streams.
+static PARTICIPANTS: Mutex<BTreeMap<u32, ParticipantActivity>> = Mutex::new(BTreeMap::new());
+/// Whether participant reporting is on: armed per group call, off otherwise,
+/// so one-to-one calls never populate the roster.
+static PARTICIPANTS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// A participant with no audio or video for this long is considered gone.
+const PARTICIPANT_ACTIVE_WINDOW: Duration = Duration::from_secs(15);
+/// Decoded audio newer than this counts as speaking.
+const PARTICIPANT_SPEAKING_WINDOW: Duration = Duration::from_millis(400);
+/// Peak level (permille) above which decoded audio counts as speaking.
+const PARTICIPANT_SPEAKING_PERMILLE: u16 = 20;
+/// Video packets newer than this mark the participant as sending video,
+/// matching the frozen-texture timeout used by the video path.
+const PARTICIPANT_VIDEO_WINDOW: Duration = Duration::from_millis(1800);
+
+/// Replace the group-call member roster (`(uid, display name)` pairs) and
+/// arm participant reporting for the call that just started.
+pub fn set_group_participants(members: &[(String, String)]) {
+    {
+        let Ok(mut names) = PARTICIPANT_NAMES.lock() else {
+            return;
+        };
+        names.clear();
+        for (uid, name) in members {
+            let ssrc = crate::call::uid_str_to_u32(uid);
+            if ssrc == 0 || uid.trim().is_empty() {
+                continue;
+            }
+            names.insert(ssrc, (uid.trim().to_string(), name.trim().to_string()));
+        }
+    }
+    if let Ok(mut activity) = PARTICIPANTS.lock() {
+        activity.clear();
+    }
+    PARTICIPANTS_ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Drop the group-call roster and stop participant reporting (call ended).
+pub fn clear_group_participants() {
+    PARTICIPANTS_ARMED.store(false, Ordering::Relaxed);
+    if let Ok(mut names) = PARTICIPANT_NAMES.lock() {
+        names.clear();
+    }
+    if let Ok(mut activity) = PARTICIPANTS.lock() {
+        activity.clear();
+    }
+}
+
+fn note_participant_audio(ssrc: u32, peak: f32) {
+    if ssrc == 0 || !PARTICIPANTS_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut map) = PARTICIPANTS.lock() {
+        let entry = map.entry(ssrc).or_default();
+        entry.level_permille = (peak.clamp(0.0, 1.0) * 1000.0) as u16;
+        entry.last_audio = Some(std::time::Instant::now());
+    }
+}
+
+fn note_participant_video(ssrc: u32) {
+    if ssrc == 0 || !PARTICIPANTS_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut map) = PARTICIPANTS.lock() {
+        map.entry(ssrc).or_default().last_video = Some(std::time::Instant::now());
+    }
+}
+
+/// Snapshot of the live group-call roster for the GUI, keyed by uid.
+///
+/// A participant absent from `PARTICIPANT_NAMES` is reported with its SSRC
+/// decimal string as `uid` and an empty name placeholder; see the
+/// `PARTICIPANT_NAMES` contract for why the media loop cannot resolve that
+/// placeholder itself and which side owns the resolution.
+fn participant_snapshot() -> Vec<CallParticipant> {
+    let mut observed: Vec<(u32, CallParticipant)> = Vec::new();
+    match PARTICIPANTS.lock() {
+        Ok(map) => {
+            for (ssrc, a) in map.iter() {
+                let latest = a.last_audio.into_iter().chain(a.last_video).max();
+                if latest
+                    .map(|t| t.elapsed() >= PARTICIPANT_ACTIVE_WINDOW)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                observed.push((
+                    *ssrc,
+                    CallParticipant {
+                        uid: String::new(),
+                        name: String::new(),
+                        speaking: a
+                            .last_audio
+                            .map(|t| {
+                                t.elapsed() < PARTICIPANT_SPEAKING_WINDOW
+                                    && a.level_permille >= PARTICIPANT_SPEAKING_PERMILLE
+                            })
+                            .unwrap_or(false),
+                        has_video: a
+                            .last_video
+                            .map(|t| t.elapsed() < PARTICIPANT_VIDEO_WINDOW)
+                            .unwrap_or(false),
+                    },
+                ));
+            }
+        }
+        Err(_) => return Vec::new(),
+    }
+    let names: BTreeMap<u32, (String, String)> = PARTICIPANT_NAMES
+        .lock()
+        .map(|n| n.clone())
+        .unwrap_or_default();
+    observed
+        .into_iter()
+        .map(|(ssrc, mut participant)| {
+            if let Some((uid, name)) = names.get(&ssrc) {
+                participant.uid = uid.clone();
+                participant.name = name.clone();
+            } else {
+                participant.uid = ssrc.to_string();
+            }
+            participant
+        })
+        .collect()
 }
 
 /// Filter out infrared/Windows Hello depth cameras and virtual audio monitor loopbacks.
@@ -91,6 +316,192 @@ pub fn selected_camera_device() -> String {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+/// Select the speaker (audio output) device used for call playback (`""` = system default).
+pub fn set_selected_speaker_device(name: &str) {
+    if let Ok(mut g) = SELECTED_SPEAKER_DEVICE.lock() {
+        *g = name.trim().to_string();
+    }
+}
+
+/// Currently selected speaker (audio output) device (`""` = system default).
+pub fn selected_speaker_device() -> String {
+    SELECTED_SPEAKER_DEVICE
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Device selection pushed from the GUI to the daemon: mic/camera/speaker names
+/// (`""` = system default) and microphone gain in percent (`0..=200`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallDeviceSelection {
+    pub mic: String,
+    pub camera: String,
+    pub speaker: String,
+    pub gain: u32,
+}
+
+/// Apply a GUI device selection: update the shared device globals and publish a new
+/// request generation that every running media loop picks up exactly once.
+pub fn apply_call_devices(mut sel: CallDeviceSelection) {
+    sel.gain = sel.gain.min(200);
+    set_mic_gain_percent(sel.gain);
+    set_selected_mic_device(&sel.mic);
+    set_selected_camera_device(&sel.camera);
+    set_selected_speaker_device(&sel.speaker);
+    if let Ok(mut g) = CALL_DEVICE_REQUEST.lock() {
+        g.0 = g.0.wrapping_add(1);
+        g.1 = sel;
+    }
+}
+
+/// Generation of the latest published device request.
+pub fn call_device_generation() -> u64 {
+    CALL_DEVICE_REQUEST.lock().map(|g| g.0).unwrap_or(0)
+}
+
+/// Return the pending device request when it is newer than `applied`.
+pub fn take_call_device_request(applied: u64) -> Option<(u64, CallDeviceSelection)> {
+    let g = CALL_DEVICE_REQUEST.lock().ok()?;
+    if g.0 > applied {
+        Some((g.0, g.1.clone()))
+    } else {
+        None
+    }
+}
+
+fn probe_speaker_devices_sync() -> Vec<String> {
+    let mut speakers = Vec::new();
+    let host = cpal::default_host();
+    if let Ok(devs) = host.output_devices() {
+        for d in devs {
+            if let Ok(name) = d.name() {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() && !speakers.contains(&trimmed) {
+                    speakers.push(trimmed);
+                }
+            }
+        }
+    }
+    speakers
+}
+
+/// Return cached speaker (audio output) device names, scanning in the background when
+/// the cache is cold or `refresh` is set. Never blocks the UI thread.
+pub fn list_speaker_devices_nonblocking(refresh: bool) -> (Vec<String>, bool) {
+    let cached = CACHED_SPEAKER_DEVICES.lock().ok().and_then(|g| g.clone());
+    if let (false, Some(list)) = (refresh, cached.clone()) {
+        return (list, SPEAKER_DEVICES_SCANNING.load(Ordering::Acquire));
+    }
+    let list = cached.unwrap_or_default();
+    if SPEAKER_DEVICES_SCANNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let spawned = thread::Builder::new()
+            .name("speaker-device-scan".into())
+            .spawn(|| {
+                struct ScanResetGuard;
+                impl Drop for ScanResetGuard {
+                    fn drop(&mut self) {
+                        SPEAKER_DEVICES_SCANNING.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _guard = ScanResetGuard;
+                let list = probe_speaker_devices_sync();
+                if let Ok(mut g) = CACHED_SPEAKER_DEVICES.lock() {
+                    *g = Some(list);
+                }
+            });
+        if spawned.is_err() {
+            SPEAKER_DEVICES_SCANNING.store(false, Ordering::SeqCst);
+        }
+    }
+    (list, SPEAKER_DEVICES_SCANNING.load(Ordering::Acquire))
+}
+
+/// Parse the `CTDOZLITE_NATIVE_CAMERA` fallback flag.
+///
+/// Only `1`, `true`, and `native` (case-insensitive) select the native
+/// capture path. Every other value, including unset, empty, `0`, `false`,
+/// and `ffmpeg`, keeps the existing FFmpeg capture path for this release.
+pub fn parse_native_camera_capture_setting(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "native")
+    )
+}
+
+/// Whether outbound video uses native camera capture plus `VideoEncoder`
+/// instead of the FFmpeg `spawn_camera_capture_thread` path.
+///
+/// An explicit [`set_native_camera_capture_enabled`] override wins; otherwise
+/// `CTDOZLITE_NATIVE_CAMERA` is read. The default is the FFmpeg path, so the
+/// native path stays opt-in for this release.
+pub fn native_camera_capture_enabled() -> bool {
+    if let Ok(guard) = NATIVE_CAMERA_CAPTURE_OVERRIDE.lock() {
+        if let Some(enabled) = *guard {
+            return enabled;
+        }
+    }
+    parse_native_camera_capture_setting(
+        std::env::var("CTDOZLITE_NATIVE_CAMERA").ok().as_deref(),
+    )
+}
+
+/// Override the native-capture fallback flag in-process; `None` clears the
+/// override and returns selection to `CTDOZLITE_NATIVE_CAMERA`.
+pub fn set_native_camera_capture_enabled(enabled: Option<bool>) {
+    if let Ok(mut guard) = NATIVE_CAMERA_CAPTURE_OVERRIDE.lock() {
+        *guard = enabled;
+    }
+}
+
+/// Dispatch the native-camera helper entrypoint before normal application startup.
+///
+/// `args` is the full process argument list, including `argv[0]`. A `true`
+/// return means helper work finished and the caller must exit successfully
+/// instead of starting the GUI or daemon.
+///
+/// # Errors
+/// Returns an error when a helper invocation fails; the caller must exit with
+/// a failure status and report it.
+pub fn run_camera_helper_if_requested(args: &[String]) -> anyhow::Result<bool> {
+    ctdozlite_native_video_capture::run_helper_if_requested(args)
+}
+
+/// Snapshot of the last successful native camera discovery, if any.
+pub fn cached_native_cameras() -> Vec<ctdozlite_native_video_capture::CameraDevice> {
+    CACHED_NATIVE_CAMERAS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+fn cache_native_cameras(devices: &[ctdozlite_native_video_capture::CameraDevice]) {
+    if let Ok(mut guard) = CACHED_NATIVE_CAMERAS.lock() {
+        *guard = Some(devices.to_vec());
+    }
+}
+
+/// Resolve a stored camera selection to a native device id.
+///
+/// Accepts an exact native id, a combined `"<label> [<id>]"` display string
+/// as shown in the device list, or an unambiguous legacy display name.
+fn resolve_native_camera_id(
+    devices: &[ctdozlite_native_video_capture::CameraDevice],
+    selection: &str,
+) -> anyhow::Result<String> {
+    if let Some(device) = devices
+        .iter()
+        .find(|device| format!("{} [{}]", device.label, device.id) == selection)
+    {
+        return Ok(device.id.clone());
+    }
+    ctdozlite_native_video_capture::resolve_device(devices, selection)
 }
 
 static VERIFIED_FFMPEG_EXE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -414,7 +825,27 @@ fn probe_media_devices_sync() -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    let cams = enumerate_ffmpeg_cameras();
+    let cams = if native_camera_capture_enabled() {
+        match ctdozlite_native_video_capture::list_devices() {
+            Ok(devices) => {
+                cache_native_cameras(&devices);
+                devices
+                    .iter()
+                    .filter(|device| !is_ignored_virtual_or_ir_device(&device.label))
+                    .map(|device| format!("{} [{}]", device.label, device.id))
+                    .collect()
+            }
+            Err(error) => {
+                crate::voip_log::line(
+                    "VCAM",
+                    format!("native camera discovery failed, falling back to ffmpeg enumeration: {error}"),
+                );
+                enumerate_ffmpeg_cameras()
+            }
+        }
+    } else {
+        enumerate_ffmpeg_cameras()
+    };
     (mics, cams)
 }
 /// Return cached `(mic_devices, camera_devices)` or enumerate once (with `refresh=true` to rescan).
@@ -621,7 +1052,7 @@ impl MediaHandle {
         udp_rtcp_sock: Option<Arc<tokio::net::UdpSocket>>,
         local_port: u16,
         is_video: bool,
-        gui_tx: Option<crate::gui::GuiTx>,
+        gui_tx: Option<GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -1047,6 +1478,322 @@ fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
     }
 }
 
+const NS_FFT_SIZE: usize = 512;
+const NS_HOP: usize = NS_FFT_SIZE / 2;
+const NS_GAIN_FLOOR: f32 = 0.10;
+
+#[derive(Clone, Copy, Default)]
+struct NsComplex {
+    re: f32,
+    im: f32,
+}
+
+fn ns_fft(buf: &mut [NsComplex], inverse: bool) {
+    let n = buf.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * std::f64::consts::TAU / len as f64;
+        let (wr, wi) = (ang.cos() as f32, ang.sin() as f32);
+        let mut i = 0;
+        while i < n {
+            let (mut cr, mut ci) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let a = buf[i + k];
+                let b = buf[i + k + len / 2];
+                let tr = b.re * cr - b.im * ci;
+                let ti = b.re * ci + b.im * cr;
+                buf[i + k] = NsComplex {
+                    re: a.re + tr,
+                    im: a.im + ti,
+                };
+                buf[i + k + len / 2] = NsComplex {
+                    re: a.re - tr,
+                    im: a.im - ti,
+                };
+                let next_cr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next_cr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        for c in buf.iter_mut() {
+            c.re /= n as f32;
+            c.im /= n as f32;
+        }
+    }
+}
+
+/// RNNoise-style spectral noise suppressor for the capture path: per-bin minimum-tracked
+/// noise floor plus an oversubtracted Wiener gain, 50% overlap-add on 512-point FFT hops.
+pub struct NoiseSuppressor {
+    window: Vec<f32>,
+    input_queue: VecDeque<f32>,
+    output_queue: VecDeque<f32>,
+    smooth_power: Vec<f32>,
+    noise_psd: Vec<f32>,
+    gains: Vec<f32>,
+    overlap: Vec<f32>,
+    primed: bool,
+}
+
+impl Default for NoiseSuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoiseSuppressor {
+    pub fn new() -> Self {
+        let window = (0..NS_FFT_SIZE)
+            .map(|i| {
+                let hann = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / NS_FFT_SIZE as f32).cos();
+                hann.max(0.0).sqrt()
+            })
+            .collect();
+        Self {
+            window,
+            input_queue: VecDeque::with_capacity(NS_FFT_SIZE * 2),
+            output_queue: VecDeque::with_capacity(NS_FFT_SIZE * 2),
+            smooth_power: vec![0.0; NS_FFT_SIZE / 2 + 1],
+            noise_psd: vec![0.0; NS_FFT_SIZE / 2 + 1],
+            gains: vec![1.0; NS_FFT_SIZE / 2 + 1],
+            overlap: vec![0.0; NS_HOP],
+            primed: false,
+        }
+    }
+
+    /// Suppress background noise in `samples` in place (16 kHz mono, any length).
+    pub fn process(&mut self, samples: &mut [f32]) {
+        for s in samples.iter() {
+            self.input_queue.push_back(*s);
+        }
+        let mut buf = vec![NsComplex::default(); NS_FFT_SIZE];
+        while self.input_queue.len() >= NS_HOP {
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let x = self.input_queue.get(i).copied().unwrap_or(0.0);
+                *slot = NsComplex {
+                    re: x * self.window[i],
+                    im: 0.0,
+                };
+            }
+            ns_fft(&mut buf, false);
+            for (k, slot) in buf.iter().take(NS_FFT_SIZE / 2 + 1).enumerate() {
+                let power = slot.re * slot.re + slot.im * slot.im;
+                if !self.primed {
+                    self.smooth_power[k] = power;
+                    self.noise_psd[k] = power;
+                } else {
+                    self.smooth_power[k] = 0.8 * self.smooth_power[k] + 0.2 * power;
+                    if self.smooth_power[k] < self.noise_psd[k] {
+                        self.noise_psd[k] = self.smooth_power[k];
+                    } else {
+                        self.noise_psd[k] = (self.noise_psd[k] * 1.0002).min(self.smooth_power[k]);
+                    }
+                }
+                let snr = power / (self.noise_psd[k] + 1e-20);
+                let target = (1.0 - 1.8 / snr.max(1.0)).clamp(NS_GAIN_FLOOR, 1.0);
+                self.gains[k] = 0.5 * self.gains[k] + 0.5 * target;
+            }
+            self.primed = true;
+            for (k, slot) in buf.iter_mut().enumerate() {
+                let mirror = if k <= NS_FFT_SIZE / 2 {
+                    k
+                } else {
+                    NS_FFT_SIZE - k
+                };
+                slot.re *= self.gains[mirror];
+                slot.im *= self.gains[mirror];
+            }
+            ns_fft(&mut buf, true);
+            for i in 0..NS_HOP {
+                self.output_queue
+                    .push_back(self.overlap[i] + buf[i].re * self.window[i]);
+                self.overlap[i] = buf[NS_HOP + i].re * self.window[NS_HOP + i];
+            }
+            for _ in 0..NS_HOP {
+                self.input_queue.pop_front();
+            }
+        }
+        for s in samples.iter_mut() {
+            *s = self.output_queue.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
+/// One RTCP interval of sender-side link quality, in the units the adaptation ladder consumes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SenderQualitySample {
+    pub loss_fraction: f32,
+    pub jitter_ms: f32,
+    pub remb_bps: Option<u32>,
+}
+
+/// Effective sender parameters chosen by the adaptation ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderProfile {
+    pub level: u8,
+    pub opus_bps: u32,
+    pub video_fps: u32,
+    pub video_bps: u32,
+    pub video_tx: bool,
+}
+
+/// The three Opus rates the ladder steps through: 24k -> 16k -> 8k.
+pub const ADAPT_OPUS_STEPS_BPS: [u32; 3] = [24_000, 16_000, 8_000];
+
+impl SenderProfile {
+    /// Profile for ladder level 0 (full quality) through 3 (video TX stopped, audio keeps flowing).
+    pub fn for_level(level: u8) -> Self {
+        match level.min(3) {
+            0 => Self {
+                level: 0,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[0],
+                video_fps: 24,
+                video_bps: 750_000,
+                video_tx: true,
+            },
+            1 => Self {
+                level: 1,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[1],
+                video_fps: 18,
+                video_bps: 500_000,
+                video_tx: true,
+            },
+            2 => Self {
+                level: 2,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[2],
+                video_fps: 12,
+                video_bps: 300_000,
+                video_tx: true,
+            },
+            _ => Self {
+                level: 3,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[2],
+                video_fps: 12,
+                video_bps: 300_000,
+                video_tx: false,
+            },
+        }
+    }
+}
+
+const ADAPT_DOWN_LOSS: f32 = 0.08;
+const ADAPT_DOWN_JITTER_MS: f32 = 80.0;
+const ADAPT_DOWN_HOLD: Duration = Duration::from_secs(2);
+const ADAPT_VIDEO_CUT_LOSS: f32 = 0.40;
+const ADAPT_VIDEO_CUT_HOLD: Duration = Duration::from_secs(3);
+const ADAPT_UP_LOSS: f32 = 0.02;
+const ADAPT_UP_JITTER_MS: f32 = 30.0;
+const ADAPT_UP_HOLD: Duration = Duration::from_secs(12);
+const ADAPT_MIN_DWELL: Duration = Duration::from_secs(5);
+
+/// Hysteretic sender adaptation ladder: sustained loss/jitter steps quality down,
+/// sustained clean intervals step it back up one level at a time.
+#[derive(Debug, Clone)]
+pub struct SenderAdaptation {
+    profile: SenderProfile,
+    since_step: Duration,
+    pressure_since: Option<Duration>,
+    high_loss_since: Option<Duration>,
+    clean_since: Option<Duration>,
+}
+
+impl Default for SenderAdaptation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SenderAdaptation {
+    pub fn new() -> Self {
+        Self {
+            profile: SenderProfile::for_level(0),
+            since_step: Duration::ZERO,
+            pressure_since: None,
+            high_loss_since: None,
+            clean_since: None,
+        }
+    }
+
+    /// Current sender profile (level 0 until a sustained-pressure sample steps it down).
+    pub fn profile(&self) -> SenderProfile {
+        self.profile
+    }
+
+    /// Feed one RTCP-interval sample taken at `now` (time since call start) and return the new profile.
+    pub fn observe(&mut self, sample: &SenderQualitySample, now: Duration) -> SenderProfile {
+        let loss = sample.loss_fraction.clamp(0.0, 1.0);
+        let jitter = sample.jitter_ms.max(0.0);
+        let low_remb = sample.remb_bps.map(|b| b < 200_000).unwrap_or(false);
+        let comfortable_remb = sample.remb_bps.map(|b| b >= 400_000).unwrap_or(true);
+        let pressured = loss >= ADAPT_DOWN_LOSS || jitter >= ADAPT_DOWN_JITTER_MS || low_remb;
+        let high_loss = loss >= ADAPT_VIDEO_CUT_LOSS;
+        if pressured {
+            self.pressure_since.get_or_insert(now);
+            self.clean_since = None;
+        } else {
+            self.pressure_since = None;
+        }
+        if high_loss {
+            self.high_loss_since.get_or_insert(now);
+        } else {
+            self.high_loss_since = None;
+        }
+        let dwell_ok = now.saturating_sub(self.since_step) >= ADAPT_MIN_DWELL;
+        if self.profile.level < 3 && dwell_ok {
+            if let Some(hs) = self.high_loss_since {
+                if now.saturating_sub(hs) >= ADAPT_VIDEO_CUT_HOLD {
+                    self.step_to(3, now);
+                    return self.profile;
+                }
+            }
+        }
+        if dwell_ok && self.profile.level < 3 {
+            if let Some(ps) = self.pressure_since {
+                if now.saturating_sub(ps) >= ADAPT_DOWN_HOLD {
+                    self.step_to(self.profile.level + 1, now);
+                    return self.profile;
+                }
+            }
+        }
+        if self.profile.level > 0
+            && !pressured
+            && loss < ADAPT_UP_LOSS
+            && jitter < ADAPT_UP_JITTER_MS
+            && comfortable_remb
+        {
+            let cs = *self.clean_since.get_or_insert(now);
+            if now.saturating_sub(cs) >= ADAPT_UP_HOLD && dwell_ok {
+                self.step_to(self.profile.level - 1, now);
+            }
+        }
+        self.profile
+    }
+
+    fn step_to(&mut self, level: u8, now: Duration) {
+        self.profile = SenderProfile::for_level(level);
+        self.since_step = now;
+        self.pressure_since = None;
+        self.clean_since = None;
+    }
+}
+
 /// True if a raw relay-framed datagram is RTCP (PT 200..=207) containing a PLI or FIR.
 
 const VIDEO_PT: u8 = 97;
@@ -1064,70 +1811,10 @@ const ZALO_FRAG_INDICATOR: u8 = 0x1C;
 /// Max RTP payload per packet (2-byte fragment header included). Peer packets reached 1212; 1200 is the
 /// threshold that reproduces its split sizes. Whether the relay/peer accepts it from us is unverified.
 const RTP_MAX_PAYLOAD: usize = 1140;
-const VIDEO_IDR_INTERVAL_FRAMES: u32 = 24;
 /// Target outbound video frame interval (~24 fps) in milliseconds.
 pub const VIDEO_TX_INTERVAL_MS: u64 = 41;
 /// Receiver-estimated max video bitrate advertised via RTCP REMB.
 pub const VIDEO_REMB_BITRATE_BPS: u32 = 2_500_000;
-
-/// Valid libx264-encoded H.264 Constrained Baseline (320x240, 15 fps) SPS/PPS/IDR/P-slice NAL units
-const H264_SPS: &[u8] = &[
-    0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x05, 0x07, 0xEC, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00,
-    0x00, 0x07, 0x83, 0xC5, 0x8B, 0xA8,
-];
-const H264_PPS: &[u8] = &[0x68, 0xCE, 0x0F, 0x2C, 0x80];
-const H264_IDR: &[u8] = &[
-    0x65, 0x88, 0x84, 0x5C, 0x46, 0x28, 0x00, 0x08, 0x6C, 0xC7, 0x00, 0x02, 0x51, 0xC0, 0x19, 0x39,
-    0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39,
-    0x39, 0x3A, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBC,
-];
-const H264_IDR_ALT: &[u8] = &[
-    0x65, 0x88, 0x82, 0x1F, 0x11, 0x8A, 0x00, 0x02, 0x22, 0xF1, 0xC0, 0x00, 0xB4, 0x70, 0x01, 0x93,
-    0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93,
-    0x93, 0x93, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xC0,
-];
-const H264_PSLICES: [&[u8]; 14] = [
-    &[0x41, 0x9A, 0x21, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0x41, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0x61, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0x81, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0xA1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0xC1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0xE1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x01, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x21, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x41, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x61, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x81, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0xA1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0xC1, 0x70, 0x09, 0x6C],
-];
 
 /// Build a 12-byte-header RTP v2 packet with RFC 5285 1-byte header extension ID 5 (TWCC).
 pub fn build_rtp_packet_with_twcc(
@@ -1261,16 +1948,6 @@ fn build_group_video_rtp_packet(
     p
 }
 
-/// Concatenate NAL units (no start code) into one Annex-B access unit.
-fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
-    let mut v = Vec::new();
-    for n in nals {
-        v.extend_from_slice(&[0, 0, 0, 1]);
-        v.extend_from_slice(n);
-    }
-    v
-}
-
 /// True if the Annex-B access unit contains a NAL unit whose type is in `types`.
 fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
     let mut i = 0usize;
@@ -1290,6 +1967,25 @@ fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
 /// True if the Annex-B access unit contains an IDR slice (NAL type 5).
 fn au_has_idr(au: &[u8]) -> bool {
     au_has_nal_type(au, &[5])
+}
+
+/// Gate outbound video to live capture access units.
+///
+/// Nothing passes until the first live IDR of a camera-enabled period; after
+/// that, delta units pass too. A stalled camera therefore sends no video, and
+/// no synthetic access unit is ever produced here.
+fn next_outbound_video_au(
+    live_au: Option<Vec<u8>>,
+    sent_first_live_idr: &mut bool,
+) -> Option<Vec<u8>> {
+    match live_au {
+        Some(au) if au_has_idr(&au) => {
+            *sent_first_live_idr = true;
+            Some(au)
+        }
+        Some(au) if *sent_first_live_idr => Some(au),
+        _ => None,
+    }
 }
 
 /// Bounded FIFO queue for outbound H.264 Annex-B access units that never drops P-frames
@@ -1406,13 +2102,48 @@ pub fn push_video_rtp_to_ingress(
     marker: bool,
     payload: &[u8],
 ) -> bool {
+    push_video_rtp_to_ingress_tapped(ingress, queue, None, seq, ts, marker, payload)
+}
+
+/// Tap destination for assembled peer video: fanout, stream key and the
+/// per-stream access-unit counter carried to the remote viewer.
+type VideoAuTap<'a> = Option<(&'a VideoFanout, &'a str, &'a mut u32)>;
+
+/// As [`push_video_rtp_to_ingress`], also publishing every assembled unit
+/// (including a post-loss recovery unit) to the encoded-AU fanout.
+pub fn push_video_rtp_to_ingress_tapped(
+    ingress: &mut ctdozlite_native_video_ingress::ingress::VideoIngress,
+    queue: &ctdozlite_native_video_ingress::decode_queue::DecodeQueue,
+    mut tap: VideoAuTap<'_>,
+    seq: u16,
+    ts: u32,
+    marker: bool,
+    payload: &[u8],
+) -> bool {
+    fn publish(tap: &mut VideoAuTap<'_>, au: &[u8], ts: u32) {
+        if let Some((fanout, stream_key, au_seq)) = tap {
+            let keyframe = au_has_idr(au);
+            fanout.publish(FanoutVideoAu {
+                stream_key: (*stream_key).to_string(),
+                data: Arc::new(au.to_vec()),
+                keyframe,
+                seq: **au_seq,
+                ts,
+            });
+            **au_seq = (**au_seq).wrapping_add(1);
+        }
+    }
     match ingress.push(seq, ts, marker, payload) {
-        Ok(Some(au)) => !queue.push(au),
+        Ok(Some(au)) => {
+            publish(&mut tap, &au, ts);
+            !queue.push(au)
+        }
         Ok(None) => false,
         Err(_) => {
             queue.reset();
             ingress.reset();
             if let Ok(Some(recovery_au)) = ingress.push(seq, ts, marker, payload) {
+                publish(&mut tap, &recovery_au, ts);
                 let _ = queue.push(recovery_au);
             }
             true
@@ -1426,6 +2157,8 @@ struct ExtraVideoStream {
     ingress: ctdozlite_native_video_ingress::ingress::VideoIngress,
     queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
     last_rx: Option<std::time::Instant>,
+    /// Per-stream access-unit counter carried to the remote viewer.
+    au_seq: u32,
 }
 
 /// Middle 32 bits of the NTP timestamp of the first Sender Report in a (compound) RTCP packet (the `LSR`
@@ -1969,14 +2702,45 @@ pub fn build_camera_ffmpeg_output_args() -> &'static [&'static str] {
     ]
 }
 
+/// Camera encoder args for a ladder-selected bitrate; `750_000` keeps the base defaults.
+pub fn build_camera_ffmpeg_output_args_for_bitrate(bps: u32) -> Vec<String> {
+    let mut args: Vec<String> = build_camera_ffmpeg_output_args()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if bps == 750_000 {
+        return args;
+    }
+    let bps = bps.clamp(100_000, 2_000_000);
+    let kbps = bps / 1000;
+    let maxrate = kbps + kbps / 4;
+    let bufsize = (kbps / 2).max(100);
+    for i in 0..args.len().saturating_sub(1) {
+        match args[i].as_str() {
+            "-b:v" => args[i + 1] = format!("{kbps}k"),
+            "-maxrate" => args[i + 1] = format!("{maxrate}k"),
+            "-bufsize" => args[i + 1] = format!("{bufsize}k"),
+            _ => {}
+        }
+    }
+    args
+}
+
 /// Spawn a background webcam capture thread via `ffmpeg -f dshow` (on Windows) that encodes live 320x240 15fps
 /// Constrained Baseline H.264 access units for RTP transmission AND decodes a local PIP preview for the call window.
+///
+/// The last device that produced an access unit is remembered per thread: when
+/// a newly selected device cannot be resolved, fails to spawn, or produces
+/// zero bytes, capture falls back to that proven device instead of the first
+/// enumerated camera. A pending `want_keyframe` observed between reads
+/// restarts the child so the next access unit is an IDR; the blocking read
+/// means the restart takes effect at the next read return, not mid-stall.
 fn spawn_camera_capture_thread(
     stop: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
     want_keyframe: Arc<AtomicBool>,
     cam_au_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     thread::spawn(move || {
@@ -1984,8 +2748,10 @@ fn spawn_camera_capture_thread(
         use std::process::Stdio;
 
         let mut current_dev = String::new();
+        let mut current_bps = 0u32;
         let mut child_opt: Option<std::process::Child> = None;
         let mut failed_devs: Vec<String> = Vec::new();
+        let mut last_good_dev = String::new();
         let mut read_buf = [0u8; 8192];
         let mut stream_acc: Vec<u8> = Vec::with_capacity(65536);
         let mut warned_missing = false;
@@ -2010,6 +2776,18 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
+            if child_opt.is_some() && want_keyframe.swap(false, Ordering::Relaxed) {
+                if let Some(mut c) = child_opt.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                stream_acc.clear();
+                crate::voip_log::line(
+                    "VCAM",
+                    format!("webcam restart for keyframe request: {current_dev}"),
+                );
+            }
+
             if !is_ffmpeg_available() {
                 if !warned_missing {
                     warned_missing = true;
@@ -2018,7 +2796,7 @@ fn spawn_camera_capture_thread(
                         "ffmpeg not found in PATH or standard install dirs; camera capture unavailable",
                     );
                     if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                        let _ = gtx.send(GuiEvent::StatusUpdate(
                             "⚠️ Không tìm thấy ffmpeg trong PATH để bật Camera (cài bằng: winget install Gyan.FFmpeg)".into(),
                         ));
                     }
@@ -2037,14 +2815,28 @@ fn spawn_camera_capture_thread(
                     refreshed_empty_cams = true;
                     cams = list_media_devices(true).1;
                 }
-                resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default()
+                let resolved =
+                    resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default();
+                let sel_trimmed = sel.trim();
+                if !last_good_dev.is_empty()
+                    && !sel_trimmed.is_empty()
+                    && sel_trimmed != last_good_dev
+                    && !failed_devs.contains(&last_good_dev)
+                    && (failed_devs.iter().any(|f| f == sel_trimmed)
+                        || (!cams.is_empty() && !cams.iter().any(|c| c == sel_trimmed)))
+                    && (cams.is_empty() || cams.iter().any(|c| c == &last_good_dev))
+                {
+                    last_good_dev.clone()
+                } else {
+                    resolved
+                }
             };
             if desired.is_empty() {
                 if !warned_missing {
                     warned_missing = true;
                     crate::voip_log::line("VCAM", "no available camera device found");
                     if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                        let _ = gtx.send(GuiEvent::StatusUpdate(
                             "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
                         ));
                     }
@@ -2056,12 +2848,14 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
-            if child_opt.is_none() || current_dev != desired {
+            let target_bps = video_target_bps();
+            if child_opt.is_none() || current_dev != desired || current_bps != target_bps {
                 if let Some(mut c) = child_opt.take() {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
                 current_dev = desired.clone();
+                current_bps = target_bps;
                 stream_acc.clear();
 
                 let mut cmd = ffmpeg_command();
@@ -2086,7 +2880,7 @@ fn spawn_camera_capture_thread(
                 ]);
                 #[cfg(target_os = "linux")]
                 cmd.args(["-f", "v4l2", "-i", &current_dev]);
-                cmd.args(build_camera_ffmpeg_output_args())
+                cmd.args(build_camera_ffmpeg_output_args_for_bitrate(current_bps))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -2107,6 +2901,14 @@ fn spawn_camera_capture_thread(
                             "VCAM",
                             format!("webcam spawn failed ({current_dev}): {e}"),
                         );
+                        if let Some(ref gtx) = gui_tx {
+                            let _ = gtx.send(GuiEvent::StatusUpdate(
+                                "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
+                            ));
+                        }
+                        if let Some(ref ctx) = egui_ctx {
+                            ctx.request_repaint();
+                        }
                         if !current_dev.is_empty() && !failed_devs.contains(&current_dev) {
                             failed_devs.push(current_dev.clone());
                         }
@@ -2138,6 +2940,17 @@ fn spawn_camera_capture_thread(
                                 "webcam device produced 0 bytes (exit={status:?}), marking failed: {current_dev}"
                             ),
                         );
+                        if let Some(ref gtx) = gui_tx {
+                            let _ = gtx.send(GuiEvent::StatusUpdate(
+                                "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
+                            ));
+                        }
+                        if let Some(ref ctx) = egui_ctx {
+                            ctx.request_repaint();
+                        }
+                        if last_good_dev == current_dev {
+                            last_good_dev.clear();
+                        }
                         failed_devs.push(current_dev.clone());
                     } else if !stop.load(Ordering::Relaxed) && cam_enabled.load(Ordering::Relaxed) {
                         crate::voip_log::line(
@@ -2154,6 +2967,9 @@ fn spawn_camera_capture_thread(
                         stream_acc.drain(..pos);
                         let clean = strip_leading_aud(&chunk);
                         if !clean.is_empty() {
+                            if !current_dev.is_empty() {
+                                last_good_dev = current_dev.clone();
+                            }
                             if let Ok(mut sh) = SHARED_CAM_H264.lock() {
                                 sh.0 = sh.0.wrapping_add(1);
                                 if au_has_idr(&clean) {
@@ -2174,6 +2990,503 @@ fn spawn_camera_capture_thread(
         if let Some(mut c) = child_opt.take() {
             let _ = c.kill();
         }
+    });
+}
+
+/// Best-effort teardown of the native capture helper: the capture thread has
+/// no caller to report a stop error to.
+fn stop_native_camera(camera: &mut Option<ctdozlite_native_video_capture::CameraProcess>) {
+    if let Some(mut process) = camera.take() {
+        let _ = process.stop();
+    }
+}
+
+/// Spawn native webcam capture on this media thread (never the UI thread,
+/// INV-3): the capture helper streams packed RGB frames, `VideoEncoder`
+/// encodes them daemon-side, and encoded access units enter the same
+/// outbound queue, shared latest-AU slot, and local preview decoder as the
+/// FFmpeg path. Nothing is queued until the encoder emits a live access
+/// unit; the first encoded frame is forced to IDR. The last device that
+/// produced a unit is remembered per thread and restored when a newly
+/// selected device fails to resolve or spawn, and likewise when a
+/// non-last-good device fails polling or encoding before its first unit,
+/// instead of disabling the camera; a failure of the last-good device
+/// itself still disables the camera. The encoder stays at its
+/// `VideoEncoder::new()` 260 kbit/s rate while the adaptation ladder is off
+/// (bit-identical to the unadapted path); with the ladder on it is recreated
+/// at the ladder bitrate target whenever that target changes.
+fn spawn_native_camera_capture_thread(
+    stop: Arc<AtomicBool>,
+    cam_enabled: Arc<AtomicBool>,
+    want_keyframe: Arc<AtomicBool>,
+    cam_au_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    gui_tx: Option<GuiTx>,
+    egui_ctx: Option<eframe::egui::Context>,
+) {
+    thread::spawn(move || {
+        use std::time::Instant;
+
+        let (prev_tx, prev_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(15);
+        if let (Some(gtx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
+            let stop_p = stop.clone();
+            thread::spawn(move || {
+                run_local_preview_decoder(stop_p, prev_rx, gtx, ctx);
+            });
+        }
+
+        let mut camera: Option<ctdozlite_native_video_capture::CameraProcess> = None;
+        let mut encoder: Option<ctdozlite_native_video_codec::VideoEncoder> = None;
+        let mut encoder_bps: u32 = 260_000;
+        let mut selected = String::new();
+        let mut current_device_id = String::new();
+        let mut current_requested = String::new();
+        let mut last_good_id = String::new();
+        let mut last_good_requested = String::new();
+        let mut failed_ids: Vec<String> = Vec::new();
+        let mut needs_first_idr = true;
+        let mut last_frame_at = Instant::now();
+        let mut received_frame = false;
+        let mut warned_missing = false;
+
+        while !stop.load(Ordering::Relaxed) {
+            if !cam_enabled.load(Ordering::Relaxed) {
+                stop_native_camera(&mut camera);
+                encoder = None;
+                encoder_bps = 260_000;
+                selected.clear();
+                current_device_id.clear();
+                current_requested.clear();
+                needs_first_idr = true;
+                received_frame = false;
+                thread::sleep(Duration::from_millis(80));
+                continue;
+            }
+
+            let requested = selected_camera_device();
+            if camera.is_none() || requested != selected {
+                stop_native_camera(&mut camera);
+                encoder = None;
+                encoder_bps = 260_000;
+                current_device_id.clear();
+                current_requested.clear();
+                needs_first_idr = true;
+                received_frame = false;
+
+                let mut devices = cached_native_cameras();
+                if devices.is_empty() {
+                    match ctdozlite_native_video_capture::list_devices() {
+                        Ok(found) => {
+                            cache_native_cameras(&found);
+                            devices = found;
+                        }
+                        Err(error) => {
+                            if !warned_missing {
+                                warned_missing = true;
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!("native camera discovery failed: {error}"),
+                                );
+                                if let Some(ref gtx) = gui_tx {
+                                    let _ = gtx.send(GuiEvent::StatusUpdate(
+                                        "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
+                                    ));
+                                }
+                                if let Some(ref ctx) = egui_ctx {
+                                    ctx.request_repaint();
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    }
+                }
+
+                let last_good_available = !last_good_id.is_empty()
+                    && !failed_ids.contains(&last_good_id)
+                    && devices.iter().any(|device| device.id == last_good_id);
+                let (device_id, effective_requested) =
+                    match resolve_native_camera_id(&devices, &requested) {
+                        Ok(id)
+                            if failed_ids.contains(&id)
+                                && last_good_available
+                                && id != last_good_id =>
+                        {
+                            (last_good_id.clone(), last_good_requested.clone())
+                        }
+                        Ok(id) => (id, requested.clone()),
+                        Err(error) => {
+                            if last_good_available {
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!(
+                                        "native camera selection failed ({error}); restoring last good camera {last_good_id}"
+                                    ),
+                                );
+                                if let Some(ref gtx) = gui_tx {
+                                    let _ = gtx.send(GuiEvent::StatusUpdate(
+                                        "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
+                                    ));
+                                }
+                                if let Some(ref ctx) = egui_ctx {
+                                    ctx.request_repaint();
+                                }
+                                (last_good_id.clone(), last_good_requested.clone())
+                            } else {
+                                if let Ok(mut guard) = CACHED_NATIVE_CAMERAS.lock() {
+                                    *guard = None;
+                                }
+                                if !warned_missing {
+                                    warned_missing = true;
+                                    crate::voip_log::line(
+                                        "VCAM",
+                                        format!("native camera selection failed: {error}"),
+                                    );
+                                    if let Some(ref gtx) = gui_tx {
+                                        let _ = gtx.send(GuiEvent::StatusUpdate(
+                                            "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
+                                        ));
+                                    }
+                                    if let Some(ref ctx) = egui_ctx {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
+                        }
+                    };
+
+                let started = (|| -> anyhow::Result<(
+                    ctdozlite_native_video_capture::CameraProcess,
+                    ctdozlite_native_video_codec::VideoEncoder,
+                )> {
+                    Ok((
+                        ctdozlite_native_video_capture::CameraProcess::spawn(&device_id)?,
+                        ctdozlite_native_video_codec::VideoEncoder::new()?,
+                    ))
+                })();
+                match started {
+                    Ok((process, codec)) => {
+                        warned_missing = false;
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!("started native webcam capture: {device_id}"),
+                        );
+                        camera = Some(process);
+                        encoder = Some(codec);
+                        encoder_bps = 260_000;
+                        current_device_id = device_id.clone();
+                        current_requested = effective_requested;
+                        selected = requested;
+                        last_frame_at = Instant::now();
+                    }
+                    Err(error) => {
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!("native webcam spawn failed ({device_id}): {error}"),
+                        );
+                        if !failed_ids.contains(&device_id) {
+                            failed_ids.push(device_id.clone());
+                        }
+                        if let Some(ref gtx) = gui_tx {
+                            let _ = gtx.send(GuiEvent::StatusUpdate(
+                                "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
+                            ));
+                        }
+                        if let Some(ref ctx) = egui_ctx {
+                            ctx.request_repaint();
+                        }
+                        let restored = if last_good_available && last_good_id != device_id {
+                            let restore_started = (|| -> anyhow::Result<(
+                                ctdozlite_native_video_capture::CameraProcess,
+                                ctdozlite_native_video_codec::VideoEncoder,
+                            )> {
+                                Ok((
+                                    ctdozlite_native_video_capture::CameraProcess::spawn(
+                                        &last_good_id,
+                                    )?,
+                                    ctdozlite_native_video_codec::VideoEncoder::new()?,
+                                ))
+                            })();
+                            match restore_started {
+                                Ok(pair) => Some(pair),
+                                Err(restore_error) => {
+                                    crate::voip_log::line(
+                                        "VCAM",
+                                        format!(
+                                            "native webcam restore failed ({last_good_id}): {restore_error}"
+                                        ),
+                                    );
+                                    if !failed_ids.contains(&last_good_id) {
+                                        failed_ids.push(last_good_id.clone());
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((process, codec)) = restored {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("restored last good native webcam capture: {last_good_id}"),
+                            );
+                            camera = Some(process);
+                            encoder = Some(codec);
+                            encoder_bps = 260_000;
+                            current_device_id = last_good_id.clone();
+                            current_requested = last_good_requested.clone();
+                            selected = requested;
+                            last_frame_at = Instant::now();
+                        } else {
+                            cam_enabled.store(false, Ordering::Relaxed);
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                }
+            }
+
+            let poll = camera
+                .as_mut()
+                .map(|process| process.poll_frame(Duration::from_millis(20)));
+            let mut failure: Option<String> = None;
+            let frame_opt = match poll {
+                Some(Ok(Some(frame))) => {
+                    last_frame_at = Instant::now();
+                    received_frame = true;
+                    Some(frame)
+                }
+                Some(Ok(None)) => {
+                    let stall_limit = if received_frame {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_secs(120)
+                    };
+                    if last_frame_at.elapsed() >= stall_limit {
+                        failure = Some(
+                            "Camera không trả về hình ảnh; hãy kiểm tra quyền truy cập và kết nối."
+                                .to_string(),
+                        );
+                    }
+                    None
+                }
+                Some(Err(error)) => {
+                    failure = Some(error.to_string());
+                    None
+                }
+                None => None,
+            };
+            if let Some(error_text) = failure {
+                crate::voip_log::line("VCAM", format!("native camera failed: {error_text}"));
+                if let Some(ref gtx) = gui_tx {
+                    let _ = gtx.send(GuiEvent::StatusUpdate(
+                        "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
+                    ));
+                }
+                if let Some(ref ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+                stop_native_camera(&mut camera);
+                encoder = None;
+                encoder_bps = 260_000;
+                let restored = if !last_good_id.is_empty() && last_good_id != current_device_id {
+                    let restore_started = (|| -> anyhow::Result<(
+                        ctdozlite_native_video_capture::CameraProcess,
+                        ctdozlite_native_video_codec::VideoEncoder,
+                    )> {
+                        Ok((
+                            ctdozlite_native_video_capture::CameraProcess::spawn(
+                                &last_good_id,
+                            )?,
+                            ctdozlite_native_video_codec::VideoEncoder::new()?,
+                        ))
+                    })();
+                    match restore_started {
+                        Ok(pair) => Some(pair),
+                        Err(restore_error) => {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!(
+                                    "native webcam restore failed ({last_good_id}): {restore_error}"
+                                ),
+                            );
+                            if !failed_ids.contains(&last_good_id) {
+                                failed_ids.push(last_good_id.clone());
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some((process, codec)) = restored {
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!("restored last good native webcam capture: {last_good_id}"),
+                    );
+                    camera = Some(process);
+                    encoder = Some(codec);
+                    encoder_bps = 260_000;
+                    current_device_id = last_good_id.clone();
+                    current_requested = last_good_requested.clone();
+                    selected = selected_camera_device();
+                    needs_first_idr = true;
+                    received_frame = false;
+                    last_frame_at = Instant::now();
+                } else {
+                    selected.clear();
+                    if current_device_id == last_good_id {
+                        last_good_id.clear();
+                        last_good_requested.clear();
+                    }
+                    current_device_id.clear();
+                    current_requested.clear();
+                    needs_first_idr = true;
+                    received_frame = false;
+                    cam_enabled.store(false, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            let Some(frame) = frame_opt else {
+                continue;
+            };
+
+            let effective_bps = if call_adaptation_enabled() {
+                video_target_bps().clamp(100_000, 2_000_000)
+            } else {
+                260_000
+            };
+            if encoder.is_some() && effective_bps != encoder_bps {
+                match ctdozlite_native_video_codec::VideoEncoder::with_config(
+                    320,
+                    240,
+                    15.0,
+                    effective_bps,
+                ) {
+                    Ok(codec) => {
+                        encoder = Some(codec);
+                        encoder_bps = effective_bps;
+                        needs_first_idr = true;
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!("native webcam encoder recreated at {effective_bps} bps"),
+                        );
+                    }
+                    Err(error) => {
+                        encoder_bps = effective_bps;
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!(
+                                "native webcam encoder recreate failed ({effective_bps} bps): {error}"
+                            ),
+                        );
+                    }
+                }
+            }
+
+            let keyframe_requested = want_keyframe.swap(false, Ordering::Relaxed);
+            let force_idr = needs_first_idr || keyframe_requested;
+            let encoded = encoder.as_mut().map(|codec| {
+                codec.encode_rgb(&frame.rgb, frame.width, frame.height, force_idr)
+            });
+            match encoded {
+                Some(Ok(au)) if !au.is_empty() => {
+                    if !current_device_id.is_empty() {
+                        last_good_id = current_device_id.clone();
+                        last_good_requested = current_requested.clone();
+                        if let Some(pos) =
+                            failed_ids.iter().position(|id| id == &current_device_id)
+                        {
+                            failed_ids.remove(pos);
+                        }
+                    }
+                    let is_idr = au_has_idr(&au);
+                    if is_idr {
+                        needs_first_idr = false;
+                    }
+                    if let Ok(mut sh) = SHARED_CAM_H264.lock() {
+                        sh.0 = sh.0.wrapping_add(1);
+                        if is_idr {
+                            sh.2 = au.clone();
+                        }
+                        sh.1 = au.clone();
+                    }
+                    let _ = prev_tx.try_send(au.clone());
+                    let _ = cam_au_tx.try_send(au);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!("native video encode failed: {error}"),
+                    );
+                    stop_native_camera(&mut camera);
+                    encoder = None;
+                    encoder_bps = 260_000;
+                    let restored = if !last_good_id.is_empty() && last_good_id != current_device_id
+                    {
+                        let restore_started = (|| -> anyhow::Result<(
+                            ctdozlite_native_video_capture::CameraProcess,
+                            ctdozlite_native_video_codec::VideoEncoder,
+                        )> {
+                            Ok((
+                                ctdozlite_native_video_capture::CameraProcess::spawn(
+                                    &last_good_id,
+                                )?,
+                                ctdozlite_native_video_codec::VideoEncoder::new()?,
+                            ))
+                        })();
+                        match restore_started {
+                            Ok(pair) => Some(pair),
+                            Err(restore_error) => {
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!(
+                                        "native webcam restore failed ({last_good_id}): {restore_error}"
+                                    ),
+                                );
+                                if !failed_ids.contains(&last_good_id) {
+                                    failed_ids.push(last_good_id.clone());
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((process, codec)) = restored {
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!("restored last good native webcam capture: {last_good_id}"),
+                        );
+                        camera = Some(process);
+                        encoder = Some(codec);
+                        encoder_bps = 260_000;
+                        current_device_id = last_good_id.clone();
+                        current_requested = last_good_requested.clone();
+                        selected = selected_camera_device();
+                        needs_first_idr = true;
+                        received_frame = false;
+                        last_frame_at = Instant::now();
+                    } else {
+                        selected.clear();
+                        if current_device_id == last_good_id {
+                            last_good_id.clear();
+                            last_good_requested.clear();
+                        }
+                        current_device_id.clear();
+                        current_requested.clear();
+                        needs_first_idr = true;
+                        received_frame = false;
+                        cam_enabled.store(false, Ordering::Relaxed);
+                    }
+                }
+                None => {}
+            }
+        }
+        stop_native_camera(&mut camera);
     });
 }
 
@@ -2380,7 +3693,7 @@ impl SrtpContext {
     }
 }
 
-pub(crate) type VideoFrameTx = crate::gui::GuiTx;
+pub(crate) type VideoFrameTx = GuiTx;
 
 fn emit_sticker_image_ready(
     gui_tx: &VideoFrameTx,
@@ -2388,13 +3701,13 @@ fn emit_sticker_image_ready(
     key: String,
     image: eframe::egui::ColorImage,
 ) {
-    let _ = gui_tx.send(crate::gui::GuiEvent::StickerImageReady { key, image });
+    let _ = gui_tx.send(GuiEvent::StickerImageReady { key, image });
     egui_ctx.request_repaint();
 }
 
 fn emit_sticker_image_failed(gui_tx: &Option<VideoFrameTx>, key: String) {
     if let Some(tx) = gui_tx {
-        let _ = tx.send(crate::gui::GuiEvent::StickerImageFailed {
+        let _ = tx.send(GuiEvent::StickerImageFailed {
             key,
             permanent: false,
         });
@@ -2507,41 +3820,158 @@ pub fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Choose the outbound H.264 access unit for one 66ms video TX tick.
-/// Returns `None` whenever `cam_enabled` is false so disabled cameras do not emit placeholder video.
-fn select_outbound_video_au(
-    cam_enabled: bool,
-    latest_cam_au: Option<Vec<u8>>,
-    has_live_cam_idr: bool,
-    force_kf: bool,
-    vid_gop_pos: &mut usize,
-    vid_idr_parity: &mut u8,
-) -> Option<Vec<u8>> {
-    if !cam_enabled {
-        return None;
-    }
-    if let Some(au) = latest_cam_au {
-        return Some(au);
-    }
-    if has_live_cam_idr {
-        return None;
-    }
-    let idr_nal = if (*vid_idr_parity & 1) == 0 {
-        H264_IDR
-    } else {
-        H264_IDR_ALT
-    };
-    let p_nal = H264_PSLICES[(*vid_gop_pos).min(H264_PSLICES.len() - 1)];
-    if force_kf {
-        *vid_idr_parity = vid_idr_parity.wrapping_add(1);
-        *vid_gop_pos = 0;
-        Some(annexb_au(&[H264_SPS, H264_PPS, idr_nal]))
-    } else {
-        *vid_gop_pos += 1;
-        Some(annexb_au(&[p_nal]))
+/// Bounded encoded-AU fanout depth per consumer; the IPC mailbox coalesces downstream.
+const CALL_VIDEO_FANOUT_CAPACITY: usize = 8;
+
+/// Forwards encoded call AUs to the GUI/IPC path, never blocking the media loop.
+///
+/// The fanout drop counter is logged via `voip_log` only when it changes, so
+/// slow-consumer loss is visible in diagnostics without per-frame spam.
+fn forward_call_video_aus(
+    stop: Arc<AtomicBool>,
+    rx: VideoFanoutRx,
+    fanout: VideoFanout,
+    gui_tx: GuiTx,
+) {
+    let mut last_logged_dropped = fanout.dropped();
+    while !stop.load(Ordering::Relaxed) {
+        let dropped = fanout.dropped();
+        if dropped != last_logged_dropped {
+            crate::voip_log::line(
+                "VCAM",
+                format!(
+                    "video fanout dropped={dropped} (+{})",
+                    dropped.saturating_sub(last_logged_dropped)
+                ),
+            );
+            last_logged_dropped = dropped;
+        }
+        let Some(au) = rx.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let event = GuiEvent::CallVideoAu(CallVideoAu {
+            stream_key: au.stream_key,
+            au: (*au.data).clone(),
+            keyframe: au.keyframe,
+            seq: au.seq,
+            ts: au.ts,
+        });
+        if gui_tx.send(event).is_err() {
+            break;
+        }
     }
 }
 
+/// Resolve an input (microphone) device by exact name, if it is currently present.
+fn find_input_device(host: &cpal::Host, preferred: &str) -> Option<cpal::Device> {
+    let name = preferred.trim();
+    if name.is_empty() {
+        return None;
+    }
+    host.input_devices()
+        .ok()?
+        .find(|d| d.name().map(|n| n.trim() == name).unwrap_or(false))
+}
+
+/// Resolve an output (speaker) device by exact name, if it is currently present.
+fn find_output_device(host: &cpal::Host, preferred: &str) -> Option<cpal::Device> {
+    let name = preferred.trim();
+    if name.is_empty() {
+        return None;
+    }
+    host.output_devices()
+        .ok()?
+        .find(|d| d.name().map(|n| n.trim() == name).unwrap_or(false))
+}
+
+/// Build and start a capture stream feeding `input_buf` (downmixed to mono 16 kHz).
+fn open_mic_stream(
+    device: &cpal::Device,
+    input_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let cfg = device
+        .default_input_config()
+        .map_err(|e| format!("không đọc được cấu hình micro: {e}"))?;
+    let rate = cfg.sample_rate().0.max(8000);
+    let channels = (cfg.channels() as usize).max(1);
+    let ib = input_buf.clone();
+    let mut cap_resampler = CaptureResampler::new(rate, SAMPLE_RATE, channels);
+    let mut cap_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let stream = device
+        .build_input_stream(
+            &cfg.into(),
+            move |data: &[f32], _| {
+                cap_scratch.clear();
+                cap_resampler.process(data, &mut cap_scratch);
+                if !cap_scratch.is_empty() {
+                    if let Ok(mut b) = ib.lock() {
+                        b.push_samples(&cap_scratch);
+                    }
+                }
+            },
+            |e| eprintln!("input stream err {e}"),
+            None,
+        )
+        .map_err(|e| format!("không mở được micro: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("không chạy được micro: {e}"))?;
+    Ok((stream, rate, channels))
+}
+
+/// Build and start a playback stream draining `output_buf` (upsampled to the device rate).
+fn open_speaker_stream(
+    device: &cpal::Device,
+    output_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let cfg = device
+        .default_output_config()
+        .map_err(|e| format!("không đọc được cấu hình loa: {e}"))?;
+    let rate = cfg.sample_rate().0.max(8000);
+    let channels = (cfg.channels() as usize).max(1);
+    let ob = output_buf.clone();
+    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, rate, channels);
+    let stream = device
+        .build_output_stream(
+            &cfg.into(),
+            move |data: &mut [f32], _| {
+                if let Ok(mut b) = ob.lock() {
+                    pb_resampler.fill_output(&mut b, data);
+                } else {
+                    data.fill(0.0);
+                }
+            },
+            |e| eprintln!("output stream err {e}"),
+            None,
+        )
+        .map_err(|e| format!("không mở được loa: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("không chạy được loa: {e}"))?;
+    Ok((stream, rate, channels))
+}
+
+/// Surface a Vietnamese call status/toast from the media thread without blocking it.
+fn notify_call_status(
+    gui_tx: &Option<GuiTx>,
+    egui_ctx: &Option<eframe::egui::Context>,
+    message: String,
+) {
+    if let Some(tx) = gui_tx {
+        let _ = tx.send(GuiEvent::StatusUpdate(message));
+    }
+    if let Some(ctx) = egui_ctx {
+        ctx.request_repaint();
+    }
+}
+
+/// Run one media slot's audio/video loop.
+///
+/// Outbound video forwards only live capture access units: nothing is sent
+/// until the first live IDR of a camera-enabled period, so a stalled camera
+/// sends no video at all. Keyframe requests stay set for the capture side,
+/// which consumes `want_keyframe` when it encodes (or restarts) its next
+/// frame; the FFmpeg path also relies on its periodic keyframes.
 #[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
@@ -2558,11 +3988,20 @@ fn run_media_loop(
     relay_token: u32,
     slot_idx: u16,
     is_video: bool,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
     let video_synced = primary_video_queue.synced.clone();
+    let video_fanout = VideoFanout::new(CALL_VIDEO_FANOUT_CAPACITY);
+    if let Some(tx) = gui_tx.clone() {
+        let rx = video_fanout.subscribe();
+        let fanout_f = video_fanout.clone();
+        let stop_f = stop.clone();
+        thread::spawn(move || forward_call_video_aus(stop_f, rx, fanout_f, tx));
+    }
+    let mut primary_au_seq: u32 = 0;
+    let mut cam_au_seq: u32 = 0;
     let (cam_au_tx, cam_au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
     let want_keyframe = Arc::new(AtomicBool::new(false));
     let mut decoder_active = false;
@@ -2582,62 +4021,31 @@ fn run_media_loop(
     let gui_tx_extra = gui_tx.clone();
     let egui_ctx_extra = egui_ctx.clone();
     if slot_idx == 0 {
-        spawn_camera_capture_thread(
-            stop.clone(),
-            cam_enabled.clone(),
-            want_keyframe.clone(),
-            cam_au_tx,
-            gui_tx,
-            egui_ctx,
-        );
+        if native_camera_capture_enabled() {
+            spawn_native_camera_capture_thread(
+                stop.clone(),
+                cam_enabled.clone(),
+                want_keyframe.clone(),
+                cam_au_tx,
+                gui_tx,
+                egui_ctx,
+            );
+        } else {
+            spawn_camera_capture_thread(
+                stop.clone(),
+                cam_enabled.clone(),
+                want_keyframe.clone(),
+                cam_au_tx,
+                gui_tx,
+                egui_ctx,
+            );
+        }
     }
     let mut primary_video_ingress = ctdozlite_native_video_ingress::ingress::VideoIngress::new();
     let host = cpal::default_host();
-    let preferred_mic = selected_mic_device();
-    let input_dev = host
-        .input_devices()
-        .ok()
-        .and_then(|mut ds| {
-            if preferred_mic.is_empty() {
-                None
-            } else {
-                ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
-            }
-        })
-        .or_else(|| host.default_input_device());
-    let input_dev = match input_dev {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no input device");
-            return;
-        }
-    };
-    let output_dev = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no output device");
-            return;
-        }
-    };
-
-    let in_cfg = match input_dev.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: input config err {e}");
-            return;
-        }
-    };
-    let out_cfg = match output_dev.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: output config err {e}");
-            return;
-        }
-    };
-    let in_rate = in_cfg.sample_rate().0.max(8000);
-    let in_channels = (in_cfg.channels() as usize).max(1);
-    let out_rate = out_cfg.sample_rate().0.max(8000);
-    let out_channels = (out_cfg.channels() as usize).max(1);
+    let mut applied_device_gen = call_device_generation();
+    let mut current_mic = selected_mic_device();
+    let mut current_speaker = selected_speaker_device();
 
     let input_buf: Arc<Mutex<BoundedAudioBuffer>> = Arc::new(Mutex::new(
         BoundedAudioBuffer::new(CAPTURE_MAX_SAMPLES, CAPTURE_TARGET_SAMPLES),
@@ -2645,59 +4053,37 @@ fn run_media_loop(
     let output_buf: Arc<Mutex<BoundedAudioBuffer>> = Arc::new(Mutex::new(
         BoundedAudioBuffer::new(PLAYBACK_MAX_SAMPLES, PLAYBACK_TARGET_SAMPLES),
     ));
-    let ib = input_buf.clone();
-    let mut cap_resampler = CaptureResampler::new(in_rate, SAMPLE_RATE, in_channels);
-    let mut cap_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
 
-    // Input stream: downmix stereo -> mono and downsample `in_rate` -> 16000 Hz
-    let input_stream = match input_dev.build_input_stream(
-        &in_cfg.into(),
-        move |data: &[f32], _| {
-            cap_scratch.clear();
-            cap_resampler.process(data, &mut cap_scratch);
-            if !cap_scratch.is_empty() {
-                if let Ok(mut b) = ib.lock() {
-                    b.push_samples(&cap_scratch);
+    let (mut input_stream, in_rate, in_channels) = match find_input_device(&host, &current_mic)
+        .or_else(|| host.default_input_device())
+    {
+        Some(dev) => match open_mic_stream(&dev, &input_buf) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("media: {e}");
+                return;
+            }
+        },
+        None => {
+            eprintln!("media: no input device");
+            return;
+        }
+    };
+    let (mut output_stream, out_rate, out_channels) =
+        match find_output_device(&host, &current_speaker).or_else(|| host.default_output_device())
+        {
+            Some(dev) => match open_speaker_stream(&dev, &output_buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("media: {e}");
+                    return;
                 }
+            },
+            None => {
+                eprintln!("media: no output device");
+                return;
             }
-        },
-        |e| eprintln!("input stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build input err {e}");
-            return;
-        }
-    };
-    if let Err(e) = input_stream.play() {
-        eprintln!("media: play input err {e}");
-    }
-
-    // Output stream: upsample 16000 Hz mono -> `out_rate` and duplicate across `out_channels`
-    let ob2 = output_buf.clone();
-    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, out_rate, out_channels);
-    let output_stream = match output_dev.build_output_stream(
-        &out_cfg.into(),
-        move |data: &mut [f32], _| {
-            if let Ok(mut b) = ob2.lock() {
-                pb_resampler.fill_output(&mut b, data);
-            } else {
-                data.fill(0.0);
-            }
-        },
-        |e| eprintln!("output stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build output err {e}");
-            return;
-        }
-    };
-    if let Err(e) = output_stream.play() {
-        eprintln!("media: play output err {e}");
-    }
+        };
 
     let mut encoder = match Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip) {
         Ok(mut e) => {
@@ -2738,8 +4124,6 @@ fn run_media_loop(
     let mut vid_seq: u16 = 0;
     let mut vid_ts: u32 = 0;
     let mut vid_frame_no: u32 = 0;
-    let mut vid_gop_pos: usize = 0;
-    let mut vid_idr_parity: u8 = 0;
     clear_rtcp_inbox();
     if let Ok(mut b) = input_buf.lock() {
         b.clear();
@@ -2770,6 +4154,8 @@ fn run_media_loop(
     // Send outcome counters + longest main-loop stall, reported as `TXST` every 5 s.
     let mut txs = TxStats::default();
     let mut last_txst = std::time::Instant::now();
+    let mut last_participant_snapshot: Vec<CallParticipant> = Vec::new();
+    let mut last_participant_emit = std::time::Instant::now();
     let mut last_iter = std::time::Instant::now();
     let mut max_loop_gap = Duration::ZERO;
     // Peer video that cannot be decoded yet (no SPS/IDR seen) or has a hole -> we ask for a keyframe (PLI).
@@ -2795,6 +4181,7 @@ fn run_media_loop(
     let mut nego_seq: u32 = 1;
     let mut last_cam_idr: Option<Vec<u8>> = None;
     let mut outbound_cam_queue = OutboundVideoQueue::new(32);
+    let mut sent_first_live_idr = false;
     let mut logged_first_cam_tx = false;
     let mut last_shared_cam_seq: u64 = 0;
     let mut primary_video_ssrc: u32 = 0;
@@ -2802,11 +4189,102 @@ fn run_media_loop(
     let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
     let mut tx_layer_byte: u8 = 0x00;
+    let mut adaptation = SenderAdaptation::new();
+    let mut applied_profile = adaptation.profile();
+    reset_video_targets_to_level0();
+    let mut noise_suppressor = NoiseSuppressor::new();
+    let mut last_adapt_sample = std::time::Instant::now();
+    let mut adapt_have_rr = false;
+    let mut adapt_rr_loss_max: f32 = 0.0;
+    let mut adapt_rr_jitter_max: f32 = 0.0;
+    let mut adapt_twcc_lost: u32 = 0;
+    let mut adapt_twcc_total: u32 = 0;
+    let mut adapt_remb_bps: Option<u32> = None;
     if partner_uid_u32 != 0 && partner_uid_u32 != from_uid_u32 {
         room_partners.push(partner_uid_u32);
     }
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some((gen, req)) = take_call_device_request(applied_device_gen) {
+            applied_device_gen = gen;
+            if req.mic != current_mic {
+                let dev = find_input_device(&host, &req.mic).or_else(|| {
+                    if req.mic.trim().is_empty() {
+                        host.default_input_device()
+                    } else {
+                        None
+                    }
+                });
+                match dev {
+                    Some(dev) => match open_mic_stream(&dev, &input_buf) {
+                        Ok((stream, rate, channels)) => {
+                            input_stream = stream;
+                            current_mic = req.mic.clone();
+                            crate::voip_log::line(
+                                "CALL",
+                                format!("mic switched dev={} rate={rate} ch={channels}", req.mic),
+                            );
+                        }
+                        Err(e) => {
+                            set_selected_mic_device(&current_mic);
+                            notify_call_status(
+                                &gui_tx_extra,
+                                &egui_ctx_extra,
+                                format!("⚠️ Không chuyển được Micro: {e}"),
+                            );
+                        }
+                    },
+                    None => {
+                        set_selected_mic_device(&current_mic);
+                        notify_call_status(
+                            &gui_tx_extra,
+                            &egui_ctx_extra,
+                            format!("⚠️ Không tìm thấy Micro '{}'", req.mic),
+                        );
+                    }
+                }
+            }
+            if req.speaker != current_speaker {
+                let dev = find_output_device(&host, &req.speaker).or_else(|| {
+                    if req.speaker.trim().is_empty() {
+                        host.default_output_device()
+                    } else {
+                        None
+                    }
+                });
+                match dev {
+                    Some(dev) => match open_speaker_stream(&dev, &output_buf) {
+                        Ok((stream, rate, channels)) => {
+                            output_stream = stream;
+                            current_speaker = req.speaker.clone();
+                            crate::voip_log::line(
+                                "CALL",
+                                format!(
+                                    "speaker switched dev={} rate={rate} ch={channels}",
+                                    req.speaker
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            set_selected_speaker_device(&current_speaker);
+                            notify_call_status(
+                                &gui_tx_extra,
+                                &egui_ctx_extra,
+                                format!("⚠️ Không chuyển được Loa: {e}"),
+                            );
+                        }
+                    },
+                    None => {
+                        set_selected_speaker_device(&current_speaker);
+                        notify_call_status(
+                            &gui_tx_extra,
+                            &egui_ctx_extra,
+                            format!("⚠️ Không tìm thấy Loa '{}'", req.speaker),
+                        );
+                    }
+                }
+            }
+        }
         let mut frame: Vec<f32> = input_buf
             .lock()
             .ok()
@@ -2817,6 +4295,9 @@ fn run_media_loop(
         }
         if frame.len() == FRAME_SAMPLES {
             last_rtp_tx = std::time::Instant::now();
+            if noise_suppression_enabled() {
+                noise_suppressor.process(&mut frame);
+            }
             let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut peak = 0.0_f32;
             if mic_muted.load(Ordering::Relaxed) || gain <= 0.001 {
@@ -2887,53 +4368,78 @@ fn run_media_loop(
             while cam_au_rx.try_recv().is_ok() {}
             outbound_cam_queue.clear();
             last_cam_idr = None;
+            sent_first_live_idr = false;
             logged_first_cam_tx = false;
         }
         if is_video || cam_on {
             if cam_on {
                 while let Ok(au) = cam_au_rx.try_recv() {
-                    if au_has_idr(&au) {
+                    let keyframe = au_has_idr(&au);
+                    if keyframe {
                         last_cam_idr = Some(au.clone());
                     }
+                    video_fanout.publish(FanoutVideoAu {
+                        stream_key: "call_local_video".to_string(),
+                        data: Arc::new(au.clone()),
+                        keyframe,
+                        seq: cam_au_seq,
+                        ts: vid_ts,
+                    });
+                    cam_au_seq = cam_au_seq.wrapping_add(1);
                     outbound_cam_queue.push(au);
                 }
                 if slot_idx > 0 && outbound_cam_queue.is_empty() {
+                    let mut shared_au: Option<Vec<u8>> = None;
                     if let Ok(sh) = SHARED_CAM_H264.lock() {
                         if !sh.2.is_empty() {
                             last_cam_idr = Some(sh.2.clone());
                         }
                         if sh.0 != last_shared_cam_seq && !sh.1.is_empty() {
                             last_shared_cam_seq = sh.0;
-                            outbound_cam_queue.push(sh.1.clone());
+                            shared_au = Some(sh.1.clone());
                         }
+                    }
+                    if let Some(au) = shared_au {
+                        let keyframe = au_has_idr(&au);
+                        if keyframe {
+                            last_cam_idr = Some(au.clone());
+                        }
+                        video_fanout.publish(FanoutVideoAu {
+                            stream_key: "call_local_video".to_string(),
+                            data: Arc::new(au.clone()),
+                            keyframe,
+                            seq: cam_au_seq,
+                            ts: vid_ts,
+                        });
+                        cam_au_seq = cam_au_seq.wrapping_add(1);
+                        outbound_cam_queue.push(au);
                     }
                 }
             }
+            let adapt_on = call_adaptation_enabled();
+            let video_tx_allowed = !adapt_on || applied_profile.video_tx;
+            let video_interval = if adapt_on {
+                Duration::from_millis(
+                    (1000 / applied_profile.video_fps.max(1) as u64).max(VIDEO_TX_INTERVAL_MS),
+                )
+            } else {
+                Duration::from_millis(VIDEO_TX_INTERVAL_MS)
+            };
             let vid_elapsed = last_video_tx.elapsed();
-            let live_au = if cam_on {
+            let live_au = if !video_tx_allowed {
+                while let Ok(au) = cam_au_rx.try_recv() {
+                    if au_has_idr(&au) {
+                        last_cam_idr = Some(au);
+                    }
+                }
+                outbound_cam_queue.clear();
+                None
+            } else if cam_on && (!adapt_on || vid_elapsed >= video_interval) {
                 outbound_cam_queue.pop_next()
             } else {
                 None
             };
-            let au_opt = if live_au.is_some() {
-                let _ = want_keyframe.swap(false, Ordering::Relaxed);
-                live_au
-            } else if vid_elapsed >= Duration::from_millis(VIDEO_TX_INTERVAL_MS) {
-                let force_kf = vid_frame_no == 0
-                    || vid_gop_pos >= H264_PSLICES.len()
-                    || vid_frame_no % VIDEO_IDR_INTERVAL_FRAMES == 0
-                    || want_keyframe.swap(false, Ordering::Relaxed);
-                select_outbound_video_au(
-                    cam_on,
-                    None,
-                    last_cam_idr.is_some(),
-                    force_kf,
-                    &mut vid_gop_pos,
-                    &mut vid_idr_parity,
-                )
-            } else {
-                None
-            };
+            let au_opt = next_outbound_video_au(live_au, &mut sent_first_live_idr);
 
             if let Some(au_bytes) = au_opt {
                 last_video_tx = std::time::Instant::now();
@@ -3301,6 +4807,20 @@ fn run_media_loop(
             }
             if let Some(inner_rtp) = unwrap_zalo_relay_rtp(&raw_pkt) {
                 if matches!(inner_rtp.get(1), Some(b) if (200..=207).contains(b)) {
+                    for block in crate::call::parse_rtcp_report_blocks(inner_rtp) {
+                        adapt_have_rr = true;
+                        adapt_rr_loss_max =
+                            adapt_rr_loss_max.max(block.fraction_lost as f32 / 256.0);
+                        let jitter_ms = block.jitter as f32 / (SAMPLE_RATE as f32 / 1000.0);
+                        adapt_rr_jitter_max = adapt_rr_jitter_max.max(jitter_ms);
+                    }
+                    if let Some(tw) = crate::call::parse_rtcp_twcc_feedback(inner_rtp) {
+                        adapt_twcc_lost = adapt_twcc_lost.saturating_add(tw.lost);
+                        adapt_twcc_total = adapt_twcc_total.saturating_add(tw.total);
+                    }
+                    if let Some(bps) = crate::call::parse_rtcp_remb_bps(inner_rtp) {
+                        adapt_remb_bps = Some(bps);
+                    }
                     if let Some(m) = sr_middle_ntp(inner_rtp) {
                         let now_sr = std::time::Instant::now();
                         match raw_pkt[0] {
@@ -3427,6 +4947,9 @@ fn run_media_loop(
                         if decoder.decode_float(payload, &mut pcm, false).is_ok() {
                             let r_peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
                             REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
+                            if let Some(ref h) = parsed_h {
+                                note_participant_audio(h.ssrc, r_peak);
+                            }
                             push_peer_bridge_audio(slot_idx, &pcm);
                             if let Ok(mut b) = output_buf.lock() {
                                 b.push_samples(&pcm);
@@ -3435,6 +4958,7 @@ fn run_media_loop(
                     }
                 } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) || raw_pkt[0] == 0x0E {
                     let pkt_ssrc = parsed_h.as_ref().map(|h| h.ssrc).unwrap_or(0);
+                    note_participant_video(pkt_ssrc);
                     let dec_vid_payload: Option<Vec<u8>> = if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
                             srtp.decrypt_rtp_payload(inner_rtp)
@@ -3452,9 +4976,10 @@ fn run_media_loop(
                         if let (Some(payload), Some(ref h)) =
                             (dec_vid_payload.as_deref(), parsed_h.as_ref())
                         {
-                            if push_video_rtp_to_ingress(
+                            if push_video_rtp_to_ingress_tapped(
                                 &mut primary_video_ingress,
                                 &primary_video_queue,
+                                Some((&video_fanout, "call_remote_video", &mut primary_au_seq)),
                                 h.seq,
                                 h.ts,
                                 h.marker,
@@ -3496,6 +5021,7 @@ fn run_media_loop(
                                     ingress: ctdozlite_native_video_ingress::ingress::VideoIngress::new(),
                                     queue: queue_n,
                                     last_rx: None,
+                                    au_seq: 0,
                                 });
                                 Some(extra_vid_streams.len() - 1)
                             } else {
@@ -3510,9 +5036,10 @@ fn run_media_loop(
                             {
                                 let stream = &mut extra_vid_streams[i];
                                 stream.last_rx = Some(std::time::Instant::now());
-                                if push_video_rtp_to_ingress(
+                                if push_video_rtp_to_ingress_tapped(
                                     &mut stream.ingress,
                                     &stream.queue,
+                                    Some((&video_fanout, &stream.tex_key, &mut stream.au_seq)),
                                     h.seq,
                                     h.ts,
                                     h.marker,
@@ -3598,10 +5125,86 @@ fn run_media_loop(
                 pli_sent += 1;
             }
         }
+        if !call_adaptation_enabled() {
+            if applied_profile.level != 0 {
+                let _ = encoder.set_bitrate(opus::Bitrate::Bits(
+                    SenderProfile::for_level(0).opus_bps as i32,
+                ));
+                set_video_target_fps(SenderProfile::for_level(0).video_fps);
+                set_video_target_bps(SenderProfile::for_level(0).video_bps);
+                applied_profile = SenderProfile::for_level(0);
+                adaptation = SenderAdaptation::new();
+            }
+        } else if last_adapt_sample.elapsed() >= Duration::from_secs(1) {
+            last_adapt_sample = std::time::Instant::now();
+            let rr_loss = if adapt_have_rr { adapt_rr_loss_max } else { 0.0 };
+            let twcc_loss = if adapt_twcc_total > 0 {
+                adapt_twcc_lost as f32 / adapt_twcc_total as f32
+            } else {
+                0.0
+            };
+            let sample = SenderQualitySample {
+                loss_fraction: rr_loss.max(twcc_loss),
+                jitter_ms: adapt_rr_jitter_max,
+                remb_bps: adapt_remb_bps,
+            };
+            let profile = adaptation.observe(&sample, call_started_at.elapsed());
+            if profile != applied_profile {
+                if profile.opus_bps != applied_profile.opus_bps {
+                    let _ = encoder.set_bitrate(opus::Bitrate::Bits(profile.opus_bps as i32));
+                }
+                if profile.video_fps != applied_profile.video_fps {
+                    set_video_target_fps(profile.video_fps);
+                }
+                if profile.video_bps != applied_profile.video_bps {
+                    set_video_target_bps(profile.video_bps);
+                }
+                if profile.video_tx && !applied_profile.video_tx {
+                    want_keyframe.store(true, Ordering::Relaxed);
+                    if let Some(idr) = last_cam_idr.clone() {
+                        outbound_cam_queue.push(idr);
+                    }
+                }
+                crate::voip_log::line(
+                    "ADAPT",
+                    format!(
+                        "level={} opus_bps={} video_fps={} video_bps={} video_tx={} loss={:.3} jitter_ms={:.1} remb={:?}",
+                        profile.level,
+                        profile.opus_bps,
+                        profile.video_fps,
+                        profile.video_bps,
+                        profile.video_tx,
+                        sample.loss_fraction,
+                        sample.jitter_ms,
+                        sample.remb_bps
+                    ),
+                );
+                applied_profile = profile;
+            }
+            adapt_have_rr = false;
+            adapt_rr_loss_max = 0.0;
+            adapt_rr_jitter_max = 0.0;
+            adapt_twcc_lost = 0;
+            adapt_twcc_total = 0;
+            adapt_remb_bps = None;
+        }
         let gap = last_iter.elapsed();
         last_iter = std::time::Instant::now();
         if gap > max_loop_gap {
             max_loop_gap = gap;
+        }
+        if slot_idx == 0 && last_participant_emit.elapsed() >= Duration::from_millis(500) {
+            last_participant_emit = std::time::Instant::now();
+            if let Some(tx) = &gui_tx_extra {
+                let snapshot = participant_snapshot();
+                if snapshot != last_participant_snapshot {
+                    last_participant_snapshot = snapshot.clone();
+                    let _ = tx.send(GuiEvent::CallParticipants(snapshot));
+                    if let Some(ctx) = &egui_ctx_extra {
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
         if last_txst.elapsed() >= Duration::from_secs(5) {
             last_txst = std::time::Instant::now();
@@ -3762,4 +5365,293 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+#[cfg(test)]
+mod device_switch_tests {
+    use super::*;
+
+    #[test]
+    fn call_device_requests_advance_generation_and_apply_once() {
+        let before = call_device_generation();
+        apply_call_devices(CallDeviceSelection {
+            mic: "mic-a".into(),
+            camera: "cam-a".into(),
+            speaker: "spk-a".into(),
+            gain: 150,
+        });
+        let after = call_device_generation();
+        assert_eq!(after, before.wrapping_add(1));
+        assert_eq!(mic_gain_percent(), 150);
+        assert_eq!(selected_mic_device(), "mic-a");
+        assert_eq!(selected_camera_device(), "cam-a");
+        assert_eq!(selected_speaker_device(), "spk-a");
+        let taken = take_call_device_request(before).expect("pending request");
+        assert_eq!(taken.0, after);
+        assert_eq!(taken.1.mic, "mic-a");
+        assert_eq!(taken.1.speaker, "spk-a");
+        assert_eq!(taken.1.gain, 150);
+        assert!(
+            take_call_device_request(after).is_none(),
+            "a generation applies exactly once"
+        );
+
+        apply_call_devices(CallDeviceSelection {
+            mic: String::new(),
+            camera: String::new(),
+            speaker: String::new(),
+            gain: 250,
+        });
+        assert_eq!(mic_gain_percent(), 200, "gain clamps to 200%");
+        assert_eq!(selected_speaker_device(), "");
+        assert_eq!(
+            take_call_device_request(after).map(|(_, sel)| sel.gain),
+            Some(200)
+        );
+
+        set_mic_gain_percent(100);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_outbound_video_au, parse_native_camera_capture_setting};
+
+    const IDR_AU: [u8; 4] = [0, 0, 1, 0x65];
+    const DELTA_AU: [u8; 4] = [0, 0, 1, 0x41];
+
+    #[test]
+    fn native_camera_flag_is_opt_in() {
+        for raw in [None, Some(""), Some("0"), Some("false"), Some("ffmpeg")] {
+            assert!(!parse_native_camera_capture_setting(raw), "{raw:?}");
+        }
+        for raw in [Some("1"), Some("true"), Some("native"), Some(" NATIVE ")] {
+            assert!(parse_native_camera_capture_setting(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn outbound_video_waits_for_a_live_idr() {
+        let mut sent_first_live_idr = false;
+        assert_eq!(
+            next_outbound_video_au(Some(DELTA_AU.to_vec()), &mut sent_first_live_idr),
+            None
+        );
+        assert_eq!(
+            next_outbound_video_au(Some(IDR_AU.to_vec()), &mut sent_first_live_idr),
+            Some(IDR_AU.to_vec())
+        );
+        assert!(sent_first_live_idr);
+        assert_eq!(
+            next_outbound_video_au(Some(DELTA_AU.to_vec()), &mut sent_first_live_idr),
+            Some(DELTA_AU.to_vec())
+        );
+        assert_eq!(next_outbound_video_au(None, &mut sent_first_live_idr), None);
+    }
+}
+
+#[cfg(test)]
+mod capture_enhancement_tests {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    fn lcg_noise(state: &mut u64, amp: f32) -> Vec<f32> {
+        (0..FRAME_SAMPLES)
+            .map(|_| {
+                *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let unit = ((*state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                unit * amp
+            })
+            .collect()
+    }
+
+    #[test]
+    fn noise_suppressor_reduces_steady_noise() {
+        let mut ns = NoiseSuppressor::new();
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut last_in = Vec::new();
+        let mut last_out = Vec::new();
+        for _ in 0..120 {
+            let mut frame = lcg_noise(&mut state, 0.05);
+            last_in = frame.clone();
+            ns.process(&mut frame);
+            last_out = frame;
+        }
+        assert!(
+            rms(&last_in) > 0.02,
+            "input noise should have energy: {}",
+            rms(&last_in)
+        );
+        assert!(
+            rms(&last_out) < 0.7 * rms(&last_in),
+            "steady noise must be attenuated: in={} out={}",
+            rms(&last_in),
+            rms(&last_out)
+        );
+    }
+
+    #[test]
+    fn noise_suppressor_keeps_a_speech_band_tone() {
+        let mut ns = NoiseSuppressor::new();
+        let mut state = 0x0BAD_F00D_DEAD_BEEFu64;
+        for _ in 0..120 {
+            let mut frame = lcg_noise(&mut state, 0.02);
+            ns.process(&mut frame);
+        }
+        let mut last_in = Vec::new();
+        let mut last_out = Vec::new();
+        for i in 0..8 {
+            let mut frame: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|n| {
+                    let t = (i * FRAME_SAMPLES + n) as f32 / SAMPLE_RATE as f32;
+                    0.3 * (std::f32::consts::TAU * 440.0 * t).sin()
+                })
+                .collect();
+            last_in = frame.clone();
+            ns.process(&mut frame);
+            last_out = frame;
+        }
+        assert!(
+            rms(&last_out) > 0.5 * rms(&last_in),
+            "speech-band tone must survive: in={} out={}",
+            rms(&last_in),
+            rms(&last_out)
+        );
+    }
+
+    #[test]
+    fn bitrate_args_scale_encoder_targets() {
+        let base = build_camera_ffmpeg_output_args_for_bitrate(750_000);
+        let default_args: Vec<String> = build_camera_ffmpeg_output_args()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(base, default_args);
+        let low = build_camera_ffmpeg_output_args_for_bitrate(300_000);
+        let pair = |args: &[String], flag: &str| {
+            args.windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(pair(&low, "-b:v"), "300k");
+        assert_eq!(pair(&low, "-maxrate"), "375k");
+        assert_eq!(pair(&low, "-bufsize"), "150k");
+        assert!(low.iter().any(|a| a.contains("keyint=24")));
+    }
+
+    #[test]
+    fn adaptation_and_noise_toggles_default_off() {
+        assert!(!call_adaptation_enabled());
+        assert!(!noise_suppression_enabled());
+        set_call_adaptation_enabled(true);
+        set_noise_suppression_enabled(true);
+        assert!(call_adaptation_enabled());
+        assert!(noise_suppression_enabled());
+        set_call_adaptation_enabled(false);
+        set_noise_suppression_enabled(false);
+    }
+    #[test]
+    fn ladder_steps_opus_down_under_sustained_loss_and_back_up_with_hysteresis() {
+        let mut ladder = SenderAdaptation::new();
+        assert_eq!(ladder.profile().level, 0);
+        assert_eq!(ladder.profile().opus_bps, 24_000);
+        assert!(ladder.profile().video_tx);
+
+        let lossy = SenderQualitySample {
+            loss_fraction: 0.12,
+            jitter_ms: 10.0,
+            remb_bps: None,
+        };
+        for sec in 0..8 {
+            ladder.observe(&lossy, Duration::from_secs(sec));
+        }
+        assert!(ladder.profile().level >= 1, "sustained loss must step down");
+        assert_eq!(ladder.profile().opus_bps, 16_000);
+
+        let clean = SenderQualitySample {
+            loss_fraction: 0.0,
+            jitter_ms: 5.0,
+            remb_bps: Some(2_500_000),
+        };
+        let after_down = ladder.profile().level;
+        ladder.observe(&clean, Duration::from_secs(9));
+        ladder.observe(&clean, Duration::from_secs(12));
+        assert_eq!(
+            ladder.profile().level,
+            after_down,
+            "short clean spell must not step back up"
+        );
+        for sec in 13..40 {
+            ladder.observe(&clean, Duration::from_secs(sec));
+        }
+        assert!(
+            ladder.profile().level < after_down,
+            "long clean spell steps one level up"
+        );
+    }
+
+    #[test]
+    fn ladder_cuts_video_only_after_sustained_high_loss() {
+        let mut ladder = SenderAdaptation::new();
+        let heavy = SenderQualitySample {
+            loss_fraction: 0.55,
+            jitter_ms: 20.0,
+            remb_bps: None,
+        };
+        ladder.observe(&heavy, Duration::from_secs(6));
+        assert!(ladder.profile().video_tx);
+        ladder.observe(&heavy, Duration::from_secs(8));
+        assert!(ladder.profile().video_tx, "video cut needs about 3 s of high loss");
+        for sec in 9..16 {
+            ladder.observe(&heavy, Duration::from_secs(sec));
+        }
+        assert!(!ladder.profile().video_tx);
+        assert_eq!(ladder.profile().level, 3);
+        assert!(ladder.profile().opus_bps <= 16_000);
+    }
+
+    #[test]
+    fn ladder_does_not_oscillate_on_alternating_samples() {
+        let mut ladder = SenderAdaptation::new();
+        let mut level_changes = 0usize;
+        let mut prev = ladder.profile().level;
+        for sec in 0..60 {
+            let lossy = sec % 2 == 0;
+            let sample = SenderQualitySample {
+                loss_fraction: if lossy { 0.12 } else { 0.0 },
+                jitter_ms: 5.0,
+                remb_bps: None,
+            };
+            ladder.observe(&sample, Duration::from_secs(sec));
+            if ladder.profile().level != prev {
+                level_changes += 1;
+                prev = ladder.profile().level;
+            }
+        }
+        assert!(level_changes <= 2, "alternating samples caused {level_changes} steps");
+    }
+
+    #[test]
+    fn opus_steps_are_exactly_24k_16k_8k() {
+        assert_eq!(SenderProfile::for_level(0).opus_bps, 24_000);
+        assert_eq!(SenderProfile::for_level(1).opus_bps, 16_000);
+        assert_eq!(SenderProfile::for_level(2).opus_bps, 8_000);
+        assert_eq!(SenderProfile::for_level(3).opus_bps, 8_000);
+        assert!(!SenderProfile::for_level(3).video_tx);
+    }
+
+    /// A stepped-down ladder target from a previous call must not leak into
+    /// the next media loop: resetting restores the level-0 fps and bitrate.
+    #[test]
+    fn video_targets_reset_to_level0() {
+        set_video_target_bps(SenderProfile::for_level(2).video_bps);
+        set_video_target_fps(SenderProfile::for_level(2).video_fps);
+        reset_video_targets_to_level0();
+        assert_eq!(video_target_bps(), SenderProfile::for_level(0).video_bps);
+        assert_eq!(video_target_fps(), SenderProfile::for_level(0).video_fps);
+    }
 }

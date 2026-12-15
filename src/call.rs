@@ -44,6 +44,10 @@ pub const CALL_V2_AES_KEY: [u8; 16] = [
 
 const ZERO_IV: [u8; 16] = [0u8; 16];
 
+/// Cap sent only in the first group-call create request, before the server
+/// reports its own `maxUsers`; every later group request uses the server value.
+const GROUP_CALL_MAX_USERS_FALLBACK: u64 = 8;
+
 /// Call type constants matching `[zcall-v2] call-helper::makeCall` (`r = n ? (t ? 6 : 5) : (t ? 3 : 1)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -425,6 +429,130 @@ pub fn trace_line(tag: &str, body: impl AsRef<str>) {
         let _ = writeln!(f, "[{ts}] {tag} {body}");
     }
     eprintln!("[call] {tag} {body}");
+}
+
+/// One reception report block from a peer RTCP Sender/Receiver Report (RFC 3550 §6.4.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtcpReportBlock {
+    pub ssrc: u32,
+    pub fraction_lost: u8,
+    pub cumulative_lost: u32,
+    pub jitter: u32,
+}
+
+/// Parse the report blocks of every SR (PT 200) and RR (PT 201) packet in a compound RTCP datagram.
+pub fn parse_rtcp_report_blocks(rtcp: &[u8]) -> Vec<RtcpReportBlock> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let count = (rtcp[i] & 0x1F) as usize;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if (pt == 200 || pt == 201) && count > 0 {
+            let base = if pt == 200 { i + 28 } else { i + 8 };
+            for b in 0..count {
+                let off = base + b * 24;
+                if off + 24 > end {
+                    break;
+                }
+                out.push(RtcpReportBlock {
+                    ssrc: u32::from_be_bytes([rtcp[off], rtcp[off + 1], rtcp[off + 2], rtcp[off + 3]]),
+                    fraction_lost: rtcp[off + 4],
+                    cumulative_lost: ((rtcp[off + 5] as u32) << 16)
+                        | ((rtcp[off + 6] as u32) << 8)
+                        | rtcp[off + 7] as u32,
+                    jitter: u32::from_be_bytes([
+                        rtcp[off + 12],
+                        rtcp[off + 13],
+                        rtcp[off + 14],
+                        rtcp[off + 15],
+                    ]),
+                });
+            }
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    out
+}
+
+/// Loss summary of one peer RTCP transport-wide congestion control feedback (PT 205, FMT 15).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TwccFeedbackSummary {
+    pub base_seq: u16,
+    pub total: u32,
+    pub lost: u32,
+}
+
+/// Parse a TWCC feedback packet (RFC 8888 §3.1) and count how many of our sent packets were lost.
+pub fn parse_rtcp_twcc_feedback(rtcp: &[u8]) -> Option<TwccFeedbackSummary> {
+    let mut i = 0usize;
+    while i + 20 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let fmt = rtcp[i] & 0x1F;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if pt == 205 && fmt == 15 && end >= i + 20 {
+            let base_seq = u16::from_be_bytes([rtcp[i + 12], rtcp[i + 13]]);
+            let mut remaining = u16::from_be_bytes([rtcp[i + 14], rtcp[i + 15]]) as u32;
+            let mut off = i + 20;
+            let mut total = 0u32;
+            let mut lost = 0u32;
+            while remaining > 0 && off + 2 <= end {
+                let chunk = u16::from_be_bytes([rtcp[off], rtcp[off + 1]]);
+                off += 2;
+                let status = (chunk & 0x03) as u8;
+                let run = ((chunk >> 2) as u32 + 1).min(remaining);
+                total += run;
+                if status == 0 {
+                    lost += run;
+                }
+                let delta_bytes = match status {
+                    1 => run as usize,
+                    2 => run as usize * 2,
+                    _ => 0,
+                };
+                off = (off + delta_bytes).min(end);
+                remaining -= run;
+            }
+            return Some(TwccFeedbackSummary {
+                base_seq,
+                total,
+                lost,
+            });
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    None
+}
+
+/// Parse the peer receiver-estimated max bitrate from an RTCP REMB packet (PT 206, FMT 15).
+pub fn parse_rtcp_remb_bps(rtcp: &[u8]) -> Option<u32> {
+    let mut i = 0usize;
+    while i + 4 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let fmt = rtcp[i] & 0x1F;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if pt == 206 && fmt == 15 && end >= i + 20 && &rtcp[i + 12..i + 16] == b"REMB" {
+            let exp = (rtcp[i + 17] >> 2) as u32;
+            let mantissa = (((rtcp[i + 17] & 0x03) as u32) << 16)
+                | ((rtcp[i + 18] as u32) << 8)
+                | rtcp[i + 19] as u32;
+            return Some(mantissa << exp.min(31));
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    None
 }
 
 /// Execute the exact Zalo signaling HTTP endpoint for a native `sendSignal` command (`handleSendSignal`).
@@ -1263,6 +1391,8 @@ struct PureRustCallState {
     group_id_u32: u32,
     group_host_call: String,
     group_partners_str: String,
+    /// Server-reported member cap for this group call (0 = not reported yet).
+    group_max_users: u64,
     group_pending_uids: Vec<u32>,
     group_active_uids: Vec<u32>,
     server_tokens: BTreeMap<String, u32>,
@@ -1324,6 +1454,35 @@ fn can_upgrade_call_media(st: &PureRustCallState) -> bool {
 /// Convert a decimal 64-bit Zalo user ID string to the lower 32-bit `u32` ID used in ZRTP UDP headers (`std::stoull` cast to `uint32_t`).
 pub fn uid_str_to_u32(uid: &str) -> u32 {
     uid.trim().parse::<u64>().unwrap_or(0) as u32
+}
+
+/// Find a numeric field by key in a signaling payload whose JSON objects are
+/// nested inside JSON-encoded strings (`data`, `extendData`), up to `depth`
+/// levels deep. Returns the first match.
+fn find_json_u64(value: &Value, key: &str, depth: u8) -> Option<u64> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .or_else(|| map.values().find_map(|v| find_json_u64(v, key, depth + 1))),
+        Value::Array(items) => items.iter().find_map(|v| find_json_u64(v, key, depth + 1)),
+        Value::String(text) => {
+            let trimmed = text.trim_start();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return None;
+            }
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|v| find_json_u64(&v, key, depth + 1))
+        }
+        _ => None,
+    }
 }
 
 /// Build the binary 21-byte common ZRTP UDP request header (`0x00892F43` in `ZaloCall.exe`).
@@ -1737,6 +1896,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     let mut rtcp_buf = [0u8; 1500];
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(280);
     let mut server_tokens: BTreeMap<String, u32> = BTreeMap::new();
+    let mut init_acked = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
@@ -1765,6 +1925,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         if probe.public_p2p.is_none() && pub_addr.is_some() {
                             probe.public_p2p = pub_addr.clone();
                         }
+                        init_acked = true;
                         if let Some(gid) = group_id {
                             let pkt_gp =
                                 build_zrtp_group_ping_packet(from_uid, token, call_id, gid, sess_id);
@@ -1800,6 +1961,16 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         if probe.token == 0 {
                             probe.token = token;
                         }
+                        if probe.selected_rtp.is_none() {
+                            probe.selected_rtp = servers
+                                .iter()
+                                .find(|(_, rtcp)| rtcp == &peer_str)
+                                .map(|(rtp, _)| rtp.clone());
+                        }
+                        if probe.public_p2p.is_none() && pub_addr.is_some() {
+                            probe.public_p2p = pub_addr.clone();
+                        }
+                        init_acked = true;
                         // Only send ping from rtcp_sock when rtcp_addr differs from rtp_addr so a single-port
                         // relay does not overwrite the RTP socket's source port mapping with rtcp_sock's port.
                         if servers.iter().any(|(r, c)| c == &peer_str && r != c) {
@@ -1813,6 +1984,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                     }
                 }
             }
+        }
+        if init_acked {
+            break;
         }
     }
     probe.server_tokens = server_tokens.clone();
@@ -1906,10 +2080,12 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 }
-                Ok((n, peer)) = rtp_loop.recv_from(&mut buf_rtp), if cur_token == 0 => {
+                Ok((n, peer)) = rtp_loop.recv_from(&mut buf_rtp) => {
                     if let Some((0, _, token, pub_addr)) = parse_zrtp_init_response(&buf_rtp[..n]) {
                         server_tokens.insert(peer.to_string(), token);
-                        cur_token = token;
+                        if cur_token == 0 {
+                            cur_token = token;
+                        }
                         trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
                     }
                 }
@@ -2364,6 +2540,9 @@ impl CallBridge {
                             egui_ctx.request_repaint();
                             continue;
                         }
+                        if !is_group {
+                            crate::media::clear_group_participants();
+                        }
 
                         let s_snap = {
                             let mut s_lock = session.lock().await;
@@ -2406,9 +2585,10 @@ impl CallBridge {
                                     .map(|l| l.uin.trim().to_string())
                                     .unwrap_or_default();
                                 let mut partners_vec: Vec<String> = Vec::new();
+                                let mut group_member_names: Vec<(String, String)> = Vec::new();
                                 let mut grp_name = partner_name.clone();
                                 let mut grp_avt = String::new();
-                                let mut max_users: u64 = 8;
+                                let mut max_users: u64 = GROUP_CALL_MAX_USERS_FALLBACK;
                                 if let Ok((info_map, _)) = crate::chat::fetch_group_profiles(
                                     &s_snap,
                                     std::slice::from_ref(&clean_gid),
@@ -2430,6 +2610,25 @@ impl CallBridge {
                                             .and_then(Value::as_str)
                                         {
                                             grp_avt = a.to_string();
+                                        }
+                                        if let Some(arr) =
+                                            info.get("topMember").and_then(Value::as_array)
+                                        {
+                                            for profile in arr {
+                                                let id = crate::chat::pick_str(
+                                                    profile,
+                                                    &["id", "userId", "uid"],
+                                                );
+                                                let name = crate::chat::pick_str(
+                                                    profile,
+                                                    &["displayName", "zaloName", "name"],
+                                                );
+                                                if let (Some(id), Some(name)) = (id, name) {
+                                                    if !name.trim().is_empty() {
+                                                        group_member_names.push((id, name));
+                                                    }
+                                                }
+                                            }
                                         }
                                         if let Some(arr) =
                                             info.get("memVerList").and_then(Value::as_array)
@@ -2521,6 +2720,18 @@ impl CallBridge {
                                         }
                                     }
                                 }
+                                let roster: Vec<(String, String)> = partners_vec
+                                    .iter()
+                                    .map(|uid| {
+                                        let name = group_member_names
+                                            .iter()
+                                            .find(|(id, _)| id == uid)
+                                            .map(|(_, n)| n.clone())
+                                            .unwrap_or_default();
+                                        (uid.clone(), name)
+                                    })
+                                    .collect();
+                                crate::media::set_group_participants(&roster);
                                 let status_12433 = resp_res
                                     .as_ref()
                                     .ok()
@@ -2577,9 +2788,7 @@ impl CallBridge {
                                                 })
                                             })
                                             .unwrap_or(call_id);
-                                        if let Some(mu) =
-                                            resp.get("maxUsers").and_then(Value::as_u64)
-                                        {
+                                        if let Some(mu) = find_json_u64(&resp, "maxUsers", 0) {
                                             max_users = mu;
                                         }
                                         let host_call_u64 = resp
@@ -2770,6 +2979,7 @@ impl CallBridge {
                                             group_id_u32,
                                             group_host_call: host_call,
                                             group_partners_str: partners_str_updated,
+                                            group_max_users: max_users,
                                             group_pending_uids,
                                             group_active_uids: Vec::new(),
                                             server_tokens: zrtp_probe.server_tokens,
@@ -3045,6 +3255,7 @@ impl CallBridge {
                                 group_id_u32: 0,
                                 group_host_call: String::new(),
                                 group_partners_str: String::new(),
+                                group_max_users: 0,
                                 group_pending_uids: Vec::new(),
                                 group_active_uids: Vec::new(),
                                 server_tokens: std::mem::take(&mut primary.server_tokens),
@@ -3565,6 +3776,7 @@ impl CallBridge {
                             let rtcp_ip = st.rtcp_ip.clone();
                             let extend_str = st.extend_data.clone();
                             let host_call = st.group_host_call.clone();
+                            let group_max_users = st.group_max_users;
                             let mut existing_partners: Vec<String> =
                                 serde_json::from_str(&st.group_partners_str).unwrap_or_default();
                             for uid in &user_ids {
@@ -3597,12 +3809,17 @@ impl CallBridge {
                                     .parse::<u64>()
                                     .unwrap_or_else(|_| uid_str_to_u32(&host_call) as u64);
                                 let codec_str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n";
+                                let max_users = if group_max_users == 0 {
+                                    GROUP_CALL_MAX_USERS_FALLBACK
+                                } else {
+                                    group_max_users
+                                };
                                 let inner_meta = json!({
                                     "extraData": "",
                                     "groupAvatar": "",
                                     "groupName": grp_name,
                                     "hostCall": host_u64,
-                                    "maxUsers": 8,
+                                    "maxUsers": max_users,
                                     "noiseId": user_ids
                                 });
                                 let outer_data = json!({
@@ -3639,6 +3856,7 @@ impl CallBridge {
                     CallEngineCmd::EndCall => {
                         let s_snap = session.lock().await.clone();
                         let taken = active_call.lock().await.take();
+                        crate::media::clear_group_participants();
                         if let Some(mut st) = taken {
                             let duration_sec = if st.is_connected {
                                 st.started_at.elapsed().as_secs()
@@ -4698,6 +4916,23 @@ impl CallBridge {
                                 {
                                     let mut g = active_call.lock().await;
                                     if g.is_none() {
+                                        if is_group {
+                                            let mut uids: Vec<String> =
+                                                serde_json::from_str(&group_partners_str)
+                                                    .unwrap_or_default();
+                                            if !caller_id.is_empty()
+                                                && !uids.iter().any(|u| u == &caller_id)
+                                            {
+                                                uids.push(caller_id.clone());
+                                            }
+                                            let roster: Vec<(String, String)> = uids
+                                                .into_iter()
+                                                .map(|u| (u, String::new()))
+                                                .collect();
+                                            crate::media::set_group_participants(&roster);
+                                        } else {
+                                            crate::media::clear_group_participants();
+                                        }
                                         *g = Some(PureRustCallState {
                                             call_id,
                                             thread_id: effective_thread_id.clone(),
@@ -4719,6 +4954,9 @@ impl CallBridge {
                                             group_id_u32,
                                             group_host_call: group_host_call.clone(),
                                             group_partners_str: group_partners_str.clone(),
+                                            group_max_users: find_json_u64(&relay_source, "maxUsers", 0)
+                                                .or_else(|| find_json_u64(&data, "maxUsers", 0))
+                                                .unwrap_or(0),
                                             group_pending_uids: Vec::new(),
                                             group_active_uids: if is_group && partner_uid_u32 != 0 {
                                                 vec![partner_uid_u32]
@@ -4860,5 +5098,98 @@ impl CallBridge {
     /// Returns `true` when the command was queued to the call engine.
     pub fn end_call(&self) -> bool {
         self.cmd_tx.send(CallEngineCmd::EndCall).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod rtcp_stats_tests {
+    use super::*;
+
+    fn rr_block(ssrc: u32, fraction_lost: u8, cumulative_lost: u32, jitter: u32) -> Vec<u8> {
+        let mut block = Vec::with_capacity(24);
+        block.extend_from_slice(&ssrc.to_be_bytes());
+        block.push(fraction_lost);
+        block.extend_from_slice(&cumulative_lost.to_be_bytes()[1..]);
+        block.extend_from_slice(&42u32.to_be_bytes());
+        block.extend_from_slice(&jitter.to_be_bytes());
+        block.extend_from_slice(&7u32.to_be_bytes());
+        block.extend_from_slice(&9u32.to_be_bytes());
+        block
+    }
+
+    #[test]
+    fn report_block_parser_reads_rr_and_sr_blocks() {
+        let mut rr = vec![0x81u8, 201, 0, 7];
+        rr.extend_from_slice(&0xAABBCCDDu32.to_be_bytes());
+        rr.extend_from_slice(&rr_block(0x11223344, 64, 300, 4800));
+        let blocks = parse_rtcp_report_blocks(&rr);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ssrc, 0x11223344);
+        assert_eq!(blocks[0].fraction_lost, 64);
+        assert_eq!(blocks[0].cumulative_lost, 300);
+        assert_eq!(blocks[0].jitter, 4800);
+
+        let mut sr = vec![0x81u8, 200, 0, 12];
+        sr.extend_from_slice(&0x01020304u32.to_be_bytes());
+        sr.extend_from_slice(&[0u8; 20]);
+        sr.extend_from_slice(&rr_block(0x55667788, 3, 1, 12));
+        let blocks = parse_rtcp_report_blocks(&sr);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ssrc, 0x55667788);
+        assert_eq!(blocks[0].fraction_lost, 3);
+    }
+
+    #[test]
+    fn twcc_feedback_parser_counts_lost_packets() {
+        let mut pkt = vec![0x8Fu8, 205, 0, 6];
+        pkt.extend_from_slice(&0x11111111u32.to_be_bytes());
+        pkt.extend_from_slice(&0x22222222u32.to_be_bytes());
+        pkt.extend_from_slice(&500u16.to_be_bytes());
+        pkt.extend_from_slice(&7u16.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 1]);
+        pkt.extend_from_slice(&(1u16 << 2).to_be_bytes());
+        pkt.extend_from_slice(&((1u16 << 2) | 1).to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&(2u16 << 2).to_be_bytes());
+        let summary = parse_rtcp_twcc_feedback(&pkt).expect("twcc feedback");
+        assert_eq!(summary.base_seq, 500);
+        assert_eq!(summary.total, 7);
+        assert_eq!(summary.lost, 5);
+    }
+
+    #[test]
+    fn remb_parser_decodes_exponent_and_mantissa() {
+        let mut pkt = vec![0x8Fu8, 206, 0, 5];
+        pkt.extend_from_slice(&1u32.to_be_bytes());
+        pkt.extend_from_slice(&0u32.to_be_bytes());
+        pkt.extend_from_slice(b"REMB");
+        pkt.push(1);
+        pkt.push(2 << 2);
+        pkt.extend_from_slice(&123u16.to_be_bytes());
+        pkt.extend_from_slice(&2u32.to_be_bytes());
+        assert_eq!(parse_rtcp_remb_bps(&pkt), Some((123u32) << 2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_json_u64_reads_nested_encoded_payloads() {
+        let payload = serde_json::json!({
+            "data": serde_json::to_string(&serde_json::json!({
+                "outer": "x",
+                "inner": serde_json::to_string(&serde_json::json!({ "maxUsers": 12 })).unwrap()
+            }))
+            .unwrap(),
+            "other": [ { "value": "9" } ]
+        });
+        assert_eq!(find_json_u64(&payload, "maxUsers", 0), Some(12));
+        assert_eq!(find_json_u64(&payload, "missing", 0), None);
+        assert_eq!(
+            find_json_u64(&serde_json::json!({ "a": [ { "b": "c" } ] }), "b", 0),
+            None
+        );
     }
 }
