@@ -10816,6 +10816,47 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                     }
 
+                                    if let Some(emoji) = self.pending_emoji_insert.take() {
+                                        let (start, end) =
+                                            egui::TextEdit::load_state(ui.ctx(), composer_id)
+                                                .and_then(|st| st.cursor.char_range())
+                                                .map(|r| {
+                                                    (
+                                                        r.primary.index.min(r.secondary.index),
+                                                        r.primary.index.max(r.secondary.index),
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    let end = self.input_message.chars().count();
+                                                    (end, end)
+                                                });
+                                        let start_b = self
+                                            .input_message
+                                            .char_indices()
+                                            .nth(start)
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(self.input_message.len());
+                                        let end_b = self
+                                            .input_message
+                                            .char_indices()
+                                            .nth(end)
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(self.input_message.len());
+                                        self.input_message.replace_range(start_b..end_b, &emoji);
+                                        if let Some(mut st) =
+                                            egui::TextEdit::load_state(ui.ctx(), composer_id)
+                                        {
+                                            let next = start + emoji.chars().count();
+                                            st.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::one(
+                                                    egui::text::CCursor::new(next),
+                                                ),
+                                            ));
+                                            st.store(ui.ctx(), composer_id);
+                                        }
+                                        response.request_focus();
+                                    }
+
                                     let enter_pressed = chosen_mention.is_none()
                                         && (response.lost_focus()
                                             || response.has_focus())
