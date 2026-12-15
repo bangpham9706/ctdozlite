@@ -36,7 +36,7 @@ const UNNAMED_ACCOUNT_LABEL: &str = "Tài khoản Zalo";
 
 /// Pick the label of a saved account: profile name, else phone number, else a generic
 /// label. A name that merely repeats the account id counts as missing.
-fn account_label(uin: &str, display_name: &str, phone: &str) -> String {
+pub fn account_label(uin: &str, display_name: &str, phone: &str) -> String {
     let name = display_name.trim();
     if !name.is_empty() && name != uin {
         return name.to_string();

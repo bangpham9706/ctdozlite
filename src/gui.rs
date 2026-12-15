@@ -3998,6 +3998,49 @@ pub(super) fn clear_call_video_textures<T>(
     }
 }
 
+/// Texture key shared by every avatar URL of one image file, mirroring the paint path in
+/// `gui::theme`: the stable file key, else the query-less URL path, hashed under `avt_`.
+pub(crate) fn avatar_texture_key(avatar: Option<&str>) -> Option<String> {
+    let url = avatar?.trim();
+    if url.is_empty()
+        || url.ends_with("/default")
+        || url.contains("default_avatar")
+        || url.contains("avatar_default")
+        || !(url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return None;
+    }
+    let file_or_base = crate::chat::avatar_file_key(Some(url))
+        .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
+    Some(format!("avt_{}", crate::crypto::md5_hex(&file_or_base)))
+}
+
+/// Drops cached paint plus retry/upload bookkeeping for an avatar whose URL rotated to a
+/// newer query token under the same texture key, so the next paint refetches the fresh URL.
+#[allow(clippy::too_many_arguments)]
+fn invalidate_avatar_texture_for_fresher_url<T>(
+    textures: &mut HashMap<String, T>,
+    texture_lru: &mut crate::media_resources::ResourceLru,
+    last_frame_textures: &mut HashSet<String>,
+    pending_uploads: &mut VecDeque<(String, PendingTextureUpload)>,
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &mut HashMap<String, (u8, std::time::Instant)>,
+    cached_url: Option<&str>,
+    incoming_url: Option<&str>,
+) -> bool {
+    if !crate::chat::avatar_url_is_fresher(cached_url, incoming_url) {
+        return false;
+    }
+    let Some(key) = avatar_texture_key(incoming_url) else {
+        return false;
+    };
+    remove_cached_texture(textures, texture_lru, last_frame_textures, &key);
+    pending_uploads.retain(|(pending_key, _)| pending_key != &key);
+    loading_stickers.remove(&key);
+    failed_stickers.remove(&key);
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CameraReadiness {
     Ready,
@@ -5454,7 +5497,7 @@ impl ZaloGuiApp {
                             }
                             self.user_uin = account.clone();
                             self.user_name = name.clone();
-                            self.user_avatar = avatar.clone();
+                            self.user_avatar = avatar.clone().filter(|a| !a.trim().is_empty());
                             self.send2me_id = send2me_id.clone();
                             if self.send2me_id.is_empty() {
                                 if let Some(cloud) = threads.iter().find(|t| {
@@ -5477,10 +5520,10 @@ impl ZaloGuiApp {
                             self.refresh_scheduled_items();
                             self.refresh_saved_items();
                         } else {
-                            if !name.is_empty() {
+                            if !name.trim().is_empty() {
                                 self.user_name = name.clone();
                             }
-                            if avatar.is_some() {
+                            if avatar.as_deref().is_some_and(|a| !a.trim().is_empty()) {
                                 self.user_avatar = avatar.clone();
                             }
                             if !send2me_id.is_empty() {
@@ -5777,7 +5820,9 @@ impl ZaloGuiApp {
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
                     self.account_switch_in_flight = false;
-                    self.user_name = name;
+                    if !is_refresh || !name.trim().is_empty() {
+                        self.user_name = name;
+                    }
                     self.user_uin = uin;
                     // Remote: the IPC reader already adopted the daemon's epoch; never bump it
                     // here. Flags/prefs only (the prefs switch below still runs when the account differs).
@@ -5795,8 +5840,9 @@ impl ZaloGuiApp {
                         );
                         self.settings.save();
                     }
-                    if avatar.is_some() {
-                        self.user_avatar = avatar;
+                    let incoming_avatar = avatar.filter(|a| !a.trim().is_empty());
+                    if !is_refresh || incoming_avatar.is_some() {
+                        self.user_avatar = incoming_avatar;
                     }
                     if !is_refresh {
                         self.threads.clear();
@@ -5932,6 +5978,8 @@ impl ZaloGuiApp {
                         let mut watch_toasts: Vec<String> = Vec::new();
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
                         let now_ts = crate::login::unix_now() as i64;
+                        let mut changed_member_identities: Vec<(String, String, Option<String>)> =
+                            Vec::new();
                         for mut nt in updates {
                             let settings_muted_until = crate::unread::active_mute_until(
                                 &self.settings.muted_threads,
@@ -6001,7 +6049,26 @@ impl ZaloGuiApp {
                                 {
                                     nt.vanish = None;
                                 }
+                                let old_name = existing.name.clone();
+                                let old_avatar = existing.avatar.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                invalidate_avatar_texture_for_fresher_url(
+                                    &mut self.sticker_textures,
+                                    &mut self.texture_lru,
+                                    &mut self.last_frame_textures,
+                                    &mut self.pending_texture_uploads,
+                                    &mut self.loading_stickers,
+                                    &mut self.failed_stickers,
+                                    old_avatar.as_deref(),
+                                    existing.avatar.as_deref(),
+                                );
+                                if existing.name != old_name || existing.avatar != old_avatar {
+                                    changed_member_identities.push((
+                                        existing.id.clone(),
+                                        existing.name.clone(),
+                                        existing.avatar.clone(),
+                                    ));
+                                }
                                 merge_thread_muted_state(
                                     existing,
                                     settings_muted_until,
@@ -6169,7 +6236,26 @@ impl ZaloGuiApp {
                                 {
                                     nt.vanish = None;
                                 }
+                                let old_name = existing.name.clone();
+                                let old_avatar = existing.avatar.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                invalidate_avatar_texture_for_fresher_url(
+                                    &mut self.sticker_textures,
+                                    &mut self.texture_lru,
+                                    &mut self.last_frame_textures,
+                                    &mut self.pending_texture_uploads,
+                                    &mut self.loading_stickers,
+                                    &mut self.failed_stickers,
+                                    old_avatar.as_deref(),
+                                    existing.avatar.as_deref(),
+                                );
+                                if existing.name != old_name || existing.avatar != old_avatar {
+                                    changed_member_identities.push((
+                                        existing.id.clone(),
+                                        existing.name.clone(),
+                                        existing.avatar.clone(),
+                                    ));
+                                }
                                 merge_thread_muted_state(
                                     existing,
                                     settings_muted_until,
@@ -6259,6 +6345,9 @@ impl ZaloGuiApp {
                                 }
                                 self.threads.push(nt);
                             }
+                        }
+                        for (uid, name, avatar) in changed_member_identities {
+                            self.apply_contact_identity(&uid, &name, avatar.as_deref());
                         }
                         // Group Workspace: bắn toast khớp keyword sau merge (ưu tiên, sau cùng thắng).
                         if mask_notifications {
@@ -6475,7 +6564,7 @@ impl ZaloGuiApp {
                     self.notified_msg_ids.clear();
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
-                    self.user_avatar = avatar;
+                    self.user_avatar = avatar.filter(|a| !a.trim().is_empty());
                     self.threads = threads;
                     self.refresh_vanish_watch();
                     self.selected_thread_index = 0;
@@ -7414,20 +7503,30 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::GroupMembersLoaded { group_id, members } => {
                     self.fetching_group_members.remove(&group_id);
+                    let previous_avatars: HashMap<String, Option<String>> = self
+                        .group_members_map
+                        .get(&group_id)
+                        .map(|old| {
+                            old.iter()
+                                .map(|m| (m.id.clone(), m.avatar.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     for m in &members {
-                        if let Some(ref ava_url) = m.avatar {
-                            if ava_url.starts_with("http")
-                                && !ava_url.ends_with("/default")
-                                && !ava_url.contains("default_avatar")
-                                && !ava_url.contains("avatar_default")
-                            {
-                                let file_or_base =
-                                    crate::chat::avatar_file_key(Some(ava_url.as_str()))
-                                        .unwrap_or_else(|| {
-                                            ava_url.split('?').next().unwrap_or(ava_url).to_string()
-                                        });
-                                let key = format!("avt_{}", crate::crypto::md5_hex(&file_or_base));
-                                self.request_sticker_image(key, ava_url.clone());
+                        if let Some(ava_url) = m.avatar.as_deref() {
+                            let cached = previous_avatars.get(&m.id).and_then(|a| a.as_deref());
+                            invalidate_avatar_texture_for_fresher_url(
+                                &mut self.sticker_textures,
+                                &mut self.texture_lru,
+                                &mut self.last_frame_textures,
+                                &mut self.pending_texture_uploads,
+                                &mut self.loading_stickers,
+                                &mut self.failed_stickers,
+                                cached,
+                                Some(ava_url),
+                            );
+                            if let Some(key) = avatar_texture_key(Some(ava_url)) {
+                                self.request_sticker_image(key, ava_url.to_string());
                             }
                         }
                     }
@@ -7884,6 +7983,7 @@ impl ZaloGuiApp {
                     self.feed_loading_profile = false;
                     match res {
                         Ok(prof) => {
+                            self.apply_social_profile_identity(&prof);
                             self.feed_profile = Some(prof);
                             self.feed_profile_error = None;
                         }
@@ -11059,9 +11159,90 @@ impl ZaloGuiApp {
     /// Reload the saved accounts shown in the account menu.
     pub(crate) fn refresh_account_menu_accounts(&mut self) {
         self.account_menu_accounts = crate::account_manager::list_saved_accounts(&self.user_uin);
+        for account in &mut self.account_menu_accounts {
+            if account.uin == self.user_uin {
+                account.display_name = crate::account_manager::account_label(
+                    &account.uin,
+                    &self.user_name,
+                    &account.phone,
+                );
+                account.avatar = self.user_avatar.clone().filter(|a| !a.trim().is_empty());
+            }
+        }
         self.has_saved_credentials_cached = self.is_logged_in
             || !self.account_menu_accounts.is_empty()
             || crate::account_manager::has_any_saved_credentials();
+    }
+
+    /// Propagate a contact's newest name/avatar into its thread row and cached group
+    /// member entries, dropping textures pinned under an unchanged file key.
+    fn apply_contact_identity(&mut self, uid: &str, name: &str, avatar: Option<&str>) {
+        if uid.is_empty() {
+            return;
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == uid) {
+            crate::chat::adopt_profile_thread_name(thread, name);
+            let old_avatar = thread.avatar.clone();
+            if crate::chat::should_replace_avatar(thread.avatar.as_deref(), avatar)
+                || crate::chat::avatar_url_is_fresher(thread.avatar.as_deref(), avatar)
+            {
+                thread.avatar = avatar.map(str::to_string);
+            }
+            invalidate_avatar_texture_for_fresher_url(
+                &mut self.sticker_textures,
+                &mut self.texture_lru,
+                &mut self.last_frame_textures,
+                &mut self.pending_texture_uploads,
+                &mut self.loading_stickers,
+                &mut self.failed_stickers,
+                old_avatar.as_deref(),
+                thread.avatar.as_deref(),
+            );
+        }
+        for members in self.group_members_map.values_mut() {
+            for member in members.iter_mut().filter(|m| m.id == uid) {
+                if !name.trim().is_empty() {
+                    member.name = name.to_string();
+                }
+                let old_avatar = member.avatar.clone();
+                if crate::chat::should_replace_avatar(member.avatar.as_deref(), avatar)
+                    || crate::chat::avatar_url_is_fresher(member.avatar.as_deref(), avatar)
+                {
+                    member.avatar = avatar.map(str::to_string);
+                }
+                invalidate_avatar_texture_for_fresher_url(
+                    &mut self.sticker_textures,
+                    &mut self.texture_lru,
+                    &mut self.last_frame_textures,
+                    &mut self.pending_texture_uploads,
+                    &mut self.loading_stickers,
+                    &mut self.failed_stickers,
+                    old_avatar.as_deref(),
+                    member.avatar.as_deref(),
+                );
+            }
+        }
+    }
+
+    /// Adopt a fetched social profile's newest name/avatar into thread and member surfaces.
+    fn apply_social_profile_identity(&mut self, prof: &crate::feed::SocialUserProfile) {
+        let uid = crate::feed::clean_feed_uid(&prof.uid);
+        if uid.is_empty() {
+            return;
+        }
+        let name = if crate::feed::is_placeholder_author_name(&prof.display_name, &uid) {
+            prof.zalo_name.as_str()
+        } else {
+            prof.display_name.as_str()
+        };
+        let name = if crate::feed::is_placeholder_author_name(name, &uid) {
+            ""
+        } else {
+            name
+        };
+        let avatar = Some(prof.avatar_url.as_str())
+            .filter(|u| !u.trim().is_empty() && !u.ends_with("/default"));
+        self.apply_contact_identity(&uid, name, avatar);
     }
 
     /// Switch the UI to another saved account without scanning a QR code again.
@@ -11849,5 +12030,77 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod avatar_freshness_tests {
+    use super::*;
+
+    const AVATAR_V1: &str = "https://avatar.example.com/p/abc123456789.jpg?time=100&key=a";
+    const AVATAR_V2: &str = "https://avatar.example.com/p/abc123456789.jpg?time=200&key=b";
+
+    #[test]
+    fn avatar_texture_key_hashes_the_file_key_not_the_token() {
+        let k1 = avatar_texture_key(Some(AVATAR_V1)).expect("key");
+        let k2 = avatar_texture_key(Some(AVATAR_V2)).expect("key");
+        assert_eq!(k1, k2, "one file shares one texture key");
+        assert!(k1.starts_with("avt_"));
+        assert_eq!(avatar_texture_key(None), None);
+        assert_eq!(
+            avatar_texture_key(Some("https://cdn.example.com/default")),
+            None
+        );
+    }
+
+    #[test]
+    fn fresher_url_drops_texture_retry_and_pending_upload() {
+        let key = avatar_texture_key(Some(AVATAR_V2)).expect("key");
+        let mut textures: HashMap<String, ()> = HashMap::new();
+        textures.insert(key.clone(), ());
+        let mut lru = crate::media_resources::ResourceLru::new(1024);
+        lru.insert(key.clone(), 10);
+        let mut last_frame = HashSet::from([key.clone()]);
+        let mut pending: VecDeque<(String, PendingTextureUpload)> = VecDeque::new();
+        pending.push_back((
+            key.clone(),
+            PendingTextureUpload {
+                image: egui::ColorImage::default(),
+                backup: None,
+            },
+        ));
+        let mut loading = HashSet::from([key.clone()]);
+        let mut failed = HashMap::from([(
+            key.clone(),
+            (MAX_STICKER_FETCH_ATTEMPTS, std::time::Instant::now()),
+        )]);
+
+        assert!(invalidate_avatar_texture_for_fresher_url(
+            &mut textures,
+            &mut lru,
+            &mut last_frame,
+            &mut pending,
+            &mut loading,
+            &mut failed,
+            Some(AVATAR_V1),
+            Some(AVATAR_V2),
+        ));
+        assert!(textures.is_empty());
+        assert_eq!(lru.used(), 0);
+        assert!(!last_frame.contains(&key));
+        assert!(pending.is_empty());
+        assert!(!loading.contains(&key));
+        assert!(!failed.contains_key(&key));
+
+        assert!(!invalidate_avatar_texture_for_fresher_url(
+            &mut textures,
+            &mut lru,
+            &mut last_frame,
+            &mut pending,
+            &mut loading,
+            &mut failed,
+            Some(AVATAR_V2),
+            Some(AVATAR_V1),
+        ));
     }
 }

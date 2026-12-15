@@ -6761,9 +6761,25 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     crate::account_manager::ensure_media_cache_dir()
                                 };
                                 let cache_path = cache_dir.join(format!("{key}.png"));
+                                let provenance_path = cache_provenance_path(&cache_path);
+                                let recorded_url = std::fs::read_to_string(&provenance_path)
+                                    .ok()
+                                    .map(|u| u.trim().to_string())
+                                    .filter(|u| !u.is_empty());
+                                let refresh_cached = key.starts_with("avt_")
+                                    && cached_avatar_source_is_stale(
+                                        recorded_url.as_deref(),
+                                        &url,
+                                    );
+                                let cached_disk = if refresh_cached {
+                                    None
+                                } else {
+                                    std::fs::read(&cache_path).ok()
+                                };
+                                let had_cached_disk = cached_disk.is_some();
 
                                 let (bytes_opt, from_network, permanent_fail, decode_hint) =
-                                    if let Ok(disk_bytes) = std::fs::read(&cache_path) {
+                                    if let Some(disk_bytes) = cached_disk {
                                         (Some(disk_bytes), false, false, url.clone())
                                     } else if !url.starts_with("http://")
                                         && !url.starts_with("https://")
@@ -6900,6 +6916,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
                                         let _ = std::fs::write(&cache_path, to_cache);
+                                        if key.starts_with("avt_") && url.starts_with("http") {
+                                            let _ = std::fs::write(&provenance_path, &url);
+                                        }
+                                    } else if had_cached_disk
+                                        && recorded_url.is_none()
+                                        && url.starts_with("http")
+                                    {
+                                        let _ = std::fs::write(&provenance_path, &url);
                                     }
                                     let max_dim = target_decode_max_dim(&key);
                                     if !key.starts_with("ava_")
@@ -9331,6 +9355,18 @@ async fn download_preview_bytes(
     Ok(buf)
 }
 
+/// Sidecar recording the source URL that produced a cached image file, so a rotating
+/// `?time=`/expiry token under an unchanged texture key can invalidate the pixels.
+fn cache_provenance_path(cache_path: &std::path::Path) -> std::path::PathBuf {
+    cache_path.with_extension("url")
+}
+
+/// Whether a cached avatar must be refetched: its recorded source URL differs from the
+/// incoming one while the texture key (file-key hash) stayed the same.
+fn cached_avatar_source_is_stale(recorded: Option<&str>, incoming: &str) -> bool {
+    incoming.starts_with("http") && recorded.is_some_and(|r| !r.is_empty() && r != incoming)
+}
+
 /// Maximum pixel dimension for decoded GUI textures by key prefix.
 pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     if key.starts_with("avt_") || key.starts_with("ava_") {
@@ -9859,4 +9895,31 @@ fn export_print_page_png_blocking(
     }
 
     Ok((final_name, dest_path.display().to_string()))
+}
+
+#[cfg(test)]
+mod cache_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_sidecar_sits_beside_the_cached_image() {
+        let path = std::path::Path::new("/tmp/cache/avt_abc.png");
+        assert_eq!(
+            cache_provenance_path(path),
+            std::path::PathBuf::from("/tmp/cache/avt_abc.url")
+        );
+    }
+
+    #[test]
+    fn rotated_token_marks_cached_avatar_stale() {
+        let old = "https://cdn.example.com/abc123456789.jpg?time=100";
+        let new = "https://cdn.example.com/abc123456789.jpg?time=200";
+        assert!(cached_avatar_source_is_stale(Some(old), new));
+        assert!(!cached_avatar_source_is_stale(Some(new), new));
+        assert!(!cached_avatar_source_is_stale(None, new));
+        assert!(!cached_avatar_source_is_stale(
+            Some(old),
+            "local:///tmp/ava.png"
+        ));
+    }
 }
