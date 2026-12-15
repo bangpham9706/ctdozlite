@@ -18,6 +18,7 @@ pub fn unique_reference_index(messages: &[ChatMessage], reference: &str) -> Opti
     }
     let mut matches = messages.iter().enumerate().filter(|(_, message)| {
         message.id == reference
+            || message.storage_message_id() == reference
             || message.client_message_id == reference
             || [&message.wire_ref.server_id, &message.wire_ref.client_id]
                 .into_iter()
@@ -80,4 +81,74 @@ pub fn message_reply_reference(message: &ChatMessage) -> Option<String> {
 /// Widen the newest-message window enough to lay out the target and preceding context.
 pub(crate) fn render_limit_for_target(current: usize, count: usize, target: usize) -> usize {
     current.max(count.saturating_sub(target.saturating_sub(3)))
+}
+
+/// Next match position for in-chat search prev/next cycling, wrapping around.
+///
+/// Forward from no position lands on the first match and backward on the
+/// last; a stale position past the end clamps into range before stepping.
+/// Returns `None` when there are no matches.
+pub fn cycle_search_position(
+    current: Option<usize>,
+    total: usize,
+    backward: bool,
+) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    match current {
+        None => Some(if backward { total - 1 } else { 0 }),
+        Some(pos) => {
+            let pos = pos.min(total - 1);
+            Some(if backward {
+                if pos == 0 {
+                    total - 1
+                } else {
+                    pos - 1
+                }
+            } else {
+                (pos + 1) % total
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_search_position_wraps_both_directions() {
+        assert_eq!(cycle_search_position(None, 0, false), None);
+        assert_eq!(cycle_search_position(None, 0, true), None);
+        assert_eq!(cycle_search_position(None, 3, false), Some(0));
+        assert_eq!(cycle_search_position(None, 3, true), Some(2));
+        assert_eq!(cycle_search_position(Some(0), 3, false), Some(1));
+        assert_eq!(cycle_search_position(Some(2), 3, false), Some(0));
+        assert_eq!(cycle_search_position(Some(2), 3, true), Some(1));
+        assert_eq!(cycle_search_position(Some(0), 3, true), Some(2));
+        assert_eq!(cycle_search_position(Some(99), 3, false), Some(0));
+        assert_eq!(cycle_search_position(Some(99), 3, true), Some(1));
+        assert_eq!(cycle_search_position(Some(0), 1, false), Some(0));
+    }
+
+    #[test]
+    fn render_limit_for_target_keeps_at_least_three_of_context() {
+        assert_eq!(render_limit_for_target(10, 100, 90), 13);
+        assert_eq!(render_limit_for_target(50, 100, 90), 50);
+        assert_eq!(render_limit_for_target(150, 40, 0), 150);
+    }
+
+    #[test]
+    fn unique_reference_index_accepts_backup_storage_id() {
+        let mut restored = ChatMessage {
+            id: "srv1".to_string(),
+            ..Default::default()
+        };
+        restored.backup_local_id = Some("backup:1".to_string());
+        let messages = vec![restored];
+        assert_eq!(unique_reference_index(&messages, "srv1"), Some(0));
+        assert_eq!(unique_reference_index(&messages, "backup:1"), Some(0));
+        assert_eq!(unique_reference_index(&messages, "missing"), None);
+    }
 }

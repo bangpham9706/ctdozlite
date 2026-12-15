@@ -6,6 +6,41 @@ pub(super) static KNOWN_THREADS: std::sync::Mutex<(String, u64, Vec<(String, Str
 pub(super) static VANISH_THREADS: std::sync::Mutex<(String, u64, Vec<String>)> =
     std::sync::Mutex::new((String::new(), 0, Vec::new()));
 
+/// Terminal payload of one in-chat thread search (`WorkerCmd::SearchThreadMessages`).
+///
+/// The workspace polls the slot while a search is pending; the critical
+/// section only clones a small result struct and never spans an await or any
+/// I/O (Tier 4 lock rationale, `docs/standards/concurrency-and-locking.md`).
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadSearchResult {
+    pub thread_id: String,
+    pub query: String,
+    pub request_id: u64,
+    pub match_ids: Vec<String>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+static THREAD_SEARCH_LATEST: std::sync::Mutex<Option<ThreadSearchResult>> =
+    std::sync::Mutex::new(None);
+
+/// Record the newest thread-search result for the workspace poll.
+pub(crate) fn record_thread_search_result(result: ThreadSearchResult) {
+    let mut slot = THREAD_SEARCH_LATEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(result);
+}
+
+/// Peek at the newest thread-search result without consuming it; the
+/// workspace deduplicates by `request_id`.
+pub(crate) fn latest_thread_search_result() -> Option<ThreadSearchResult> {
+    THREAD_SEARCH_LATEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 static RECEIVE_BETA_UPDATES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -639,6 +674,15 @@ pub enum WorkerCmd {
         known_threads: Vec<(String, String, bool)>,
     },
     LoadLocalHistory(LocalHistoryRequest),
+    /// Search one thread's stored messages off the UI thread.
+    ///
+    /// The result lands in [`ThreadSearchResult`] for the workspace poll, so
+    /// `request_id` (a UI-issued token) lets the UI drop stale completions.
+    SearchThreadMessages {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+    },
     LoadGroupHistory {
         group_id: String,
         is_group: bool,
@@ -5234,6 +5278,87 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::LocalHistoryLoaded {
                                     request,
                                     thread,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::SearchThreadMessages {
+                            thread_id,
+                            query,
+                            request_id,
+                        } => {
+                            let ctx_clone = egui_ctx.clone();
+                            let wipe_gen_clone = std::sync::Arc::clone(&history_wipe_gen);
+                            let admission_wipe_gen =
+                                wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst);
+                            let wipe_gate_clone = std::sync::Arc::clone(&history_wipe_gate);
+                            let account_uin = crate::account_manager::active_uin();
+                            let epoch = crate::account_manager::account_epoch();
+                            tokio::spawn(async move {
+                                let wipe_gen_inner = std::sync::Arc::clone(&wipe_gen_clone);
+                                // One extra row past the cap detects truncation.
+                                let fetch_limit =
+                                    crate::store::MessageStore::THREAD_SEARCH_MAX_MATCHES + 1;
+                                let thread_id_q = thread_id.clone();
+                                let query_q = query.clone();
+                                enum SearchOutcome {
+                                    Found(Vec<String>),
+                                    Failed(String),
+                                    Stale,
+                                }
+                                let outcome = tokio::task::spawn_blocking(move || {
+                                    let _wipe_guard = wipe_gate_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if wipe_gen_inner.load(std::sync::atomic::Ordering::SeqCst)
+                                        != admission_wipe_gen
+                                        || crate::account_manager::account_epoch() != epoch
+                                    {
+                                        return SearchOutcome::Stale;
+                                    }
+                                    let db_path = crate::store::db_path_for_account(&account_uin);
+                                    match crate::store::MessageStore::open(&db_path) {
+                                        Ok(store) => match store.search_thread_message_ids(
+                                            &thread_id_q,
+                                            &query_q,
+                                            fetch_limit,
+                                        ) {
+                                            Ok(ids) => SearchOutcome::Found(ids),
+                                            Err(err) => SearchOutcome::Failed(err.to_string()),
+                                        },
+                                        Err(err) => SearchOutcome::Failed(err.to_string()),
+                                    }
+                                })
+                                .await;
+                                let (mut match_ids, error) = match outcome {
+                                    Ok(SearchOutcome::Found(ids)) => (ids, None),
+                                    Ok(SearchOutcome::Failed(message)) => {
+                                        (Vec::new(), Some(message))
+                                    }
+                                    // Stale epoch/wipe or a dropped blocking task:
+                                    // the UI token guard discards the reply.
+                                    _ => return,
+                                };
+                                let truncated = match_ids.len()
+                                    > crate::store::MessageStore::THREAD_SEARCH_MAX_MATCHES;
+                                if truncated {
+                                    match_ids.truncate(
+                                        crate::store::MessageStore::THREAD_SEARCH_MAX_MATCHES,
+                                    );
+                                }
+                                if wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst)
+                                    != admission_wipe_gen
+                                    || crate::account_manager::account_epoch() != epoch
+                                {
+                                    return;
+                                }
+                                record_thread_search_result(ThreadSearchResult {
+                                    thread_id,
+                                    query,
+                                    request_id,
+                                    match_ids,
+                                    truncated,
+                                    error,
                                 });
                                 ctx_clone.request_repaint();
                             });
