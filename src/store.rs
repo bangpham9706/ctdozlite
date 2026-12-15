@@ -5656,4 +5656,29 @@ mod tests {
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
     }
+
+    #[test]
+    fn draft_roundtrip_and_clear_semantics() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        assert!(store.get_draft("t1").is_none());
+        store.set_draft("t1", "xin chào", "m1", 10).unwrap();
+        let saved = store.get_draft("t1").expect("draft row");
+        assert_eq!(saved.text, "xin chào");
+        assert_eq!(saved.reply_ref, "m1");
+        assert_eq!(saved.updated_at, 10);
+        assert_eq!(store.list_draft_threads(), vec!["t1".to_string()]);
+        store.set_draft("t1", "xin chào", "", 20).unwrap();
+        let updated = store.get_draft("t1").expect("draft row");
+        assert_eq!(updated.reply_ref, "");
+        assert_eq!(updated.updated_at, 20);
+        store.set_draft("t1", "   ", "", 30).unwrap();
+        assert!(store.get_draft("t1").is_none());
+        assert!(store.list_draft_threads().is_empty());
+        store.set_draft("t2", "", "m2", 40).unwrap();
+        assert!(store.get_draft("t2").is_some());
+        store.delete_draft("t2").unwrap();
+        assert!(store.get_draft("t2").is_none());
+        store.set_draft("", "ignored", "", 50).unwrap();
+        assert!(store.list_draft_threads().is_empty());
+    }
 }
