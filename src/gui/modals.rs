@@ -5069,6 +5069,109 @@ impl ZaloGuiApp {
                                                     }
                                                 });
                                             });
+                                            ui.add_space(14.0);
+
+                                            ui.label(RichText::new("Không làm phiền (DND)").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(2.0);
+                                            ui.label(RichText::new("Tắt mọi thông báo nổi, âm thanh và bong bóng chat cho đến khi hết hạn").color(pal.text_secondary).size(12.2));
+                                            ui.add_space(6.0);
+                                            {
+                                                let dnd_now = crate::login::unix_now() as i64;
+                                                let dnd_status = if self.settings.dnd_active_at(dnd_now) {
+                                                    match crate::clock::local_datetime(self.settings.dnd_until * 1000) {
+                                                        Some(until) => format!(
+                                                            "Đang bật đến {}",
+                                                            until.format("%H:%M · %d/%m/%Y")
+                                                        ),
+                                                        None => "Đang bật".to_string(),
+                                                    }
+                                                } else {
+                                                    "Đang tắt".to_string()
+                                                };
+                                                settings_card_frame(pal).show(ui, |ui| {
+                                                    ui.set_min_width(card_w);
+                                                    ui.set_max_width(card_w);
+                                                    ui.label(RichText::new(dnd_status).color(pal.text_primary).size(13.2));
+                                                    ui.add_space(8.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for preset in [
+                                                            super::DndPreset::None,
+                                                            super::DndPreset::OneHour,
+                                                            super::DndPreset::FourHours,
+                                                            super::DndPreset::Until8Am,
+                                                        ] {
+                                                            if settings_btn_secondary(
+                                                                ui,
+                                                                preset.label(),
+                                                                pal,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.apply_dnd_preset(preset);
+                                                                self.show_toast(preset.toast());
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                            ui.add_space(14.0);
+
+                                            ui.label(RichText::new("Ẩn xem trước tin nhắn theo hội thoại").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(2.0);
+                                            ui.label(RichText::new("Hiện tên hội thoại nhưng ẩn nội dung tin nhắn trong thông báo nổi. Bấm vào thông báo vẫn mở đúng hội thoại.").color(pal.text_secondary).size(12.2));
+                                            ui.add_space(6.0);
+                                            {
+                                                let thread_count = self.threads.len();
+                                                settings_card_frame(pal).show(ui, |ui| {
+                                                    ui.set_min_width(card_w);
+                                                    ui.set_max_width(card_w);
+                                                    if thread_count == 0 {
+                                                        ui.label(
+                                                            RichText::new("Chưa có hội thoại nào")
+                                                                .color(pal.text_secondary)
+                                                                .size(12.2),
+                                                        );
+                                                    } else {
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("preview_hidden_threads")
+                                                            .max_height(220.0)
+                                                            .show_rows(ui, 26.0, thread_count, |ui, range| {
+                                                                for idx in range {
+                                                                    let Some((tid, name)) = self
+                                                                        .threads
+                                                                        .get(idx)
+                                                                        .map(|t| (t.id.clone(), t.name.clone()))
+                                                                    else {
+                                                                        continue;
+                                                                    };
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.label(
+                                                                            RichText::new(name)
+                                                                                .color(pal.text_primary)
+                                                                                .size(13.2),
+                                                                        );
+                                                                        ui.with_layout(
+                                                                            Layout::right_to_left(Align::Center),
+                                                                            |ui| {
+                                                                                let mut on = self.settings.preview_hidden_threads.contains(&tid);
+                                                                                let resp = render_toggle_switch(ui, &mut on, pal);
+                                                                                if resp.changed() {
+                                                                                    if on {
+                                                                                        self.settings.preview_hidden_threads.insert(tid);
+                                                                                    } else {
+                                                                                        self.settings.preview_hidden_threads.remove(&tid);
+                                                                                    }
+                                                                                    self.settings.save();
+                                                                                    self.sync_daemon_prefs();
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                }
+                                                            });
+                                                    }
+                                                });
+                                            }
                                         }
                                         SettingsTab::Messages => {
                                             settings_card_frame(pal).show(ui, |ui| {

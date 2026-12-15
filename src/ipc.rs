@@ -424,13 +424,21 @@ impl std::fmt::Debug for WireCmd {
                 epoch,
                 enable_notifications,
                 app_locked,
+                dnd_until,
+                muted_threads,
+                hidden_threads,
+                preview_hidden_threads,
                 ..
             } => f
                 .debug_struct("SyncDaemonPrefs")
                 .field("epoch", epoch)
                 .field("enable_notifications", enable_notifications)
                 .field("app_locked", app_locked)
-                .finish(),
+                .field("dnd_until", dnd_until)
+                .field("muted", &muted_threads.len())
+                .field("hidden", &hidden_threads.len())
+                .field("preview_hidden", &preview_hidden_threads.len())
+                .finish_non_exhaustive(),
             WireCmd::SetProxy { .. } => write!(f, "SetProxy{{..}}"),
         }
     }

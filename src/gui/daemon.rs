@@ -12,8 +12,8 @@ use crate::ipc::DaemonPrefs;
 use crate::session::Session;
 use crate::single_instance::InstanceGuard;
 use eframe::egui;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,16 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// A show intent is dropped after this many failed spawns, so a permanently
 /// failing request cannot block newer ones behind it.
 const MAX_SHOW_ATTEMPTS: u32 = 3;
+
+/// DND expiry shared by the daemon loop, the tray thread and the bridge
+/// consumer thread that owns [`Notifier`], so a tray toggle or a synced pref
+/// applies to the very next notification decision.
+static SHARED_DND_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+/// Whether a DND expiry suppresses notifications at `now_unix`.
+fn dnd_expiry_active(dnd_until: i64, now_unix: i64) -> bool {
+    dnd_until > now_unix
+}
 
 /// Run the app without a window until the tray (or a second launch) asks for it.
 ///
@@ -40,6 +50,13 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let _runtime = runtime.enter();
 
     let settings = super::AppSettings::load();
+    let now_s = crate::login::unix_now();
+    let initial_dnd = if settings.dnd_active_at(now_s) {
+        settings.dnd_until
+    } else {
+        0
+    };
+    SHARED_DND_UNTIL.store(initial_dnd, Ordering::Release);
     let initial_prefs = initial_daemon_prefs(&settings);
     initial_prefs.apply_process_state();
     let shared_prefs = Arc::new(super::ipc_bridge::SharedDaemonPrefs::new(
@@ -179,8 +196,30 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
             break;
         }
         #[cfg(target_os = "linux")]
-        if let Some(tray) = tray_handle.as_mut() {
-            tray.set_state(bridge.unread_total(), !bridge.client_attached());
+        {
+            let now_s = crate::login::unix_now();
+            let mut dnd_until = SHARED_DND_UNTIL.load(Ordering::Acquire);
+            if super::tray::take_dnd_toggle_request() {
+                dnd_until = if dnd_expiry_active(dnd_until, now_s) {
+                    0
+                } else {
+                    now_s + 3600
+                };
+                SHARED_DND_UNTIL.store(dnd_until, Ordering::Release);
+                persist_dnd_until(dnd_until);
+            }
+            if dnd_until != 0 && !dnd_expiry_active(dnd_until, now_s) {
+                dnd_until = 0;
+                SHARED_DND_UNTIL.store(0, Ordering::Release);
+                persist_dnd_until(0);
+            }
+            if let Some(tray) = tray_handle.as_mut() {
+                tray.set_state(
+                    bridge.unread_total(),
+                    !bridge.client_attached(),
+                    dnd_expiry_active(dnd_until, now_s),
+                );
+            }
         }
         std::thread::sleep(IDLE_WAIT);
         crate::mem_compact::trim_process_memory(false);
@@ -234,6 +273,15 @@ fn initial_account_info(session: &Session) -> Option<crate::ipc::AccountInfo> {
         expired: session.expired_at.is_some(),
         epoch: crate::account_manager::account_epoch(),
     })
+}
+
+/// Persist a tray-toggled DND expiry into `app_settings.json` (load, set,
+/// save) so other processes and daemon restarts see the same value.
+#[cfg(target_os = "linux")]
+fn persist_dnd_until(dnd_until: i64) {
+    let mut settings = super::AppSettings::load();
+    settings.dnd_until = dnd_until;
+    settings.save();
 }
 
 /// Normalize a pending open-thread target: empty/`"0"` ids name nothing.
@@ -363,10 +411,13 @@ impl Notifier {
     /// so a settings toggle in the viewer takes effect on the running daemon
     /// with no restart. Also re-applies the process-local privacy statics
     /// (the daemon worker's outbound typing/delivered/seen paths consult
-    /// them) and stops an active ring when alerts are turned off.
+    /// them) and stops an active ring when alerts are turned off. Publishes
+    /// the DND expiry to [`SHARED_DND_UNTIL`] so the tray and the ring check
+    /// see the synced value at once.
     pub(super) fn apply_prefs(&mut self, prefs: &DaemonPrefs) {
         self.prefs = prefs.clone();
         prefs.apply_process_state();
+        SHARED_DND_UNTIL.store(prefs.dnd_until.min(i64::MAX as u64) as i64, Ordering::Release);
         if !prefs.notifications_active() || !prefs.sound {
             stop_ringing();
         }
@@ -380,6 +431,21 @@ impl Notifier {
             self.prefs_revision_seen = Some(revision);
             self.apply_prefs(&prefs);
         }
+    }
+
+    /// Whether DND is active at `now_unix`. The shared expiry wins, so a tray
+    /// toggle or synced pref applies immediately; an expired value clears
+    /// itself instead of suppressing forever.
+    fn dnd_active_at(&mut self, now_unix: i64) -> bool {
+        let shared = SHARED_DND_UNTIL.load(Ordering::Acquire);
+        let local = self.prefs.dnd_until.min(i64::MAX as u64) as i64;
+        let mut dnd_until = if shared != local { shared } else { local };
+        if dnd_until != 0 && !dnd_expiry_active(dnd_until, now_unix) {
+            dnd_until = 0;
+            SHARED_DND_UNTIL.store(0, Ordering::Release);
+        }
+        self.prefs.dnd_until = dnd_until.max(0) as u64;
+        dnd_expiry_active(dnd_until, now_unix)
     }
 
     pub(super) fn handle(&mut self, event: &GuiEvent) {
@@ -435,13 +501,13 @@ impl Notifier {
         if self.prefs.masked_when_locked() {
             let (title, body) =
                 crate::app_lock::mask_notification_content(true, true, "", "", 0);
-            return (title, body, None);
+            return (title, body, Some(thread.id.clone()));
         }
         if self.prefs.hidden_threads.contains(&thread.id) {
             return (
                 "ctdozlite".to_owned(),
                 "Bạn có thông báo mới".to_owned(),
-                None,
+                Some(thread.id.clone()),
             );
         }
         let body = if self.prefs.preview_hidden_threads.contains(&thread.id)
@@ -455,7 +521,23 @@ impl Notifier {
     }
 
     fn on_snapshot(&mut self, threads: &[crate::chat::Thread]) {
-        let now = crate::login::unix_now();
+        let banners = self.collect_banners(threads, crate::login::unix_now());
+        if self.prefs.notifications_active() && !banners.is_empty() {
+            if self.prefs.sound {
+                crate::media::play_notification_chime();
+            }
+            crate::os_notify::notify_chat_batch_tagged(&banners);
+        }
+    }
+
+    /// Build the chat banners for one snapshot, applying every suppression in
+    /// order (DND first) while still advancing the seen/baseline bookkeeping.
+    fn collect_banners(
+        &mut self,
+        threads: &[crate::chat::Thread],
+        now: i64,
+    ) -> Vec<(String, String, Option<String>)> {
+        let dnd_active = self.dnd_active_at(now);
         let mut banners: Vec<(String, String, Option<String>)> = Vec::new();
         for thread in threads {
             let Some(last) = thread.messages.last() else {
@@ -495,6 +577,9 @@ impl Notifier {
             {
                 continue;
             }
+            if dnd_active {
+                continue;
+            }
             if crate::unread::is_thread_muted(&self.prefs.muted_threads, thread, now) {
                 continue;
             }
@@ -503,12 +588,7 @@ impl Notifier {
         if self.baselined {
             self.primed = true;
         }
-        if self.prefs.notifications_active() && !banners.is_empty() {
-            if self.prefs.sound {
-                crate::media::play_notification_chime();
-            }
-            crate::os_notify::notify_chat_batch_tagged(&banners);
-        }
+        banners
     }
 }
 
@@ -517,6 +597,15 @@ mod tests {
     use super::*;
     use crate::ipc::PrivacyBlockers;
     use std::collections::BTreeSet;
+
+    /// Serializes tests that share `SHARED_DND_UNTIL` (tests run in parallel),
+    /// and starts each one from a clean expiry.
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        SHARED_DND_UNTIL.store(0, Ordering::Release);
+        guard
+    }
 
     fn prefs() -> DaemonPrefs {
         DaemonPrefs {
@@ -544,6 +633,21 @@ mod tests {
         crate::chat::Thread {
             id: id.to_string(),
             name: "An".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn incoming(text: &str) -> crate::chat::Thread {
+        crate::chat::Thread {
+            id: "t1".into(),
+            name: "Alice".into(),
+            messages: vec![crate::chat::ChatMessage {
+                id: "m1".into(),
+                sender: "Alice".into(),
+                text: text.into(),
+                ts: crate::login::unix_now() * 1000,
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -576,8 +680,8 @@ mod tests {
         let n = notifier(p);
         assert_eq!(
             n.banner_for(&t, "xin chào"),
-            ("ctdozlite".to_string(), "Bạn có thông báo mới".to_string(), None),
-            "hidden wins over preview-hidden"
+            ("ctdozlite".to_string(), "Bạn có thông báo mới".to_string(), Some("t1".to_string())),
+            "hidden wins over preview-hidden and keeps the click tag"
         );
     }
 
@@ -593,14 +697,10 @@ mod tests {
         p.app_locked = true;
         p.hide_when_locked = true;
         let n = notifier(p);
-        assert_eq!(
-            n.banner_for(&thread("t1"), "xin chào"),
-            (
-                "ctdozlite".to_string(),
-                "Bạn có tin nhắn mới".to_string(),
-                None
-            )
-        );
+        let (title, body, tag) = n.banner_for(&thread("t1"), "xin chào");
+        assert_eq!(title, "ctdozlite");
+        assert!(!body.contains("xin chào"));
+        assert_eq!(tag, Some("t1".to_string()), "the click tag survives masking");
     }
 
     #[test]
@@ -612,5 +712,45 @@ mod tests {
         n.apply_prefs(&p);
         assert!(!n.prefs.notifications_active(), "DND turns alerts off");
         assert!(n.prefs.dnd_active());
+        assert_eq!(SHARED_DND_UNTIL.load(Ordering::Acquire), p.dnd_until as i64);
+    }
+
+    #[test]
+    fn dnd_suppresses_banners_then_expires() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut n = notifier(prefs());
+        n.primed = true;
+        n.baselined = true;
+        n.prefs.dnd_until = (now + 60) as u64;
+        SHARED_DND_UNTIL.store(now + 60, Ordering::Release);
+        assert!(n.collect_banners(&[incoming("xin chào")], now).is_empty());
+
+        SHARED_DND_UNTIL.store(now - 1, Ordering::Release);
+        let mut second = incoming("tin mới");
+        second.messages[0].ts += 1000;
+        let banners = n.collect_banners(&[second], now);
+        assert_eq!(banners.len(), 1);
+        assert_eq!(SHARED_DND_UNTIL.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shared_prefs_sync_reaches_the_notifier() {
+        let _guard = test_guard();
+        let now = crate::login::unix_now();
+        let mut p = prefs();
+        p.preview_hidden_threads.insert("t1".to_string());
+        p.app_locked = true;
+        p.hide_when_locked = true;
+        p.dnd_until = (now + 60) as u64;
+        let shared = Arc::new(super::super::ipc_bridge::SharedDaemonPrefs::new(prefs()));
+        let mut n = Notifier::new(prefs(), shared.clone());
+        assert!(shared.offer(3, p));
+        n.refresh_shared_prefs();
+        let (title, body, tag) = n.banner_for(&incoming("bí mật"), "bí mật");
+        assert_eq!(title, "ctdozlite");
+        assert!(!body.contains("bí mật"));
+        assert_eq!(tag, Some("t1".to_string()));
+        assert!(n.dnd_active_at(now));
     }
 }
