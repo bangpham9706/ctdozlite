@@ -1899,6 +1899,7 @@ impl ZaloGuiApp {
                         to_id: tid,
                         text,
                         is_group,
+                        client_message_id: None,
                     });
                 }
                 self.show_toast(format!("{} Đã gửi trả lời nhanh", lucide::CHECK));
@@ -7739,6 +7740,7 @@ impl ZaloGuiApp {
                     to_id: item.thread_id,
                     text: item.text,
                     is_group: item.is_group,
+                    client_message_id: None,
                 });
             }
             self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
@@ -9476,6 +9478,7 @@ impl ZaloGuiApp {
                             to_id: call.partner_id.clone(),
                             text: tpl,
                             is_group: false,
+                            client_message_id: None,
                         });
                     }
                     self.show_toast("Đã từ chối và gửi phản hồi nhanh");
@@ -11791,6 +11794,7 @@ impl ZaloGuiApp {
                             to_id: target_id,
                             text: note_text.clone(),
                             is_group: target_is_group,
+                            client_message_id: None,
                         });
                     }
                 }

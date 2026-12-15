@@ -8225,6 +8225,8 @@ impl ZaloGuiApp {
                                             to_id: thread_id.clone(),
                                             text,
                                             is_group,
+                                            client_message_id: (!bubble_id.is_empty())
+                                                .then(|| bubble_id.clone()),
                                         });
                                     }
                                 }
@@ -10161,6 +10163,7 @@ impl ZaloGuiApp {
                                                         to_id: thread_id.clone(),
                                                         text,
                                                         is_group,
+                                                        client_message_id: None,
                                                     });
                                                 }
                                             } else if let Some(quoted) = quoted {
@@ -10177,6 +10180,7 @@ impl ZaloGuiApp {
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     is_group,
+                                                    client_message_id: None,
                                                 });
                                             }
                                         }

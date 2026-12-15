@@ -2087,6 +2087,54 @@ impl MessageStore {
         Ok(Some(row))
     }
 
+    /// Claim the failed text row with exactly this `cli_msg_id` for one retry.
+    ///
+    /// A retried bubble carries its adopted client id, so the worker keys the
+    /// claim on it instead of `(thread_id, text)`: two failed rows with the
+    /// same text in one thread then keep their own rows. Returns the claimed
+    /// row (state already `Sending`), or `None` when no failed row owns the id.
+    pub(crate) fn claim_pending_send_for_retry_by_client_id(
+        &mut self,
+        thread_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<Option<PendingSend>> {
+        use rusqlite::OptionalExtension;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found = tx
+            .query_row(
+                &format!(
+                    "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
+                     WHERE thread_id = ?1 AND cli_msg_id = ?2 AND kind = 'text' AND state = 'failed'
+                     ORDER BY id ASC LIMIT 1"
+                ),
+                params![thread_id, cli_msg_id],
+                pending_send_from_row,
+            )
+            .optional()?;
+        let Some(mut row) = found else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let claimed = tx.execute(
+            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
+             WHERE id = ?1 AND state = 'failed'",
+            params![
+                row.id,
+                PendingSendState::Sending.as_str(),
+                crate::login::unix_now()
+            ],
+        )?;
+        tx.commit()?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        row.state = PendingSendState::Sending;
+        row.error.clear();
+        Ok(Some(row))
+    }
+
     /// Sau crash: row kẹt ở Sending (hoặc ở Pending) được đưa về Failed để người dùng
     /// thấy và retry, không bao giờ bị gửi lại ngầm. Trả số row đã đổi.
     ///
@@ -7040,6 +7088,45 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(store.recover_pending_sends().unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_pending_send_is_claimed_by_its_client_id_among_duplicate_texts() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        for cli in ["910", "911"] {
+            let row = PendingSend {
+                thread_id: "u2".into(),
+                kind: PendingSendKind::Text,
+                text: "trùng nội dung".into(),
+                cli_msg_id: cli.into(),
+                ..Default::default()
+            };
+            store.queue_pending_send_sending(&row).unwrap();
+        }
+        assert_eq!(store.recover_pending_sends().unwrap(), 2);
+        let target = store
+            .claim_pending_send_for_retry_by_client_id("u2", "911")
+            .unwrap()
+            .expect("the row owning cli 911 is the retry target");
+        assert_eq!(target.cli_msg_id, "911");
+        assert_eq!(target.state, PendingSendState::Sending);
+        assert!(store
+            .claim_pending_send_for_retry_by_client_id("u2", "911")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_pending_send_for_retry_by_client_id("u2", "999")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_pending_send_for_retry_by_client_id("u9", "910")
+            .unwrap()
+            .is_none());
+        let oldest = store
+            .claim_pending_send_for_retry_by_client_id("u2", "910")
+            .unwrap()
+            .expect("cli 910 still owns its own failed row");
+        assert_eq!(oldest.cli_msg_id, "910");
     }
 
     #[test]

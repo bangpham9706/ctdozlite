@@ -685,6 +685,9 @@ pub enum WorkerCmd {
         to_id: String,
         text: String,
         is_group: bool,
+        /// Client id of the specific failed bubble being retried, when the
+        /// retry came from a bubble; `None` for a fresh send.
+        client_message_id: Option<String>,
     },
     SendQuote {
         to_id: String,
@@ -2189,8 +2192,7 @@ async fn outbox_begin(db: Option<&String>, row: crate::store::PendingSend) {
         return;
     };
     let _ = outbox_store(db.clone(), move |store| {
-        store.queue_pending_send(&row)?;
-        store.mark_pending_send_sending(&row.cli_msg_id)
+        store.queue_pending_send_sending(&row)
     })
     .await;
 }
@@ -2757,6 +2759,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         "Có {} tin nhắn chưa gửi được; mở hội thoại để xem và thử lại.",
                                         unresolved.len()
                                     )));
+                                    for row in &unresolved {
+                                        if row.kind != crate::store::PendingSendKind::Text {
+                                            continue;
+                                        }
+                                        let _ = gui_tx_sched.send(GuiEvent::SendFailed {
+                                            thread_id: row.thread_id.clone(),
+                                            text: row.text.clone(),
+                                            error: if row.error.is_empty() {
+                                                "Lần gửi trước chưa hoàn tất".to_string()
+                                            } else {
+                                                row.error.clone()
+                                            },
+                                            client_message_id: (!row.cli_msg_id.is_empty())
+                                                .then(|| row.cli_msg_id.clone()),
+                                        });
+                                    }
                                     ctx_sched.request_repaint();
                                 }
                             }
@@ -3074,6 +3092,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
                                                         is_group,
+                                                        client_message_id: None,
                                                     });
                                                 }
                                             }
@@ -6294,6 +6313,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             to_id,
                             text,
                             is_group,
+                            client_message_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6302,14 +6322,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
                                 let db = outbox_db(&uin);
-                                // Claim a failed row for this thread+text atomically:
-                                // two concurrent retries can no longer take the same
-                                // cli_msg_id (the loser allocates a fresh one).
+                                // Claim a failed row atomically: by the retried bubble's
+                                // cli id when present, else by this thread+text.
+                                let retry_cli = client_message_id
+                                    .filter(|cli| {
+                                        !cli.is_empty()
+                                            && cli.bytes().all(|b| b.is_ascii_digit())
+                                    });
                                 let claimed = match &db {
                                     Some(db) => {
                                         let (thread, body) = (to_id.clone(), text.clone());
                                         outbox_store(db.clone(), move |store| {
-                                            store.claim_pending_send_for_retry(&thread, &body)
+                                            match &retry_cli {
+                                                Some(cli) => store
+                                                    .claim_pending_send_for_retry_by_client_id(
+                                                        &thread, cli,
+                                                    ),
+                                                None => {
+                                                    store.claim_pending_send_for_retry(
+                                                        &thread, &body,
+                                                    )
+                                                }
+                                            }
                                         })
                                         .await
                                         .flatten()
@@ -6422,6 +6456,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text,
                                                 error: err_s,
+                                                client_message_id: None,
                                             });
                                             ctx_clone.request_repaint();
                                             return;
@@ -6466,6 +6501,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text,
                                             error: err_s.clone(),
+                                            client_message_id: None,
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -6519,7 +6555,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Some(db) => {
                                         let (thread, key) = (to_id.clone(), outbox_text.clone());
                                         outbox_store(db.clone(), move |store| {
-                                            store.find_failed_pending_send(&thread, &key)
+                                            store.claim_pending_send_for_retry(&thread, &key)
                                         })
                                         .await
                                         .flatten()
@@ -6565,6 +6601,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text,
                                             error: err_s,
+                                            client_message_id: None,
                                         });
                                     }
                                 }
@@ -6590,7 +6627,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let (thread, key) =
                                             (target_id.clone(), outbox_text.clone());
                                         outbox_store(db.clone(), move |store| {
-                                            store.find_failed_pending_send(&thread, &key)
+                                            store.claim_pending_send_for_retry(&thread, &key)
                                         })
                                         .await
                                         .flatten()
@@ -7107,6 +7144,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: err_s.clone(),
+                                            client_message_id: None,
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -7883,6 +7921,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
                                                 error: format!("Lỗi gửi '{fname}': {err_s}"),
+                                                client_message_id: None,
                                             });
                                         }
                                     }
@@ -7919,6 +7958,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text: caption,
                                                 error: err_s,
+                                                client_message_id: None,
                                             });
                                         }
                                     }
@@ -8018,6 +8058,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: format!("Lỗi gửi thoại: {err_s}"),
+                                            client_message_id: None,
                                         });
                                     }
                                 }
@@ -10818,21 +10859,21 @@ mod outbox_tests {
         outbox_begin(Some(&db), row).await;
         outbox_finish(Some(&db), "123", Some("boom")).await;
         let failed = outbox_store(db.clone(), move |store| {
-            store.find_failed_pending_send("thread-1", key)
+            store.failed_pending_sends_for_thread("thread-1")
         })
         .await
-        .flatten()
         .expect("failed row is kept for retry");
-        assert_eq!(failed.cli_msg_id, "123");
-        assert_eq!(failed.error, "boom");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].cli_msg_id, "123");
+        assert_eq!(failed[0].error, "boom");
 
         outbox_finish(Some(&db), "123", None).await;
         let cleared = outbox_store(db, |store| {
-            store.find_failed_pending_send("thread-1", key)
+            store.failed_pending_sends_for_thread("thread-1")
         })
         .await
-        .flatten();
-        assert!(cleared.is_none(), "success clears the row");
+        .expect("cleared rows still list");
+        assert!(cleared.is_empty(), "success clears the row");
     }
 }
 

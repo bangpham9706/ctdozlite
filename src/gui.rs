@@ -1083,6 +1083,9 @@ pub enum GuiEvent {
         thread_id: String,
         text: String,
         error: String,
+        /// Stored outbox cli id for a recovered send surfaced at startup;
+        /// `None` for a live send that just failed.
+        client_message_id: Option<String>,
     },
     SessionExpired(String),
     /// The server could not be reached: the session is intact, show it and retry (#21).
@@ -4862,6 +4865,7 @@ impl ZaloGuiApp {
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
+                                    client_message_id: None,
                                 });
                             }
                         }
@@ -7580,9 +7584,20 @@ impl ZaloGuiApp {
                     thread_id,
                     text,
                     error,
+                    client_message_id,
                 } => {
                     let marked = self.mark_pending_bubble_failed(&thread_id, &text);
-                    if !marked && self.input_message.is_empty() && !text.is_empty() {
+                    let recovered = client_message_id
+                        .as_deref()
+                        .is_some_and(|cli| !cli.is_empty());
+                    let surfaced = marked
+                        || self.push_failed_bubble_if_absent(
+                            &thread_id,
+                            &text,
+                            client_message_id.as_deref(),
+                        );
+                    if !surfaced && !recovered && self.input_message.is_empty() && !text.is_empty()
+                    {
                         self.input_message = text;
                     }
                     self.status_msg = format!("Không gửi được: {error}");
@@ -8585,6 +8600,7 @@ impl ZaloGuiApp {
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
+                                client_message_id: None,
                             });
                         }
                     }
@@ -8827,6 +8843,45 @@ impl ZaloGuiApp {
             return false;
         };
         m.delivery = crate::message_model::DeliveryState::Failed;
+        true
+    }
+
+    /// Push the Failed bubble of a recovered outbox row whose optimistic bubble is gone.
+    ///
+    /// Returns true when the row is already visible (pushed here or appended by the
+    /// thread-open history load under the same `out_<cli>` id), false when there is no
+    /// client id or no such thread to attach it to.
+    fn push_failed_bubble_if_absent(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) -> bool {
+        let Some(cli) = client_message_id.filter(|cli| !cli.is_empty()) else {
+            return false;
+        };
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let bubble_id = format!("out_{cli}");
+        if thread
+            .messages
+            .iter()
+            .any(|m| m.id == bubble_id || m.client_message_id == cli)
+        {
+            return true;
+        }
+        thread.messages.push(ChatMessage {
+            id: bubble_id,
+            client_message_id: cli.to_string(),
+            sender: "Tôi".into(),
+            text: text.to_string(),
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts: (crate::login::unix_now() * 1000) as i64,
+            delivery: crate::message_model::DeliveryState::Failed,
+            ..Default::default()
+        });
         true
     }
 

@@ -145,6 +145,10 @@ pub enum WireCmd {
         to_id: String,
         text: String,
         is_group: bool,
+        /// Client id of the failed bubble being retried; serde-defaulted so
+        /// frames written before it existed still decode (protocol v1).
+        #[serde(default)]
+        client_message_id: Option<String>,
     },
     SendSeen {
         thread_id: String,
@@ -358,6 +362,10 @@ pub enum WireEvent {
         thread_id: String,
         text: String,
         error: String,
+        /// Stored outbox cli id of a recovered send; serde-defaulted so
+        /// frames written before it existed still decode (protocol v1).
+        #[serde(default)]
+        client_message_id: Option<String>,
     },
     MessageEdited {
         thread_id: String,
@@ -549,10 +557,12 @@ impl WireEvent {
                 thread_id,
                 text,
                 error,
+                client_message_id,
             } => WireEvent::SendFailed {
                 thread_id: thread_id.clone(),
                 text: text.clone(),
                 error: error.clone(),
+                client_message_id: client_message_id.clone(),
             },
             GuiEvent::MessageEdited {
                 thread_id,
@@ -978,10 +988,12 @@ impl WireEvent {
                 thread_id,
                 text,
                 error,
+                client_message_id,
             } => GuiEvent::SendFailed {
                 thread_id,
                 text,
                 error,
+                client_message_id,
             },
             WireEvent::MessageEdited {
                 thread_id,
@@ -1232,10 +1244,12 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             to_id,
             text,
             is_group,
+            client_message_id,
         } => WireCmd::SendMessage {
             to_id: to_id.clone(),
             text: text.clone(),
             is_group: *is_group,
+            client_message_id: client_message_id.clone(),
         },
         WorkerCmd::SendSeen {
             thread_id,
@@ -1380,10 +1394,12 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             to_id,
             text,
             is_group,
+            client_message_id,
         } => WorkerCmd::SendMessage {
             to_id,
             text,
             is_group,
+            client_message_id,
         },
         WireCmd::SendSeen {
             thread_id,
@@ -1908,6 +1924,7 @@ mod tests {
                 to_id: "t1".to_string(),
                 text: "chào".to_string(),
                 is_group: false,
+                client_message_id: None,
             }),
         };
         let bytes = serde_json::to_vec(&client_env).expect("client envelope serializes");
@@ -1918,6 +1935,7 @@ mod tests {
                 to_id,
                 text,
                 is_group,
+                client_message_id: _,
             }) => {
                 assert_eq!(to_id, "t1");
                 assert_eq!(text, "chào");
@@ -2018,11 +2036,12 @@ mod tests {
             to_id: "t1".to_string(),
             text: "hi".to_string(),
             is_group: true,
+            client_message_id: Some("4242".to_string()),
         };
         let wire_cmd = worker_cmd_to_wire(&worker_cmd).expect("SendMessage is allowlisted");
         let back = wire_cmd_to_worker(wire_cmd);
         assert!(
-            matches!(back, WorkerCmd::SendMessage { ref to_id, ref text, is_group: true } if to_id == "t1" && text == "hi"),
+            matches!(back, WorkerCmd::SendMessage { ref to_id, ref text, is_group: true, client_message_id: Some(ref cli) } if to_id == "t1" && text == "hi" && cli == "4242"),
             "SendMessage survives the worker/wire roundtrip"
         );
         assert!(
@@ -2204,6 +2223,7 @@ mod tests {
                 thread_id: "t1".to_string(),
                 text: "chào".to_string(),
                 error: "lỗi mạng".to_string(),
+                client_message_id: Some("c1".to_string()),
             },
             WireEvent::MessageEdited {
                 thread_id: "t1".to_string(),
@@ -2292,6 +2312,7 @@ mod tests {
                 to_id: "t1".to_string(),
                 text: "chào bí mật".to_string(),
                 is_group: false,
+                client_message_id: None,
             },
             WireCmd::SendSeen {
                 thread_id: "t1".to_string(),
@@ -2662,6 +2683,7 @@ mod tests {
             to_id: "t1".to_string(),
             text: "tin nhắn bí mật".to_string(),
             is_group: false,
+            client_message_id: None,
         };
         let rendered = format!("{cmd:?}");
         assert_eq!(rendered, "SendMessage{..}");
