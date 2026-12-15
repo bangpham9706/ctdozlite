@@ -1141,6 +1141,222 @@ pub fn event_media_params(data: &Value) -> Value {
     serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null)
 }
 
+/// Payload types and codec names the peer announced for one call leg.
+///
+/// Parsed from the signaling `codec` list (a JSON array, or the same array
+/// JSON-encoded as a string) and from `extendData.video.codec`. The default
+/// keeps the pre-negotiation behavior: Opus at PT 112 and H.264 at PT 97.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallCodecs {
+    /// Inbound audio payload type announced by the peer.
+    pub audio_pt: u8,
+    /// Inbound H.264 payload types we can decode. Zalo's fragment PT 98 is
+    /// handled by the media loop and is not listed here.
+    pub video_pts: Vec<u8>,
+    /// Announced video payload types for codecs this client cannot decode
+    /// (HEVC, VP8, ...), so the media loop can log and drop them by name.
+    pub unsupported_video_pts: Vec<u8>,
+    /// Peer audio codec name as announced (`opus/16000/1`, ...).
+    pub audio_codec: String,
+    /// Every peer video codec name as announced (`h264`, `hevc`, ...).
+    pub video_codecs: Vec<String>,
+    /// True once the peer announced a codec list; false keeps the legacy
+    /// media-loop payload-type dispatch.
+    pub negotiated: bool,
+}
+
+impl Default for CallCodecs {
+    fn default() -> Self {
+        Self {
+            audio_pt: 112,
+            video_pts: vec![97],
+            unsupported_video_pts: Vec::new(),
+            audio_codec: "opus/16000/1".to_string(),
+            video_codecs: vec!["h264".to_string()],
+            negotiated: false,
+        }
+    }
+}
+
+impl CallCodecs {
+    /// Payload type to advertise for H.264 in an answer or `extendData`.
+    pub fn primary_video_pt(&self) -> u8 {
+        self.video_pts.first().copied().unwrap_or(97)
+    }
+
+    /// True when the peer announced at least one H.264 payload type.
+    pub fn has_h264(&self) -> bool {
+        !self.video_pts.is_empty()
+    }
+
+    /// True when the announced audio codec is Opus, the only codec we decode.
+    pub fn has_opus(&self) -> bool {
+        self.audio_codec.to_ascii_lowercase().contains("opus")
+    }
+}
+
+/// Codec family of one signaling codec entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodecFamily {
+    Audio,
+    H264,
+    OtherVideo,
+    Unknown,
+}
+
+/// Classify a codec name from a signaling `codec` entry.
+fn codec_family(name: &str) -> CodecFamily {
+    let n = name.to_ascii_lowercase();
+    if n.contains("opus")
+        || n.contains("pcm")
+        || n.starts_with("g7")
+        || n.contains("aac")
+        || n.contains("amr")
+        || n.contains("isac")
+        || n.contains("ilbc")
+        || n.contains("speex")
+        || n.contains("audio")
+    {
+        CodecFamily::Audio
+    } else if n.starts_with("h264") || n.starts_with("avc") {
+        CodecFamily::H264
+    } else if n.starts_with("h265")
+        || n.starts_with("hevc")
+        || n.starts_with("vp8")
+        || n.starts_with("vp9")
+        || n.starts_with("av1")
+        || n.contains("video")
+    {
+        CodecFamily::OtherVideo
+    } else {
+        CodecFamily::Unknown
+    }
+}
+
+/// Decode a signaling field that carries JSON either directly or as a string.
+fn json_value_or_string(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                serde_json::from_str(trimmed).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Entry list of a `codec` field: an array, one entry object, or a JSON-encoded array.
+fn codec_entry_list(v: &Value) -> Vec<Value> {
+    match json_value_or_string(v) {
+        Value::Array(items) => items,
+        Value::Object(_) => vec![json_value_or_string(v)],
+        _ => Vec::new(),
+    }
+}
+
+/// `(name, payload)` of one codec entry, tolerating a numeric string payload.
+fn codec_entry_name_pt(entry: &Value) -> Option<(String, u8)> {
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let pt = entry.get("payload").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    })?;
+    Some((name, u8::try_from(pt).ok()?))
+}
+
+/// Parse the codec list a peer announced in an invite (416/`request`) or answer (402/`answer`).
+///
+/// `media` is usually [`event_media_params`] and `extend` the parsed
+/// `extendData`; both may be `Value::Null`. Entries look like
+/// `{name, payload, frmPtime, dynamicFptime}`. The Opus entry matching
+/// `opus/16000/1` wins because this client encodes 16 kHz mono Opus; otherwise
+/// the first Opus entry is used. H.264 payload types become decodable video,
+/// while every other announced video codec is kept as unsupported so the media
+/// loop can log it once and drop it instead of feeding it to the H.264
+/// decoder. Without any recognized entry the defaults (112/97) are returned
+/// with `negotiated == false`.
+pub fn parse_peer_codecs(media: &Value, extend: &Value) -> CallCodecs {
+    let mut codecs = CallCodecs::default();
+    let mut audio: Vec<(String, u8)> = Vec::new();
+    let mut h264_pts: Vec<u8> = Vec::new();
+    let mut video_names: Vec<String> = Vec::new();
+    let mut unsupported_pts: Vec<u8> = Vec::new();
+    let mut announced = false;
+
+    {
+        let mut ingest = |entry: &Value| {
+            let Some((name, pt)) = codec_entry_name_pt(entry) else {
+                return;
+            };
+            announced = true;
+            match codec_family(&name) {
+                CodecFamily::Audio => audio.push((name, pt)),
+                CodecFamily::H264 => {
+                    video_names.push(name);
+                    if !h264_pts.contains(&pt) {
+                        h264_pts.push(pt);
+                    }
+                }
+                CodecFamily::OtherVideo => {
+                    video_names.push(name);
+                    if !unsupported_pts.contains(&pt) {
+                        unsupported_pts.push(pt);
+                    }
+                }
+                CodecFamily::Unknown => {}
+            }
+        };
+
+        for src in [media, extend] {
+            if let Some(list) = src.get("codec") {
+                for entry in codec_entry_list(list) {
+                    ingest(&entry);
+                }
+            }
+            let ext = src
+                .get("extendData")
+                .map(json_value_or_string)
+                .unwrap_or(Value::Null);
+            if let Some(list) = ext.pointer("/video/codec") {
+                for entry in codec_entry_list(list) {
+                    ingest(&entry);
+                }
+            }
+            if let Some(list) = src.pointer("/video/codec") {
+                for entry in codec_entry_list(list) {
+                    ingest(&entry);
+                }
+            }
+        }
+    }
+
+    if let Some((name, pt)) = audio
+        .iter()
+        .find(|(n, _)| n.contains("16000"))
+        .or_else(|| audio.first())
+    {
+        codecs.audio_pt = *pt;
+        codecs.audio_codec = name.clone();
+    }
+    if !video_names.is_empty() {
+        codecs.video_codecs = video_names;
+        codecs.video_pts = h264_pts;
+        codecs.unsupported_video_pts = unsupported_pts;
+    }
+    codecs.negotiated = announced;
+    codecs
+}
+
 /// Extract `voip` control events from a decrypted `getControllFromPolling` payload (`_processCtrlMessages`).
 pub fn extract_voip_controls(data_node: &Value) -> Vec<Value> {
     let mut voip_events = Vec::new();
@@ -1385,6 +1601,8 @@ struct PureRustCallState {
     rtp_ip: String,
     rtcp_ip: String,
     extend_data: String,
+    /// Inbound codec map announced by the peer for this leg.
+    codecs: CallCodecs,
     from_uid_u32: u32,
     partner_uid_u32: u32,
     relay_token: u32,
@@ -2421,6 +2639,30 @@ pub fn build_callee_extend_data(
     local_udp_port: Option<u16>,
     probe: Option<&ZrtpProbeResult>,
 ) -> String {
+    build_callee_extend_data_with_codecs(
+        rtp_ip,
+        rtcp_ip,
+        is_video,
+        local_udp_port,
+        probe,
+        &CallCodecs::default(),
+    )
+}
+
+/// [`build_callee_extend_data`] with the peer's negotiated codec map.
+///
+/// `video.codec` echoes the peer's H.264 payload type and `negoVidQual: 1`
+/// matches the phone's own answer capture. `supportHevcDecode` stays 0: this
+/// client has no HEVC decoder, so advertising support would invite a stream it
+/// must drop.
+pub fn build_callee_extend_data_with_codecs(
+    rtp_ip: &str,
+    rtcp_ip: &str,
+    is_video: bool,
+    local_udp_port: Option<u16>,
+    probe: Option<&ZrtpProbeResult>,
+    codecs: &CallCodecs,
+) -> String {
     let port_hint = local_udp_port.or_else(|| probe.map(|p| p.local_port));
     let (local_ip, local_port) = detect_local_p2p_endpoint(port_hint);
     let mut p2p_entries = vec![json!({
@@ -2446,6 +2688,7 @@ pub fn build_callee_extend_data(
         "gccMode": 1,
         "gccSVLR": 1,
         "maxFT": 60,
+        "negoVidQual": 1,
         "newZrtc": 1,
         "numServers": 0,
         "p2p": p2p_entries,
@@ -2472,12 +2715,44 @@ pub fn build_callee_extend_data(
             "codec": [
                 {
                     "name": "h264",
-                    "payload": 97
+                    "payload": codecs.primary_video_pt()
                 }
             ]
         }
     });
     format!("{extend_obj}\n")
+}
+
+/// Build one signaling `codec` entry (`{name,payload,frmPtime,dynamicFptime}`).
+fn codec_entry(name: &str, payload: u8, frm_ptime: u32) -> Value {
+    json!({
+        "dynamicFptime": 0,
+        "frmPtime": frm_ptime,
+        "name": name,
+        "payload": payload,
+    })
+}
+
+/// Build the `codec` JSON string for `/api/voicecall/answer` (402).
+///
+/// The official PC client always answers with an Opus entry and an H.264
+/// entry, extended by whatever the invite announced, so the peer can map both
+/// of our streams to payload types it registered. Opus stays at 112 with
+/// `opus/16000/1` even when the peer offered another Opus payload type,
+/// because 16 kHz mono Opus at 112 is exactly what this client encodes and
+/// sends; echoing a payload type we never transmit would make the peer wait
+/// for a stream that never arrives. Inbound audio is the opposite direction
+/// and is dispatched from the peer's own announced PT in [`CallCodecs`].
+/// H.264 echoes the peer's announced payload type so our key/delta frames use
+/// the PT its receiver already knows.
+pub fn build_answer_codec_list(codecs: &CallCodecs) -> String {
+    let entries = vec![
+        codec_entry("opus/16000/1", 112, 20),
+        codec_entry("h264", codecs.primary_video_pt(), 0),
+    ];
+    let mut out = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+    out.push('\n');
+    out
 }
 
 enum CallEngineCmd {
@@ -2959,6 +3234,7 @@ impl CallBridge {
                                                 is_video,
                                                 Some(gui_tx_clone.clone()),
                                                 Some(ctx_clone.clone()),
+                                                CallCodecs::default(),
                                             )
                                             .ok();
                                         *active_clone.lock().await = Some(PureRustCallState {
@@ -2976,6 +3252,7 @@ impl CallBridge {
                                             rtp_ip,
                                             rtcp_ip,
                                             extend_data: extend_str,
+                                            codecs: CallCodecs::default(),
                                             from_uid_u32,
                                             partner_uid_u32,
                                             relay_token: zrtp_probe.token,
@@ -3252,6 +3529,7 @@ impl CallBridge {
                                 rtp_ip: std::mem::take(&mut primary.rtp_ip),
                                 rtcp_ip: std::mem::take(&mut primary.rtcp_ip),
                                 extend_data: std::mem::take(&mut primary.extend_data),
+                                codecs: CallCodecs::default(),
                                 from_uid_u32: primary.from_uid_u32,
                                 partner_uid_u32: primary.partner_uid_u32,
                                 relay_token: primary.relay_token,
@@ -3358,7 +3636,15 @@ impl CallBridge {
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 407, &req_407).await;
                                     // Probe UDP relay + ZRTP (logic cũ chuyển từ invite sang).
-                                    let (relay_src, from_u, part_u, is_vid, sess_raw, grp_u32) = {
+                                    let (
+                                        relay_src,
+                                        from_u,
+                                        part_u,
+                                        is_vid,
+                                        sess_raw,
+                                        grp_u32,
+                                        peer_codecs,
+                                    ) = {
                                         let g = active_clone.lock().await;
                                         match g.as_ref() {
                                             Some(s) => (
@@ -3368,6 +3654,7 @@ impl CallBridge {
                                                 s.is_video,
                                                 s.sess_id.clone(),
                                                 s.group_id_u32,
+                                                s.codecs.clone(),
                                             ),
                                             None => return,
                                         }
@@ -3410,12 +3697,13 @@ impl CallBridge {
                                     } else {
                                         sess_from_inv
                                     };
-                                    let extend_str = build_callee_extend_data(
+                                    let extend_str = build_callee_extend_data_with_codecs(
                                         &rtp_ip,
                                         &rtcp_ip,
                                         is_vid,
                                         Some(zrtp_probe.local_port),
                                         Some(&zrtp_probe),
+                                        &peer_codecs,
                                     );
                                     let mut g = active_clone.lock().await;
                                     if let Some(st) = g.as_mut() {
@@ -3463,7 +3751,7 @@ impl CallBridge {
                                 let is_video = st.is_video;
                                 let group_host_call = st.group_host_call.clone();
                                 let group_partners_str = st.group_partners_str.clone();
-                                let codec_str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n";
+                                let codec_str = build_answer_codec_list(&st.codecs);
 
                                 if accept {
                                     st.is_connected = true;
@@ -3533,6 +3821,7 @@ impl CallBridge {
                                         st.is_video,
                                         Some(gui_tx_clone.clone()),
                                         Some(ctx_clone.clone()),
+                                        st.codecs.clone(),
                                     ) {
                                         Ok(m) => {
                                             if cam_start_off {
@@ -3692,6 +3981,7 @@ impl CallBridge {
                                     true,
                                     Some(gui_tx.clone()),
                                     Some(egui_ctx.clone()),
+                                    st.codecs.clone(),
                                 )
                                 .ok();
                             }
@@ -4267,6 +4557,7 @@ impl CallBridge {
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
+                                                let leg_codecs = st.codecs.clone();
                                                 let leg = &mut st.extra_legs[idx];
                                                 leg.is_connected = true;
                                                 let ans_media = event_media_params(&data);
@@ -4310,6 +4601,7 @@ impl CallBridge {
                                                         is_vid,
                                                         Some(gui_tx.clone()),
                                                         Some(egui_ctx.clone()),
+                                                        leg_codecs,
                                                     )
                                                     .ok();
                                                 let l_cid = leg.call_id;
@@ -4351,6 +4643,7 @@ impl CallBridge {
                                             }
                                         }
                                         let ans_media = event_media_params(&data);
+                                        st.codecs = parse_peer_codecs(&ans_media, &Value::Null);
                                         if let Some(sel_srv) = ans_media
                                             .get("rtpSerIp")
                                             .or_else(|| ans_media.get("rtpIP"))
@@ -4434,6 +4727,7 @@ impl CallBridge {
                                                 st.is_video,
                                                 Some(gui_tx.clone()),
                                                 Some(egui_ctx.clone()),
+                                                st.codecs.clone(),
                                             ) {
                                                 Ok(m) => {
                                                     if !st.cam_enabled {
@@ -4731,12 +5025,21 @@ impl CallBridge {
                                 egui_ctx.request_repaint();
                             }
                             "request" | "group_request" => {
+                                let media = event_media_params(&data);
+                                let ext_parsed: Value = media
+                                    .get("extendData")
+                                    .or_else(|| data.get("extendData"))
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                                    .unwrap_or(Value::Null);
+                                let peer_codecs = parse_peer_codecs(&media, &ext_parsed);
                                 // Skip if already handling this call with a full extendData
                                 let mut is_upgrade = false;
                                 {
-                                    let g = active_call.lock().await;
-                                    if let Some(st) = g.as_ref() {
+                                    let mut g = active_call.lock().await;
+                                    if let Some(st) = g.as_mut() {
                                         if st.call_id == ev_call_id {
+                                            st.codecs = peer_codecs.clone();
                                             if !st.extend_data.is_empty() || st.is_connected {
                                                 continue;
                                             }
@@ -4760,13 +5063,6 @@ impl CallBridge {
                                     }
                                 }
                                 let call_id = ev_call_id;
-                                let media = event_media_params(&data);
-                                let ext_parsed: Value = media
-                                    .get("extendData")
-                                    .or_else(|| data.get("extendData"))
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
-                                    .unwrap_or(Value::Null);
                                 // `callerId` in 407/402 must be the 19-digit `uidN` in our id space;
                                 // the 32-bit `uidFrom` is rejected with `114`.
                                 let caller_id = data
@@ -4951,6 +5247,7 @@ impl CallBridge {
                                             rtp_ip: init_rtp.clone(),
                                             rtcp_ip: init_rtp,
                                             extend_data: String::new(),
+                                            codecs: peer_codecs,
                                             from_uid_u32,
                                             partner_uid_u32,
                                             relay_token: 0,
@@ -5177,6 +5474,92 @@ mod rtcp_stats_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_list_parses_array_string_and_defaults() {
+        let media = json!({
+            "codec": [
+                {"name": "opus/48000/2", "payload": 113, "frmPtime": 20, "dynamicFptime": 0},
+                {"name": "h264", "payload": 99, "frmPtime": 0, "dynamicFptime": 0}
+            ],
+            "extendData": "{\"video\":{\"codec\":[{\"name\":\"h264\",\"payload\":99}]}}"
+        });
+        let parsed = parse_peer_codecs(&media, &Value::Null);
+        assert_eq!(parsed.audio_pt, 113);
+        assert_eq!(parsed.audio_codec, "opus/48000/2");
+        assert_eq!(parsed.video_pts, vec![99]);
+        assert!(parsed.negotiated);
+
+        let encoded = json!({
+            "codec": "[{\"name\":\"opus/16000/1\",\"payload\":112},{\"name\":\"h264\",\"payload\":97}]"
+        });
+        let parsed = parse_peer_codecs(&encoded, &Value::Null);
+        assert_eq!(parsed.audio_pt, 112);
+        assert_eq!(parsed.video_pts, vec![97]);
+        assert!(parsed.negotiated);
+
+        let parsed = parse_peer_codecs(&Value::Null, &Value::Null);
+        assert_eq!(parsed, CallCodecs::default());
+        assert!(!parsed.negotiated);
+    }
+
+    #[test]
+    fn codec_list_prefers_16k_opus_and_keeps_hevc_unsupported() {
+        let media = json!({
+            "codec": [
+                {"name": "opus/48000/2", "payload": 113},
+                {"name": "opus/16000/1", "payload": 112},
+                {"name": "h265", "payload": 121},
+                {"name": "h264", "payload": 97}
+            ]
+        });
+        let parsed = parse_peer_codecs(&media, &Value::Null);
+        assert_eq!(parsed.audio_pt, 112);
+        assert_eq!(parsed.video_pts, vec![97]);
+        assert_eq!(parsed.unsupported_video_pts, vec![121]);
+        assert!(parsed
+            .video_codecs
+            .iter()
+            .any(|n| n == "hevc" || n == "h265"));
+    }
+
+    #[test]
+    fn answer_codec_list_always_has_opus_112_and_h264_at_peer_pt() {
+        let parsed = parse_peer_codecs(
+            &json!({"codec": [{"name": "h264", "payload": 99}]}),
+            &Value::Null,
+        );
+        let entries: Value =
+            serde_json::from_str(build_answer_codec_list(&parsed).trim()).expect("codec json");
+        let entries = entries.as_array().expect("array");
+        assert!(entries
+            .iter()
+            .any(|e| e["name"] == "opus/16000/1" && e["payload"] == 112));
+        assert!(entries
+            .iter()
+            .any(|e| e["name"] == "h264" && e["payload"] == 99));
+    }
+
+    #[test]
+    fn callee_extend_data_carries_nego_vid_qual_and_peer_video_pt() {
+        let parsed = parse_peer_codecs(
+            &json!({"codec": [{"name": "h264", "payload": 99}]}),
+            &Value::Null,
+        );
+        let ext = build_callee_extend_data_with_codecs(
+            "1.2.3.4:5",
+            "1.2.3.4:5",
+            true,
+            Some(60020),
+            None,
+            &parsed,
+        );
+        let ext: Value = serde_json::from_str(ext.trim()).expect("extendData json");
+        assert_eq!(ext["negoVidQual"], 1);
+        assert_eq!(ext["supportHevcDecode"], 0);
+        assert_eq!(ext["video"]["codec"][0]["name"], "h264");
+        assert_eq!(ext["video"]["codec"][0]["payload"], 99);
+    }
 
     #[test]
     fn find_json_u64_reads_nested_encoded_payloads() {

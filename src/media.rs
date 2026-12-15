@@ -18,6 +18,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use crate::call::CallCodecs;
 use crate::gui::{CallParticipant, CallVideoAu, GuiEvent, GuiTx};
 
 pub const SAMPLE_RATE: u32 = 16000;
@@ -1037,9 +1038,15 @@ impl MediaHandle {
             false,
             None,
             None,
+            CallCodecs::default(),
         )
     }
 
+    /// Start one media slot.
+    ///
+    /// `codecs` is the inbound codec map negotiated with the peer for this
+    /// leg; its payload types drive RTP dispatch, and announced codecs this
+    /// client cannot decode are logged once and dropped.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_sockets(
         rtp_addr: String,
@@ -1054,6 +1061,7 @@ impl MediaHandle {
         is_video: bool,
         gui_tx: Option<GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
+        codecs: CallCodecs,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mic_muted = Arc::new(AtomicBool::new(false));
@@ -1093,6 +1101,7 @@ impl MediaHandle {
                 is_video,
                 gui_tx,
                 egui_ctx,
+                codecs,
             );
         });
         threads.push(t);
@@ -1809,6 +1818,70 @@ const VIDEO_PT: u8 = 97;
 ///   P frames used `PT 97`. So "PT 98 = keyframe" is an inference from two samples; receive ignores the PT.
 const VIDEO_PT_FRAG: u8 = 98;
 const ZALO_FRAG_INDICATOR: u8 = 0x1C;
+
+/// One inbound RTP payload class for a call leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundCodec {
+    /// Opus audio we can play.
+    Audio,
+    /// H.264 video we can feed to the decoder.
+    H264,
+    /// A codec this client cannot decode; the caller logs it once and drops it.
+    Unsupported,
+    /// Not announced for this call; ignored without a log.
+    Other,
+}
+
+/// Classify one inbound RTP payload type against the negotiated codec map.
+///
+/// `outer` is the relay header byte. With no peer codec list (`negotiated ==
+/// false`) the legacy set 96/97/98 plus relay-marked video keeps working, but
+/// H.265 payload types 121/122 are always unsupported: `libzrtc` maps them to
+/// HEVC and the H.264 decoder must never see them. PT 112 stays accepted for
+/// audio because the answer always advertises our Opus at 112, whichever
+/// payload type the peer offered for its own inbound stream.
+fn classify_inbound_codec(codecs: &CallCodecs, pt: u8, outer: u8) -> InboundCodec {
+    if pt == codecs.audio_pt || (pt == 112 && codecs.has_opus()) {
+        return if codecs.has_opus() {
+            InboundCodec::Audio
+        } else {
+            InboundCodec::Unsupported
+        };
+    }
+    if codecs.video_pts.contains(&pt) || (codecs.has_h264() && pt == VIDEO_PT_FRAG) {
+        return InboundCodec::H264;
+    }
+    if codecs.unsupported_video_pts.contains(&pt) || matches!(pt, 121 | 122) {
+        return InboundCodec::Unsupported;
+    }
+    if !codecs.negotiated && matches!(pt, 96 | 97 | 98) {
+        return InboundCodec::H264;
+    }
+    if !codecs.negotiated && outer == 0x0E {
+        return InboundCodec::H264;
+    }
+    InboundCodec::Other
+}
+
+/// SSRC a Picture Loss Indication should target: the inbound video SSRC once
+/// seen, otherwise the last peer SSRC (legacy behavior). Zero means nothing to
+/// ask for a keyframe yet.
+fn pli_target_ssrc(video_ssrc: u32, peer_ssrc: u32) -> u32 {
+    if video_ssrc != 0 {
+        video_ssrc
+    } else {
+        peer_ssrc
+    }
+}
+
+/// Originator SSRC of an RTCP SR/RR header, used as a video SSRC hint when the
+/// peer's RTCP arrives before any of its video RTP.
+fn rtcp_sender_ssrc(rtcp: &[u8]) -> Option<u32> {
+    if rtcp.len() < 8 || !matches!(rtcp[1], 200 | 201) {
+        return None;
+    }
+    Some(u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]))
+}
 /// Max RTP payload per packet (2-byte fragment header included). Peer packets reached 1212; 1200 is the
 /// threshold that reproduces its split sizes. Whether the relay/peer accepts it from us is unverified.
 const RTP_MAX_PAYLOAD: usize = 1140;
@@ -3991,6 +4064,7 @@ fn run_media_loop(
     is_video: bool,
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
+    codecs: CallCodecs,
 ) {
     let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
     let video_synced = primary_video_queue.synced.clone();
@@ -4136,6 +4210,9 @@ fn run_media_loop(
     let mut rx_audio = RxStats::new(SAMPLE_RATE);
     let mut rx_video = RxStats::new(90_000);
     let mut peer_ssrc: u32 = 0;
+    let mut video_ssrc: u32 = 0;
+    let mut logged_pli_target: u32 = 0;
+    let mut logged_unsupported_pts: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
     let mut last_peer_audio_sr: Option<(u32, std::time::Instant)> = None;
     let mut last_peer_video_sr: Option<(u32, std::time::Instant)> = None;
     let mut audio_pkts_tx: u32 = 0;
@@ -4167,8 +4244,11 @@ fn run_media_loop(
     crate::voip_log::line(
         "CALL",
         format!(
-            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
-            relay_token != 0
+            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
+            relay_token != 0,
+            codecs.audio_pt,
+            codecs.video_pts,
+            codecs.negotiated
         ),
     );
     let vid_ssrc = ssrc;
@@ -4541,18 +4621,23 @@ fn run_media_loop(
                 );
                 pkts.push((0x05, aud_rtcp));
                 if is_video || cam_enabled.load(Ordering::Relaxed) {
+                    let video_report_ssrc = pli_target_ssrc(video_ssrc, peer_ssrc);
                     let sr = build_sender_report(
                         vid_ssrc,
                         ntp_now(),
                         vid_ts,
                         vid_pkts_tx,
                         vid_octets_tx,
-                        rx_video.block(peer_ssrc, vid_lsr, vid_dlsr),
+                        rx_video.block(video_report_ssrc, vid_lsr, vid_dlsr),
                     );
                     let mut c = sr;
                     c.extend_from_slice(&build_sdes_empty(vid_ssrc));
-                    if peer_ssrc != 0 {
-                        c.extend_from_slice(&build_remb(vid_ssrc, peer_ssrc, VIDEO_REMB_BITRATE_BPS));
+                    if video_report_ssrc != 0 {
+                        c.extend_from_slice(&build_remb(
+                            vid_ssrc,
+                            video_report_ssrc,
+                            VIDEO_REMB_BITRATE_BPS,
+                        ));
                     }
                     pkts.push((0x0F, c));
                 }
@@ -4833,6 +4918,11 @@ fn run_media_loop(
                             }
                         }
                     }
+                    if raw_pkt[0] == 0x0F {
+                        if let Some(remote_video_ssrc) = rtcp_sender_ssrc(inner_rtp) {
+                            video_ssrc = remote_video_ssrc;
+                        }
+                    }
                     let (expected_nack_ssrc, is_video_rtcp) = if raw_pkt[0] == 0x0F {
                         (vid_ssrc, true)
                     } else {
@@ -4892,7 +4982,17 @@ fn run_media_loop(
                 let pt = inner_rtp.get(1).map(|b| b & 0x7F).unwrap_or(0);
                 wl.rtp("<", raw_pkt[0], n, &peer_s, inner_rtp);
                 let parsed_h = crate::voip_log::parse_rtp(inner_rtp);
-                if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) || raw_pkt[0] == 0x0E {
+                let inbound = classify_inbound_codec(&codecs, pt, raw_pkt[0]);
+                if inbound == InboundCodec::Unsupported && logged_unsupported_pts.insert(pt) {
+                    crate::voip_log::line(
+                        "CODEC",
+                        format!(
+                            "codec chưa hỗ trợ: pt={pt} announced={:?} - dropping (no decoder)",
+                            codecs.video_codecs
+                        ),
+                    );
+                }
+                if inbound == InboundCodec::H264 {
                     if let Some(ref h) = parsed_h {
                         let key = (h.ssrc, h.seq);
                         if recent_vid_seqs.contains(&key) {
@@ -4914,14 +5014,19 @@ fn run_media_loop(
                     }
                 }
                 if let Some(ref h) = parsed_h {
-                    if pt == 112 {
-                        rx_audio.update_at(h.seq, h.ts, rx_now_ms);
-                        peer_ssrc = h.ssrc;
-                    } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) {
-                        if rx_video.update_at(h.seq, h.ts, rx_now_ms) {
-                            pli_gap = true;
+                    match inbound {
+                        InboundCodec::Audio => {
+                            rx_audio.update_at(h.seq, h.ts, rx_now_ms);
+                            peer_ssrc = h.ssrc;
                         }
-                        peer_ssrc = h.ssrc;
+                        InboundCodec::H264 => {
+                            if rx_video.update_at(h.seq, h.ts, rx_now_ms) {
+                                pli_gap = true;
+                            }
+                            peer_ssrc = h.ssrc;
+                            video_ssrc = h.ssrc;
+                        }
+                        InboundCodec::Unsupported | InboundCodec::Other => {}
                     }
                 }
                 static LOGGED_RX: std::sync::atomic::AtomicUsize =
@@ -4933,7 +5038,7 @@ fn run_media_loop(
                         format!("from={peer_s} len={n} outer=0x{:02x} pt={pt}", raw_pkt[0]),
                     );
                 }
-                if pt == 112 {
+                if inbound == InboundCodec::Audio {
                     let dec_payload: Option<Vec<u8>> = if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
                             srtp.decrypt_rtp_payload(inner_rtp)
@@ -4957,7 +5062,7 @@ fn run_media_loop(
                             }
                         }
                     }
-                } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) || raw_pkt[0] == 0x0E {
+                } else if inbound == InboundCodec::H264 {
                     let pkt_ssrc = parsed_h.as_ref().map(|h| h.ssrc).unwrap_or(0);
                     note_participant_video(pkt_ssrc);
                     let dec_vid_payload: Option<Vec<u8>> = if is_group_sfu {
@@ -5075,12 +5180,22 @@ fn run_media_loop(
             }
         }
         wl.tick();
+        let pli_target = pli_target_ssrc(video_ssrc, peer_ssrc);
+        if pli_target != 0 && pli_target != logged_pli_target {
+            logged_pli_target = pli_target;
+            crate::voip_log::line(
+                "PLI",
+                format!(
+                    "target ssrc={pli_target:#010x} video_ssrc={video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}"
+                ),
+            );
+        }
         // Live log (call at 18:28 UTC): the peer sent only P frames, no SPS/IDR ever arrived, ffmpeg printed
         // "non-existing PPS 0 referenced" for all of them and decoded 0 frames; we never sent a PLI back.
         if (is_video || cam_enabled.load(Ordering::Relaxed))
             && decoder_active
-            && (rx_video.started || rx_audio.started)
-            && peer_ssrc != 0
+            && (rx_video.started || video_ssrc != 0)
+            && pli_target != 0
             && (!video_synced.load(Ordering::Relaxed) || pli_gap)
             && last_pli.elapsed() >= Duration::from_millis(500)
         {
@@ -5091,7 +5206,7 @@ fn run_media_loop(
                 // Compound packet: empty RR first (RFC 3550 6.1), then the PLI.
                 let mut pkt = vec![0x80u8, 201, 0, 1];
                 pkt.extend_from_slice(&ssrc.to_be_bytes());
-                pkt.extend_from_slice(&build_pli(ssrc, peer_ssrc));
+                pkt.extend_from_slice(&build_pli(ssrc, pli_target));
                 if relay_token != 0 {
                     let rtcp_type: u8 = 0x0F; // `ZRTPPacket::initZRTPPacketVideo` (`isRtcp=true`)
                     let mut wire = Vec::with_capacity(5 + pkt.len());
@@ -5416,7 +5531,11 @@ mod device_switch_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_outbound_video_au, parse_native_camera_capture_setting};
+    use super::{
+        classify_inbound_codec, next_outbound_video_au, parse_native_camera_capture_setting,
+        pli_target_ssrc, rtcp_sender_ssrc, InboundCodec,
+    };
+    use crate::call::CallCodecs;
 
     const IDR_AU: [u8; 4] = [0, 0, 1, 0x65];
     const DELTA_AU: [u8; 4] = [0, 0, 1, 0x41];
@@ -5448,6 +5567,61 @@ mod tests {
             Some(DELTA_AU.to_vec())
         );
         assert_eq!(next_outbound_video_au(None, &mut sent_first_live_idr), None);
+    }
+
+    #[test]
+    fn pli_target_prefers_video_ssrc_over_audio() {
+        assert_eq!(pli_target_ssrc(0x1234_5678, 0x9ABC_DEF0), 0x1234_5678);
+        assert_eq!(pli_target_ssrc(0, 0x9ABC_DEF0), 0x9ABC_DEF0);
+        assert_eq!(pli_target_ssrc(0, 0), 0);
+    }
+
+    #[test]
+    fn inbound_codec_dispatch_uses_negotiated_pts() {
+        let codecs = CallCodecs {
+            audio_pt: 113,
+            video_pts: vec![99],
+            unsupported_video_pts: vec![121],
+            audio_codec: "opus/48000/2".into(),
+            video_codecs: vec!["h264".into(), "hevc".into()],
+            negotiated: true,
+        };
+        assert_eq!(classify_inbound_codec(&codecs, 113, 0x03), InboundCodec::Audio);
+        assert_eq!(
+            classify_inbound_codec(&codecs, 112, 0x03),
+            InboundCodec::Audio,
+            "the answer always advertises our Opus at 112"
+        );
+        assert_eq!(classify_inbound_codec(&codecs, 99, 0x0E), InboundCodec::H264);
+        assert_eq!(
+            classify_inbound_codec(&codecs, 98, 0x0E),
+            InboundCodec::H264,
+            "Zalo fragment PT stays accepted"
+        );
+        assert_eq!(
+            classify_inbound_codec(&codecs, 121, 0x0E),
+            InboundCodec::Unsupported,
+            "HEVC is never fed to the H.264 decoder"
+        );
+        assert_eq!(classify_inbound_codec(&codecs, 97, 0x0E), InboundCodec::Other);
+
+        let legacy = CallCodecs::default();
+        assert_eq!(classify_inbound_codec(&legacy, 112, 0x04), InboundCodec::Audio);
+        assert_eq!(classify_inbound_codec(&legacy, 97, 0x0E), InboundCodec::H264);
+        assert_eq!(classify_inbound_codec(&legacy, 121, 0x0E), InboundCodec::Unsupported);
+    }
+
+    #[test]
+    fn rtcp_sender_ssrc_reads_sr_and_rr_only() {
+        let mut sr = vec![0x80u8, 200, 0, 6];
+        sr.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+        assert_eq!(rtcp_sender_ssrc(&sr), Some(0x0102_0304));
+        let mut rr = vec![0x80u8, 201, 0, 1];
+        rr.extend_from_slice(&0x0A0B_0C0Du32.to_be_bytes());
+        assert_eq!(rtcp_sender_ssrc(&rr), Some(0x0A0B_0C0D));
+        let pli = vec![0x81u8, 206, 0, 2, 0, 0, 0, 1];
+        assert_eq!(rtcp_sender_ssrc(&pli), None);
+        assert_eq!(rtcp_sender_ssrc(&[]), None);
     }
 }
 
