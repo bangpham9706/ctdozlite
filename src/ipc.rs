@@ -2229,6 +2229,7 @@ mod tests {
         let row = crate::store::ThreadMediaRow {
             msg_id: "m9".to_string(),
             url: "https://example.invalid/f.pdf".to_string(),
+            backup_url: "backup-media:m9".to_string(),
             name: "f.pdf".to_string(),
             ts: 1234,
             ..Default::default()
@@ -2258,6 +2259,9 @@ mod tests {
                     assert_eq!(thread_id, "t9");
                     assert_eq!(*category, crate::store::ThreadMediaCategory::Files);
                     assert_eq!(wire_page, &page_result);
+                    if let Ok(wire_ok) = wire_page {
+                        assert_eq!(wire_ok.rows[0].backup_url, "backup-media:m9");
+                    }
                 }
                 other => panic!("expected ThreadMediaPageLoaded wire, got {other:?}"),
             }
@@ -2272,6 +2276,9 @@ mod tests {
                     assert_eq!(thread_id, "t9");
                     assert_eq!(category, crate::store::ThreadMediaCategory::Files);
                     assert_eq!(back_page, page_result);
+                    if let Ok(back_ok) = &back_page {
+                        assert_eq!(back_ok.rows[0].backup_url, "backup-media:m9");
+                    }
                 }
                 _ => panic!("expected ThreadMediaPageLoaded gui"),
             }

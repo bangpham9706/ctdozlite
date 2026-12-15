@@ -339,8 +339,49 @@ pub fn copy_file_to_user_download_dir_cancellable(
     }
 }
 
+/// Tries to rename `part_path` onto `dest_path` without replacing an
+/// existing destination, using Linux `renameat2` with
+/// `RENAME_NOREPLACE` so the uniqueness check and the rename are one
+/// atomic syscall instead of an existence probe followed by a rename
+/// that a concurrent creator could race.
+///
+/// The `unsafe` call is sound here because both paths are converted to
+/// owned NUL-terminated `CString`s that outlive the call, the pointers
+/// are valid for the syscall's duration, and the descriptors are
+/// `AT_FDCWD` with no flags beyond `RENAME_NOREPLACE`. Any error
+/// (including `EEXIST`, or a path that cannot be represented as a C
+/// string) returns false so the caller treats the name as taken and
+/// advances to the next suffix.
+#[cfg(target_os = "linux")]
+fn rename_part_no_replace(part_path: &Path, dest_path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(old_path) = CString::new(part_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(new_path) = CString::new(dest_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let renamed = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            old_path.as_ptr(),
+            libc::AT_FDCWD,
+            new_path.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    renamed == 0
+}
+
 /// Renames a completed `.part` file into `target_dir` under the first free unique name derived
 /// from `name` (`name`, `name (1)`, …), returning the final name and full path.
+///
+/// On Linux the fallback after a failed hard link renames with
+/// `renameat2(RENAME_NOREPLACE)` (see [`rename_part_no_replace`]), so an
+/// existing destination is never overwritten even when another creator
+/// claims the name between iterations; other platforms keep the
+/// existence probe plus `rename` fallback.
 ///
 /// # Errors
 /// Returns a Vietnamese message when `name` is unsafe, `target_dir` cannot be created, or the
@@ -374,13 +415,23 @@ pub fn finalize_part_file(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
+                #[cfg(target_os = "linux")]
+                {
+                    if rename_part_no_replace(part_path, &dest_path) {
+                        return Ok((final_name, dest_path.display().to_string()));
+                    }
                     continue;
                 }
-                match std::fs::rename(part_path, &dest_path) {
-                    Ok(()) => return Ok((final_name, dest_path.display().to_string())),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(format!("Không thể hoàn tất tập tin: {e}")),
+                #[cfg(not(target_os = "linux"))]
+                {
+                    if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
+                        continue;
+                    }
+                    match std::fs::rename(part_path, &dest_path) {
+                        Ok(()) => return Ok((final_name, dest_path.display().to_string())),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(format!("Không thể hoàn tất tập tin: {e}")),
+                    }
                 }
             }
         }

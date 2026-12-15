@@ -8611,10 +8611,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Ok(Some(saved)) => {
                                             let result = Ok(saved);
                                             let outcome = download_outcome(&result);
-                                            let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                                url,
-                                                result,
-                                            });
+                                            if outcome != DownloadOutcome::Cancelled {
+                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                    url,
+                                                    result,
+                                                });
+                                            }
                                             guard.settle(outcome);
                                             ctx_clone.request_repaint();
                                             return;
@@ -8627,10 +8629,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 } else {
                                                     DownloadOutcome::Failed(e.clone())
                                                 };
-                                            let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                                url,
-                                                result: Err(e),
-                                            });
+                                            if outcome != DownloadOutcome::Cancelled {
+                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                    url,
+                                                    result: Err(e),
+                                                });
+                                            }
                                             guard.settle(outcome);
                                             ctx_clone.request_repaint();
                                             return;
@@ -8643,10 +8647,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 let err = "Không tìm thấy tập tin video trong bộ nhớ đệm"
                                                     .to_string();
                                                 let outcome = DownloadOutcome::Failed(err.clone());
-                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                                    url,
-                                                    result: Err(err),
-                                                });
+                                                if outcome != DownloadOutcome::Cancelled {
+                                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                        url,
+                                                        result: Err(err),
+                                                    });
+                                                }
                                                 guard.settle(outcome);
                                                 ctx_clone.request_repaint();
                                                 return;
@@ -8678,10 +8684,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .map_err(|e| format!("Lỗi tác vụ lưu tập tin: {e}"))
                                     .and_then(|r| r);
                                     let outcome = download_outcome(&result);
-                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                        url,
-                                        result,
-                                    });
+                                    if outcome != DownloadOutcome::Cancelled {
+                                        let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                            url,
+                                            result,
+                                        });
+                                    }
                                     guard.settle(outcome);
                                     ctx_clone.request_repaint();
                                     return;
@@ -8698,10 +8706,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 )
                                 .await;
                                 let outcome = download_outcome(&result);
-                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
-                                    url,
-                                    result,
-                                });
+                                if outcome != DownloadOutcome::Cancelled {
+                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                        url,
+                                        result,
+                                    });
+                                }
                                 guard.settle(outcome);
                                 ctx_clone.request_repaint();
                             });
@@ -11000,6 +11010,46 @@ mod streaming_download_tests {
         assert_eq!(first, parent);
         let other_dir = download_dedup_key("https://example/media/1", "/tmp/other", None);
         assert_ne!(first, other_dir);
+        let source = "backup-media:m1";
+        let scope_a_gen1 = BackupMediaScope {
+            account_id: "acct-a".to_string(),
+            generation: 1,
+            retired: Default::default(),
+        };
+        let scope_a_gen2 = BackupMediaScope {
+            account_id: "acct-a".to_string(),
+            generation: 2,
+            retired: Default::default(),
+        };
+        let scope_b_gen1 = BackupMediaScope {
+            account_id: "acct-b".to_string(),
+            generation: 1,
+            retired: Default::default(),
+        };
+        let backup_first = download_identity(source, "/tmp/downloads/", Some(&scope_a_gen1));
+        let backup_plain_dir = download_identity(source, "/tmp/downloads", Some(&scope_a_gen1));
+        assert_eq!(backup_first, backup_plain_dir);
+        assert_ne!(
+            backup_first,
+            download_identity(source, "/tmp/downloads/", Some(&scope_a_gen2))
+        );
+        assert_ne!(
+            backup_first,
+            download_identity(source, "/tmp/downloads/", Some(&scope_b_gen1))
+        );
+        let backup_key_first =
+            download_dedup_key(source, "/tmp/downloads/", Some(&scope_a_gen1));
+        let backup_key_plain =
+            download_dedup_key(source, "/tmp/downloads", Some(&scope_a_gen1));
+        assert_eq!(backup_key_first, backup_key_plain);
+        assert_ne!(
+            backup_key_first,
+            download_dedup_key(source, "/tmp/downloads/", Some(&scope_a_gen2))
+        );
+        assert_ne!(
+            backup_key_first,
+            download_dedup_key(source, "/tmp/downloads/", Some(&scope_b_gen1))
+        );
     }
 
     #[test]

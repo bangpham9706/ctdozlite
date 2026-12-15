@@ -89,9 +89,23 @@ pub(super) enum VideoCacheOutcome {
     Failed(String),
 }
 
-static VIDEO_CACHE_OUTCOMES: std::sync::Mutex<
-    Option<std::collections::HashMap<String, VideoCacheOutcome>>,
-> = std::sync::Mutex::new(None);
+/// Insertion-ordered outcome slot: oldest entry first, one entry per URL.
+/// The vector form (instead of a hash map) makes the oldest entry well
+/// defined for eviction; at the session bound its length is tiny, so the
+/// modal's linear lookup stays negligible on the render path.
+type VideoCacheOutcomeSlot = Vec<(String, VideoCacheOutcome)>;
+
+/// Soft bound on [`VIDEO_CACHE_OUTCOMES`]: reaching it evicts entries
+/// (see [`insert_video_cache_outcome`]) instead of clearing the slot, and
+/// the slot only grows past it while every entry is
+/// [`VideoCacheOutcome::Ready`], which is never evicted.
+const VIDEO_CACHE_OUTCOME_CAP: usize = 128;
+
+/// Shared terminal outcomes keyed by source URL, in insertion order.
+/// Bound: [`VIDEO_CACHE_OUTCOME_CAP`] entries, exceeded only when every
+/// retained entry is [`VideoCacheOutcome::Ready`].
+static VIDEO_CACHE_OUTCOMES: std::sync::Mutex<Option<VideoCacheOutcomeSlot>> =
+    std::sync::Mutex::new(None);
 
 /// URL hashes with a cache download currently running; concurrent opens of
 /// the same video coalesce onto the single in-flight download.
@@ -101,7 +115,12 @@ static VIDEO_CACHE_INFLIGHT: std::sync::Mutex<Option<std::collections::HashSet<S
 /// Latest reported outcome for `url`, if its download already finished.
 pub(super) fn video_cache_outcome(url: &str) -> Option<VideoCacheOutcome> {
     let slot = VIDEO_CACHE_OUTCOMES.lock().ok()?;
-    slot.as_ref().and_then(|outcomes| outcomes.get(url)).cloned()
+    slot.as_ref().and_then(|outcomes| {
+        outcomes
+            .iter()
+            .find(|(existing, _)| existing.as_str() == url)
+            .map(|(_, outcome)| outcome.clone())
+    })
 }
 
 /// User-facing failure reason for `url` when its cache download failed.
@@ -112,20 +131,51 @@ pub(super) fn video_cache_failure(url: &str) -> Option<String> {
     }
 }
 
-/// Record `outcome` for `url` and release its in-flight hash. The outcome
-/// map is cleared once it grows past a session-sized bound so repeated
-/// playback cannot accumulate stale entries.
+/// Insert `outcome` for `url` as the newest slot entry, evicting at the
+/// [`VIDEO_CACHE_OUTCOME_CAP`] bound first: the oldest
+/// [`VideoCacheOutcome::Failed`] entry goes first, then the oldest
+/// non-`Ready` entry. [`VideoCacheOutcome::Ready`] entries are never
+/// evicted and the slot is never cleared wholesale, so an open modal
+/// cannot lose the outcome it is polling for; when every entry is
+/// `Ready` the slot grows past the bound instead.
+fn insert_video_cache_outcome(
+    outcomes: &mut VideoCacheOutcomeSlot,
+    url: &str,
+    outcome: VideoCacheOutcome,
+) {
+    outcomes.retain(|(existing, _)| existing.as_str() != url);
+    while outcomes.len() >= VIDEO_CACHE_OUTCOME_CAP {
+        let evict = outcomes
+            .iter()
+            .position(|(_, outcome)| matches!(outcome, VideoCacheOutcome::Failed(_)))
+            .or_else(|| {
+                outcomes
+                    .iter()
+                    .position(|(_, outcome)| !matches!(outcome, VideoCacheOutcome::Ready(_)))
+            });
+        match evict {
+            Some(index) => {
+                outcomes.remove(index);
+            }
+            None => break,
+        }
+    }
+    outcomes.push((url.to_string(), outcome));
+}
+
+/// Record `outcome` for `url` and only then release its in-flight hash,
+/// so a concurrent open never observes a moment with neither an
+/// in-flight download nor a terminal outcome for the same URL. The slot is bounded by
+/// [`VIDEO_CACHE_OUTCOME_CAP`] with the eviction tiers of
+/// [`insert_video_cache_outcome`]; it is never cleared wholesale.
 fn video_cache_finish(url: &str, hash: &str, outcome: VideoCacheOutcome) {
+    if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
+        let outcomes = slot.get_or_insert_with(Vec::new);
+        insert_video_cache_outcome(outcomes, url, outcome);
+    }
     if let Ok(mut inflight) = VIDEO_CACHE_INFLIGHT.lock() {
         let set = inflight.get_or_insert_with(std::collections::HashSet::new);
         set.remove(hash);
-    }
-    if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
-        let outcomes = slot.get_or_insert_with(std::collections::HashMap::new);
-        if outcomes.len() >= 128 {
-            outcomes.clear();
-        }
-        outcomes.insert(url.to_string(), outcome);
     }
 }
 
@@ -150,7 +200,7 @@ pub(super) fn spawn_video_cache_download(
     }
     if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
         if let Some(outcomes) = slot.as_mut() {
-            outcomes.remove(&url);
+            outcomes.retain(|(existing, _)| existing.as_str() != url.as_str());
         }
     }
     std::thread::spawn(move || {
@@ -164,7 +214,7 @@ pub(super) fn spawn_video_cache_download(
 pub(super) fn retry_video_cache_download(url: String, target: std::path::PathBuf) {
     if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
         if let Some(outcomes) = slot.as_mut() {
-            outcomes.remove(&url);
+            outcomes.retain(|(existing, _)| existing.as_str() != url.as_str());
         }
     }
     let _ = spawn_video_cache_download(url, target);
