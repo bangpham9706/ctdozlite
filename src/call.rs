@@ -1737,6 +1737,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     let mut rtcp_buf = [0u8; 1500];
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(280);
     let mut server_tokens: BTreeMap<String, u32> = BTreeMap::new();
+    let mut init_acked = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
@@ -1765,6 +1766,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         if probe.public_p2p.is_none() && pub_addr.is_some() {
                             probe.public_p2p = pub_addr.clone();
                         }
+                        init_acked = true;
                         if let Some(gid) = group_id {
                             let pkt_gp =
                                 build_zrtp_group_ping_packet(from_uid, token, call_id, gid, sess_id);
@@ -1800,6 +1802,13 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         if probe.token == 0 {
                             probe.token = token;
                         }
+                        if probe.selected_rtp.is_none() {
+                            probe.selected_rtp = servers
+                                .iter()
+                                .find(|(_, rtcp)| rtcp == &peer_str)
+                                .map(|(rtp, _)| rtp.clone());
+                        }
+                        init_acked = true;
                         // Only send ping from rtcp_sock when rtcp_addr differs from rtp_addr so a single-port
                         // relay does not overwrite the RTP socket's source port mapping with rtcp_sock's port.
                         if servers.iter().any(|(r, c)| c == &peer_str && r != c) {
@@ -1813,6 +1822,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                     }
                 }
             }
+        }
+        if init_acked {
+            break;
         }
     }
     probe.server_tokens = server_tokens.clone();
