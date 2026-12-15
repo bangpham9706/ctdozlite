@@ -220,3 +220,118 @@ fn issue217_and_245_bounded_pipe_command_avoids_deadlock_and_kills_stalled_child
         started.elapsed()
     );
 }
+
+#[test]
+fn image_viewer_fetch_exhausted_when_avatar_single_photo_hd_fetch_is_exhausted() {
+    let mut failed = HashMap::new();
+    let now = Instant::now();
+
+    assert!(!image_viewer_fetch_exhausted(
+        Some("avatar_hd_1"),
+        "",
+        &failed
+    ));
+
+    failed.insert("avatar_hd_1".to_string(), (2, now));
+    assert!(!image_viewer_fetch_exhausted(
+        Some("avatar_hd_1"),
+        "",
+        &failed
+    ));
+
+    failed.insert("avatar_hd_1".to_string(), (3, now));
+    assert!(image_viewer_fetch_exhausted(
+        Some("avatar_hd_1"),
+        "",
+        &failed
+    ));
+
+    assert!(!image_viewer_fetch_exhausted(None, "", &failed));
+    assert!(!image_viewer_fetch_exhausted(Some(""), "", &failed));
+}
+
+mod wheel_zoom {
+    use zalo_rust::gui::{image_viewer_wheel_zoom, IMAGE_VIEWER_WHEEL_ZOOM_STEP};
+
+    #[test]
+    fn image_viewer_wheel_zoom_moves_quarter_step_per_notch_when_scrolling() {
+        let notch = 40.0_f32;
+        assert_eq!(IMAGE_VIEWER_WHEEL_ZOOM_STEP, 0.25);
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, notch, notch);
+        assert_eq!((zoom, accum), (1.25, 0.0));
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, -notch, notch);
+        assert_eq!((zoom, accum), (1.0, 0.0));
+
+        assert_eq!(
+            image_viewer_wheel_zoom(1.0, 0.0, notch * 2.0, notch),
+            (1.5, 0.0)
+        );
+        assert_eq!(
+            image_viewer_wheel_zoom(1.5, 0.0, -notch * 2.0, notch),
+            (1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn image_viewer_wheel_zoom_is_identity_when_no_wheel_input() {
+        let notch = 40.0_f32;
+
+        assert_eq!(image_viewer_wheel_zoom(1.5, 0.0, 0.0, notch), (1.5, 0.0));
+        assert_eq!(
+            image_viewer_wheel_zoom(1.5, 0.125, 0.0, notch),
+            (1.5, 0.125)
+        );
+        assert_eq!(
+            image_viewer_wheel_zoom(1.5, -0.375, 0.0, notch),
+            (1.5, -0.375)
+        );
+    }
+
+    #[test]
+    fn image_viewer_wheel_zoom_accumulates_partial_deltas_until_a_whole_notch() {
+        let notch = 40.0_f32;
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, 15.0, notch);
+        assert_eq!(zoom, 1.0);
+        assert!((accum - 0.375).abs() < 1e-6);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+        assert_eq!(zoom, 1.0);
+        assert!((accum - 0.75).abs() < 1e-6);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+        assert_eq!(zoom, 1.25);
+        assert!((accum - 0.125).abs() < 1e-6);
+
+        let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, -15.0, notch);
+        assert_eq!(zoom, 1.0);
+        assert!((accum + 0.375).abs() < 1e-6);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, -15.0, notch);
+        assert_eq!(zoom, 1.0);
+        assert!((accum + 0.75).abs() < 1e-6);
+        let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, -15.0, notch);
+        assert_eq!(zoom, 0.75);
+        assert!((accum + 0.125).abs() < 1e-6);
+
+        assert_eq!(
+            image_viewer_wheel_zoom(1.0, 0.375, -15.0, notch),
+            (1.0, 0.0)
+        );
+        assert_eq!(image_viewer_wheel_zoom(1.0, 0.75, 10.0, notch), (1.25, 0.0));
+    }
+
+    #[test]
+    fn image_viewer_wheel_zoom_clamps_zoom_when_stepping_past_bounds() {
+        let notch = 40.0_f32;
+
+        assert_eq!(image_viewer_wheel_zoom(0.25, 0.0, -notch, notch).0, 0.25);
+        assert_eq!(
+            image_viewer_wheel_zoom(0.25, 0.0, -notch * 3.0, notch).0,
+            0.25
+        );
+        assert_eq!(image_viewer_wheel_zoom(0.5, 0.0, -notch, notch).0, 0.25);
+
+        assert_eq!(image_viewer_wheel_zoom(8.0, 0.0, notch, notch).0, 8.0);
+        assert_eq!(image_viewer_wheel_zoom(8.0, 0.0, notch * 3.0, notch).0, 8.0);
+        assert_eq!(image_viewer_wheel_zoom(7.75, 0.0, notch, notch).0, 8.0);
+    }
+}
