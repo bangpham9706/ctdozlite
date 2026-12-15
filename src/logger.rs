@@ -227,6 +227,17 @@ pub fn clear_entries() {
     }
 }
 
+/// Drop the always-on error ring.
+///
+/// Called when the active account changes or the user logs out: the ring is
+/// process-wide, so without this reset diagnostics would mix errors from two
+/// accounts and could expose one account's data while another is active.
+pub fn clear_error_ring() {
+    if let Ok(mut state) = LOGGER.lock() {
+        state.error_ring.clear();
+    }
+}
+
 /// Always-on error ring snapshot, oldest first (diagnostics export source).
 pub fn get_error_entries() -> Vec<LogEntry> {
     LOGGER
@@ -272,33 +283,30 @@ fn looks_secret_key(key: &str) -> bool {
     SECRET_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
-/// Bound one exported line and redact values that follow secret-looking keys.
+/// Bound one exported line and redact everything after a secret-looking token.
 ///
 /// Diagnostics may only carry allowlisted data, so this is deliberately
-/// conservative: unknown `key=value` pairs whose key looks sensitive lose the
-/// value, and a bare value after a sensitive word is dropped as well.
+/// conservative: a token whose key looks sensitive keeps the key but loses its
+/// value, and every token from there on is dropped. That covers shapes the old
+/// next-token rule leaked, such as `{"zpw_sek":"x"}`, `Authorization: Bearer x`
+/// and `api_key: sk-1`.
 pub fn redact_for_export(line: &str) -> String {
     let cleaned: String = line
         .chars()
         .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
         .collect();
     let mut out: Vec<String> = Vec::new();
-    let mut redact_next = false;
     for token in cleaned.split_whitespace() {
-        if redact_next {
-            out.push("[redacted]".to_string());
-            redact_next = false;
-            continue;
-        }
         if let Some(eq) = token.find('=') {
             let key = &token[..eq];
             if looks_secret_key(key) {
                 out.push(format!("{key}=[redacted]"));
-                continue;
+                break;
             }
         }
         if looks_secret_key(token) {
-            redact_next = true;
+            out.push("[redacted]".to_string());
+            break;
         }
         out.push(token.to_string());
     }
@@ -579,8 +587,28 @@ mod tests {
         assert!(!out.contains("abc123"));
         assert!(!out.contains("xyz"));
         assert!(!out.contains("plain-secret"));
-        assert!(out.ends_with("ok"));
+        assert!(!out.contains("ok"));
         let long = "a".repeat(1000);
         assert_eq!(redact_for_export(&long).chars().count(), EXPORT_LINE_MAX_CHARS);
+    }
+
+    #[test]
+    fn redact_for_export_covers_json_header_and_inline_key_shapes() {
+        let json = redact_for_export(r#"payload {"zpw_sek":"s3cr3t-value"} tail"#);
+        assert!(!json.contains("s3cr3t-value"));
+        assert!(!json.contains("tail"));
+
+        assert_eq!(
+            redact_for_export("Authorization: Bearer abc.def.ghi"),
+            "[redacted]"
+        );
+        assert_eq!(
+            redact_for_export("request api_key: sk-1 secret"),
+            "request [redacted]"
+        );
+        assert_eq!(
+            redact_for_export("url=https://example.test zpw_sek=abc"),
+            "url=https://example.test zpw_sek=[redacted]"
+        );
     }
 }

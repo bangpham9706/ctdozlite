@@ -735,12 +735,18 @@ pub enum WorkerCmd {
         to_id: String,
         text: String,
         is_group: bool,
+        /// Client id of the specific failed bubble being retried, when the
+        /// retry came from a bubble; `None` for a fresh send.
+        client_message_id: Option<String>,
     },
     SendQuote {
         to_id: String,
         text: String,
         quoted: ChatMessage,
         is_group: bool,
+        /// Client id of the specific failed bubble being retried, when the
+        /// retry came from a bubble; `None` for a fresh send.
+        client_message_id: Option<String>,
     },
     Forward {
         target_id: String,
@@ -845,6 +851,12 @@ pub enum WorkerCmd {
     },
     SuggestComposerStickers {
         keyword: String,
+    },
+    /// Sidebar message search over stored history. `generation` is echoed in
+    /// `GuiEvent::MessageSearchResults` so the GUI drops stale answers.
+    SearchMessages {
+        query: String,
+        generation: u64,
     },
     ParseLinkPreview {
         url: String,
@@ -2185,8 +2197,47 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
     );
 }
 
+/// Run the sidebar's advanced message search against `uin`'s SQLite.
+///
+/// Called on the blocking pool only. An unsafe account id, an empty/constraint-
+/// free query, an unopenable DB or a query error yields no hits: the sidebar
+/// keeps its in-RAM matches in every one of those cases.
+fn search_stored_messages(uin: &str, query: &str, limit: usize) -> Vec<crate::ipc::SearchHit> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return Vec::new();
+    }
+    let parsed = crate::store::parse_search_query(query);
+    let has_constraint = parsed.from.is_some()
+        || parsed.in_thread.is_some()
+        || !parsed.has.is_empty()
+        || parsed.before_ms.is_some()
+        || parsed.after_ms.is_some()
+        || parsed.is_starred
+        || parsed.is_pinned
+        || !parsed.phrases.is_empty()
+        || !parsed.hashtags.is_empty()
+        || !parsed.words.is_empty();
+    if !has_constraint {
+        return Vec::new();
+    }
+    let db = crate::store::db_path_for_account(uin);
+    let Ok(store) = crate::store::MessageStore::open_no_migrate(&db) else {
+        return Vec::new();
+    };
+    store
+        .search_messages_advanced(&parsed, limit)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| crate::ipc::SearchHit {
+            thread_id: m.thread_id,
+            text: m.text,
+            ts: m.ts,
+        })
+        .collect()
+}
+
 fn load_available_gui_threads(uin: &str, cloud_id: &str, gui_tx: &GuiTx) -> Vec<Thread> {
-    match crate::chat::load_gui_thread_summaries(uin, cloud_id) {
+    let threads = match crate::chat::load_gui_thread_summaries(uin, cloud_id) {
         Ok(threads) => threads,
         Err(_) => {
             let _ = gui_tx.send(GuiEvent::StatusUpdate(
@@ -2203,7 +2254,13 @@ fn load_available_gui_threads(uin: &str, cloud_id: &str, gui_tx: &GuiTx) -> Vec<
             });
             threads
         }
+    };
+    // Quarantine notices are process-local: forward them over the worker bridge
+    // as well so a GUI attached by IPC sees them; the TUI keeps its local drain.
+    for notice in crate::chat::take_snapshot_notices() {
+        let _ = gui_tx.send(GuiEvent::StatusUpdate(notice));
     }
+    threads
 }
 
 fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<Thread> {
@@ -2234,6 +2291,71 @@ fn send_client_id(retry_cli: Option<&str>) -> u64 {
         .unwrap_or_else(crate::chat::next_client_message_id)
 }
 
+/// Append the durable outbox rows of `thread` as Failed bubbles.
+///
+/// The `pending_sends` row is the only owner of an unacknowledged send (the
+/// messages table never stores optimistic bubbles), so without this a restart
+/// hides the message. `client_message_id` carries the stored cli id, which
+/// makes a retry reuse it instead of allocating a new one. Quote/forward rows
+/// surface with the retry-key prefix stripped: a quote keeps `reply_to_id` so
+/// its retry replays as a quote, and a forward keeps its source identity in a
+/// `history_source` marker (see [`forward_source_marker`]) so its retry
+/// replays as a forward instead of sending the key text as a plain message.
+fn append_failed_send_bubbles(store: &crate::store::MessageStore, thread: &mut Thread) {
+    let Ok(rows) = store.failed_pending_sends_for_thread(&thread.id) else {
+        return;
+    };
+    let ts = crate::login::unix_now() * 1000;
+    for row in rows {
+        if row.kind != crate::store::PendingSendKind::Text {
+            continue;
+        }
+        let (text, reply_to_id, history_source) = match parse_outbox_retry_key(&row.text) {
+            Some(OutboxRetryKey::Quote { quoted_id, body, .. }) => {
+                (body, Some(quoted_id), None)
+            }
+            Some(OutboxRetryKey::Forward {
+                source_id,
+                source_ts,
+                body,
+            }) => (
+                body,
+                None,
+                Some(forward_source_marker(&source_id, source_ts)),
+            ),
+            None => (row.text.clone(), None, None),
+        };
+        thread.messages.push(ChatMessage {
+            id: if row.cli_msg_id.is_empty() {
+                format!("out_failed_{}", row.id)
+            } else {
+                format!("out_{}", row.cli_msg_id)
+            },
+            client_message_id: row.cli_msg_id,
+            sender: "Tôi".into(),
+            text,
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts,
+            reply_to_id,
+            history_source,
+            delivery: crate::message_model::DeliveryState::Failed,
+            ..Default::default()
+        });
+    }
+}
+
+/// Whether outbound seen receipts are blocked.
+///
+/// The GUI process mirrors the setting into a live atomic switch, but the
+/// headless daemon never runs that mirror, so it must read the persisted
+/// settings or a blocked account would still send seen receipts there. The
+/// atomic stays in the check so a just-toggled, not-yet-saved switch still
+/// blocks in the GUI process.
+fn seen_blocked() -> bool {
+    crate::session::privacy_blocker_state().2 || super::AppSettings::load().block_seen
+}
+
 /// Run one durable-outbox operation on the blocking pool, never on the UI thread.
 async fn outbox_store<T, F>(db: String, work: F) -> Option<T>
 where
@@ -2249,17 +2371,161 @@ where
     .flatten()
 }
 
+/// Queue one outbox row and mark it in flight before the network attempt.
+///
+/// A missing database (no valid account yet) simply skips persistence; the
+/// send still proceeds, matching the text and media paths.
+async fn outbox_begin(db: Option<&String>, row: crate::store::PendingSend) {
+    let Some(db) = db else {
+        return;
+    };
+    let _ = outbox_store(db.clone(), move |store| {
+        store.queue_pending_send_sending(&row)
+    })
+    .await;
+}
+
+/// Terminal outbox outcome: success removes the row, failure keeps it with the error.
+async fn outbox_finish(db: Option<&String>, cli_msg_id: &str, error: Option<&str>) {
+    let Some(db) = db else {
+        return;
+    };
+    let cli_msg_id = cli_msg_id.to_string();
+    let error = error.map(str::to_string);
+    let _ = outbox_store(db.clone(), move |store| match error {
+        Some(error) => store.mark_pending_send_failed(&cli_msg_id, &error),
+        None => store.clear_pending_send(&cli_msg_id),
+    })
+    .await;
+}
+
+/// Retry key stored as a quote's outbox text.
+///
+/// The quoted id and timestamp keep the row distinct from a plain text row with
+/// the same body, so a retry can never resurrect another message's client id.
+fn quote_outbox_key(quoted: &ChatMessage, text: &str) -> String {
+    format!("[quote {} {}] {text}", quoted.id, quoted.ts)
+}
+
+/// Retry key stored as a forwarded message's outbox text.
+///
+/// The source message identity keeps repeated forwards of different messages
+/// apart even when their text is identical.
+fn forward_outbox_key(msg: &ChatMessage) -> String {
+    format!("[forward {} {}] {}", msg.id, msg.ts, msg.text)
+}
+
+/// Parsed durable retry key stored as a quote or forward outbox row's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OutboxRetryKey {
+    /// `[quote <quoted id> <quoted ts>] <body>`
+    Quote {
+        quoted_id: String,
+        quoted_ts: i64,
+        body: String,
+    },
+    /// `[forward <source id> <source ts>] <body>`
+    Forward {
+        source_id: String,
+        source_ts: i64,
+        body: String,
+    },
+}
+
+/// Parse a stored outbox retry key, or `None` for a plain text row.
+///
+/// The quoted/source id is the text before the last space inside the bracket
+/// and the timestamp is the trailing integer, mirroring [`quote_outbox_key`]
+/// and [`forward_outbox_key`]; a bracketed prefix without a numeric timestamp
+/// stays plain text so a user-typed lookalike is shown verbatim.
+pub(super) fn parse_outbox_retry_key(text: &str) -> Option<OutboxRetryKey> {
+    for (prefix, is_quote) in [("[quote ", true), ("[forward ", false)] {
+        let Some(rest) = text.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(close) = rest.find("] ") else {
+            continue;
+        };
+        let (inside, body) = (&rest[..close], &rest[close + 2..]);
+        let Some(split) = inside.rfind(' ') else {
+            continue;
+        };
+        let id = &inside[..split];
+        let Ok(ts) = inside[split + 1..].parse::<i64>() else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        return Some(if is_quote {
+            OutboxRetryKey::Quote {
+                quoted_id: id.to_string(),
+                quoted_ts: ts,
+                body: body.to_string(),
+            }
+        } else {
+            OutboxRetryKey::Forward {
+                source_id: id.to_string(),
+                source_ts: ts,
+                body: body.to_string(),
+            }
+        });
+    }
+    None
+}
+
+/// `history_source` marker carrying a recovered forward's source identity.
+///
+/// A forwarded message's source usually lives in another thread, so the thread
+/// lookup that resolves a quote cannot recover it; the surfaced Failed bubble
+/// carries the source id/timestamp here and the retry handler rebuilds the
+/// source stub from it, which reproduces the stored forward outbox key.
+pub(super) fn forward_source_marker(source_id: &str, source_ts: i64) -> serde_json::Value {
+    serde_json::json!({
+        "outbox_forward_source": { "id": source_id, "ts": source_ts }
+    })
+}
+
+/// Source identity stored by [`forward_source_marker`] on a recovered bubble.
+pub(super) fn forward_source_from_bubble(msg: &ChatMessage) -> Option<(String, i64)> {
+    let source = msg.history_source.as_ref()?.get("outbox_forward_source")?;
+    let id = source.get("id")?.as_str()?.to_string();
+    let ts = source.get("ts")?.as_i64()?;
+    (!id.is_empty()).then_some((id, ts))
+}
+
+/// Media reference stored for a sticker outbox row.
+///
+/// The store has no failed-media finder, so a retried sticker cannot reuse its
+/// stored `cli_msg_id`; the row still records the in-flight attempt and keeps
+/// the server error for diagnostics.
+fn sticker_outbox_ref(sticker_id: u64, cate_id: u64, sticker_type: u32) -> String {
+    format!("sticker:{cate_id}:{sticker_id}:{sticker_type}")
+}
+
+/// Client id reserved for a voice outbox row.
+///
+/// Retry payload cannot be retained: [`crate::chat::send_voice_message`]
+/// allocates its own client id internally and the temporary recording is
+/// deleted after the attempt (success or failure, by privacy design), so this
+/// row is diagnostic only and can never be replayed from the outbox. It is a
+/// `Media` row, so startup surfacing excludes it from the user-facing
+/// unresolved count while keeping the row itself for diagnostics.
+fn voice_outbox_client_id() -> String {
+    crate::chat::next_client_message_id().to_string()
+}
+
 /// Flush the durable seen outbox: one coalesced mark per thread, cleared only on ack.
 ///
 /// A failed send keeps its row (with the error) so the next flush retries it, and a newer
-/// mark queued meanwhile coalesces to a greater id instead of being lost.
+/// mark queued meanwhile coalesces to a greater id instead of being lost. The active
+/// account and epoch are rechecked per row so an account switch mid-flush stops the
+/// remaining marks instead of sending them under the new session.
 async fn flush_seen_outbox(
     session: std::sync::Arc<tokio::sync::Mutex<Session>>,
     uin: String,
 ) {
-    if !crate::account_manager::is_safe_uin(&uin)
-        || !crate::store::seen_queue_allowed(crate::session::privacy_blocker_state().2)
-    {
+    if !crate::account_manager::is_safe_uin(&uin) {
         return;
     }
     let Some(db) = outbox_db(&uin) else {
@@ -2279,13 +2545,21 @@ async fn flush_seen_outbox(
     if rows.is_empty() {
         return;
     }
+    if !crate::store::seen_queue_allowed(seen_blocked()) {
+        return;
+    }
+    let epoch = crate::account_manager::account_epoch();
     let s = session.lock().await.clone();
-    if s.login.is_none() {
+    if !session_matches_activation(&s, &uin, epoch) {
         return;
     }
     for row in rows {
         if row.last_msg_id.is_empty() {
             continue;
+        }
+        let s = session.lock().await.clone();
+        if !session_matches_activation(&s, &uin, epoch) {
+            return;
         }
         match crate::chat::send_seen_v2(&s, &row.thread_id, row.is_group, &row.last_msg_id).await {
             Ok(_) => {
@@ -2858,11 +3132,46 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let scheduled =
                                     crate::scheduler::recover_stale_sending_messages(&db_path)
                                         .unwrap_or(0);
-                                let outbox = crate::store::MessageStore::open(&db_path)
-                                    .and_then(|mut st| st.recover_pending_sends())
-                                    .unwrap_or(0);
+                                let (outbox, unresolved) = crate::store::MessageStore::open(&db_path)
+                                    .map(|mut st| {
+                                        let recovered = st.recover_pending_sends().unwrap_or(0);
+                                        let unresolved = st.unresolved_pending_sends().unwrap_or_default();
+                                        (recovered, unresolved)
+                                    })
+                                    .unwrap_or((0, Vec::new()));
                                 if scheduled > 0 || outbox > 0 {
                                     let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                    ctx_sched.request_repaint();
+                                }
+                                let surface_count = unresolved
+                                    .iter()
+                                    .filter(|row| {
+                                        row.kind == crate::store::PendingSendKind::Text
+                                    })
+                                    .count();
+                                if surface_count > 0 {
+                                    // Goes over the worker bridge too, so a GUI attached
+                                    // by IPC sees it, not only the daemon's local state.
+                                    let _ = gui_tx_sched.send(GuiEvent::StatusUpdate(format!(
+                                        "Có {} tin nhắn chưa gửi được; mở hội thoại để xem và thử lại.",
+                                        surface_count
+                                    )));
+                                    for row in &unresolved {
+                                        if row.kind != crate::store::PendingSendKind::Text {
+                                            continue;
+                                        }
+                                        let _ = gui_tx_sched.send(GuiEvent::SendFailed {
+                                            thread_id: row.thread_id.clone(),
+                                            text: row.text.clone(),
+                                            error: if row.error.is_empty() {
+                                                "Lần gửi trước chưa hoàn tất".to_string()
+                                            } else {
+                                                row.error.clone()
+                                            },
+                                            client_message_id: (!row.cli_msg_id.is_empty())
+                                                .then(|| row.cli_msg_id.clone()),
+                                        });
+                                    }
                                     ctx_sched.request_repaint();
                                 }
                             }
@@ -3193,6 +3502,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
                                                         is_group,
+                                                        client_message_id: None,
                                                     });
                                                 }
                                             }
@@ -3912,6 +4222,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             );
                             let _ = std::fs::remove_file("session.json");
                             crate::account_manager::set_active_uin("");
+                            crate::logger::clear_error_ring();
                             reset_worker_session_state(&session, &poll_state, &ctrl_poll_state)
                                 .await;
                             let _ = gui_tx.send(GuiEvent::LoggedOut);
@@ -3921,6 +4232,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
+                            crate::logger::clear_error_ring();
                             forget_lock_and_sign_out_all(
                                 &mut current_qr_task,
                                 &mut current_password_task,
@@ -3971,6 +4283,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
                                     let send2me_id = s.login.as_ref().map(|l| l.send2me_id.clone()).unwrap_or_default();
                                     crate::account_manager::set_active_uin(&uin);
+                                    crate::logger::clear_error_ring();
                                     let epoch = crate::account_manager::account_epoch();
                                     reset_archived_chat_version();
                                     drop(s);
@@ -5265,8 +5578,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
 
-                                    flush_seen_outbox(session_clone.clone(), account_uin.clone())
+                                    if session_matches_active(&s)
+                                        && crate::account_manager::account_epoch() == poll_epoch
+                                    {
+                                        flush_seen_outbox(
+                                            session_clone.clone(),
+                                            account_uin.clone(),
+                                        )
                                         .await;
+                                    }
 
                                     match poll_err {
                                         Some(e) => {
@@ -5594,8 +5914,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     &mut thread,
                                                     crate::store::MessageStore::PRELOAD_MSGS,
                                                 )
-                                                .ok()
-                                                .map(|_| thread)
+                                                .ok()?;
+                                            // Failed sends live only in the outbox: show
+                                            // them again when the thread is opened.
+                                            append_failed_send_bubbles(&store, &mut thread);
+                                            Some(thread)
                                         });
                                     LocalPageOutcome::Loaded(loaded)
                                 })
@@ -6493,6 +6816,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             to_id,
                             text,
                             is_group,
+                            client_message_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6501,33 +6825,55 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
                                 let db = outbox_db(&uin);
-                                let retry_cli = match &db {
+                                // Claim a failed row atomically: by the retried bubble's
+                                // cli id when present, else by this thread+text.
+                                let retry_cli = client_message_id
+                                    .filter(|cli| {
+                                        !cli.is_empty()
+                                            && cli.bytes().all(|b| b.is_ascii_digit())
+                                    });
+                                let claimed = match &db {
                                     Some(db) => {
                                         let (thread, body) = (to_id.clone(), text.clone());
                                         outbox_store(db.clone(), move |store| {
-                                            store.find_failed_pending_send(&thread, &body)
+                                            match &retry_cli {
+                                                Some(cli) => store
+                                                    .claim_pending_send_for_retry_by_client_id(
+                                                        &thread, cli,
+                                                    ),
+                                                None => {
+                                                    store.claim_pending_send_for_retry(
+                                                        &thread, &body,
+                                                    )
+                                                }
+                                            }
                                         })
                                         .await
                                         .flatten()
-                                        .map(|row| row.cli_msg_id)
                                     }
                                     None => None,
                                 };
-                                let client_id = send_client_id(retry_cli.as_deref());
-                                if let Some(db) = &db {
-                                    let row = crate::store::PendingSend {
-                                        thread_id: to_id.clone(),
-                                        kind: crate::store::PendingSendKind::Text,
-                                        text: text.clone(),
-                                        cli_msg_id: client_id.to_string(),
-                                        is_group,
-                                        ..Default::default()
-                                    };
-                                    let _ = outbox_store(db.clone(), move |store| {
-                                        store.queue_pending_send(&row)?;
-                                        store.mark_pending_send_sending(&row.cli_msg_id)
-                                    })
-                                    .await;
+                                let client_id = match &claimed {
+                                    Some(row) => send_client_id(Some(&row.cli_msg_id)),
+                                    None => send_client_id(None),
+                                };
+                                if claimed.is_none() {
+                                    if let Some(db) = &db {
+                                        let row = crate::store::PendingSend {
+                                            thread_id: to_id.clone(),
+                                            kind: crate::store::PendingSendKind::Text,
+                                            text: text.clone(),
+                                            cli_msg_id: client_id.to_string(),
+                                            is_group,
+                                            ..Default::default()
+                                        };
+                                        // Queue + mark sending in one transaction: a crash
+                                        // can never leave the row stuck in Pending.
+                                        let _ = outbox_store(db.clone(), move |store| {
+                                            store.queue_pending_send_sending(&row)
+                                        })
+                                        .await;
+                                    }
                                 }
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
@@ -6613,6 +6959,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text,
                                                 error: err_s,
+                                                client_message_id: Some(client_id.to_string()),
                                             });
                                             ctx_clone.request_repaint();
                                             return;
@@ -6657,6 +7004,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text,
                                             error: err_s.clone(),
+                                            client_message_id: Some(client_id.to_string()),
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -6697,18 +7045,66 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             text,
                             quoted,
                             is_group,
+                            client_message_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
+                                let outbox_text = quote_outbox_key(&quoted, &text);
+                                let retry_by_id = client_message_id.filter(|cli| {
+                                    !cli.is_empty() && cli.bytes().all(|b| b.is_ascii_digit())
+                                });
+                                let claimed_cli = match &db {
+                                    Some(db) => {
+                                        let (thread, key) =
+                                            (to_id.clone(), outbox_text.clone());
+                                        let by_id = retry_by_id.clone();
+                                        outbox_store(db.clone(), move |store| {
+                                            match &by_id {
+                                                Some(cli) => match store
+                                                    .claim_pending_send_for_retry_by_client_id(
+                                                        &thread, cli,
+                                                    )? {
+                                                    Some(row) => Ok(Some(row)),
+                                                    None => store
+                                                        .claim_pending_send_for_retry(
+                                                            &thread, &key,
+                                                        ),
+                                                },
+                                                None => store.claim_pending_send_for_retry(
+                                                    &thread, &key,
+                                                ),
+                                            }
+                                        })
+                                        .await
+                                        .flatten()
+                                        .map(|row| row.cli_msg_id)
+                                    }
+                                    None => None,
+                                };
+                                let client_id = send_client_id(
+                                    claimed_cli.as_deref().or(retry_by_id.as_deref()),
+                                );
+                                let row = crate::store::PendingSend {
+                                    thread_id: to_id.clone(),
+                                    kind: crate::store::PendingSendKind::Text,
+                                    text: outbox_text,
+                                    cli_msg_id: client_id.to_string(),
+                                    is_group,
+                                    ..Default::default()
+                                };
+                                outbox_begin(db.as_ref(), row).await;
                                 match crate::chat::send_quote_message_with_client_id(
                                     &s, &to_id, &text, &quoted, is_group, client_id)
                                 .await
                                 {
                                     Ok(resp) => {
+                                        outbox_finish(db.as_ref(), &client_id.to_string(), None)
+                                            .await;
                                         let _ = gui_tx_clone.send(GuiEvent::QuoteSent {
                                             client_message_id: client_id.to_string(),
                                             thread_id: to_id,
@@ -6720,10 +7116,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_quote", &err_s);
+                                        outbox_finish(
+                                            db.as_ref(),
+                                            &client_id.to_string(),
+                                            Some(&err_s),
+                                        )
+                                        .await;
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text,
                                             error: err_s,
+                                            client_message_id: Some(client_id.to_string()),
                                         });
                                     }
                                 }
@@ -6741,7 +7144,32 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
+                                let outbox_text = forward_outbox_key(&msg);
+                                let retry_cli = match &db {
+                                    Some(db) => {
+                                        let (thread, key) =
+                                            (target_id.clone(), outbox_text.clone());
+                                        outbox_store(db.clone(), move |store| {
+                                            store.claim_pending_send_for_retry(&thread, &key)
+                                        })
+                                        .await
+                                        .flatten()
+                                        .map(|row| row.cli_msg_id)
+                                    }
+                                    None => None,
+                                };
+                                let client_id = send_client_id(retry_cli.as_deref());
+                                let row = crate::store::PendingSend {
+                                    thread_id: target_id.clone(),
+                                    kind: crate::store::PendingSendKind::Text,
+                                    text: outbox_text,
+                                    cli_msg_id: client_id.to_string(),
+                                    is_group: target_is_group,
+                                    ..Default::default()
+                                };
+                                outbox_begin(db.as_ref(), row).await;
                                 let res = crate::chat::forward_message_with_client_id(
                                     &s,
                                     &target_id,
@@ -6750,6 +7178,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 match res {
                                     Ok(resp) if resp_error_code(&resp).is_none() => {
+                                        outbox_finish(db.as_ref(), &client_id.to_string(), None)
+                                            .await;
                                         let msg_id = extract_msg_id(&resp);
                                         if let Some(sid) = msg.sticker_id.filter(|v| *v > 0) {
                                             let _ = gui_tx_clone.send(GuiEvent::StickerSent {
@@ -6808,6 +7238,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             resp_error_code(&resp).unwrap_or(0)
                                         );
                                         crate::logger::log_error("gui::forward", &err_s);
+                                        outbox_finish(
+                                            db.as_ref(),
+                                            &client_id.to_string(),
+                                            Some(&err_s),
+                                        )
+                                        .await;
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
                                             target_name,
                                             error: Some(err_s),
@@ -6816,6 +7252,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::forward", &err_s);
+                                        outbox_finish(
+                                            db.as_ref(),
+                                            &client_id.to_string(),
+                                            Some(&err_s),
+                                        )
+                                        .await;
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
                                             target_name,
                                             error: Some(err_s),
@@ -7167,7 +7609,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
                                 let client_id = crate::chat::next_client_message_id();
+                                let row = crate::store::PendingSend {
+                                    thread_id: to_id.clone(),
+                                    kind: crate::store::PendingSendKind::Media,
+                                    attachment_ref: sticker_outbox_ref(
+                                        sticker_id,
+                                        cate_id,
+                                        sticker_type,
+                                    ),
+                                    cli_msg_id: client_id.to_string(),
+                                    is_group,
+                                    ..Default::default()
+                                };
+                                outbox_begin(db.as_ref(), row).await;
                                 let res = crate::chat::send_sticker_with_client_id(
                                     &s,
                                     &to_id,
@@ -7178,6 +7635,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 match res {
                                     Ok(resp) => {
+                                        outbox_finish(db.as_ref(), &client_id.to_string(), None)
+                                            .await;
                                         let msg_id = resp
                                             .get("data")
                                             .and_then(|d| d.get("msgId"))
@@ -7200,10 +7659,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_sticker", &err_s);
+                                        outbox_finish(
+                                            db.as_ref(),
+                                            &client_id.to_string(),
+                                            Some(&err_s),
+                                        )
+                                        .await;
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: err_s.clone(),
+                                            client_message_id: Some(client_id.to_string()),
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -7729,6 +8195,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
+                        WorkerCmd::SearchMessages { query, generation } => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let uin = crate::account_manager::active_uin();
+                                let hits = tokio::task::spawn_blocking(move || {
+                                    search_stored_messages(&uin, &query, 25)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let _ = gui_tx_clone
+                                    .send(GuiEvent::MessageSearchResults { generation, hits });
+                                ctx_clone.request_repaint();
+                            });
+                        }
                         WorkerCmd::SearchStickers { keyword } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -7934,8 +8415,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ..Default::default()
                                     };
                                     let _ = outbox_store(db.clone(), move |store| {
-                                        store.queue_pending_send(&row)?;
-                                        store.mark_pending_send_sending(&row.cli_msg_id)
+                                        store.queue_pending_send_sending(&row)
                                     })
                                     .await;
                                 }
@@ -8005,6 +8485,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
                                                 error: format!("Lỗi gửi '{fname}': {err_s}"),
+                                                client_message_id: Some(batch_cli.clone()),
                                             });
                                         }
                                     }
@@ -8041,6 +8522,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text: caption,
                                                 error: err_s,
+                                                client_message_id: Some(client_id.to_string()),
                                             });
                                         }
                                     }
@@ -8099,6 +8581,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                                 // send_voice_message tự đọc file voice + trả (resp, ChatMessage).
                                 let s = session_clone.lock().await.clone();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
+                                let outbox_cli = voice_outbox_client_id();
+                                let row = crate::store::PendingSend {
+                                    thread_id: to_id.clone(),
+                                    kind: crate::store::PendingSendKind::Media,
+                                    attachment_ref: voice_path.to_string_lossy().to_string(),
+                                    cli_msg_id: outbox_cli.clone(),
+                                    is_group,
+                                    ..Default::default()
+                                };
+                                outbox_begin(db.as_ref(), row).await;
                                 let path_clone = voice_path.clone();
                                 match crate::chat::send_voice_message(
                                     &s,
@@ -8111,6 +8605,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await
                                 {
                                     Ok((_resp, cm)) => {
+                                        outbox_finish(db.as_ref(), &outbox_cli, None).await;
                                         let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                             thread_id: to_id,
                                             msg: cm,
@@ -8120,11 +8615,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_voice", &err_s);
+                                        outbox_finish(db.as_ref(), &outbox_cli, Some(&err_s))
+                                            .await;
                                         cleanup();
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: format!("Lỗi gửi thoại: {err_s}"),
+                                            client_message_id: Some(outbox_cli.clone()),
                                         });
                                     }
                                 }
@@ -9523,9 +10021,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         } => {
                             let session_clone = session.clone();
                             tokio::spawn(async move {
-                                if !crate::store::seen_queue_allowed(
-                                    crate::session::privacy_blocker_state().2,
-                                ) {
+                                if !crate::store::seen_queue_allowed(seen_blocked()) {
                                     return;
                                 }
                                 let uin = crate::account_manager::active_uin();
@@ -10409,6 +10905,9 @@ pub fn request_db_vacuum(uin: &str) {
                 }
                 let before = store.page_stats()?;
                 store.vacuum()?;
+                // VACUUM writes through the WAL; truncate it before measuring so
+                // the after-stats describe the compacted file, not stale WAL pages.
+                store.checkpoint_wal_truncate()?;
                 let after = store.page_stats()?;
                 Ok((before, after))
             },
@@ -10459,6 +10958,8 @@ pub struct DiagnosticsInput {
     pub freelist_count: i64,
     pub page_size: i64,
     pub integrity: String,
+    /// Why the database could not be measured, empty when it could.
+    pub db_error: String,
     pub error_log_lines: Vec<String>,
     pub crash_log_lines: Vec<String>,
 }
@@ -10485,6 +10986,12 @@ pub fn build_diagnostics_report(input: &DiagnosticsInput, generated_at_unix: i64
     out.push_str(&format!("page_size: {}\n", input.page_size));
     out.push_str(&format!("reclaimable_bytes: {reclaimable}\n"));
     out.push_str(&format!("integrity_check: {}\n", input.integrity));
+    if !input.db_error.is_empty() {
+        out.push_str(&format!(
+            "db_error: {}\n",
+            crate::logger::redact_for_export(&input.db_error)
+        ));
+    }
     out.push_str("--- error log tail ---\n");
     for line in &input.error_log_lines {
         out.push_str(&crate::logger::redact_for_export(line));
@@ -10499,13 +11006,24 @@ pub fn build_diagnostics_report(input: &DiagnosticsInput, generated_at_unix: i64
 }
 
 fn build_and_write_diagnostics(uin: &str) -> anyhow::Result<std::path::PathBuf> {
-    let measured = measure_db_maintenance(uin)?;
-    let trace_enabled = std::env::var("CTDOZLITE_STARTUP_TRACE")
-        .map(|value| {
-            let value = value.trim().to_ascii_lowercase();
-            value == "1" || value == "true" || value == "on"
-        })
-        .unwrap_or(false);
+    // Best effort: an unreadable database must still produce a bundle with the
+    // log tails, with the measurement failure recorded inside it.
+    let db_path = crate::store::db_path_for_account(uin);
+    let (measured, db_error) = match measure_db_maintenance(uin) {
+        Ok(measured) => (measured, String::new()),
+        Err(err) => (
+            DbMaintenanceState {
+                uin: uin.to_string(),
+                db_path: db_path.clone(),
+                main_bytes: file_len(&db_path),
+                wal_bytes: file_len(&format!("{db_path}-wal")),
+                shm_bytes: file_len(&format!("{db_path}-shm")),
+                ..DbMaintenanceState::default()
+            },
+            err.to_string(),
+        ),
+    };
+    let trace_enabled = crate::chat::startup_trace::enabled();
     let input = DiagnosticsInput {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -10517,6 +11035,7 @@ fn build_and_write_diagnostics(uin: &str) -> anyhow::Result<std::path::PathBuf> 
         freelist_count: measured.freelist_count,
         page_size: measured.page_size,
         integrity: measured.integrity.unwrap_or_else(|| "unknown".to_string()),
+        db_error,
         error_log_lines: crate::logger::error_tail_for_export(50),
         crash_log_lines: crate::logger::crash_log_tail(
             std::path::Path::new("crash.log"),
@@ -10979,6 +11498,98 @@ mod outbox_tests {
         assert!(outbox_db("").is_none());
         assert!(outbox_db("../escape").is_none());
     }
+
+    #[test]
+    fn quote_and_forward_outbox_keys_keep_message_identity() {
+        let quoted = ChatMessage {
+            id: "m1".into(),
+            ts: 5,
+            ..Default::default()
+        };
+        assert_eq!(quote_outbox_key(&quoted, "hi"), "[quote m1 5] hi");
+        assert_ne!(quote_outbox_key(&quoted, "hi"), quote_outbox_key(&quoted, "bye"));
+
+        let msg = ChatMessage {
+            id: "m2".into(),
+            ts: 7,
+            text: "hi".into(),
+            ..Default::default()
+        };
+        assert_eq!(forward_outbox_key(&msg), "[forward m2 7] hi");
+    }
+
+    /// Stored retry keys parse back to their identity and body; plain text stays plain.
+    #[test]
+    fn outbox_retry_key_parses_quote_and_forward_keys() {
+        assert_eq!(
+            parse_outbox_retry_key("[quote m1 5] hi there"),
+            Some(OutboxRetryKey::Quote {
+                quoted_id: "m1".into(),
+                quoted_ts: 5,
+                body: "hi there".into(),
+            })
+        );
+        assert_eq!(
+            parse_outbox_retry_key("[forward m2 7] hi"),
+            Some(OutboxRetryKey::Forward {
+                source_id: "m2".into(),
+                source_ts: 7,
+                body: "hi".into(),
+            })
+        );
+        assert_eq!(parse_outbox_retry_key("plain body"), None);
+        assert_eq!(parse_outbox_retry_key("[quote m1 soon] hi"), None);
+        assert_eq!(parse_outbox_retry_key("[quote  5] hi"), None);
+    }
+
+    /// A forward marker round-trips through a surfaced Failed bubble.
+    #[test]
+    fn forward_source_marker_round_trips_through_bubble() {
+        let bubble = ChatMessage {
+            history_source: Some(forward_source_marker("m2", 7)),
+            ..Default::default()
+        };
+        assert_eq!(
+            forward_source_from_bubble(&bubble),
+            Some(("m2".to_string(), 7))
+        );
+        assert_eq!(
+            forward_source_from_bubble(&ChatMessage::default()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn outbox_begin_and_finish_track_one_text_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("outbox.db").to_string_lossy().to_string();
+        let key = "[quote m1 5] hi";
+        let row = crate::store::PendingSend {
+            thread_id: "thread-1".into(),
+            kind: crate::store::PendingSendKind::Text,
+            text: key.into(),
+            cli_msg_id: "123".into(),
+            ..Default::default()
+        };
+        outbox_begin(Some(&db), row).await;
+        outbox_finish(Some(&db), "123", Some("boom")).await;
+        let failed = outbox_store(db.clone(), move |store| {
+            store.failed_pending_sends_for_thread("thread-1")
+        })
+        .await
+        .expect("failed row is kept for retry");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].cli_msg_id, "123");
+        assert_eq!(failed[0].error, "boom");
+
+        outbox_finish(Some(&db), "123", None).await;
+        let cleared = outbox_store(db, |store| {
+            store.failed_pending_sends_for_thread("thread-1")
+        })
+        .await
+        .expect("cleared rows still list");
+        assert!(cleared.is_empty(), "success clears the row");
+    }
 }
 
 #[cfg(test)]
@@ -11046,6 +11657,7 @@ mod db_maintenance_tests {
             freelist_count: 3,
             page_size: 4096,
             integrity: "ok".into(),
+            db_error: String::new(),
             error_log_lines: vec!["ctx: boom".into()],
             crash_log_lines: vec!["[1] PANIC: nope".into()],
         }
@@ -11086,6 +11698,16 @@ mod db_maintenance_tests {
         assert!(!report.contains("abc"));
         assert!(!report.contains("another-secret"));
         assert!(report.contains("zpw_sek=[redacted]"));
+    }
+
+    #[test]
+    fn diagnostics_report_carries_a_database_error_but_still_writes_log_tails() {
+        let mut input = sample_input();
+        input.db_error = "unable to open database file".into();
+        let report = build_diagnostics_report(&input, 9);
+        assert!(report.contains("db_error: unable to open database file"));
+        assert!(report.contains("ctx: boom"));
+        assert!(report.contains("[1] PANIC: nope"));
     }
 
     #[test]

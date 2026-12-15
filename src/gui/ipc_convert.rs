@@ -152,10 +152,12 @@ impl WireEvent {
                 thread_id,
                 text,
                 error,
+                client_message_id,
             } => WireEvent::SendFailed {
                 thread_id: thread_id.clone(),
                 text: text.clone(),
                 error: error.clone(),
+                client_message_id: client_message_id.clone(),
             },
             GuiEvent::MessageEdited {
                 thread_id,
@@ -202,6 +204,12 @@ impl WireEvent {
                 WireEvent::TypingEventsReceived(events.clone())
             }
             GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events.clone()),
+            GuiEvent::MessageSearchResults { generation, hits } => {
+                WireEvent::MessageSearchResults {
+                    generation: *generation,
+                    hits: hits.clone(),
+                }
+            }
             GuiEvent::StatusUpdate(text) => WireEvent::StatusUpdate(text.clone()),
             GuiEvent::RefreshFinished {
                 threads,
@@ -471,6 +479,9 @@ impl WireEvent {
             },
             GuiEvent::TypingEventsReceived(events) => WireEvent::TypingEventsReceived(events),
             GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events),
+            GuiEvent::MessageSearchResults { generation, hits } => {
+                WireEvent::MessageSearchResults { generation, hits }
+            }
             other => return Self::from_gui_event(&other),
         })
     }
@@ -605,10 +616,12 @@ impl WireEvent {
                 thread_id,
                 text,
                 error,
+                client_message_id,
             } => GuiEvent::SendFailed {
                 thread_id,
                 text,
                 error,
+                client_message_id,
             },
             WireEvent::MessageEdited {
                 thread_id,
@@ -653,6 +666,9 @@ impl WireEvent {
             WireEvent::ReminderDue(items) => GuiEvent::ReminderDue(items),
             WireEvent::TypingEventsReceived(events) => GuiEvent::TypingEventsReceived(events),
             WireEvent::SeenEventsReceived(events) => GuiEvent::SeenEventsReceived(events),
+            WireEvent::MessageSearchResults { generation, hits } => {
+                GuiEvent::MessageSearchResults { generation, hits }
+            }
             WireEvent::StatusUpdate(text) => GuiEvent::StatusUpdate(text),
             WireEvent::RefreshFinished {
                 threads,
@@ -725,10 +741,12 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             to_id,
             text,
             is_group,
+            client_message_id,
         } => WireCmd::SendMessage {
             to_id: to_id.clone(),
             text: text.clone(),
             is_group: *is_group,
+            client_message_id: client_message_id.clone(),
         },
         WorkerCmd::SendSeen {
             thread_id,
@@ -738,6 +756,10 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             thread_id: thread_id.clone(),
             last_msg_id: last_msg_id.clone(),
             is_group: *is_group,
+        },
+        WorkerCmd::SearchMessages { query, generation } => WireCmd::SearchMessages {
+            query: query.clone(),
+            generation: *generation,
         },
         WorkerCmd::Logout => WireCmd::Logout,
         WorkerCmd::StartCall {
@@ -869,10 +891,12 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             to_id,
             text,
             is_group,
+            client_message_id,
         } => WorkerCmd::SendMessage {
             to_id,
             text,
             is_group,
+            client_message_id,
         },
         WireCmd::SendSeen {
             thread_id,
@@ -882,6 +906,9 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             thread_id,
             is_group,
             last_msg_id,
+        },
+        WireCmd::SearchMessages { query, generation } => {
+            WorkerCmd::SearchMessages { query, generation }
         },
         WireCmd::Logout => WorkerCmd::Logout,
         WireCmd::StartCall {
