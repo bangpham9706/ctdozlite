@@ -771,6 +771,8 @@ pub enum WorkerCmd {
         caption: String,
         original_hd: bool,
     },
+    /// Stop the running attachment upload queue at the next chunk/file boundary.
+    CancelUploads,
     TriggerScreenshot,
     SendVoice {
         to_id: String,
@@ -7580,6 +7582,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let paths = super::attachments::album_send_order(paths);
+                                let (paths, rejected) = super::attachments::preflight_paths(paths);
+                                for item in rejected {
+                                    let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                        thread_id: to_id.clone(),
+                                        text: String::new(),
+                                        error: item.toast_vi(),
+                                    });
+                                }
+                                if paths.is_empty() {
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 let total = paths.len();
                                 // Two or more still photos go out as one album; GIFs, videos
                                 // and files are sent standalone (same split as Zalo Web).
@@ -7595,9 +7609,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0)
                                     .to_string();
+                                let cancel = super::attachments::begin_upload_batch(&paths);
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
                                 for (idx, path) in paths.into_iter().enumerate() {
+                                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                            "⏹ Đã hủy gửi các tệp còn lại.".into(),
+                                        ));
+                                        break;
+                                    }
                                     let fname = path
                                         .file_name()
                                         .and_then(|n| n.to_str())
@@ -7619,6 +7640,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
+                                    let monitor = crate::chat::UploadMonitor::new(
+                                        cancel.clone(),
+                                        {
+                                            let gui_tx = gui_tx_clone.clone();
+                                            let ctx = ctx_clone.clone();
+                                            let fname = fname.clone();
+                                            move |p: crate::chat::UploadChunkProgress| {
+                                                super::attachments::report_upload_chunk(idx, p);
+                                                let percent = if p.total_chunks > 0 {
+                                                    p.done_chunks * 100 / p.total_chunks
+                                                } else {
+                                                    0
+                                                };
+                                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                                    format!(
+                                                        "⏳ Đang tải lên '{fname}' {percent}%…"
+                                                    ),
+                                                ));
+                                                ctx.request_repaint();
+                                            }
+                                        },
+                                    );
                                     match crate::chat::send_attachment_in_layout(
                                         &s,
                                         &to_id,
@@ -7627,16 +7670,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         item_caption,
                                         original_hd,
                                         layout.as_ref(),
+                                        Some(&monitor),
                                     )
                                     .await
                                     {
                                         Ok((_resp, cm)) => {
+                                            super::attachments::finish_upload_file(
+                                                idx,
+                                                super::attachments::UploadFileState::Sent,
+                                            );
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id.clone(),
                                                 msg: cm,
                                             });
                                         }
                                         Err(e) => {
+                                            if e.downcast_ref::<crate::chat::UploadCancelled>()
+                                                .is_some()
+                                            {
+                                                super::attachments::finish_upload_file(
+                                                    idx,
+                                                    super::attachments::UploadFileState::Cancelled,
+                                                );
+                                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                                    format!("⏹ Đã hủy gửi '{fname}'."),
+                                                ));
+                                                break;
+                                            }
+                                            super::attachments::finish_upload_file(
+                                                idx,
+                                                super::attachments::UploadFileState::Failed,
+                                            );
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
@@ -7648,7 +7712,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                     ctx_clone.request_repaint();
                                 }
-                                if caption_idx.is_none() && !caption.trim().is_empty() {
+                                let cancelled =
+                                    cancel.load(std::sync::atomic::Ordering::SeqCst);
+                                super::attachments::finish_upload_batch(cancelled);
+                                if !cancelled && caption_idx.is_none() && !caption.trim().is_empty() {
                                     let s = session_clone.lock().await.clone();
                                     let client_id = crate::chat::next_client_message_id();
                                     let res = if is_group {
@@ -7684,6 +7751,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                 }
                             });
+                        }
+                        WorkerCmd::CancelUploads => {
+                            super::attachments::request_upload_cancel();
+                            let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                "⏹ Đang hủy gửi tệp…".into(),
+                            ));
+                            egui_ctx.request_repaint();
                         }
                         WorkerCmd::TriggerScreenshot => {
                             let gui_tx_clone = gui_tx.clone();

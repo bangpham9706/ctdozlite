@@ -9888,6 +9888,98 @@ impl ZaloGuiApp {
                             self.pending_attachments.remove(idx);
                         }
                     }
+                    for rejected in super::attachments::take_queue_rejections() {
+                        self.show_toast(rejected.toast_vi());
+                    }
+                    if let Some(progress) = super::attachments::upload_progress() {
+                        let mut cancel_upload = false;
+                        let mut dismiss_progress = false;
+                        egui::Frame::none()
+                            .fill(pal.bg_elevated)
+                            .inner_margin(Margin::symmetric(14.0, 6.0))
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            lucide::SEND,
+                                            progress.summary_vi()
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.primary)
+                                        .strong(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if progress.active {
+                                            if ui
+                                                .small_button(format!("{} Hủy gửi", lucide::X))
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text(
+                                                    "Dừng gửi các tệp còn lại sau phần đang tải",
+                                                )
+                                                .clicked()
+                                            {
+                                                cancel_upload = true;
+                                            }
+                                        } else if ui.small_button("Đóng").clicked() {
+                                            dismiss_progress = true;
+                                        }
+                                    });
+                                });
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("upload_progress_strip")
+                                    .max_height(90.0)
+                                    .show(ui, |ui| {
+                                        for file in &progress.files {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [190.0, 16.0],
+                                                    egui::Label::new(
+                                                        RichText::new(truncate_chars(
+                                                            &file.file_name(),
+                                                            28,
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.text_secondary),
+                                                    ),
+                                                );
+                                                let percent =
+                                                    (file.fraction() * 100.0).round() as u32;
+                                                ui.add(
+                                                    egui::ProgressBar::new(file.fraction())
+                                                        .desired_width(
+                                                            (ui.available_width() - 110.0)
+                                                                .max(80.0),
+                                                        )
+                                                        .text(format!(
+                                                            "{} {}%",
+                                                            file.state.label_vi(),
+                                                            percent
+                                                        )),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        crate::chat::format_file_size(
+                                                            file.done_bytes,
+                                                        ),
+                                                    )
+                                                    .size(10.0)
+                                                    .color(pal.text_secondary),
+                                                );
+                                            });
+                                        }
+                                    });
+                            });
+                        if cancel_upload {
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::CancelUploads);
+                            }
+                        }
+                        if dismiss_progress {
+                            super::attachments::dismiss_upload_progress();
+                        }
+                    }
 
                     let thread_sched: Vec<crate::scheduler::ScheduledMessage> = self
                         .scheduled_items
@@ -10095,6 +10187,13 @@ impl ZaloGuiApp {
                                     // allowlist; never claim an upload started.
                                     if self.remote {
                                         self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                    } else if super::attachments::is_upload_active() {
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::PrepareAttachments { paths: dropped });
+                                        }
+                                        self.show_toast(
+                                            "⏳ Đang gửi tệp trước, tệp mới đã vào hàng chờ đính kèm.",
+                                        );
                                     } else {
                                         let active_tid = self
                                             .threads
@@ -10918,6 +11017,11 @@ impl ZaloGuiApp {
                                         // Remote: SendAttachments is outside the M1 allowlist; keep the pasted files and caption instead of draining them into a drop.
                                         if self.remote {
                                             self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                            response.request_focus();
+                                        } else if super::attachments::is_upload_active() {
+                                            self.show_toast(
+                                                "⏳ Đang gửi tệp trước, vui lòng chờ hoặc bấm Hủy gửi.",
+                                            );
                                             response.request_focus();
                                         } else {
                                             let paths: Vec<std::path::PathBuf> = self

@@ -2,6 +2,8 @@
 //! thumbnail preparation for the pending-attachment strip above the composer.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
@@ -252,6 +254,437 @@ pub fn merge_into_queue(
     (added, rejected)
 }
 
+/// Assumed largest file the composer accepts before upload.
+///
+/// No Zalo server limit was found in-tree (no endpoint or config constant carries
+/// one), so this is a local preflight guard only: it is NOT a verified server limit
+/// and a server rejection remains the ultimate gate. Chosen conservatively at 1 GiB;
+/// revisit once a real limit is probed.
+pub const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// One file refused by the queue-time preflight, with the Vietnamese reason to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedAttachment {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+impl RejectedAttachment {
+    /// Toast text for the composer, in Vietnamese.
+    pub fn toast_vi(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string());
+        format!("⚠️ Bỏ qua '{name}': {}", self.reason)
+    }
+}
+
+/// Validate one file for the composer queue before any upload starts.
+///
+/// Returns the file size on success.
+///
+/// # Errors
+/// Returns a Vietnamese reason when the file cannot be read, is empty, is not a
+/// regular file, or exceeds [`MAX_UPLOAD_BYTES`].
+pub fn preflight_file(path: &Path) -> Result<u64, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("không đọc được tệp ({e})"))?;
+    if !meta.is_file() {
+        return Err("loại tệp không hỗ trợ (chỉ gửi được tệp thường)".to_string());
+    }
+    let size = meta.len();
+    if size == 0 {
+        return Err("tệp rỗng (0 byte)".to_string());
+    }
+    if size > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "tệp quá lớn ({} > giới hạn tạm {})",
+            crate::chat::format_file_size(size),
+            crate::chat::format_file_size(MAX_UPLOAD_BYTES)
+        ));
+    }
+    Ok(size)
+}
+
+/// Split `paths` into accepted and rejected by [`preflight_file`].
+pub fn preflight_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<RejectedAttachment>) {
+    let mut accepted = Vec::with_capacity(paths.len());
+    let mut rejected = Vec::new();
+    for path in paths {
+        match preflight_file(&path) {
+            Ok(_) => accepted.push(path),
+            Err(reason) => rejected.push(RejectedAttachment { path, reason }),
+        }
+    }
+    (accepted, rejected)
+}
+
+/// Rejections from the last prepared batch, drained by the composer surface.
+static QUEUE_REJECTIONS: Mutex<Vec<RejectedAttachment>> = Mutex::new(Vec::new());
+
+fn record_queue_rejections(rejected: Vec<RejectedAttachment>) {
+    let mut slot = QUEUE_REJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    slot.extend(rejected);
+}
+
+/// Take the rejections recorded by the last [`prepare_batch`] so the composer can
+/// toast them once. Returns them all and clears the slot.
+pub fn take_queue_rejections() -> Vec<RejectedAttachment> {
+    let mut slot = QUEUE_REJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *slot)
+}
+
+/// Lifecycle of one file inside the active upload batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadFileState {
+    #[default]
+    Pending,
+    Uploading,
+    Sent,
+    Failed,
+    Cancelled,
+}
+
+impl UploadFileState {
+    /// Vietnamese label for the per-file bar.
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            UploadFileState::Pending => "Chờ gửi",
+            UploadFileState::Uploading => "Đang tải lên",
+            UploadFileState::Sent => "Đã gửi",
+            UploadFileState::Failed => "Lỗi",
+            UploadFileState::Cancelled => "Đã hủy",
+        }
+    }
+
+    /// Whether no further update will arrive for this file.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            UploadFileState::Sent | UploadFileState::Failed | UploadFileState::Cancelled
+        )
+    }
+}
+
+/// Per-file upload progress rendered by the composer surface.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct UploadFileProgress {
+    pub path: PathBuf,
+    pub index: usize,
+    pub total_files: usize,
+    pub done_chunks: u64,
+    pub total_chunks: u64,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub state: UploadFileState,
+}
+
+impl UploadFileProgress {
+    /// File name shown on its bar.
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// Uploaded fraction in `0.0..=1.0` for the per-file bar.
+    pub fn fraction(&self) -> f32 {
+        match self.state {
+            UploadFileState::Sent => 1.0,
+            UploadFileState::Pending => 0.0,
+            _ if self.total_chunks > 0 => {
+                (self.done_chunks as f32 / self.total_chunks as f32).clamp(0.0, 1.0)
+            }
+            _ if self.total_bytes > 0 => {
+                (self.done_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// Snapshot of the active (or just finished) upload batch.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct UploadBatchProgress {
+    pub files: Vec<UploadFileProgress>,
+    pub active: bool,
+}
+
+impl UploadBatchProgress {
+    pub fn total_files(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn done_files(&self) -> usize {
+        self.files.iter().filter(|f| f.state.is_terminal()).count()
+    }
+
+    pub fn done_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.done_bytes).sum()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.total_bytes).sum()
+    }
+
+    /// Overall fraction in `0.0..=1.0` for the batch bar.
+    pub fn fraction(&self) -> f32 {
+        let total = self.total_bytes();
+        if total > 0 {
+            (self.done_bytes() as f32 / total as f32).clamp(0.0, 1.0)
+        } else if self.total_files() > 0 {
+            self.done_files() as f32 / self.total_files() as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Vietnamese summary line for the composer panel.
+    pub fn summary_vi(&self) -> String {
+        let total = self.total_files();
+        if self.active {
+            format!(
+                "Đang gửi tệp {}/{} ({}%)",
+                self.done_files(),
+                total,
+                (self.fraction() * 100.0).round() as u32
+            )
+        } else {
+            let count = |state: UploadFileState| self.files.iter().filter(|f| f.state == state).count();
+            format!(
+                "Đã kết thúc gửi tệp: {} thành công, {} lỗi, {} đã hủy",
+                count(UploadFileState::Sent),
+                count(UploadFileState::Failed),
+                count(UploadFileState::Cancelled)
+            )
+        }
+    }
+}
+
+/// The single upload batch the composer currently watches.
+struct UploadRegistry {
+    files: Vec<UploadFileProgress>,
+    cancel: Arc<AtomicBool>,
+    active: bool,
+}
+
+static UPLOAD_REGISTRY: Mutex<Option<UploadRegistry>> = Mutex::new(None);
+
+fn upload_registry() -> std::sync::MutexGuard<'static, Option<UploadRegistry>> {
+    UPLOAD_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start watching a new upload batch and return its per-send cancel token.
+///
+/// The token follows the existing `Arc<AtomicBool>` style: the UI flips it and the
+/// upload loop checks it between chunks and between files.
+pub fn begin_upload_batch(paths: &[PathBuf]) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let total_files = paths.len();
+    let files = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| UploadFileProgress {
+            path: path.clone(),
+            index,
+            total_files,
+            total_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            ..Default::default()
+        })
+        .collect();
+    *upload_registry() = Some(UploadRegistry {
+        files,
+        cancel: cancel.clone(),
+        active: true,
+    });
+    cancel
+}
+
+/// Record one uploaded chunk for the file at `index`.
+pub fn report_upload_chunk(index: usize, progress: crate::chat::UploadChunkProgress) {
+    let mut guard = upload_registry();
+    let Some(reg) = guard.as_mut() else { return };
+    let Some(file) = reg.files.get_mut(index) else { return };
+    if file.state.is_terminal() {
+        return;
+    }
+    file.state = UploadFileState::Uploading;
+    file.done_chunks = progress.done_chunks;
+    file.total_chunks = progress.total_chunks;
+    file.done_bytes = progress.done_bytes;
+    file.total_bytes = progress.total_bytes;
+}
+
+/// Mark the file at `index` terminal.
+pub fn finish_upload_file(index: usize, state: UploadFileState) {
+    let mut guard = upload_registry();
+    let Some(reg) = guard.as_mut() else { return };
+    let Some(file) = reg.files.get_mut(index) else { return };
+    file.state = state;
+    if state == UploadFileState::Sent {
+        file.done_chunks = file.total_chunks;
+        file.done_bytes = file.total_bytes;
+    }
+}
+
+/// Close the batch. With `cancelled` every still-pending file is marked
+/// [`UploadFileState::Cancelled`] so the panel tells the user what did not go out.
+pub fn finish_upload_batch(cancelled: bool) {
+    let mut guard = upload_registry();
+    let Some(reg) = guard.as_mut() else { return };
+    reg.active = false;
+    if cancelled {
+        for file in &mut reg.files {
+            if file.state == UploadFileState::Pending {
+                file.state = UploadFileState::Cancelled;
+            }
+        }
+    }
+}
+
+/// Adopt a progress snapshot received from the daemon-side uploader (remote mode).
+pub fn apply_remote_upload_progress(progress: UploadBatchProgress) {
+    let mut guard = upload_registry();
+    match guard.as_mut() {
+        Some(reg) => {
+            reg.files = progress.files;
+            reg.active = progress.active;
+        }
+        None => {
+            *guard = Some(UploadRegistry {
+                files: progress.files,
+                cancel: Arc::new(AtomicBool::new(false)),
+                active: progress.active,
+            });
+        }
+    }
+}
+
+/// Snapshot for the composer surface, if a batch is active or awaiting dismissal.
+pub fn upload_progress() -> Option<UploadBatchProgress> {
+    let guard = upload_registry();
+    guard.as_ref().map(|reg| UploadBatchProgress {
+        files: reg.files.clone(),
+        active: reg.active,
+    })
+}
+
+/// Hide the finished batch panel.
+pub fn dismiss_upload_progress() {
+    *upload_registry() = None;
+}
+
+/// Ask the active batch to stop. Only flips the shared token: the upload loop
+/// observes it between chunks and files, never mid-request.
+pub fn request_upload_cancel() {
+    let guard = upload_registry();
+    if let Some(reg) = guard.as_ref() {
+        reg.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether an upload batch is still running.
+pub fn is_upload_active() -> bool {
+    upload_registry()
+        .as_ref()
+        .is_some_and(|reg| reg.active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_file(name: &str, bytes: usize) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ctdozlite_preflight_{}_{name}",
+            std::process::id()
+        ));
+        let mut file = std::fs::File::create(&path).expect("create temp file");
+        file.write_all(&vec![7u8; bytes]).expect("write temp file");
+        path
+    }
+
+    #[test]
+    fn preflight_accepts_non_empty_regular_file() {
+        let path = temp_file("ok.bin", 8);
+        assert_eq!(preflight_file(&path), Ok(8));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn preflight_rejects_empty_and_missing_files_in_vietnamese() {
+        let empty = temp_file("empty.bin", 0);
+        let reason = preflight_file(&empty).expect_err("empty file rejected");
+        assert!(reason.contains("rỗng"), "{reason}");
+        let _ = std::fs::remove_file(empty);
+        let missing = std::env::temp_dir().join("ctdozlite_preflight_missing_never_exists");
+        let reason = preflight_file(&missing).expect_err("missing file rejected");
+        assert!(reason.contains("không đọc được"), "{reason}");
+    }
+
+    #[test]
+    fn preflight_rejects_directory_as_unsupported_type() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_preflight_dir_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let reason = preflight_file(&dir).expect_err("directory rejected");
+        assert!(reason.contains("không hỗ trợ"), "{reason}");
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn preflight_split_keeps_accepted_and_explains_rejected() {
+        let ok = temp_file("split_ok.bin", 4);
+        let empty = temp_file("split_empty.bin", 0);
+        let (accepted, rejected) = preflight_paths(vec![ok.clone(), empty.clone()]);
+        assert_eq!(accepted, vec![ok.clone()]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].path, empty.clone());
+        assert!(rejected[0].toast_vi().contains("Bỏ qua"));
+        let _ = std::fs::remove_file(ok);
+        let _ = std::fs::remove_file(empty);
+    }
+
+    #[test]
+    fn upload_registry_tracks_batch_progress_and_cancel() {
+        let first = temp_file("reg_first.bin", 10);
+        let second = temp_file("reg_second.bin", 20);
+        let cancel = begin_upload_batch(&[first.clone(), second.clone()]);
+        assert!(!cancel.load(Ordering::SeqCst));
+        report_upload_chunk(
+            0,
+            crate::chat::UploadChunkProgress {
+                done_chunks: 1,
+                total_chunks: 2,
+                done_bytes: 5,
+                total_bytes: 10,
+            },
+        );
+        let snapshot = upload_progress().expect("active batch");
+        assert_eq!(snapshot.files[0].done_chunks, 1);
+        assert_eq!(snapshot.files[0].state, UploadFileState::Uploading);
+        assert!((snapshot.files[0].fraction() - 0.5).abs() < f32::EPSILON);
+        request_upload_cancel();
+        assert!(cancel.load(Ordering::SeqCst));
+        finish_upload_file(0, UploadFileState::Cancelled);
+        finish_upload_batch(true);
+        let snapshot = upload_progress().expect("finished batch kept for the summary");
+        assert!(!snapshot.active);
+        assert_eq!(snapshot.files[0].state, UploadFileState::Cancelled);
+        assert_eq!(snapshot.files[1].state, UploadFileState::Cancelled);
+        dismiss_upload_progress();
+        assert!(upload_progress().is_none());
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+}
+
 /// Decode a small preview for image files; other files return `None`.
 pub fn prepare_one(path: PathBuf) -> PreparedAttachment {
     let preview = if is_image_path(&path) {
@@ -276,10 +709,15 @@ pub fn prepare_one(path: PathBuf) -> PreparedAttachment {
     PreparedAttachment { path, preview }
 }
 
-/// Resolve paths into a capped batch with previews. Blocking: call from a worker thread.
+/// Resolve paths into a capped batch with previews, after the queue-time preflight
+/// ([`preflight_paths`]): rejected files never reach the composer queue and their
+/// Vietnamese reasons are recorded for [`take_queue_rejections`]. Blocking: call
+/// from a worker thread.
 pub fn prepare_batch(paths: Vec<PathBuf>) -> PreparedBatch {
-    let truncated = paths.len().saturating_sub(MAX_PENDING_ATTACHMENTS);
-    let items = paths
+    let (accepted, rejected) = preflight_paths(paths);
+    record_queue_rejections(rejected);
+    let truncated = accepted.len().saturating_sub(MAX_PENDING_ATTACHMENTS);
+    let items = accepted
         .into_iter()
         .take(MAX_PENDING_ATTACHMENTS)
         .map(prepare_one)
