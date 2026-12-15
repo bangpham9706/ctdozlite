@@ -1003,6 +1003,8 @@ pub enum WorkerCmd {
         url: String,
         file_name: String,
     },
+    /// Read an image from the clipboard on the worker; answered with `GuiEvent::ClipboardImageReady`.
+    ReadClipboardImage,
     FetchVideoThumbnail {
         key: String,
         url: String,
@@ -8879,7 +8881,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     text,
                                     thumb,
                                     total_pages: total,
-                                    page: None,
+                                    failed_pages: Vec::new(),
+                                    pages: Vec::new(),
                                 });
                                 ctx_clone.request_repaint();
                                 for (index, png) in pages.into_iter().enumerate() {
@@ -8891,17 +8894,53 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .await
                                     .ok()
                                     .flatten();
-                                    if let Some(image) = image {
-                                        let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
-                                            msg_id: msg_id.clone(),
-                                            text: String::new(),
-                                            thumb: None,
-                                            total_pages: total,
-                                            page: Some((index, image, png)),
-                                        });
-                                        ctx_clone.request_repaint();
+                                    match image {
+                                        Some(image) => {
+                                            let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                                msg_id: msg_id.clone(),
+                                                text: String::new(),
+                                                thumb: None,
+                                                total_pages: total,
+                                                failed_pages: Vec::new(),
+                                                pages: vec![(index, image, png)],
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
+                                        None => {
+                                            let failed = u32::try_from(index).unwrap_or(u32::MAX);
+                                            let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                                msg_id: msg_id.clone(),
+                                                text: String::new(),
+                                                thumb: None,
+                                                total_pages: total,
+                                                failed_pages: vec![failed],
+                                                pages: Vec::new(),
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
                                     }
                                 }
+                            });
+                        }
+                        WorkerCmd::ReadClipboardImage => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(|| {
+                                    crate::gui::messages::read_clipboard_image_to_png()
+                                        .map(|(path, width, height, _image)| (path, width, height))
+                                })
+                                .await;
+                                let (path, width, height) = match result.ok().flatten() {
+                                    Some((path, width, height)) => (Some(path), width, height),
+                                    None => (None, 0, 0),
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::ClipboardImageReady {
+                                    path,
+                                    width,
+                                    height,
+                                });
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::FetchVideoThumbnail { key, url } => {

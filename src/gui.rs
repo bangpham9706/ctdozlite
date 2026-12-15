@@ -1281,13 +1281,24 @@ pub enum GuiEvent {
         thumb: Option<egui::ColorImage>,
         /// Total visual pages rendered for this document (bounded by `MAX_PREVIEW_PAGES`).
         total_pages: usize,
-        /// One visual page decoded off the UI thread as `(index, RGBA image, source PNG)`.
-        page: Option<(usize, egui::ColorImage, std::sync::Arc<Vec<u8>>)>,
+        /// Page indices whose PNG decode failed on the worker (wire field `failed_pages`).
+        failed_pages: Vec<u32>,
+        /// Visual pages decoded off the UI thread as `(index, RGBA image, source PNG)`.
+        pages: Vec<(usize, egui::ColorImage, std::sync::Arc<Vec<u8>>)>,
     },
     /// Worker báo lỗi xem trước tài liệu (quá lớn / định dạng cũ / lỗi mạng).
     DocPreviewFailed {
         msg_id: String,
         err: String,
+    },
+    /// Worker read an image from the clipboard off the UI thread.
+    ///
+    /// `path` is `None` when the clipboard holds no image; `width`/`height`
+    /// are the original pixel dimensions when an image was found.
+    ClipboardImageReady {
+        path: Option<std::path::PathBuf>,
+        width: u32,
+        height: u32,
     },
     /// Worker finished one `LoadThreadMediaPage` request for the thread-info drawer.
     ThreadMediaPageLoaded {
@@ -1828,6 +1839,8 @@ impl DocPreviewPageImage {
 pub(super) struct DocPreviewPages {
     pub total: usize,
     pub pages: Vec<Option<DocPreviewPageImage>>,
+    /// Page indices whose decode failed on the worker (current page renders an error line).
+    pub failed_pages: Vec<u32>,
 }
 
 impl DocPreviewPages {
@@ -3552,6 +3565,15 @@ pub struct ZaloGuiApp {
     doc_preview_errors: HashMap<String, String>,
     /// Popup xem đầy đủ text tài liệu (msg_id, file_name, text).
     doc_viewer: Option<(String, String, String)>,
+    /// Source URL carried alongside `doc_viewer` as `(msg_id, url)`.
+    ///
+    /// The `msg_id` guard makes a stale entry from a previous document
+    /// harmless: the viewer only uses it when it matches the open document.
+    /// Gallery paths set this from the media row URL; the viewer falls back
+    /// to a RAM lookup by `msg_id` when it is absent.
+    pub(crate) doc_viewer_source_url: Option<(String, String)>,
+    /// Gallery document whose preview was requested and should auto-open the viewer on `DocPreviewReady`.
+    pub(crate) pending_gallery_doc_preview: Option<String>,
     user_online_map: HashMap<String, (bool, String)>,
     allow_quit: bool,
     #[cfg(windows)]
@@ -4158,6 +4180,8 @@ impl ZaloGuiApp {
             downloads: HashMap::new(),
             doc_preview_errors: HashMap::new(),
             doc_viewer: None,
+            doc_viewer_source_url: None,
+            pending_gallery_doc_preview: None,
             user_online_map: HashMap::new(),
             allow_quit: false,
             #[cfg(windows)]
@@ -5592,6 +5616,8 @@ impl ZaloGuiApp {
         self.stop_video_playback();
         self.video_player = None;
         self.doc_viewer = None;
+        self.doc_viewer_source_url = None;
+        self.pending_gallery_doc_preview = None;
         self.doc_viewer_textures = None;
         self.forward_msg = None;
         self.forward_selected_ids.clear();
@@ -5887,6 +5913,8 @@ impl ZaloGuiApp {
         self.doc_previews.clear();
         self.doc_preview_blobs.clear();
         self.doc_preview_thumbs.clear();
+        self.doc_viewer_source_url = None;
+        self.pending_gallery_doc_preview = None;
         self.doc_viewer_textures = None;
         self.script_list_cache.clear();
         self.script_editing_id = None;
@@ -9151,59 +9179,146 @@ impl ZaloGuiApp {
                     text,
                     thumb,
                     total_pages,
-                    page,
+                    failed_pages,
+                    pages: ready_pages,
                 } => {
                     self.doc_preview_loading.remove(&msg_id);
                     self.doc_preview_errors.remove(&msg_id);
-                    if let Some((index, image, png)) = page {
-                        let mut pages =
-                            self.doc_preview_blobs
-                                .remove(&msg_id)
-                                .unwrap_or(DocPreviewPages {
-                                    total: total_pages,
-                                    pages: Vec::new(),
-                                });
+                    let is_initial = ready_pages.is_empty() && failed_pages.is_empty();
+                    if total_pages > 0 || !ready_pages.is_empty() || !failed_pages.is_empty() {
+                        let mut pages = if is_initial && total_pages > 0 {
+                            DocPreviewPages {
+                                total: total_pages,
+                                pages: Vec::new(),
+                                failed_pages: Vec::new(),
+                            }
+                        } else {
+                            self.doc_preview_blobs.remove(&msg_id).unwrap_or(DocPreviewPages {
+                                total: total_pages,
+                                pages: Vec::new(),
+                                failed_pages: Vec::new(),
+                            })
+                        };
                         pages.total = pages.total.max(total_pages);
                         if pages.pages.len() < pages.total {
                             pages.pages.resize_with(pages.total, || None);
                         }
-                        if let Some(slot) = pages.pages.get_mut(index) {
-                            *slot = Some(DocPreviewPageImage { image, png });
+                        for failed in failed_pages {
+                            if !pages.failed_pages.contains(&failed) {
+                                pages.failed_pages.push(failed);
+                            }
+                        }
+                        pages.failed_pages.sort_unstable();
+                        for (index, image, png) in ready_pages {
+                            if index >= pages.pages.len() {
+                                pages.pages.resize_with(index + 1, || None);
+                                pages.total = pages.total.max(index + 1);
+                            }
+                            if let Some(slot) = pages.pages.get_mut(index) {
+                                *slot = Some(DocPreviewPageImage { image, png });
+                            }
+                            if let Some(pos) = pages
+                                .failed_pages
+                                .iter()
+                                .position(|failed| *failed as usize == index)
+                            {
+                                pages.failed_pages.remove(pos);
+                            }
                         }
                         let bytes = pages.heap_bytes();
-                        self.doc_preview_blobs.insert(msg_id, pages, bytes);
-                    } else {
-                        if total_pages > 0 {
-                            let mut pages = DocPreviewPages {
-                                total: total_pages,
-                                pages: Vec::new(),
-                            };
-                            pages.pages.resize_with(total_pages, || None);
-                            let bytes = pages.heap_bytes();
-                            self.doc_preview_blobs.insert(msg_id.clone(), pages, bytes);
+                        self.doc_preview_blobs.insert(msg_id.clone(), pages, bytes);
+                    }
+                    if let Some(img) = thumb {
+                        let thumb_bytes = img.size[0].saturating_mul(img.size[1]).saturating_mul(4);
+                        let handle = ctx.load_texture(
+                            format!("docthumb_{msg_id}"),
+                            img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.doc_preview_thumbs.insert(
+                            msg_id.clone(),
+                            (handle, total_pages.max(1)),
+                            thumb_bytes,
+                        );
+                    }
+                    if is_initial || !text.is_empty() {
+                        self.doc_previews.insert(msg_id.clone(), &text);
+                    }
+                    if self.pending_gallery_doc_preview.as_deref() == Some(msg_id.as_str()) {
+                        self.pending_gallery_doc_preview = None;
+                        let viewer_text = if text.is_empty() {
+                            self.doc_previews.get_text(&msg_id).unwrap_or_default()
+                        } else {
+                            text.clone()
+                        };
+                        let mut file_name = String::from("Tài liệu");
+                        let mut source_url: Option<String> = self
+                            .doc_viewer_source_url
+                            .as_ref()
+                            .filter(|(id, _)| id == &msg_id)
+                            .map(|(_, url)| url.clone())
+                            .filter(|url| !url.is_empty());
+                        for thread in &self.threads {
+                            if let Some(msg) = thread.messages.iter().find(|m| m.id == msg_id) {
+                                let url = msg.link_url.clone().unwrap_or_default();
+                                let resolved = crate::chat::resolve_attachment_file_name(
+                                    msg.link_title.as_deref(),
+                                    &msg.text,
+                                    &url,
+                                );
+                                if !resolved.trim().is_empty() {
+                                    file_name = resolved;
+                                }
+                                if source_url.is_none() {
+                                    source_url = messages::attachment_download_target(msg)
+                                        .map(str::to_string)
+                                        .filter(|u| !u.is_empty());
+                                }
+                                break;
+                            }
                         }
-                        if let Some(img) = thumb {
-                            let thumb_bytes = img.size[0]
-                                .saturating_mul(img.size[1])
-                                .saturating_mul(4);
-                            let handle = ctx.load_texture(
-                                format!("docthumb_{msg_id}"),
-                                img,
-                                TextureOptions::LINEAR,
-                            );
-                            self.doc_preview_thumbs.insert(
-                                msg_id.clone(),
-                                (handle, total_pages.max(1)),
-                                thumb_bytes,
-                            );
+                        if let Some(url) = source_url {
+                            self.doc_viewer_source_url = Some((msg_id.clone(), url));
                         }
-                        self.doc_previews.insert(msg_id, &text);
+                        self.doc_viewer = Some((msg_id, file_name, viewer_text));
                     }
                 }
                 GuiEvent::DocPreviewFailed { msg_id, err } => {
                     self.doc_preview_loading.remove(&msg_id);
-                    self.doc_preview_errors.insert(msg_id, err);
+                    let was_pending =
+                        self.pending_gallery_doc_preview.as_deref() == Some(msg_id.as_str());
+                    if was_pending {
+                        self.pending_gallery_doc_preview = None;
+                    }
+                    self.doc_preview_errors.insert(msg_id, err.clone());
+                    if was_pending {
+                        self.show_toast(format!("Không xem trước được tài liệu: {err}"));
+                    }
                 }
+                GuiEvent::ClipboardImageReady {
+                    path,
+                    width,
+                    height,
+                } => match path {
+                    Some(path) => {
+                        self.queue_attachments_with_dims(
+                            ctx,
+                            vec![attachments::PreparedAttachment {
+                                path,
+                                preview: None,
+                            }],
+                            0,
+                            Some((width, height)),
+                        );
+                        self.status_msg =
+                            format!("Đã dán ảnh từ clipboard ({width}×{height} px)");
+                    }
+                    None => {
+                        self.show_toast(
+                            "Không tìm thấy hình ảnh hoặc tệp nào trong Clipboard".to_string(),
+                        );
+                    }
+                },
                 GuiEvent::ThreadMediaPageLoaded {
                     request_seq,
                     thread_id,
@@ -11979,6 +12094,17 @@ impl ZaloGuiApp {
         items: Vec<attachments::PreparedAttachment>,
         truncated: usize,
     ) {
+        self.queue_attachments_with_dims(ctx, items, truncated, None);
+    }
+
+    /// Queue attachments, keeping `dims_hint` for preview-less items (path-only clipboard images).
+    fn queue_attachments_with_dims(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<attachments::PreparedAttachment>,
+        truncated: usize,
+        dims_hint: Option<(u32, u32)>,
+    ) {
         let mut queued_paths: Vec<std::path::PathBuf> =
             self.pending_attachments.iter().map(|a| a.path.clone()).collect();
         let mut rejected = truncated;
@@ -12003,7 +12129,7 @@ impl ZaloGuiApp {
                     );
                     (Some((w, h)), Some(tex))
                 }
-                None => (None, None),
+                None => (dims_hint, None),
             };
             self.pending_attachments.push(attachments::PendingAttachment {
                 path: item.path,
@@ -12027,7 +12153,7 @@ impl ZaloGuiApp {
     }
 
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
-    /// otherwise a raw bitmap. Returns `false` when there is nothing attachable.
+    /// otherwise an image read on the worker. Returns `false` when there is nothing attachable.
     fn paste_clipboard_attachments(&mut self, ctx: &egui::Context) -> bool {
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
@@ -12036,13 +12162,18 @@ impl ZaloGuiApp {
             }
             return true;
         }
-        match read_clipboard_image_to_png() {
-            Some((path, w, h, image)) => {
-                self.queue_decoded_image(ctx, path, w, h, image);
-                true
-            }
-            None => false,
+        let has_text_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()))
+        });
+        if has_text_paste {
+            return false;
         }
+        if let Some(tx) = WORKER_TX.get() {
+            return tx.send(WorkerCmd::ReadClipboardImage).is_ok();
+        }
+        false
     }
 
     /// Queue an image already decoded on the UI thread (raw clipboard bitmap, screenshot).
@@ -12646,6 +12777,7 @@ mod doc_preview_pages_tests {
                 }),
                 None,
             ],
+            failed_pages: vec![1],
         };
         let expected = 4 * 2 * 4
             + 10
@@ -12658,6 +12790,7 @@ mod doc_preview_pages_tests {
         let pages = DocPreviewPages {
             total: 0,
             pages: Vec::new(),
+            failed_pages: Vec::new(),
         };
         assert_eq!(pages.heap_bytes(), 0);
     }

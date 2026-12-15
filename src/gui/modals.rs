@@ -10585,6 +10585,7 @@ impl ZaloGuiApp {
         };
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.doc_viewer = None;
+            self.doc_viewer_source_url = None;
             self.doc_viewer_textures = None;
             crate::mem_compact::trim_process_memory(false);
             return;
@@ -10604,6 +10605,13 @@ impl ZaloGuiApp {
         if total_pages > 0 {
             page_index = page_index.min(total_pages - 1);
         }
+        let failed_pages: Vec<u32> = self
+            .doc_preview_blobs
+            .get(&msg_id)
+            .map(|e| e.failed_pages.clone())
+            .unwrap_or_default();
+        let page_u32 = u32::try_from(page_index).unwrap_or(u32::MAX);
+        let current_page_failed = failed_pages.contains(&page_u32);
         let current_png: Option<std::sync::Arc<Vec<u8>>> = self
             .doc_preview_blobs
             .get(&msg_id)
@@ -10717,7 +10725,13 @@ impl ZaloGuiApp {
                                 zoom = 1.0;
                             }
                             ui.add_space(8.0);
-                            if settings_btn_secondary(ui, "◀", pal).clicked() {
+                            let mut prev_clicked = false;
+                            ui.add_enabled_ui(page_index > 0, |ui| {
+                                if settings_btn_secondary(ui, "◀", pal).clicked() {
+                                    prev_clicked = true;
+                                }
+                            });
+                            if prev_clicked {
                                 page_index = page_index.saturating_sub(1);
                             }
                             ui.label(
@@ -10725,9 +10739,13 @@ impl ZaloGuiApp {
                                     .size(12.0)
                                     .color(pal.text_secondary),
                             );
-                            if settings_btn_secondary(ui, "▶", pal).clicked()
-                                && page_index + 1 < total_pages
-                            {
+                            let mut next_clicked = false;
+                            ui.add_enabled_ui(page_index + 1 < total_pages, |ui| {
+                                if settings_btn_secondary(ui, "▶", pal).clicked() {
+                                    next_clicked = true;
+                                }
+                            });
+                            if next_clicked && page_index + 1 < total_pages {
                                 page_index += 1;
                             }
                         }
@@ -10823,6 +10841,15 @@ impl ZaloGuiApp {
                                                     .rounding(Rounding::same(8.0)),
                                             );
                                         });
+                                } else if current_page_failed {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Không tải được trang {}. Hãy thử mở lại tài liệu.",
+                                            page_index + 1
+                                        ))
+                                        .size(12.5)
+                                        .color(pal.danger_text),
+                                    );
                                 } else {
                                     ui.label(
                                         RichText::new("Đang chuẩn bị trang…")
@@ -11163,7 +11190,13 @@ impl ZaloGuiApp {
             }
         }
         if download_doc {
-            match self.doc_source_url(&msg_id) {
+            let carried_url = self
+                .doc_viewer_source_url
+                .as_ref()
+                .filter(|(id, _)| id == &msg_id)
+                .map(|(_, url)| url.clone())
+                .filter(|url| !url.is_empty());
+            match carried_url.or_else(|| self.doc_source_url(&msg_id)) {
                 Some(url) => self.save_media(url, file_name.clone()),
                 None => self.show_toast("Không tìm thấy đường dẫn tải tài liệu.".to_string()),
             }
@@ -11178,6 +11211,7 @@ impl ZaloGuiApp {
         });
         if !open || close {
             self.doc_viewer = None;
+            self.doc_viewer_source_url = None;
             self.doc_viewer_textures = None;
             crate::mem_compact::trim_process_memory(false);
         }
