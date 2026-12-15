@@ -131,6 +131,15 @@ struct ParticipantActivity {
 
 /// Group-call member identity by SSRC (the low 32 bits of the member uid):
 /// `(uid, display name)`. Filled by the call engine, read when reporting.
+///
+/// The media loop cannot refresh this map from a room update: the
+/// `CMD_ZAVI_ROOM_UPDATED` payload parsed in the media loop is only a sequence
+/// of 4-byte LE ids (also truncated to the same 32 bits the SSRC key uses),
+/// with no display names and no wider uid string. Partners who join after
+/// call setup therefore stay unmapped here instead of receiving a fabricated
+/// uid derived from the truncated id. Resolving the SSRC-as-uid placeholder
+/// emitted by `participant_snapshot` to a full uid/name is left to the
+/// GUI/bridge side, which owns the profile and roster data media lacks.
 static PARTICIPANT_NAMES: Mutex<BTreeMap<u32, (String, String)>> = Mutex::new(BTreeMap::new());
 /// Live per-SSRC media activity observed on the RTP streams.
 static PARTICIPANTS: Mutex<BTreeMap<u32, ParticipantActivity>> = Mutex::new(BTreeMap::new());
@@ -202,6 +211,11 @@ fn note_participant_video(ssrc: u32) {
 }
 
 /// Snapshot of the live group-call roster for the GUI, keyed by uid.
+///
+/// A participant absent from `PARTICIPANT_NAMES` is reported with its SSRC
+/// decimal string as `uid` and an empty name placeholder; see the
+/// `PARTICIPANT_NAMES` contract for why the media loop cannot resolve that
+/// placeholder itself and which side owns the resolution.
 fn participant_snapshot() -> Vec<CallParticipant> {
     let mut observed: Vec<(u32, CallParticipant)> = Vec::new();
     match PARTICIPANTS.lock() {
@@ -2695,6 +2709,13 @@ pub fn build_camera_ffmpeg_output_args_for_bitrate(bps: u32) -> Vec<String> {
 
 /// Spawn a background webcam capture thread via `ffmpeg -f dshow` (on Windows) that encodes live 320x240 15fps
 /// Constrained Baseline H.264 access units for RTP transmission AND decodes a local PIP preview for the call window.
+///
+/// The last device that produced an access unit is remembered per thread: when
+/// a newly selected device cannot be resolved, fails to spawn, or produces
+/// zero bytes, capture falls back to that proven device instead of the first
+/// enumerated camera. A pending `want_keyframe` observed between reads
+/// restarts the child so the next access unit is an IDR; the blocking read
+/// means the restart takes effect at the next read return, not mid-stall.
 fn spawn_camera_capture_thread(
     stop: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
@@ -2711,6 +2732,7 @@ fn spawn_camera_capture_thread(
         let mut current_bps = 0u32;
         let mut child_opt: Option<std::process::Child> = None;
         let mut failed_devs: Vec<String> = Vec::new();
+        let mut last_good_dev = String::new();
         let mut read_buf = [0u8; 8192];
         let mut stream_acc: Vec<u8> = Vec::with_capacity(65536);
         let mut warned_missing = false;
@@ -2733,6 +2755,18 @@ fn spawn_camera_capture_thread(
                 }
                 thread::sleep(Duration::from_millis(80));
                 continue;
+            }
+
+            if child_opt.is_some() && want_keyframe.swap(false, Ordering::Relaxed) {
+                if let Some(mut c) = child_opt.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                stream_acc.clear();
+                crate::voip_log::line(
+                    "VCAM",
+                    format!("webcam restart for keyframe request: {current_dev}"),
+                );
             }
 
             if !is_ffmpeg_available() {
@@ -2762,7 +2796,21 @@ fn spawn_camera_capture_thread(
                     refreshed_empty_cams = true;
                     cams = list_media_devices(true).1;
                 }
-                resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default()
+                let resolved =
+                    resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default();
+                let sel_trimmed = sel.trim();
+                if !last_good_dev.is_empty()
+                    && !sel_trimmed.is_empty()
+                    && sel_trimmed != last_good_dev
+                    && !failed_devs.contains(&last_good_dev)
+                    && (failed_devs.iter().any(|f| f == sel_trimmed)
+                        || (!cams.is_empty() && !cams.iter().any(|c| c == sel_trimmed)))
+                    && (cams.is_empty() || cams.iter().any(|c| c == &last_good_dev))
+                {
+                    last_good_dev.clone()
+                } else {
+                    resolved
+                }
             };
             if desired.is_empty() {
                 if !warned_missing {
@@ -2834,6 +2882,14 @@ fn spawn_camera_capture_thread(
                             "VCAM",
                             format!("webcam spawn failed ({current_dev}): {e}"),
                         );
+                        if let Some(ref gtx) = gui_tx {
+                            let _ = gtx.send(GuiEvent::StatusUpdate(
+                                "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
+                            ));
+                        }
+                        if let Some(ref ctx) = egui_ctx {
+                            ctx.request_repaint();
+                        }
                         if !current_dev.is_empty() && !failed_devs.contains(&current_dev) {
                             failed_devs.push(current_dev.clone());
                         }
@@ -2865,6 +2921,17 @@ fn spawn_camera_capture_thread(
                                 "webcam device produced 0 bytes (exit={status:?}), marking failed: {current_dev}"
                             ),
                         );
+                        if let Some(ref gtx) = gui_tx {
+                            let _ = gtx.send(GuiEvent::StatusUpdate(
+                                "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
+                            ));
+                        }
+                        if let Some(ref ctx) = egui_ctx {
+                            ctx.request_repaint();
+                        }
+                        if last_good_dev == current_dev {
+                            last_good_dev.clear();
+                        }
                         failed_devs.push(current_dev.clone());
                     } else if !stop.load(Ordering::Relaxed) && cam_enabled.load(Ordering::Relaxed) {
                         crate::voip_log::line(
@@ -2881,6 +2948,9 @@ fn spawn_camera_capture_thread(
                         stream_acc.drain(..pos);
                         let clean = strip_leading_aud(&chunk);
                         if !clean.is_empty() {
+                            if !current_dev.is_empty() {
+                                last_good_dev = current_dev.clone();
+                            }
                             if let Ok(mut sh) = SHARED_CAM_H264.lock() {
                                 sh.0 = sh.0.wrapping_add(1);
                                 if au_has_idr(&clean) {
@@ -2917,7 +2987,13 @@ fn stop_native_camera(camera: &mut Option<ctdozlite_native_video_capture::Camera
 /// encodes them daemon-side, and encoded access units enter the same
 /// outbound queue, shared latest-AU slot, and local preview decoder as the
 /// FFmpeg path. Nothing is queued until the encoder emits a live access
-/// unit; the first encoded frame is forced to IDR.
+/// unit; the first encoded frame is forced to IDR. The last device that
+/// produced a unit is remembered per thread and restored when a newly
+/// selected device fails to resolve or spawn, instead of disabling the
+/// camera. The encoder stays at its `VideoEncoder::new()` 260 kbit/s rate
+/// while the adaptation ladder is off (bit-identical to the unadapted
+/// path); with the ladder on it is recreated at the ladder bitrate target
+/// whenever that target changes.
 fn spawn_native_camera_capture_thread(
     stop: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
@@ -2939,7 +3015,13 @@ fn spawn_native_camera_capture_thread(
 
         let mut camera: Option<ctdozlite_native_video_capture::CameraProcess> = None;
         let mut encoder: Option<ctdozlite_native_video_codec::VideoEncoder> = None;
+        let mut encoder_bps: u32 = 260_000;
         let mut selected = String::new();
+        let mut current_device_id = String::new();
+        let mut current_requested = String::new();
+        let mut last_good_id = String::new();
+        let mut last_good_requested = String::new();
+        let mut failed_ids: Vec<String> = Vec::new();
         let mut needs_first_idr = true;
         let mut last_frame_at = Instant::now();
         let mut received_frame = false;
@@ -2949,7 +3031,10 @@ fn spawn_native_camera_capture_thread(
             if !cam_enabled.load(Ordering::Relaxed) {
                 stop_native_camera(&mut camera);
                 encoder = None;
+                encoder_bps = 260_000;
                 selected.clear();
+                current_device_id.clear();
+                current_requested.clear();
                 needs_first_idr = true;
                 received_frame = false;
                 thread::sleep(Duration::from_millis(80));
@@ -2960,6 +3045,9 @@ fn spawn_native_camera_capture_thread(
             if camera.is_none() || requested != selected {
                 stop_native_camera(&mut camera);
                 encoder = None;
+                encoder_bps = 260_000;
+                current_device_id.clear();
+                current_requested.clear();
                 needs_first_idr = true;
                 received_frame = false;
 
@@ -2992,31 +3080,60 @@ fn spawn_native_camera_capture_thread(
                     }
                 }
 
-                let device_id = match resolve_native_camera_id(&devices, &requested) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        if let Ok(mut guard) = CACHED_NATIVE_CAMERAS.lock() {
-                            *guard = None;
+                let last_good_available = !last_good_id.is_empty()
+                    && !failed_ids.contains(&last_good_id)
+                    && devices.iter().any(|device| device.id == last_good_id);
+                let (device_id, effective_requested) =
+                    match resolve_native_camera_id(&devices, &requested) {
+                        Ok(id)
+                            if failed_ids.contains(&id)
+                                && last_good_available
+                                && id != last_good_id =>
+                        {
+                            (last_good_id.clone(), last_good_requested.clone())
                         }
-                        if !warned_missing {
-                            warned_missing = true;
-                            crate::voip_log::line(
-                                "VCAM",
-                                format!("native camera selection failed: {error}"),
-                            );
-                            if let Some(ref gtx) = gui_tx {
-                                let _ = gtx.send(GuiEvent::StatusUpdate(
-                                    "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
-                                ));
-                            }
-                            if let Some(ref ctx) = egui_ctx {
-                                ctx.request_repaint();
+                        Ok(id) => (id, requested.clone()),
+                        Err(error) => {
+                            if last_good_available {
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!(
+                                        "native camera selection failed ({error}); restoring last good camera {last_good_id}"
+                                    ),
+                                );
+                                if let Some(ref gtx) = gui_tx {
+                                    let _ = gtx.send(GuiEvent::StatusUpdate(
+                                        "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
+                                    ));
+                                }
+                                if let Some(ref ctx) = egui_ctx {
+                                    ctx.request_repaint();
+                                }
+                                (last_good_id.clone(), last_good_requested.clone())
+                            } else {
+                                if let Ok(mut guard) = CACHED_NATIVE_CAMERAS.lock() {
+                                    *guard = None;
+                                }
+                                if !warned_missing {
+                                    warned_missing = true;
+                                    crate::voip_log::line(
+                                        "VCAM",
+                                        format!("native camera selection failed: {error}"),
+                                    );
+                                    if let Some(ref gtx) = gui_tx {
+                                        let _ = gtx.send(GuiEvent::StatusUpdate(
+                                            "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
+                                        ));
+                                    }
+                                    if let Some(ref ctx) = egui_ctx {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                thread::sleep(Duration::from_millis(250));
+                                continue;
                             }
                         }
-                        thread::sleep(Duration::from_millis(250));
-                        continue;
-                    }
-                };
+                    };
 
                 let started = (|| -> anyhow::Result<(
                     ctdozlite_native_video_capture::CameraProcess,
@@ -3036,6 +3153,9 @@ fn spawn_native_camera_capture_thread(
                         );
                         camera = Some(process);
                         encoder = Some(codec);
+                        encoder_bps = 260_000;
+                        current_device_id = device_id.clone();
+                        current_requested = effective_requested;
                         selected = requested;
                         last_frame_at = Instant::now();
                     }
@@ -3044,6 +3164,9 @@ fn spawn_native_camera_capture_thread(
                             "VCAM",
                             format!("native webcam spawn failed ({device_id}): {error}"),
                         );
+                        if !failed_ids.contains(&device_id) {
+                            failed_ids.push(device_id.clone());
+                        }
                         if let Some(ref gtx) = gui_tx {
                             let _ = gtx.send(GuiEvent::StatusUpdate(
                                 "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
@@ -3052,7 +3175,51 @@ fn spawn_native_camera_capture_thread(
                         if let Some(ref ctx) = egui_ctx {
                             ctx.request_repaint();
                         }
-                        cam_enabled.store(false, Ordering::Relaxed);
+                        let restored = if last_good_available && last_good_id != device_id {
+                            let restore_started = (|| -> anyhow::Result<(
+                                ctdozlite_native_video_capture::CameraProcess,
+                                ctdozlite_native_video_codec::VideoEncoder,
+                            )> {
+                                Ok((
+                                    ctdozlite_native_video_capture::CameraProcess::spawn(
+                                        &last_good_id,
+                                    )?,
+                                    ctdozlite_native_video_codec::VideoEncoder::new()?,
+                                ))
+                            })();
+                            match restore_started {
+                                Ok(pair) => Some(pair),
+                                Err(restore_error) => {
+                                    crate::voip_log::line(
+                                        "VCAM",
+                                        format!(
+                                            "native webcam restore failed ({last_good_id}): {restore_error}"
+                                        ),
+                                    );
+                                    if !failed_ids.contains(&last_good_id) {
+                                        failed_ids.push(last_good_id.clone());
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((process, codec)) = restored {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("restored last good native webcam capture: {last_good_id}"),
+                            );
+                            camera = Some(process);
+                            encoder = Some(codec);
+                            encoder_bps = 260_000;
+                            current_device_id = last_good_id.clone();
+                            current_requested = last_good_requested.clone();
+                            selected = requested;
+                            last_frame_at = Instant::now();
+                        } else {
+                            cam_enabled.store(false, Ordering::Relaxed);
+                        }
                         thread::sleep(Duration::from_millis(250));
                         continue;
                     }
@@ -3101,7 +3268,14 @@ fn spawn_native_camera_capture_thread(
                 }
                 stop_native_camera(&mut camera);
                 encoder = None;
+                encoder_bps = 260_000;
                 selected.clear();
+                if current_device_id == last_good_id {
+                    last_good_id.clear();
+                    last_good_requested.clear();
+                }
+                current_device_id.clear();
+                current_requested.clear();
                 needs_first_idr = true;
                 received_frame = false;
                 cam_enabled.store(false, Ordering::Relaxed);
@@ -3112,6 +3286,39 @@ fn spawn_native_camera_capture_thread(
                 continue;
             };
 
+            let effective_bps = if call_adaptation_enabled() {
+                video_target_bps().clamp(100_000, 2_000_000)
+            } else {
+                260_000
+            };
+            if encoder.is_some() && effective_bps != encoder_bps {
+                match ctdozlite_native_video_codec::VideoEncoder::with_config(
+                    320,
+                    240,
+                    15.0,
+                    effective_bps,
+                ) {
+                    Ok(codec) => {
+                        encoder = Some(codec);
+                        encoder_bps = effective_bps;
+                        needs_first_idr = true;
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!("native webcam encoder recreated at {effective_bps} bps"),
+                        );
+                    }
+                    Err(error) => {
+                        encoder_bps = effective_bps;
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!(
+                                "native webcam encoder recreate failed ({effective_bps} bps): {error}"
+                            ),
+                        );
+                    }
+                }
+            }
+
             let keyframe_requested = want_keyframe.swap(false, Ordering::Relaxed);
             let force_idr = needs_first_idr || keyframe_requested;
             let encoded = encoder.as_mut().map(|codec| {
@@ -3119,6 +3326,15 @@ fn spawn_native_camera_capture_thread(
             });
             match encoded {
                 Some(Ok(au)) if !au.is_empty() => {
+                    if !current_device_id.is_empty() {
+                        last_good_id = current_device_id.clone();
+                        last_good_requested = current_requested.clone();
+                        if let Some(pos) =
+                            failed_ids.iter().position(|id| id == &current_device_id)
+                        {
+                            failed_ids.remove(pos);
+                        }
+                    }
                     let is_idr = au_has_idr(&au);
                     if is_idr {
                         needs_first_idr = false;
@@ -3141,7 +3357,14 @@ fn spawn_native_camera_capture_thread(
                     );
                     stop_native_camera(&mut camera);
                     encoder = None;
+                    encoder_bps = 260_000;
                     selected.clear();
+                    if current_device_id == last_good_id {
+                        last_good_id.clear();
+                        last_good_requested.clear();
+                    }
+                    current_device_id.clear();
+                    current_requested.clear();
                     needs_first_idr = true;
                     received_frame = false;
                     cam_enabled.store(false, Ordering::Relaxed);
@@ -3487,8 +3710,28 @@ pub fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
 const CALL_VIDEO_FANOUT_CAPACITY: usize = 8;
 
 /// Forwards encoded call AUs to the GUI/IPC path, never blocking the media loop.
-fn forward_call_video_aus(stop: Arc<AtomicBool>, rx: VideoFanoutRx, gui_tx: GuiTx) {
+///
+/// The fanout drop counter is logged via `voip_log` only when it changes, so
+/// slow-consumer loss is visible in diagnostics without per-frame spam.
+fn forward_call_video_aus(
+    stop: Arc<AtomicBool>,
+    rx: VideoFanoutRx,
+    fanout: VideoFanout,
+    gui_tx: GuiTx,
+) {
+    let mut last_logged_dropped = fanout.dropped();
     while !stop.load(Ordering::Relaxed) {
+        let dropped = fanout.dropped();
+        if dropped != last_logged_dropped {
+            crate::voip_log::line(
+                "VCAM",
+                format!(
+                    "video fanout dropped={dropped} (+{})",
+                    dropped.saturating_sub(last_logged_dropped)
+                ),
+            );
+            last_logged_dropped = dropped;
+        }
         let Some(au) = rx.recv_timeout(Duration::from_millis(100)) else {
             continue;
         };
@@ -3639,8 +3882,9 @@ fn run_media_loop(
     let video_fanout = VideoFanout::new(CALL_VIDEO_FANOUT_CAPACITY);
     if let Some(tx) = gui_tx.clone() {
         let rx = video_fanout.subscribe();
+        let fanout_f = video_fanout.clone();
         let stop_f = stop.clone();
-        thread::spawn(move || forward_call_video_aus(stop_f, rx, tx));
+        thread::spawn(move || forward_call_video_aus(stop_f, rx, fanout_f, tx));
     }
     let mut primary_au_seq: u32 = 0;
     let mut cam_au_seq: u32 = 0;
@@ -3866,17 +4110,23 @@ fn run_media_loop(
                                 format!("mic switched dev={} rate={rate} ch={channels}", req.mic),
                             );
                         }
-                        Err(e) => notify_call_status(
+                        Err(e) => {
+                            set_selected_mic_device(&current_mic);
+                            notify_call_status(
+                                &gui_tx_extra,
+                                &egui_ctx_extra,
+                                format!("⚠️ Không chuyển được Micro: {e}"),
+                            );
+                        }
+                    },
+                    None => {
+                        set_selected_mic_device(&current_mic);
+                        notify_call_status(
                             &gui_tx_extra,
                             &egui_ctx_extra,
-                            format!("⚠️ Không chuyển được Micro: {e}"),
-                        ),
-                    },
-                    None => notify_call_status(
-                        &gui_tx_extra,
-                        &egui_ctx_extra,
-                        format!("⚠️ Không tìm thấy Micro '{}'", req.mic),
-                    ),
+                            format!("⚠️ Không tìm thấy Micro '{}'", req.mic),
+                        );
+                    }
                 }
             }
             if req.speaker != current_speaker {
@@ -3900,17 +4150,23 @@ fn run_media_loop(
                                 ),
                             );
                         }
-                        Err(e) => notify_call_status(
+                        Err(e) => {
+                            set_selected_speaker_device(&current_speaker);
+                            notify_call_status(
+                                &gui_tx_extra,
+                                &egui_ctx_extra,
+                                format!("⚠️ Không chuyển được Loa: {e}"),
+                            );
+                        }
+                    },
+                    None => {
+                        set_selected_speaker_device(&current_speaker);
+                        notify_call_status(
                             &gui_tx_extra,
                             &egui_ctx_extra,
-                            format!("⚠️ Không chuyển được Loa: {e}"),
-                        ),
-                    },
-                    None => notify_call_status(
-                        &gui_tx_extra,
-                        &egui_ctx_extra,
-                        format!("⚠️ Không tìm thấy Loa '{}'", req.speaker),
-                    ),
+                            format!("⚠️ Không tìm thấy Loa '{}'", req.speaker),
+                        );
+                    }
                 }
             }
         }
@@ -4018,14 +4274,30 @@ fn run_media_loop(
                     outbound_cam_queue.push(au);
                 }
                 if slot_idx > 0 && outbound_cam_queue.is_empty() {
+                    let mut shared_au: Option<Vec<u8>> = None;
                     if let Ok(sh) = SHARED_CAM_H264.lock() {
                         if !sh.2.is_empty() {
                             last_cam_idr = Some(sh.2.clone());
                         }
                         if sh.0 != last_shared_cam_seq && !sh.1.is_empty() {
                             last_shared_cam_seq = sh.0;
-                            outbound_cam_queue.push(sh.1.clone());
+                            shared_au = Some(sh.1.clone());
                         }
+                    }
+                    if let Some(au) = shared_au {
+                        let keyframe = au_has_idr(&au);
+                        if keyframe {
+                            last_cam_idr = Some(au.clone());
+                        }
+                        video_fanout.publish(FanoutVideoAu {
+                            stream_key: "call_local_video".to_string(),
+                            data: Arc::new(au.clone()),
+                            keyframe,
+                            seq: cam_au_seq,
+                            ts: vid_ts,
+                        });
+                        cam_au_seq = cam_au_seq.wrapping_add(1);
+                        outbound_cam_queue.push(au);
                     }
                 }
             }

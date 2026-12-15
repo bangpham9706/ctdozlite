@@ -44,8 +44,8 @@ pub const CALL_V2_AES_KEY: [u8; 16] = [
 
 const ZERO_IV: [u8; 16] = [0u8; 16];
 
-/// Cap sent in the group-call create request before the server reports its own
-/// `maxUsers`; every later group request uses the server value.
+/// Cap sent only in the first group-call create request, before the server
+/// reports its own `maxUsers`; every later group request uses the server value.
 const GROUP_CALL_MAX_USERS_FALLBACK: u64 = 8;
 
 /// Call type constants matching `[zcall-v2] call-helper::makeCall` (`r = n ? (t ? 6 : 5) : (t ? 3 : 1)`).
@@ -1967,6 +1967,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                                 .find(|(_, rtcp)| rtcp == &peer_str)
                                 .map(|(rtp, _)| rtp.clone());
                         }
+                        if probe.public_p2p.is_none() && pub_addr.is_some() {
+                            probe.public_p2p = pub_addr.clone();
+                        }
                         init_acked = true;
                         // Only send ping from rtcp_sock when rtcp_addr differs from rtp_addr so a single-port
                         // relay does not overwrite the RTP socket's source port mapping with rtcp_sock's port.
@@ -2077,10 +2080,12 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 }
-                Ok((n, peer)) = rtp_loop.recv_from(&mut buf_rtp), if cur_token == 0 => {
+                Ok((n, peer)) = rtp_loop.recv_from(&mut buf_rtp) => {
                     if let Some((0, _, token, pub_addr)) = parse_zrtp_init_response(&buf_rtp[..n]) {
                         server_tokens.insert(peer.to_string(), token);
-                        cur_token = token;
+                        if cur_token == 0 {
+                            cur_token = token;
+                        }
                         trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
                     }
                 }
@@ -2783,9 +2788,7 @@ impl CallBridge {
                                                 })
                                             })
                                             .unwrap_or(call_id);
-                                        if let Some(mu) =
-                                            resp.get("maxUsers").and_then(Value::as_u64)
-                                        {
+                                        if let Some(mu) = find_json_u64(&resp, "maxUsers", 0) {
                                             max_users = mu;
                                         }
                                         let host_call_u64 = resp
