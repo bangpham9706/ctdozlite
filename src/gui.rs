@@ -1064,6 +1064,10 @@ pub enum GuiEvent {
     ForwardFinished {
         target_name: String,
         error: Option<String>,
+        /// Messages the server accepted in this target's batch.
+        sent: usize,
+        /// Messages the batch tried to send to this target.
+        total: usize,
     },
     ScreenshotCaptured {
         path: std::path::PathBuf,
@@ -2708,6 +2712,12 @@ pub struct ZaloGuiApp {
 
     replying_to: Option<ChatMessage>,
     forward_msg: Option<ChatMessage>,
+    /// Multi-forward selection, kept in thread order (oldest first).
+    multi_forward_selection: Vec<ChatMessage>,
+    /// Thread the selection belongs to; a switch clears the selection.
+    multi_forward_thread_id: String,
+    /// Snapshot of the selection the forward modal acts on (empty = single forward).
+    forward_batch: Vec<ChatMessage>,
     forward_filter: String,
     forward_tab: u8,
     forward_category: Option<String>,
@@ -3349,6 +3359,9 @@ impl ZaloGuiApp {
             voice_recorder: None,
             replying_to: None,
             forward_msg: None,
+            multi_forward_selection: Vec::new(),
+            multi_forward_thread_id: String::new(),
+            forward_batch: Vec::new(),
             forward_filter: String::new(),
             forward_tab: 0,
             forward_category: None,
@@ -4536,6 +4549,9 @@ impl ZaloGuiApp {
             return;
         }
         self.local_history_request = None;
+        self.multi_forward_selection.clear();
+        self.multi_forward_thread_id.clear();
+        self.forward_batch.clear();
         if let Some(em) = self.editing_message.take() {
             self.input_message = em.draft;
         }
@@ -4898,6 +4914,9 @@ impl ZaloGuiApp {
         self.forward_msg = None;
         self.forward_selected_ids.clear();
         self.forward_note.clear();
+        self.multi_forward_selection.clear();
+        self.multi_forward_thread_id.clear();
+        self.forward_batch.clear();
         self.reactions_dialog = None;
         self.pending_delete_thread = None;
         self.pending_leave_group = None;
@@ -7086,16 +7105,21 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                GuiEvent::ForwardFinished { target_name, error } => match error {
-                    None => {
-                        self.show_toast(format!("Đã chuyển tiếp tới {target_name}"));
-                        self.status_msg = format!("Đã chuyển tiếp tới {target_name}");
-                    }
-                    Some(err) => {
-                        self.show_toast(format!("Chuyển tiếp tới {target_name} thất bại: {err}"));
-                        self.status_msg = format!("Chuyển tiếp thất bại: {err}");
-                    }
-                },
+                GuiEvent::ForwardFinished {
+                    target_name,
+                    error,
+                    sent,
+                    total,
+                } => {
+                    let summary = match error {
+                        None => format!("Đã chuyển tiếp tới {target_name}"),
+                        Some(err) if sent > 0 => format!(
+                            "Đã chuyển tiếp {sent}/{total} tin tới {target_name}: {err}"
+                        ),
+                        Some(err) => format!("Chuyển tiếp tới {target_name} thất bại: {err}"),
+                    };
+                    self.show_toast(summary);
+                }
                 GuiEvent::ScreenshotCaptured {
                     path,
                     width,

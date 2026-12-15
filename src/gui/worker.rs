@@ -670,6 +670,13 @@ pub enum WorkerCmd {
         msg: ChatMessage,
         target_name: String,
     },
+    /// Forward several messages to one target, one request per message in selection order.
+    ForwardMany {
+        target_id: String,
+        target_is_group: bool,
+        msgs: Vec<ChatMessage>,
+        target_name: String,
+    },
     React {
         to_id: String,
         is_group: bool,
@@ -1134,6 +1141,70 @@ pub(super) fn resp_error_code(resp: &serde_json::Value) -> Option<i64> {
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
         })
         .filter(|c| *c != 0)
+}
+
+/// Mirror one successfully forwarded message into the target thread's UI state.
+///
+/// Shared by the single-Forward and ForwardMany worker paths so both emit the
+/// same events for sticker, rich-link and plain-text forwards.
+fn emit_forward_sent_events(
+    gui_tx: &GuiTx,
+    target_id: &str,
+    msg: &ChatMessage,
+    client_id: u64,
+    resp: &serde_json::Value,
+) {
+    let msg_id = extract_msg_id(resp);
+    if let Some(sid) = msg.sticker_id.filter(|v| *v > 0) {
+        let _ = gui_tx.send(GuiEvent::StickerSent {
+            client_message_id: client_id.to_string(),
+            thread_id: target_id.to_string(),
+            msg_id,
+            sticker_id: sid,
+            cate_id: msg.sticker_cate_id.unwrap_or(0),
+            sticker_type: msg.sticker_type.unwrap_or(7),
+        });
+    } else if msg.link_url.is_some() {
+        let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
+            stripped
+        } else {
+            &msg.text
+        };
+        let out_msg = ChatMessage {
+            id: if msg_id.is_empty() {
+                format!("out_{client_id}")
+            } else {
+                msg_id
+            },
+            client_message_id: client_id.to_string(),
+            sender: "Tôi".into(),
+            text: clean_text.to_string(),
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts: (crate::login::unix_now() * 1000) as i64,
+            delivery: crate::message_model::DeliveryState::ServerAccepted,
+            link_url: msg.link_url.clone(),
+            link_thumb: msg.link_thumb.clone(),
+            link_src: msg.link_src.clone(),
+            ..Default::default()
+        };
+        let _ = gui_tx.send(GuiEvent::AttachmentSent {
+            thread_id: target_id.to_string(),
+            msg: out_msg,
+        });
+    } else {
+        let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
+            stripped
+        } else {
+            &msg.text
+        };
+        let _ = gui_tx.send(GuiEvent::MessageSent {
+            client_message_id: client_id.to_string(),
+            thread_id: target_id.to_string(),
+            text: clean_text.to_string(),
+            msg_id,
+        });
+    }
 }
 
 static MUTE_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6166,56 +6237,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 match res {
                                     Ok(resp) if resp_error_code(&resp).is_none() => {
-                                        let msg_id = extract_msg_id(&resp);
-                                        if let Some(sid) = msg.sticker_id.filter(|v| *v > 0) {
-                                            let _ = gui_tx_clone.send(GuiEvent::StickerSent {
-                                                client_message_id: client_id.to_string(),
-                                                thread_id: target_id.clone(),
-                                                msg_id,
-                                                sticker_id: sid,
-                                                cate_id: msg.sticker_cate_id.unwrap_or(0),
-                                                sticker_type: msg.sticker_type.unwrap_or(7),
-                                            });
-                                        } else if msg.link_url.is_some() {
-                                            let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
-                                                stripped
-                                            } else {
-                                                &msg.text
-                                            };
-                                            let out_msg = ChatMessage {
-                                                id: if msg_id.is_empty() { format!("out_{client_id}") } else { msg_id },
-                                                client_message_id: client_id.to_string(),
-                                                sender: "Tôi".into(),
-                                                text: clean_text.to_string(),
-                                                time: crate::ui::clock(),
-                                                is_outgoing: true,
-                                                ts: (crate::login::unix_now() * 1000) as i64,
-                                                delivery: crate::message_model::DeliveryState::ServerAccepted,
-                                                link_url: msg.link_url.clone(),
-                                                link_thumb: msg.link_thumb.clone(),
-                                                link_src: msg.link_src.clone(),
-                                                ..Default::default()
-                                            };
-                                            let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
-                                                thread_id: target_id.clone(),
-                                                msg: out_msg,
-                                            });
-                                        } else {
-                                            let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
-                                                stripped
-                                            } else {
-                                                &msg.text
-                                            };
-                                            let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                                client_message_id: client_id.to_string(),
-                                                thread_id: target_id.clone(),
-                                                text: clean_text.to_string(),
-                                                msg_id,
-                                            });
-                                        }
+                                        emit_forward_sent_events(
+                                            &gui_tx_clone,
+                                            &target_id,
+                                            &msg,
+                                            client_id,
+                                            &resp,
+                                        );
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
                                             target_name: target_name.clone(),
                                             error: None,
+                                            sent: 1,
+                                            total: 1,
                                         });
                                     }
                                     Ok(resp) => {
@@ -6227,6 +6260,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
                                             target_name,
                                             error: Some(err_s),
+                                            sent: 0,
+                                            total: 1,
                                         });
                                     }
                                     Err(e) => {
@@ -6235,9 +6270,77 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
                                             target_name,
                                             error: Some(err_s),
+                                            sent: 0,
+                                            total: 1,
                                         });
                                     }
                                 }
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::ForwardMany {
+                            target_id,
+                            target_is_group,
+                            msgs,
+                            target_name,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let total = msgs.len();
+                                let mut sent = 0usize;
+                                let mut last_error: Option<String> = None;
+                                for msg in &msgs {
+                                    let client_id = crate::chat::next_client_message_id();
+                                    let res = crate::chat::forward_message_with_client_id(
+                                        &s,
+                                        &target_id,
+                                        target_is_group,
+                                        msg,
+                                        client_id,
+                                    )
+                                    .await;
+                                    match res {
+                                        Ok(resp) if resp_error_code(&resp).is_none() => {
+                                            sent += 1;
+                                            emit_forward_sent_events(
+                                                &gui_tx_clone,
+                                                &target_id,
+                                                msg,
+                                                client_id,
+                                                &resp,
+                                            );
+                                        }
+                                        Ok(resp) => {
+                                            let err_s = format!(
+                                                "server error {}",
+                                                resp_error_code(&resp).unwrap_or(0)
+                                            );
+                                            crate::logger::log_error("gui::forward_many", &err_s);
+                                            last_error = Some(err_s);
+                                        }
+                                        Err(e) => {
+                                            let err_s = e.to_string();
+                                            crate::logger::log_error("gui::forward_many", &err_s);
+                                            last_error = Some(err_s);
+                                        }
+                                    }
+                                }
+                                let error = if sent == total {
+                                    None
+                                } else {
+                                    Some(last_error.unwrap_or_else(|| {
+                                        "lỗi không xác định".to_string()
+                                    }))
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
+                                    target_name,
+                                    error,
+                                    sent,
+                                    total,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }

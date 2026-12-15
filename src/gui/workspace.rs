@@ -306,6 +306,17 @@ impl ZaloGuiApp {
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         self.load_selected_local_history();
+        let current_tid = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        if !self.multi_forward_selection.is_empty()
+            && self.multi_forward_thread_id != current_tid
+        {
+            self.multi_forward_selection.clear();
+            self.multi_forward_thread_id.clear();
+        }
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
         let is_compact_w = screen_w < 880.0;
@@ -7981,6 +7992,7 @@ impl ZaloGuiApp {
                                                         prev_same_sender,
                                                         next_same_sender,
                                                         is_latest_outgoing,
+                                                        &self.multi_forward_selection,
                                                         is_group,
                                                         display_sender_fallback,
                                                         sender_ava_opt,
@@ -8211,11 +8223,37 @@ impl ZaloGuiApp {
                                 }
                                 BubbleAction::Forward => {
                                     self.forward_msg = Some(m);
+                                    self.forward_batch.clear();
                                     self.forward_filter.clear();
                                     self.forward_tab = 0;
                                     self.forward_category = None;
                                     self.forward_selected_ids.clear();
                                     self.forward_note.clear();
+                                }
+                                BubbleAction::ToggleSelect => {
+                                    if let Some(pos) = self
+                                        .multi_forward_selection
+                                        .iter()
+                                        .position(|s| s.id == m.id)
+                                    {
+                                        self.multi_forward_selection.remove(pos);
+                                    } else {
+                                        self.multi_forward_selection.push(m);
+                                        let order: Vec<String> = self
+                                            .threads
+                                            .get(self.selected_thread_index)
+                                            .map(|t| {
+                                                t.messages.iter().map(|mm| mm.id.clone()).collect()
+                                            })
+                                            .unwrap_or_default();
+                                        self.multi_forward_selection.sort_by_key(|s| {
+                                            order
+                                                .iter()
+                                                .position(|id| id == &s.id)
+                                                .unwrap_or(usize::MAX)
+                                        });
+                                    }
+                                    self.multi_forward_thread_id = thread_id.clone();
                                 }
                                 BubbleAction::ShowReactions => {
                                     self.reactions_dialog = Some((thread_id.clone(), m.id.clone()));
@@ -8595,6 +8633,82 @@ impl ZaloGuiApp {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if !self.multi_forward_selection.is_empty() {
+                        let sel_count = self.multi_forward_selection.len();
+                        let mut clear_selection = false;
+                        let mut open_forward = false;
+                        egui::Frame::none()
+                            .fill(pal.bg_elevated)
+                            .inner_margin(Margin::symmetric(14.0, 8.0))
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Đã chọn {sel_count} tin nhắn"))
+                                            .size(13.0)
+                                            .color(pal.text_primary)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (xr, xresp) =
+                                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                        if xresp.hovered() {
+                                            ui.painter().rect_filled(
+                                                xr,
+                                                Rounding::same(6.0),
+                                                pal.bg_hover,
+                                            );
+                                        }
+                                        draw_lucide_icon(
+                                            ui.painter(),
+                                            xr.center(),
+                                            lucide::X,
+                                            14.5,
+                                            if xresp.hovered() {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            },
+                                        );
+                                        if xresp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Bỏ chọn")
+                                            .clicked()
+                                        {
+                                            clear_selection = true;
+                                        }
+                                        let fwd_btn = egui::Button::new(
+                                            RichText::new("Chuyển tiếp")
+                                                .size(12.8)
+                                                .color(pal.primary_fg)
+                                                .strong(),
+                                        )
+                                        .fill(pal.primary)
+                                        .rounding(Rounding::same(14.0))
+                                        .min_size(Vec2::new(96.0, 28.0));
+                                        if ui.add(fwd_btn).clicked() {
+                                            open_forward = true;
+                                        }
+                                    });
+                                });
+                            });
+                        if clear_selection {
+                            self.multi_forward_selection.clear();
+                            self.multi_forward_thread_id.clear();
+                        }
+                        if open_forward {
+                            if let Some(first) = self.multi_forward_selection.first().cloned() {
+                                self.forward_msg = Some(first);
+                                self.forward_batch = self.multi_forward_selection.clone();
+                                self.forward_filter.clear();
+                                self.forward_tab = 0;
+                                self.forward_category = None;
+                                self.forward_selected_ids.clear();
+                                self.forward_note.clear();
                             }
                         }
                     }
