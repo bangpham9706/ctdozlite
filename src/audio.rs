@@ -413,7 +413,7 @@ impl VoiceRecorder {
         Ok(samples_vec)
     }
 
-    /// Stop recording, encode it and open the preview bar (Play / Delete / Send).
+    /// Stop recording and encode it synchronously.
     ///
     /// Encodes PCM to AAC (ffmpeg) with an MP3 fallback into an owner-only
     /// temp directory. Callers must invoke [`VoiceRecord::cleanup`] after

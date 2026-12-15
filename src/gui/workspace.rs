@@ -9072,7 +9072,7 @@ impl ZaloGuiApp {
                                                         );
                                                         if let Some(tx) = WORKER_TX.get() {
                                                             let _ = tx.send(WorkerCmd::SendQuote {
-                                                                client_message_id: String::new(),
+                                                                client_message_id: id.to_string(),
                                                                 to_id: thread_id.clone(),
                                                                 text: m.text.clone(),
                                                                 quoted,
@@ -9113,7 +9113,7 @@ impl ZaloGuiApp {
                                                 );
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
-                                                        client_message_id: String::new(),
+                                                        client_message_id: id.to_string(),
                                                         to_id: thread_id.clone(),
                                                         text: m.text.clone(),
                                                         is_group,
@@ -11196,7 +11196,7 @@ impl ZaloGuiApp {
                                                         },
                                                     );
                                                     let _ = tx.send(WorkerCmd::SendMessage {
-                                                        client_message_id: String::new(),
+                                                        client_message_id: id.to_string(),
                                                         to_id: thread_id.clone(),
                                                         text,
                                                         is_group,
@@ -11238,7 +11238,7 @@ impl ZaloGuiApp {
                                                     },
                                                 );
                                                 let _ = tx.send(WorkerCmd::SendQuote {
-                                                    client_message_id: String::new(),
+                                                    client_message_id: id.to_string(),
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     quoted,
@@ -11265,7 +11265,7 @@ impl ZaloGuiApp {
                                                     },
                                                 );
                                                 let _ = tx.send(WorkerCmd::SendMessage {
-                                                    client_message_id: String::new(),
+                                                    client_message_id: id.to_string(),
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     is_group,
@@ -12506,15 +12506,14 @@ impl ZaloGuiApp {
 
     /// Client id to show on an optimistic bubble.
     ///
-    /// The same id is reserved for the worker's send, so the wire `cliMsgId`
-    /// matches the bubble and a late acknowledgement dedupes onto it instead of
-    /// double-sending. The daemon is another process, so remote mode cannot
-    /// share the reservation and falls back to reconciling by id-or-payload.
+    /// The same id is reserved for the worker's send and carried on the send
+    /// command, so the wire `cliMsgId` matches the bubble and a late
+    /// acknowledgement dedupes onto it instead of double-sending. Remote
+    /// mode reserves and carries it the same way: the daemon honours the
+    /// carried id verbatim instead of relying on this process's reservation.
     fn reserve_send_bubble_id(&self, thread_id: &str, payload_key: &str) -> u64 {
         let id = crate::chat::next_client_message_id();
-        if !self.remote {
-            crate::chat::reserve_send_client_id(thread_id, payload_key, id);
-        }
+        crate::chat::reserve_send_client_id(thread_id, payload_key, id);
         id
     }
 
