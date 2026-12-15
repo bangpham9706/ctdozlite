@@ -1636,27 +1636,6 @@ impl MessageIdentityIndex {
     }
 }
 
-fn delivery_rank(state: crate::message_model::DeliveryState) -> u8 {
-    use crate::message_model::DeliveryState;
-    match state {
-        DeliveryState::Unknown | DeliveryState::DeliveryUnknown => 0,
-        DeliveryState::Failed => 1,
-        DeliveryState::Pending => 2,
-        DeliveryState::ServerAccepted => 3,
-        DeliveryState::Delivered => 4,
-        DeliveryState::Read => 5,
-    }
-}
-
-fn merge_delivery_state(
-    existing: &mut crate::message_model::DeliveryState,
-    incoming: crate::message_model::DeliveryState,
-) {
-    if delivery_rank(incoming) > delivery_rank(*existing) {
-        *existing = incoming;
-    }
-}
-
 pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str) {
     let inc_trim = incoming_text.trim();
     let ex_trim = existing.text.trim();
@@ -1830,7 +1809,7 @@ pub fn merge_thread_into(
             {
                 existing_msg.delivery = crate::message_model::DeliveryState::ServerAccepted;
             }
-            merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
+            existing_msg.delivery = existing_msg.delivery.merge(msg.delivery);
             merge_reply_metadata(existing_msg, &msg);
             if msg.is_restored() && !existing_msg.is_restored() {
                 existing_msg.backup_local_id = Some(msg.storage_message_id().to_owned());
@@ -10855,7 +10834,7 @@ pub fn merge_previews_for_account(
                     let existing = &mut t.messages[row];
                     identities.remove(existing, row);
                     existing.merge_reaction_metadata(&parsed);
-                    merge_delivery_state(&mut existing.delivery, parsed.delivery);
+                    existing.delivery = existing.delivery.merge(parsed.delivery);
                     merge_reply_metadata(existing, &parsed);
                     if existing.id.starts_with("out_")
                         && !parsed.id.is_empty()
@@ -11080,7 +11059,7 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                 let existing = &mut thread.messages[row];
                 identities.remove(existing, row);
                 existing.merge_reaction_metadata(&m);
-                merge_delivery_state(&mut existing.delivery, m.delivery);
+                existing.delivery = existing.delivery.merge(m.delivery);
                 merge_reply_metadata(existing, &m);
                 if existing.id.starts_with("out_") && !m.id.is_empty() && !m.id.starts_with("out_")
                 {

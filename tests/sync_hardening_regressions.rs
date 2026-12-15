@@ -15,6 +15,8 @@ use zalo_rust::history_sync::{
     history_window_edge, publish_v2_session_if_current, reset_for_account_switch,
     trim_below_window,
 };
+use zalo_rust::scheduler::ScheduledDispatchScope;
+use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{
     merge_stored_read_point, persist_received_messages, MessageStore, StoredMessage, StoredThread,
 };
@@ -23,6 +25,16 @@ use zalo_rust::sync_v2_crypto::SyncCurveKeyPair;
 use zalo_rust::unread::UnreadState;
 
 const BASE_TS: i64 = 1_700_000_000_000;
+
+/// Serializes the tests that touch the process-global account activation state
+/// (active uin, account epoch, Sync V2 generation and session registry).
+static ACCOUNT_GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_account_globals() -> std::sync::MutexGuard<'static, ()> {
+    ACCOUNT_GLOBALS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn sample_stored_msg(thread_id: &str, msg_id: &str, text: &str, ts: i64) -> StoredMessage {
     StoredMessage {
@@ -226,8 +238,10 @@ fn stale_sync_id_batch_does_not_touch_a_new_session() {
 
 /// The account-switch reset bumps the Sync V2 generation, and an account switch
 /// bumps the account epoch: publishers that captured the previous pair are rejected.
+/// Restores identity and Sync V2 state before releasing the global test lock.
 #[test]
 fn reset_generation_and_account_epoch_reject_stale_sync_state() {
+    let _lock = lock_account_globals();
     let gen_before = current_v2_session_generation();
     reset_for_account_switch();
     let gen_after = current_v2_session_generation();
@@ -277,6 +291,47 @@ fn reset_generation_and_account_epoch_reject_stale_sync_state() {
         b"current-account-record"
     ));
     set_active_uin("");
+    reset_for_account_switch();
+}
+
+/// A dispatch scope is bound to one account activation: it stays current for the
+/// account that captured it and is rejected after a switch to another account,
+/// even when a later switch returns to the same uin.
+#[test]
+fn scheduled_dispatch_scope_rejects_a_switched_account_activation() {
+    let _lock = lock_account_globals();
+    set_active_uin("user-1");
+    let mut session = Session::new(false, false, false).expect("create session");
+    session.login = Some(LoginInfo {
+        uin: "user-1".to_string(),
+        zpw_enk: String::new(),
+        zpw_sek: String::new(),
+        display_name: "User 1".to_string(),
+        send2me_id: "user-1".to_string(),
+        avatar: String::new(),
+        phone: String::new(),
+    });
+    let scope = ScheduledDispatchScope::capture();
+    assert!(scope.is_current());
+    assert_eq!(scope.account_uin(), "user-1");
+    assert!(scope.matches_account("user-1"));
+    assert!(scope.matches_session(&session));
+
+    set_active_uin("user-2");
+    assert!(!scope.is_current());
+    assert!(!scope.matches_account("user-1"));
+    assert!(!scope.matches_account("user-2"));
+    assert!(
+        !scope.matches_session(&session),
+        "another activation owns the process"
+    );
+
+    set_active_uin("user-1");
+    assert!(!scope.is_current());
+    assert!(!scope.matches_session(&session));
+
+    set_active_uin("");
+    reset_for_account_switch();
 }
 
 /// (INV-4) A daemon restart mid-SyncV2 loses the in-memory session; replaying the
@@ -333,6 +388,8 @@ fn crash_recovery_reimport_is_idempotent_in_the_store_inv4() {
     );
     assert_eq!(store.count_messages(thread_id).unwrap(), 3);
 
+    assert!(registry.snapshot("sync-crash").is_some());
+    drop(registry);
     // Daemon crash/restart: a fresh registry has no session for the old sync_id.
     let registry = SyncSessionRegistry::new();
     assert_eq!(registry.session_count(), 0);

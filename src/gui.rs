@@ -1321,11 +1321,17 @@ pub enum GuiEvent {
         stats: crate::group_stats::GroupStats,
     },
     /// 1..n reminder tới giờ (worker tick claim) → toast + click nhảy tới tin (WaveA1).
+    /// `ReminderItem` carries no account id, so the viewer can only attribute a frame
+    /// by activation generation: it drops one whose `active_account_epoch` no longer
+    /// matches the current account epoch.
     ReminderDue(Vec<crate::store::ReminderItem>),
     /// Danh sách reminder thay đổi (thêm/xoá) → refresh modal (WaveA1).
 
     ReminderListUpdated,
     /// Script per-thread chạy xong → toast output (worker tick / on_message / chạy thử).
+    /// Toast from a background task. An empty `thread_id` marks a task-level
+    /// completion (saved-account deletion): its files are gone by then, so the
+    /// handler refreshes the cached saved-credentials flag too.
     ScriptToast { thread_id: String, message: String },
     /// Kết quả rời nhóm gửi từ worker thread
     GroupLeft {
@@ -4523,7 +4529,9 @@ impl ZaloGuiApp {
     ///
     /// A refresh can merge a stale get-last-msgs block into a thread already hydrated this
     /// session, so the refresh path clears `hydrated_threads` and reads the open thread again:
-    /// the next delivery trims it to the newest stored window.
+    /// the next delivery trims it to the newest stored window. A disconnected remote viewer
+    /// returns early too: the daemon drops `LoadGroupHistory` silently, so sending one would
+    /// only wedge `hydrating_threads`.
     fn reload_selected_history(&mut self) {
         let Some(t) = self.threads.get(self.selected_thread_index) else {
             return;
@@ -4532,6 +4540,9 @@ impl ZaloGuiApp {
             || self.hydrating_threads.contains(&t.id)
             || self.history_reached_start.contains(&t.id)
         {
+            return;
+        }
+        if self.remote && !ipc_client::is_connected() {
             return;
         }
         let Some(tx) = WORKER_TX.get() else {
@@ -6213,6 +6224,12 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if let Some(edge) = history_window_edge {
+                                    crate::history_sync::trim_below_window(
+                                        &mut existing.messages,
+                                        edge,
+                                    );
+                                }
                                 merge_thread_muted_state(
                                     existing,
                                     settings_muted_until,
@@ -7627,7 +7644,10 @@ impl ZaloGuiApp {
                 GuiEvent::StatusUpdate(msg) => {
                     self.status_msg = msg;
                 }
-                GuiEvent::ScriptToast { message, .. } => {
+                GuiEvent::ScriptToast { thread_id, message } => {
+                    if thread_id.is_empty() {
+                        self.refresh_saved_credentials_cache();
+                    }
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
                 }
                 GuiEvent::GroupLeft {
@@ -7791,6 +7811,9 @@ impl ZaloGuiApp {
                 GuiEvent::ReminderDue(items) => {
                     if items.is_empty() {
                         return;
+                    }
+                    if self.active_account_epoch != cur_epoch {
+                        continue;
                     }
                     if !self.remote
                         && self.settings.enable_notifications
@@ -11101,6 +11124,26 @@ impl ZaloGuiApp {
     pub(crate) fn refresh_saved_credentials_cache(&mut self) {
         self.has_saved_credentials_cached =
             self.is_logged_in || crate::account_manager::has_any_saved_credentials();
+    }
+
+    /// Delete a saved account off the UI thread.
+    ///
+    /// `delete_saved_account` takes the credential-wipe mutex, the account process
+    /// lock and rewrites the wipe generation file, so it must never run on the UI
+    /// thread. The outcome comes back as an ordinary script toast (empty thread id),
+    /// which also refreshes the cached saved-credentials flag.
+    pub(super) fn spawn_saved_account_delete(&mut self, uin: String) {
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let message = match crate::account_manager::delete_saved_account(&uin) {
+                Ok(()) => "✅ Đã xóa tài khoản đã lưu khỏi thiết bị.".to_string(),
+                Err(error) => format!("⚠️ Không thể xóa hết dữ liệu tài khoản: {error}"),
+            };
+            let _ = tx.send(GuiEvent::ScriptToast {
+                thread_id: String::new(),
+                message,
+            });
+        });
     }
 
     /// Reload the saved accounts shown in the account menu.

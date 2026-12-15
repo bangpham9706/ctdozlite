@@ -211,7 +211,8 @@ fn decide_history_load_outcome_uses_raw_rows_for_local_exhaustion_and_silences_d
 
 #[test]
 fn should_auto_hydrate_thread_hydrates_dm_once_then_stops_on_subsequent_clicks() {
-    // First time opening a 1-1 DM with <= 20 messages triggers one-shot hydration.
+    // First open of a thread (switched_thread) triggers one-shot hydration; the
+    // message count is no evidence either way (a poll can leave a hole).
     assert!(should_auto_hydrate_thread(true, 12, false, false));
     // Once recorded in `hydrated_threads`, clicking back and forth does not re-trigger,
     // even though 1-1 DMs do not set `history_reached_start`.
