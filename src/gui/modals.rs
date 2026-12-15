@@ -814,8 +814,13 @@ impl ZaloGuiApp {
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.feed_modal_open = true;
-                            self.trigger_feed_timeline_load();
+                            // Remote: the feed needs an unmapped fetch; don't open an empty modal.
+                            if self.remote {
+                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                            } else {
+                                self.feed_modal_open = true;
+                                self.trigger_feed_timeline_load();
+                            }
                             close_menu = true;
                         }
 
@@ -898,11 +903,9 @@ impl ZaloGuiApp {
                         {
                             self.settings_modal_open = true;
                             self.settings_tab = SettingsTab::Update;
-                            // Remote gate: CheckForUpdates is not
-                            // wire-mapped in remote mode; refuse BEFORE
-                            // setting update_checking.
+                            // Remote gate: CheckForUpdates is not wire-mapped; refuse before setting update_checking.
                             if self.remote {
-                                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
                             } else {
                                 self.update_checking = true;
                                 self.update_status =
@@ -1031,8 +1034,7 @@ impl ZaloGuiApp {
         }
 
         if do_logout {
-            // Remote gate (fix wave): refused in remote mode BEFORE opening
-            // the confirm dialog or mutating any session state.
+            // Remote gate: refuse before opening the confirm dialog or mutating session state.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -1041,8 +1043,7 @@ impl ZaloGuiApp {
             }
         }
         if do_wipe {
-            // Remote gate: WipeLocalData is not wire-mapped in remote
-            // mode; refuse BEFORE opening the confirm dialog.
+            // Remote gate: WipeLocalData is not wire-mapped; refuse before the confirm dialog.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -1064,10 +1065,9 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_phone_sync(&mut self, ctx: &egui::Context) {
-        // Remote gate: SyncPhoneMessages is not wire-mapped in remote
-        // mode; refuse BEFORE setting progress/status flags.
+        // Remote gate: SyncPhoneMessages is not wire-mapped; refuse before setting flags.
         if self.remote {
-            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            self.show_toast(REMOTE_UNSUPPORTED_MSG);
             ctx.request_repaint();
             return;
         }
@@ -1091,10 +1091,9 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_resend_phone_sync(&mut self, ctx: &egui::Context) {
-        // Remote gate: same as trigger_phone_sync (not wire-mapped);
-        // refuse BEFORE setting progress/status flags.
+        // Remote gate: ResendPhoneSyncRequest is not wire-mapped; refuse before setting flags.
         if self.remote {
-            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            self.show_toast(REMOTE_UNSUPPORTED_MSG);
             ctx.request_repaint();
             return;
         }
@@ -1117,6 +1116,12 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_group_cloud_sync(&mut self, ctx: &egui::Context) {
+        // Remote gate: SyncHistory is not wire-mapped; don't toast a started sync.
+        if self.remote {
+            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            ctx.request_repaint();
+            return;
+        }
         if crate::history_sync::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
             self.show_toast("⚠️ Tiến trình đồng bộ Nhóm & Cloud đang chạy");
             ctx.request_repaint();
@@ -1540,8 +1545,7 @@ impl ZaloGuiApp {
                 const POPUP_TITLE: &str = "ctdozlite — Tin nhắn mới";
                 ctx.request_repaint_after(Duration::from_millis(40));
                 let popup_w = 376.0_f32;
-                // Fits header + one-line name + two-line preview + quick reply; the preview is
-                // capped at two lines below so long messages cannot push the reply bar out.
+                // Header + one-line name + two-line preview + quick reply; the preview cap keeps the reply bar visible.
                 let popup_h = popup_layout_height(allow_interact);
                 let corner_pos = get_desktop_bottom_right_pos(ctx, popup_w, popup_h);
                 let vp_id = egui::ViewportId::from_hash_of("zalo_corner_notification_popup");
@@ -2489,9 +2493,8 @@ impl ZaloGuiApp {
                     },
                     is_group: false,
                     messages: Vec::new(),
-                    // Khôi phục vanish đã lưu TRƯỚC khi persist: thread mới
-                    // `vanish: None` + persist ngay sẽ ghi đè policy trong
-                    // SQLite thành tắt → tin cũ ngừng tự xoá (#1260).
+                    // Restore saved vanish BEFORE persist: a fresh thread with `vanish: None` persisted now would
+                    // overwrite the SQLite policy and stop old messages from expiring (#1260).
                     vanish: {
                         let db = crate::store::db_path_for_account(&self.user_uin);
                         crate::store::MessageStore::open(&db)
@@ -2633,8 +2636,7 @@ impl ZaloGuiApp {
                     .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
-                // Form controls inside Settings: thin neutral outline, a visible slider rail
-                // (inactive.bg_fill) and the filled part of sliders in the accent colour.
+                // Settings form controls: thin neutral outline, slider rail on inactive.bg_fill, accent fill.
                 {
                     let v = ui.visuals_mut();
                     let r = Rounding::same(7.0);
@@ -2791,8 +2793,7 @@ impl ZaloGuiApp {
                         .fill(pal.bg_chat_canvas)
                         .inner_margin(Margin::symmetric(content_pad_x, 16.0))
                         .show(ui, |ui| {
-                            // The sidebar row above zeroes horizontal spacing; restore it so
-                            // buttons, labels and inputs in every tab do not touch each other.
+                            // The sidebar row above zeroes horizontal spacing; restore it so controls don't touch.
                             {
                                 let s = ui.spacing_mut();
                                 s.item_spacing = Vec2::new(8.0, 6.0);
@@ -2921,8 +2922,7 @@ impl ZaloGuiApp {
                                                     });
                                                 });
                                                 if self.settings.autostart_on_boot != previous_autostart {
-                                                    // Apply immediately, off the UI thread: the entry is
-                                                    // what starts a hidden instance at the next login.
+                                                    // Apply immediately off the UI thread: this entry starts a hidden instance at next login.
                                                     crate::background::apply_setting(
                                                         self.settings.autostart_on_boot,
                                                     );
@@ -3322,9 +3322,7 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(target) = delete_target {
-                                                // Remote gate (fix wave r2): the daemon
-                                                // owns the account in remote mode, so
-                                                // never delete saved files under it.
+                                                // Remote gate: the daemon owns the account; never delete saved files under it.
                                                 if self.remote {
                                                     self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
                                                 } else {
@@ -5827,7 +5825,7 @@ impl ZaloGuiApp {
                                                                     // Remote gate: refuse BEFORE setting update_checking.
                                                                     if self.remote {
                                                                         self.show_toast(
-                                                                            REMOTE_ACCOUNT_GATE_MSG,
+                                                                            REMOTE_UNSUPPORTED_MSG,
                                                                         );
                                                                     } else {
                                                                         self.update_checking =
@@ -6028,11 +6026,10 @@ impl ZaloGuiApp {
                                                             self.settings.save();
                                                             self.update_info = None;
                                                             self.update_status.clear();
-                                                            // Remote gate: refuse BEFORE
-                                                            // setting update_checking.
+                                                            // Remote gate: refuse before setting update_checking.
                                                             if self.remote {
                                                                 self.show_toast(
-                                                                    REMOTE_ACCOUNT_GATE_MSG,
+                                                                    REMOTE_UNSUPPORTED_MSG,
                                                                 );
                                                             } else {
                                                                 self.update_checking = WORKER_TX
@@ -6060,8 +6057,7 @@ impl ZaloGuiApp {
             });
 
         if do_logout {
-            // Remote gate (fix wave): refused in remote mode BEFORE closing
-            // the settings modal or mutating any session state.
+            // Remote gate: refuse before closing the settings modal or mutating session state.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -6078,8 +6074,7 @@ impl ZaloGuiApp {
             self.lock_now(ctx);
         }
         if let Some(target) = switch_to_uin {
-            // Remote gate (fix wave): refused BEFORE closing the modal,
-            // flushing pending notes for another account, or sending.
+            // Remote gate: refuse before closing the modal, flushing notes, or sending.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -6092,8 +6087,7 @@ impl ZaloGuiApp {
             }
         }
         if add_new_account {
-            // Remote gate (fix wave r2): refused BEFORE closing the modal
-            // or starting add-account, like logout/switch above.
+            // Remote gate: refuse before closing the modal or starting add-account.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -7060,7 +7054,10 @@ impl ZaloGuiApp {
                     });
             });
         if trigger_download {
-            if let (Some(dl_url), Some(asset_name)) =
+            // Remote: DownloadAndApplyUpdate is not wire-mapped; don't leave the modal stuck.
+            if self.remote {
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            } else if let (Some(dl_url), Some(asset_name)) =
                 (info.download_url.clone(), info.asset_name.clone())
             {
                 self.update_downloading = true;
@@ -10740,8 +10737,7 @@ impl ZaloGuiApp {
                         });
                     });
             });
-        // Remote gate (fix wave): logout confirm is refused BEFORE the
-        // snapshot save, identity clearing, thread clearing and sends below.
+        // Remote gate: refuse before the snapshot save, identity/thread clearing and sends below.
         if confirm && self.remote {
             self.logout_confirm_open = false;
             self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
@@ -10751,8 +10747,7 @@ impl ZaloGuiApp {
             self.profile_menu_open = false;
             self.sync_popover_open = false;
             self.sync_btn_rect = None;
-            // Lưu note pending và snapshot tài khoản hiện tại trước khi xóa session gốc (#80, #130)
-            // để màn hình đăng nhập có thể đăng nhập lại 1-click mà không cần quét lại QR.
+            // Save the pending note and current account snapshot before deleting the session (#80, #130) so the login screen can sign back in with one click.
             self.flush_group_note_pending();
             if !self.user_uin.is_empty() {
                 let _ = crate::account_manager::save_current_account_snapshot(&self.user_uin);
@@ -10975,8 +10970,7 @@ impl ZaloGuiApp {
         }
 
         if let Some(target_uin) = switch_to_uin {
-            // Remote gate (fix wave): refused BEFORE clearing the pending
-            // add-account state or sending SwitchAccount.
+            // Remote gate: refuse before clearing add-account state or sending SwitchAccount.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -10988,8 +10982,7 @@ impl ZaloGuiApp {
             }
         }
         if let Some(uin) = delete_uin {
-            // Remote gate (fix wave r2): the daemon owns the account in
-            // remote mode, so never delete saved files under it.
+            // Remote gate: the daemon owns the account; never delete saved files under it.
             if self.remote {
                 self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
             } else {
@@ -11773,11 +11766,9 @@ impl ZaloGuiApp {
             });
 
         if action_view_profile {
-            // Remote gate: FetchSocialProfile is not wire-mapped in
-            // remote mode; refuse BEFORE opening the modal or setting
-            // feed_loading_profile.
+            // Remote gate: FetchSocialProfile is not wire-mapped; refuse before opening the modal.
             if self.remote {
-                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
             } else {
                 let uid = sheet.uid.clone();
                 self.feed_modal_open = true;
@@ -14451,11 +14442,9 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_feed_timeline_load(&mut self) {
-        // Remote gate: FetchTimelineFeed is not wire-mapped in remote
-        // mode; refuse BEFORE setting feed_loading_timeline (which would
-        // otherwise stick and block every retry via the check below).
+        // Remote gate: FetchTimelineFeed is not wire-mapped; refuse before setting feed_loading_timeline (it would stick and block retries).
         if self.remote {
-            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
+            self.show_toast(REMOTE_UNSUPPORTED_MSG);
             return;
         }
         if self.feed_loading_timeline {
@@ -15456,7 +15445,10 @@ impl ZaloGuiApp {
                     is_friend: true,
                     last_action_time: None,
                 });
-                if let Some(tx) = WORKER_TX.get() {
+                // Remote: FetchSocialProfile is not wire-mapped; only the fallback profile is available.
+                if self.remote {
+                    self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                } else if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
                 }
             }
