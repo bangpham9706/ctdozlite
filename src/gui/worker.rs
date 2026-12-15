@@ -2030,6 +2030,93 @@ fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<
     })
 }
 
+/// Database path for durable outbox rows, only for a valid account id.
+fn outbox_db(uin: &str) -> Option<String> {
+    crate::account_manager::is_safe_uin(uin).then(|| crate::store::db_path_for_account(uin))
+}
+
+/// Client id for one send attempt: a retry keeps the stored id, a fresh send allocates one.
+fn send_client_id(retry_cli: Option<&str>) -> u64 {
+    retry_cli
+        .and_then(|cli| cli.parse::<u64>().ok())
+        .unwrap_or_else(crate::chat::next_client_message_id)
+}
+
+/// Run one durable-outbox operation on the blocking pool, never on the UI thread.
+async fn outbox_store<T, F>(db: String, work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut crate::store::MessageStore) -> anyhow::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut store = crate::store::MessageStore::open(&db).ok()?;
+        work(&mut store).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Flush the durable seen outbox: one coalesced mark per thread, cleared only on ack.
+///
+/// A failed send keeps its row (with the error) so the next flush retries it, and a newer
+/// mark queued meanwhile coalesces to a greater id instead of being lost.
+async fn flush_seen_outbox(
+    session: std::sync::Arc<tokio::sync::Mutex<Session>>,
+    uin: String,
+) {
+    if !crate::account_manager::is_safe_uin(&uin)
+        || !crate::store::seen_queue_allowed(crate::session::privacy_blocker_state().2)
+    {
+        return;
+    }
+    let Some(db) = outbox_db(&uin) else {
+        return;
+    };
+    let rows = {
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<crate::store::PendingSend>> {
+            let store = crate::store::MessageStore::open(&db)?;
+            store.pending_seen_marks()
+        })
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or_default()
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let s = session.lock().await.clone();
+    if s.login.is_none() {
+        return;
+    }
+    for row in rows {
+        if row.last_msg_id.is_empty() {
+            continue;
+        }
+        match crate::chat::send_seen_v2(&s, &row.thread_id, row.is_group, &row.last_msg_id).await {
+            Ok(_) => {
+                let (db, thread, acked) =
+                    (db.clone(), row.thread_id.clone(), row.last_msg_id.clone());
+                let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    store.ack_seen_mark(&thread, &acked)
+                })
+                .await;
+            }
+            Err(e) => {
+                let (db, thread, err) = (db.clone(), row.thread_id.clone(), e.to_string());
+                let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    store.mark_seen_failed(&thread, &err)
+                })
+                .await;
+            }
+        }
+    }
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -2392,14 +2479,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
                 // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
                 // carry live/offline pushes instead of hammering HTTP `lp_chat` every 1.2 s.
-                tokio::spawn(async {
+                let session_tick = session.clone();
+                tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(1200));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut was_connected = false;
                     loop {
                         tick.tick().await;
                         if crate::socket::is_connected() {
+                            if !was_connected {
+                                let uin = crate::account_manager::active_uin();
+                                if !uin.is_empty() {
+                                    flush_seen_outbox(session_tick.clone(), uin).await;
+                                }
+                            }
+                            was_connected = true;
                             continue;
                         }
+                        was_connected = false;
                         let known_entry = KNOWN_THREADS.lock().map(|k| k.clone()).ok();
                         if let Some((account_uin, epoch, known_threads)) = known_entry {
                             if crate::account_manager::is_safe_uin(&account_uin)
@@ -2449,13 +2546,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
-                            if recovered_dbs.insert(db_path.clone())
-                                && crate::scheduler::recover_stale_sending_messages(&db_path)
-                                    .unwrap_or(0)
-                                    > 0
-                            {
-                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
-                                ctx_sched.request_repaint();
+                            if recovered_dbs.insert(db_path.clone()) {
+                                let scheduled =
+                                    crate::scheduler::recover_stale_sending_messages(&db_path)
+                                        .unwrap_or(0);
+                                let outbox = crate::store::MessageStore::open(&db_path)
+                                    .and_then(|mut st| st.recover_pending_sends())
+                                    .unwrap_or(0);
+                                if scheduled > 0 || outbox > 0 {
+                                    let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                    ctx_sched.request_repaint();
+                                }
                             }
                             let now_ts = crate::login::unix_now() as i64;
                             let due = crate::scheduler::claim_due_scheduled_messages(
@@ -4466,6 +4567,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if !session_matches_activation(&s, &expected_uin, req_epoch) {
                                         return;
                                     }
+                                    flush_seen_outbox(session_clone.clone(), expected_uin.clone())
+                                        .await;
                                     if let Some((uid, name)) = s.sync_profile_me().await {
                                         if crate::account_manager::account_epoch() != req_epoch
                                             || !session_matches_active(&s)
@@ -4772,6 +4875,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             }
                                         }
                                     }
+
+                                    flush_seen_outbox(session_clone.clone(), account_uin.clone())
+                                        .await;
 
                                     match poll_err {
                                         Some(e) => {
@@ -5972,7 +6078,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
+                                let retry_cli = match &db {
+                                    Some(db) => {
+                                        let (thread, body) = (to_id.clone(), text.clone());
+                                        outbox_store(db.clone(), move |store| {
+                                            store.find_failed_pending_send(&thread, &body)
+                                        })
+                                        .await
+                                        .flatten()
+                                        .map(|row| row.cli_msg_id)
+                                    }
+                                    None => None,
+                                };
+                                let client_id = send_client_id(retry_cli.as_deref());
+                                if let Some(db) = &db {
+                                    let row = crate::store::PendingSend {
+                                        thread_id: to_id.clone(),
+                                        kind: crate::store::PendingSendKind::Text,
+                                        text: text.clone(),
+                                        cli_msg_id: client_id.to_string(),
+                                        is_group,
+                                        ..Default::default()
+                                    };
+                                    let _ = outbox_store(db.clone(), move |store| {
+                                        store.queue_pending_send(&row)?;
+                                        store.mark_pending_send_sending(&row.cli_msg_id)
+                                    })
+                                    .await;
+                                }
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
                                         .await
@@ -6033,12 +6168,26 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 msg,
                                             });
+                                            if let Some(db) = &db {
+                                                let cli = client_id.to_string();
+                                                let _ = outbox_store(db.clone(), move |store| {
+                                                    store.clear_pending_send(&cli)
+                                                })
+                                                .await;
+                                            }
                                             ctx_clone.request_repaint();
                                             return;
                                         }
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_link", &err_s);
+                                            if let Some(db) = &db {
+                                                let (cli, err) = (client_id.to_string(), err_s.clone());
+                                                let _ = outbox_store(db.clone(), move |store| {
+                                                    store.mark_pending_send_failed(&cli, &err)
+                                                })
+                                                .await;
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id,
                                                 text,
@@ -6058,6 +6207,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 match res {
                                     Ok(resp) => {
                                         let msg_id = extract_msg_id(&resp);
+                                        if let Some(db) = &db {
+                                            let cli = client_id.to_string();
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.clear_pending_send(&cli)
+                                            })
+                                            .await;
+                                        }
                                         let _ = gui_tx_clone.send(GuiEvent::MessageSent {
                                             client_message_id: client_id.to_string(),
                                             thread_id: to_id,
@@ -6069,6 +6225,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_message", &err_s);
+                                        if let Some(db) = &db {
+                                            let (cli, err) = (client_id.to_string(), err_s.clone());
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.mark_pending_send_failed(&cli, &err)
+                                            })
+                                            .await;
+                                        }
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text,
@@ -7286,6 +7449,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let media_uin = session_clone
+                                    .lock()
+                                    .await
+                                    .login
+                                    .as_ref()
+                                    .map(|l| l.uin.clone())
+                                    .unwrap_or_default();
+                                let media_db = outbox_db(&media_uin);
+                                let attachment_ref = paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let batch_cli = crate::chat::next_client_message_id().to_string();
+                                if let Some(db) = &media_db {
+                                    let row = crate::store::PendingSend {
+                                        thread_id: to_id.clone(),
+                                        kind: crate::store::PendingSendKind::Media,
+                                        text: caption.clone(),
+                                        attachment_ref,
+                                        cli_msg_id: batch_cli.clone(),
+                                        is_group,
+                                        ..Default::default()
+                                    };
+                                    let _ = outbox_store(db.clone(), move |store| {
+                                        store.queue_pending_send(&row)?;
+                                        store.mark_pending_send_sending(&row.cli_msg_id)
+                                    })
+                                    .await;
+                                }
+                                let mut first_error: Option<String> = None;
                                 let paths = super::attachments::album_send_order(paths);
                                 let total = paths.len();
                                 // Two or more still photos go out as one album; GIFs, videos
@@ -7346,6 +7540,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
+                                            first_error.get_or_insert_with(|| err_s.clone());
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
@@ -7381,6 +7576,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_caption", &err_s);
+                                            first_error.get_or_insert_with(|| err_s.clone());
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id,
                                                 text: caption,
@@ -7389,6 +7585,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     ctx_clone.request_repaint();
+                                }
+                                if let Some(db) = &media_db {
+                                    match first_error {
+                                        Some(err) => {
+                                            let cli = batch_cli.clone();
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.mark_pending_send_failed(&cli, &err)
+                                            })
+                                            .await;
+                                        }
+                                        None => {
+                                            let cli = batch_cli.clone();
+                                            let _ = outbox_store(db.clone(), move |store| {
+                                                store.clear_pending_send(&cli)
+                                            })
+                                            .await;
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -8836,8 +9050,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         } => {
                             let session_clone = session.clone();
                             tokio::spawn(async move {
-                                let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::send_seen_v2(&s, &thread_id, is_group, &last_msg_id).await;
+                                if !crate::store::seen_queue_allowed(
+                                    crate::session::privacy_blocker_state().2,
+                                ) {
+                                    return;
+                                }
+                                let uin = crate::account_manager::active_uin();
+                                let Some(db) = outbox_db(&uin) else {
+                                    return;
+                                };
+                                let queued = outbox_store(db, move |store| {
+                                    store.queue_seen_mark(&thread_id, is_group, &last_msg_id)
+                                })
+                                .await;
+                                if queued.is_some() {
+                                    flush_seen_outbox(session_clone, uin).await;
+                                }
                             });
                         }
                     }
@@ -9859,4 +10087,22 @@ fn export_print_page_png_blocking(
     }
 
     Ok((final_name, dest_path.display().to_string()))
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+
+    #[test]
+    fn retry_keeps_the_stored_client_id() {
+        assert_eq!(send_client_id(Some("1234567890123")), 1_234_567_890_123);
+        assert!(send_client_id(Some("not-a-number")) > 0);
+        assert!(send_client_id(None) > 0);
+    }
+
+    #[test]
+    fn outbox_db_requires_a_safe_account_id() {
+        assert!(outbox_db("").is_none());
+        assert!(outbox_db("../escape").is_none());
+    }
 }

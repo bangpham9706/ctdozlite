@@ -8151,6 +8151,26 @@ impl ZaloGuiApp {
                             match action {
                                 // Unwrapped above; albums never nest.
                                 BubbleAction::AlbumMember { .. } => {}
+                                BubbleAction::RetrySend { text } => {
+                                    if let Some(t) =
+                                        self.threads.iter_mut().find(|t| t.id == thread_id)
+                                    {
+                                        t.messages.retain(|m| {
+                                            !(m.is_outgoing
+                                                && m.delivery
+                                                    == crate::message_model::DeliveryState::Failed
+                                                && m.text == text)
+                                        });
+                                    }
+                                    self.queue_pending_bubble(&thread_id, &text);
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(WorkerCmd::SendMessage {
+                                            to_id: thread_id.clone(),
+                                            text,
+                                            is_group,
+                                        });
+                                    }
+                                }
                                 BubbleAction::Reply => {
                                     if is_group && !m.is_outgoing {
                                         let sender_trimmed = m.sender.trim();
@@ -10079,6 +10099,7 @@ impl ZaloGuiApp {
                                                     });
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
                                                 } else if !text.is_empty() {
+                                                    self.queue_pending_bubble(&thread_id, &text);
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,
@@ -10086,6 +10107,7 @@ impl ZaloGuiApp {
                                                     });
                                                 }
                                             } else if let Some(quoted) = quoted {
+                                                self.queue_pending_bubble(&thread_id, &text);
                                                 let _ = tx.send(WorkerCmd::SendQuote {
                                                     to_id: thread_id.clone(),
                                                     text,
@@ -10093,6 +10115,7 @@ impl ZaloGuiApp {
                                                     is_group,
                                                 });
                                             } else {
+                                                self.queue_pending_bubble(&thread_id, &text);
                                                 let _ = tx.send(WorkerCmd::SendMessage {
                                                     to_id: thread_id.clone(),
                                                     text,
