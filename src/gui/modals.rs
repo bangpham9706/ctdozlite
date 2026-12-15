@@ -2886,6 +2886,8 @@ impl ZaloGuiApp {
         let mut export_autoreply_tpl = false;
         let mut do_logout = false;
         let mut lock_now_requested = false;
+        let mut cache_clear_queue_failed = false;
+        let mut thread_delete_queue_failed = false;
         let mut switch_to_uin: Option<String> = None;
         let mut add_new_account = false;
         egui::Window::new("settings_window_modal")
@@ -4426,7 +4428,9 @@ impl ZaloGuiApp {
                                                                         .on_hover_text("Dọn dẹp bộ nhớ đệm")
                                                                         .clicked()
                                                                 {
-                                                                    crate::storage_manager::request_clear_all_caches();
+                                                                    if !crate::storage_manager::request_clear_all_caches() {
+                                                                        cache_clear_queue_failed = true;
+                                                                    }
                                                                 }
                                                                 ui.add_space(6.0);
                                                                 if clearing {
@@ -4676,7 +4680,9 @@ impl ZaloGuiApp {
                                                                                                         String::new(),
                                                                                                     )
                                                                                                 });
-                                                                                                crate::storage_manager::request_delete_thread_media_cache(&active_uin, &t.thread_id);
+                                                                                                if !crate::storage_manager::request_delete_thread_media_cache(&active_uin, &t.thread_id) {
+                                                                                                    thread_delete_queue_failed = true;
+                                                                                                }
                                                                                             } else {
                                                                                                 ui.ctx().data_mut(|d| {
                                                                                                     d.insert_temp(
@@ -6776,12 +6782,28 @@ impl ZaloGuiApp {
                 crate::storage_manager::format_bytes(freed)
             ));
         }
+        if cache_clear_queue_failed {
+            self.show_toast(
+                "⚠️ Không gửi được yêu cầu dọn bộ nhớ đệm.".to_string(),
+            );
+        }
+        if thread_delete_queue_failed {
+            self.show_toast(
+                "⚠️ Không gửi được yêu cầu xoá bộ nhớ đệm hội thoại.".to_string(),
+            );
+        }
         if let Some(deleted) = crate::storage_manager::take_thread_media_delete_result() {
-            self.show_toast(format!(
-                "🗑 Đã xoá bộ nhớ đệm hội thoại ({} tệp, {})",
-                deleted.deleted_files,
-                crate::storage_manager::format_bytes(deleted.freed_bytes)
-            ));
+            if let Some(err) = deleted.error.as_deref().filter(|err| !err.is_empty()) {
+                self.show_toast(format!(
+                    "⚠️ Không xoá được bộ nhớ đệm hội thoại: {err}"
+                ));
+            } else {
+                self.show_toast(format!(
+                    "🗑 Đã xoá bộ nhớ đệm hội thoại ({} tệp, {})",
+                    deleted.deleted_files,
+                    crate::storage_manager::format_bytes(deleted.freed_bytes)
+                ));
+            }
         }
         if let Some(dir) = open_storage_dir {
             crate::storage_manager::open_in_file_manager(&dir);

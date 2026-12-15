@@ -357,23 +357,6 @@ pub(super) fn apply_thread_media_page(
     ctx.data_mut(|d| d.insert_temp(state_id, state));
 }
 
-/// Gallery doc-preview request awaiting its worker answer, kept in egui
-/// temp data so drawer file rows can auto-open the viewer without new
-/// `ZaloGuiApp` fields. Lane C seam: the `GuiEvent::DocPreviewReady` /
-/// `DocPreviewFailed` handlers in `src/gui.rs` may later consume
-/// `pending_gallery_doc_preview` directly to open the viewer or surface
-/// the error; until then the drawer poll in the file section resolves it.
-#[derive(Clone, Default)]
-struct PendingGalleryDocPreview {
-    msg_id: String,
-    name: String,
-}
-
-/// Temp-data id of the pending gallery doc preview for one drawer thread.
-fn pending_gallery_doc_preview_id(thread_id: &str) -> Id {
-    Id::new(("pending_gallery_doc_preview", thread_id))
-}
-
 /// Loading spinner, error line or empty hint of a drawer media section.
 fn drawer_media_status(
     ui: &mut egui::Ui,
@@ -6298,6 +6281,8 @@ impl ZaloGuiApp {
                                                 if !text.is_empty()
                                                     || self.doc_preview_blobs.contains_key(&msg_id)
                                                 {
+                                                    self.doc_viewer_source_url =
+                                                        Some((msg_id.clone(), url.clone()));
                                                     self.doc_viewer =
                                                         Some((msg_id, name, text));
                                                 } else if self
@@ -6308,6 +6293,10 @@ impl ZaloGuiApp {
                                                     self.show_toast(format!(
                                                         "⏳ Đang trích nội dung \"{name}\"…"
                                                     ));
+                                                    self.pending_gallery_doc_preview =
+                                                        Some(msg_id.clone());
+                                                    self.doc_viewer_source_url =
+                                                        Some((msg_id.clone(), url.clone()));
                                                     let sent = match WORKER_TX.get() {
                                                         Some(tx) => tx
                                                             .send(WorkerCmd::FetchDocPreview {
@@ -6318,64 +6307,11 @@ impl ZaloGuiApp {
                                                             .is_ok(),
                                                         None => false,
                                                     };
-                                                    if sent {
-                                                        ui.ctx().data_mut(|d| {
-                                                            d.insert_temp(
-                                                                pending_gallery_doc_preview_id(
-                                                                    d_id,
-                                                                ),
-                                                                PendingGalleryDocPreview {
-                                                                    msg_id: msg_id.clone(),
-                                                                    name,
-                                                                },
-                                                            )
-                                                        });
-                                                    } else {
+                                                    if !sent {
+                                                        self.pending_gallery_doc_preview =
+                                                            None;
                                                         self.doc_preview_loading
                                                             .remove(&msg_id);
-                                                    }
-                                                }
-                                            }
-
-                                            {
-                                                let pending_id =
-                                                    pending_gallery_doc_preview_id(d_id);
-                                                let pending: Option<PendingGalleryDocPreview> =
-                                                    ui.ctx().data(|d| d.get_temp(pending_id));
-                                                if let Some(pending) = pending {
-                                                    let text = self
-                                                        .doc_previews
-                                                        .get_text(&pending.msg_id)
-                                                        .unwrap_or_default();
-                                                    if !text.is_empty()
-                                                        || self
-                                                            .doc_preview_blobs
-                                                            .contains_key(&pending.msg_id)
-                                                    {
-                                                        ui.ctx().data_mut(|d| {
-                                                            d.remove_temp::<
-                                                                PendingGalleryDocPreview,
-                                                            >(pending_id)
-                                                        });
-                                                        self.doc_viewer = Some((
-                                                            pending.msg_id,
-                                                            pending.name,
-                                                            text,
-                                                        ));
-                                                    } else if let Some(err) = self
-                                                        .doc_preview_errors
-                                                        .get(&pending.msg_id)
-                                                        .cloned()
-                                                    {
-                                                        ui.ctx().data_mut(|d| {
-                                                            d.remove_temp::<
-                                                                PendingGalleryDocPreview,
-                                                            >(pending_id)
-                                                        });
-                                                        self.show_toast(format!(
-                                                            "Không xem trước được \"{}\": {err}",
-                                                            pending.name
-                                                        ));
                                                     }
                                                 }
                                             }
@@ -9424,6 +9360,12 @@ impl ZaloGuiApp {
                                 BubbleAction::OpenDocViewer { msg_id, file_name } => {
                                     let text = self.doc_previews.get_text(&msg_id).unwrap_or_default();
                                     if !text.is_empty() || self.doc_preview_blobs.contains_key(&msg_id) {
+                                        if let Some(url) = super::messages::attachment_download_target(&m)
+                                            .filter(|url| !url.is_empty())
+                                        {
+                                            self.doc_viewer_source_url =
+                                                Some((msg_id.clone(), url.to_string()));
+                                        }
                                         self.doc_viewer = Some((msg_id, file_name, text));
                                     }
                                 }
