@@ -14,6 +14,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, SeenEvent, Thread, TypingEvent};
 use crate::gui::{GuiEvent, LocalHistoryRequest, WorkerCmd};
+use crate::store::ReminderItem;
 
 /// Wire protocol version spoken by this build.
 pub const PROTOCOL_V: u32 = 1;
@@ -357,6 +358,13 @@ pub enum WireEvent {
         msg_id: String,
         ts: i64,
     },
+    /// A vanish timer expired: these message ids now hold tombstones.
+    VanishExpired {
+        thread_id: String,
+        expired_ids: Vec<String>,
+    },
+    /// Message reminders that just came due (claimed by the worker tick).
+    ReminderDue(Vec<ReminderItem>),
     TypingEventsReceived(Vec<TypingEvent>),
     SeenEventsReceived(Vec<SeenEvent>),
     StatusUpdate(String),
@@ -563,6 +571,14 @@ impl WireEvent {
                 msg_id: msg_id.clone(),
                 ts: *ts,
             },
+            GuiEvent::VanishExpired {
+                thread_id,
+                expired_ids,
+            } => WireEvent::VanishExpired {
+                thread_id: thread_id.clone(),
+                expired_ids: expired_ids.clone(),
+            },
+            GuiEvent::ReminderDue(items) => WireEvent::ReminderDue(items.clone()),
             GuiEvent::TypingEventsReceived(events) => {
                 WireEvent::TypingEventsReceived(events.clone())
             }
@@ -649,7 +665,6 @@ impl WireEvent {
             | GuiEvent::QuoteSent { .. }
             | GuiEvent::Reacted { .. }
             | GuiEvent::ReactionEventsReceived(_)
-            | GuiEvent::VanishExpired { .. }
             | GuiEvent::VanishSettingChanged { .. }
             | GuiEvent::ForwardFinished { .. }
             | GuiEvent::ScreenshotCaptured { .. }
@@ -690,7 +705,6 @@ impl WireEvent {
             | GuiEvent::GroupNoteLoaded { .. }
             | GuiEvent::GroupNoteSaved { .. }
             | GuiEvent::GroupStatsReady { .. }
-            | GuiEvent::ReminderDue(_)
             | GuiEvent::ReminderListUpdated
             | GuiEvent::ScriptToast { .. }
             | GuiEvent::GroupLeft { .. }
@@ -857,6 +871,14 @@ impl WireEvent {
                 msg_id,
                 ts,
             },
+            WireEvent::VanishExpired {
+                thread_id,
+                expired_ids,
+            } => GuiEvent::VanishExpired {
+                thread_id,
+                expired_ids,
+            },
+            WireEvent::ReminderDue(items) => GuiEvent::ReminderDue(items),
             WireEvent::TypingEventsReceived(events) => GuiEvent::TypingEventsReceived(events),
             WireEvent::SeenEventsReceived(events) => GuiEvent::SeenEventsReceived(events),
             WireEvent::StatusUpdate(text) => GuiEvent::StatusUpdate(text),
@@ -933,6 +955,8 @@ impl WireEvent {
             | WireEvent::MessageEdited { .. }
             | WireEvent::MessageDeleted { .. }
             | WireEvent::MessageRecalled { .. }
+            | WireEvent::VanishExpired { .. }
+            | WireEvent::ReminderDue(_)
             | WireEvent::TypingEventsReceived(_)
             | WireEvent::SeenEventsReceived(_)
             | WireEvent::StatusUpdate(_)
@@ -1820,6 +1844,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vanish_and_reminder_events_survive_the_wire() {
+        let wire = WireEvent::from_gui_event(&GuiEvent::VanishExpired {
+            thread_id: "t1".to_string(),
+            expired_ids: vec!["m1".to_string(), "m2".to_string()],
+        })
+        .expect("VanishExpired crosses the wire");
+        match wire.into_gui_event() {
+            GuiEvent::VanishExpired {
+                thread_id,
+                expired_ids,
+            } => {
+                assert_eq!(thread_id, "t1");
+                assert_eq!(expired_ids, ["m1", "m2"]);
+            }
+            _ => panic!("expected VanishExpired back"),
+        }
+
+        let wire = WireEvent::from_gui_event(&GuiEvent::ReminderDue(vec![ReminderItem {
+            id: 7,
+            thread_id: "t1".to_string(),
+            msg_id: "m1".to_string(),
+            due_at: 1_700_000_000,
+            text_preview: "nhắc".to_string(),
+            created_at: 1_699_999_000,
+        }]))
+        .expect("ReminderDue crosses the wire");
+        match wire.into_gui_event() {
+            GuiEvent::ReminderDue(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].msg_id, "m1");
+            }
+            _ => panic!("expected ReminderDue back"),
+        }
+    }
+
     fn sample_thread(id: &str) -> Thread {
         Thread {
             id: id.to_string(),
@@ -1923,6 +1983,18 @@ mod tests {
                 msg_id: "m1".to_string(),
                 ts: 101,
             },
+            WireEvent::VanishExpired {
+                thread_id: "t1".to_string(),
+                expired_ids: vec!["m1".to_string(), "m2".to_string()],
+            },
+            WireEvent::ReminderDue(vec![ReminderItem {
+                id: 1,
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                due_at: 1_700_000_000,
+                text_preview: "nhắc lại".to_string(),
+                created_at: 1_699_999_000,
+            }]),
             WireEvent::TypingEventsReceived(vec![TypingEvent {
                 thread_id: "t1".to_string(),
                 uid: "u1".to_string(),
@@ -2050,7 +2122,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
@@ -2188,6 +2260,11 @@ mod tests {
             },
             WireEvent::StatusUpdate("x".to_string()),
             WireEvent::LoggedOut,
+            WireEvent::VanishExpired {
+                thread_id: "t1".to_string(),
+                expired_ids: vec![],
+            },
+            WireEvent::ReminderDue(vec![]),
         ] {
             assert_eq!(wire.account_epoch(), None, "epoch-less: {wire:?}");
         }
