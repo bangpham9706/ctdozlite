@@ -294,8 +294,10 @@ Cùng lời gọi qua JSON-RPC:
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"zalo_call_log_tail","arguments":{"limit":80,"tags":["SIG","STAT"]}}}
 ```
 
-`zalo_call_state` và các công cụ cần `CallBridge` chỉ trả dữ liệu thật khi MCP chạy trong
-tiến trình GUI/worker đang sở hữu phiên Zalo; chạy `--mcp` độc lập thì chúng báo "không khả dụng".
+Các công cụ thao tác cuộc gọi chỉ chạy khi MCP ở trong tiến trình GUI/worker đang sở hữu
+phiên Zalo; chạy `--mcp` độc lập thì chúng báo "không khả dụng". `zalo_call_state` không đọc
+được trạng thái thật: khi có `CallBridge` nó vẫn trả "chưa hỗ trợ" kèm `requested_api` (bridge
+chỉ có lệnh gửi đi, chưa có API đọc trạng thái), khi không có bridge thì báo "không khả dụng".
 Các công cụ đọc `voip.log` tìm tệp theo thư mục làm việc của tiến trình MCP (hoặc `ZALO_VOIP_LOG`).
 
 ---
