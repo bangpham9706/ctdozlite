@@ -3140,10 +3140,25 @@ enum CameraLane {
     Idle,
 }
 
+/// Outcome of asking a capture child to terminate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureKillOutcome {
+    /// The child was running and the termination request succeeded.
+    Killed,
+    /// A child was present but no termination was delivered: the operating
+    /// system refused the request, or the child had already exited.
+    Failed,
+    /// No child was eligible to kill: none was installed, or the ownership
+    /// guards refused because the owner is still live or the generation is stale.
+    NoChild,
+}
+
 /// Shared handle to the FFmpeg capture child of the current owner. The capture
 /// thread keeps its stdout reader and stores the child here, so the handover path
 /// can kill it while that thread is blocked in `stdout.read` (the kill closes the
-/// pipe and the read returns).
+/// pipe and the read returns). When the last handle drops, any child still
+/// installed is killed and reaped, so a panicking capture thread cannot leave
+/// an orphaned FFmpeg holding the camera; see the `Drop` impl below.
 #[derive(Debug, Clone, Default)]
 struct CameraCaptureProcess {
     child: Arc<Mutex<Option<std::process::Child>>>,
@@ -3164,18 +3179,24 @@ impl CameraCaptureProcess {
     }
 
     /// Kill the child without reaping it: its owner thread still calls `wait`.
-    /// Returns whether a child was running.
-    fn kill(&self) -> bool {
+    /// An already-exited child reports [`CaptureKillOutcome::Failed`], not a
+    /// successful kill; `try_wait` caches its exit status, so the owner's later
+    /// `wait` still returns that status.
+    fn kill(&self) -> CaptureKillOutcome {
         let mut guard = self
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_mut() {
-            Some(child) => {
-                let _ = child.kill();
-                true
-            }
-            None => false,
+        let Some(child) = guard.as_mut() else {
+            return CaptureKillOutcome::NoChild;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => CaptureKillOutcome::Failed,
+            Ok(None) => match child.kill() {
+                Ok(()) => CaptureKillOutcome::Killed,
+                Err(_) => CaptureKillOutcome::Failed,
+            },
+            Err(_) => CaptureKillOutcome::Failed,
         }
     }
 
@@ -3191,6 +3212,38 @@ impl CameraCaptureProcess {
             let _ = child.kill();
             child.wait().ok()
         })
+    }
+}
+
+/// Kill and reap the child when the last handle drops. Dropping a std `Child`
+/// alone does not terminate it, so a capture thread that panics after
+/// installing its child would otherwise leave FFmpeg running while ownership
+/// retires and a second capture spawns. The `take` below is the ownership
+/// point: whichever path takes the child out (here, `take_and_reap`, or
+/// `install` replacing it) is the only one that waits on it, so normal exits
+/// that already reaped leave `None` and this is a no-op, and the handover
+/// path, which only signals via `kill`, never races this reap. Only the last
+/// handle acts: while the capture thread or the ownership registry still
+/// holds a clone, dropping another handle leaves the child running. When the
+/// last drop is the registry clone inside `CameraOwnership::retire`, the
+/// ownership lock is already held and the child mutex is taken after it,
+/// matching the lock order `force_handover` already uses; the child mutex is
+/// released before `wait`, so no lock is held across the reap itself beyond
+/// the caller's ownership lock, and `wait` on a killed child returns promptly.
+impl Drop for CameraCaptureProcess {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.child) != 1 {
+            return;
+        }
+        let taken = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut child) = taken {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -3213,11 +3266,16 @@ struct CameraOwnership {
 
 impl CameraOwnership {
     /// Advance one loop's lane. `held` is the generation this loop owns, kept across
-    /// iterations; it is cleared when the loop loses camera capture.
+    /// iterations; it is cleared when the loop loses camera capture. A demoted
+    /// owner also has its capture child killed at once: it is already
+    /// releasing, and killing the child is what lets a capture thread blocked
+    /// in `stdout.read` observe the release instead of holding the camera
+    /// until a later owner's handover timeout.
     fn step(&mut self, held: &mut Option<u64>, owns_slot0: bool) -> CameraLane {
         if !owns_slot0 {
             if let Some(generation) = held.take() {
                 self.release(generation);
+                let _ = self.force_handover();
             }
             return CameraLane::Idle;
         }
@@ -3267,19 +3325,30 @@ impl CameraOwnership {
         }
     }
 
-    /// Kill the capture child of a stalled handover; true when a child was killed.
-    /// Only a released owner is killed: a still-live owner keeps its camera.
-    fn force_handover(&mut self) -> bool {
+    /// Kill the capture child of a stalled handover, reporting the outcome
+    /// faithfully. Only a released owner is killed: a still-live owner keeps
+    /// its camera, and a stale generation never matches the registered child.
+    fn force_handover(&mut self) -> CaptureKillOutcome {
         if !self.releasing {
-            return false;
+            return CaptureKillOutcome::NoChild;
         }
         let Some((generation, process)) = self.capture.as_ref() else {
-            return false;
+            return CaptureKillOutcome::NoChild;
         };
         if self.owner != Some(*generation) {
-            return false;
+            return CaptureKillOutcome::NoChild;
         }
         process.kill()
+    }
+
+    /// Release `generation` and immediately kill its capture child, so a
+    /// capture thread blocked in `stdout.read` wakes and retires instead of
+    /// holding the camera after its loop has ended. The guards in
+    /// [`Self::force_handover`] still apply: only this generation's child,
+    /// and only while it is the releasing owner, can be killed.
+    fn release_and_force_handover(&mut self, generation: u64) -> CaptureKillOutcome {
+        self.release(generation);
+        self.force_handover()
     }
 }
 
@@ -3307,8 +3376,8 @@ fn camera_register_capture(generation: u64, process: CameraCaptureProcess) {
         .register_capture(generation, process);
 }
 
-/// Kill the capture child of a stalled handover; true when a child was killed.
-fn camera_force_handover() -> bool {
+/// Kill the capture child of a stalled handover, reporting the outcome.
+fn camera_force_handover() -> CaptureKillOutcome {
     CAMERA_OWNERSHIP
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3359,7 +3428,10 @@ impl Drop for CameraCaptureLease {
 /// Loop-side camera ownership. Releases the lane when the media loop ends, on a
 /// normal return and on panic alike, so a dead loop never leaves the camera owned
 /// with no thread left to retire it. A generation whose capture thread was never
-/// spawned is retired outright.
+/// spawned is retired outright. A spawned generation is released and its
+/// capture child is killed at once, so a thread stalled in `stdout.read`
+/// wakes, reaps its child, and retires between calls instead of holding the
+/// camera until the next call's handover timeout.
 struct CameraLoopGuard {
     /// Generation this loop owns, kept across iterations.
     held: Option<u64>,
@@ -3404,7 +3476,7 @@ impl Drop for CameraLoopGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.spawned == Some(generation) {
-            state.release(generation);
+            let _ = state.release_and_force_handover(generation);
         } else {
             state.retire(generation);
         }
@@ -5114,16 +5186,18 @@ fn run_media_loop(
                 });
                 if since.elapsed() >= CAMERA_HANDOVER_TIMEOUT {
                     camera_handover_since = Some(std::time::Instant::now());
-                    let killed = camera_force_handover();
+                    let outcome = camera_force_handover();
                     crate::voip_log::line(
                         "VCAM",
                         format!(
                             "camera handover stalled {} ms; {}",
                             since.elapsed().as_millis(),
-                            if killed {
-                                "killed the previous capture child"
-                            } else {
-                                "no capture child to kill"
+                            match outcome {
+                                CaptureKillOutcome::Killed =>
+                                    "killed the previous capture child",
+                                CaptureKillOutcome::Failed =>
+                                    "failed to kill the previous capture child",
+                                CaptureKillOutcome::NoChild => "no capture child to kill",
                             }
                         ),
                     );
@@ -6866,14 +6940,16 @@ mod ingress_routing_tests {
         relay_token_decision, remote_video_texture_key, slot_generation_is_current,
         slot_owns_primary_resources, video_report_block, video_report_target,
         with_camera_capture_lease, CamAuSender, CameraCaptureProcess, CameraLane,
-        CameraLoopGuard, CameraOwnership, RelayTokenAction, RemoteVideoKey, RxStats,
-        CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
+        CameraLoopGuard, CameraOwnership, CaptureKillOutcome, RelayTokenAction,
+        RemoteVideoKey, RxStats, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES,
+        PEER_AUDIO_BRIDGE, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
 
     static INBOX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static CAMERA_OWNERSHIP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn locked_inbox() -> std::sync::MutexGuard<'static, ()> {
         let guard = INBOX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7242,6 +7318,31 @@ mod ingress_routing_tests {
         );
     }
 
+    #[cfg(unix)]
+    fn spawn_sleeping_capture() -> (CameraCaptureProcess, std::process::ChildStdout) {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let stdout = child.stdout.take().expect("stdout");
+        let process = CameraCaptureProcess::default();
+        process.install(child);
+        (process, stdout)
+    }
+
+    #[cfg(unix)]
+    fn capture_child_exited(process: &CameraCaptureProcess) -> bool {
+        let mut guard = process
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(
+            guard.as_mut().map(|child| child.try_wait()),
+            Some(Ok(Some(_)))
+        )
+    }
+
     #[test]
     fn retired_owner_drops_its_capture_handle() {
         let mut state = CameraOwnership::default();
@@ -7251,7 +7352,7 @@ mod ingress_routing_tests {
         assert!(state.capture.is_some());
         state.retire(1);
         assert!(state.capture.is_none());
-        assert!(!state.force_handover());
+        assert_eq!(state.force_handover(), CaptureKillOutcome::NoChild);
     }
 
     #[cfg(unix)]
@@ -7270,12 +7371,17 @@ mod ingress_routing_tests {
         let mut held = None;
         assert_eq!(state.step(&mut held, true), CameraLane::Mine(1));
         state.register_capture(1, process.clone());
-        assert!(
-            !state.force_handover(),
+        assert_eq!(
+            state.force_handover(),
+            CaptureKillOutcome::NoChild,
             "a live owner keeps its capture child"
         );
         state.release(1);
-        assert!(state.force_handover(), "a stalled handover kills the child");
+        assert_eq!(
+            state.force_handover(),
+            CaptureKillOutcome::Killed,
+            "a stalled handover kills the child"
+        );
         let mut buf = [0u8; 16];
         assert_eq!(
             stdout.read(&mut buf).expect("read after kill"),
@@ -7285,8 +7391,174 @@ mod ingress_routing_tests {
         process.take_and_reap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_last_capture_handle_kills_the_child() {
+        use std::io::Read;
+        let (process, mut stdout) = spawn_sleeping_capture();
+        drop(process);
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).expect("read after drop"),
+            0,
+            "dropping the last handle kills the child and closes its pipe"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_the_last_capture_handle_reaps_the_child() {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let process = CameraCaptureProcess::default();
+        process.install(child);
+        drop(process);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "dropping the last handle reaps the killed child"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_clone_does_not_kill_the_child_while_a_handle_lives() {
+        use std::io::Read;
+        let (process, mut stdout) = spawn_sleeping_capture();
+        let survivor = process.clone();
+        drop(process);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                !capture_child_exited(&survivor),
+                "dropping a non-last clone must not kill the child"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            survivor.kill(),
+            CaptureKillOutcome::Killed,
+            "the child was still running under the surviving handle"
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).expect("read after kill"),
+            0,
+            "the killed child closes the pipe the capture thread is blocked on"
+        );
+        survivor.take_and_reap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_kill_outcome_reports_no_child_killed_and_failed() {
+        let process = CameraCaptureProcess::default();
+        assert_eq!(process.kill(), CaptureKillOutcome::NoChild);
+        let (process, _stdout) = spawn_sleeping_capture();
+        assert_eq!(process.kill(), CaptureKillOutcome::Killed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !capture_child_exited(&process) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the killed child did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            process.kill(),
+            CaptureKillOutcome::Failed,
+            "an already-exited child is not a successful kill"
+        );
+        process.take_and_reap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn releasing_the_owner_force_kills_its_stalled_child() {
+        use std::io::Read;
+        let (process, mut stdout) = spawn_sleeping_capture();
+        let mut state = CameraOwnership::default();
+        let mut held = None;
+        assert_eq!(state.step(&mut held, true), CameraLane::Mine(1));
+        state.register_capture(1, process.clone());
+        assert_eq!(
+            state.force_handover(),
+            CaptureKillOutcome::NoChild,
+            "a still-live owner keeps its capture child"
+        );
+        assert_eq!(
+            state.release_and_force_handover(1),
+            CaptureKillOutcome::Killed,
+            "releasing the owner kills its stalled child"
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).expect("read after release"),
+            0,
+            "the killed child closes the pipe the capture thread is blocked on"
+        );
+        process.take_and_reap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn demoting_the_owner_kills_its_stalled_child() {
+        use std::io::Read;
+        let (process, mut stdout) = spawn_sleeping_capture();
+        let mut state = CameraOwnership::default();
+        let mut held = None;
+        assert_eq!(state.step(&mut held, true), CameraLane::Mine(1));
+        state.register_capture(1, process.clone());
+        assert_eq!(state.step(&mut held, false), CameraLane::Idle);
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).expect("read after demote"),
+            0,
+            "demoting a releasing owner kills its stalled child"
+        );
+        process.take_and_reap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_guard_drop_force_kills_the_released_capture_child() {
+        use std::io::Read;
+        let _ownership_lock = CAMERA_OWNERSHIP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (process, mut stdout) = spawn_sleeping_capture();
+        let mut guard = CameraLoopGuard::new();
+        let generation = match guard.step(true) {
+            CameraLane::Mine(generation) => generation,
+            lane => panic!("expected the camera lane, got {lane:?}"),
+        };
+        guard.mark_spawned(generation);
+        super::camera_register_capture(generation, process.clone());
+        drop(guard);
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).expect("read after guard drop"),
+            0,
+            "guard drop kills the released owner's stalled child between calls"
+        );
+        process.take_and_reap();
+        let mut state = CAMERA_OWNERSHIP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.owner, Some(generation));
+        assert!(state.releasing);
+        state.retire(generation);
+        assert_eq!(state.owner, None);
+    }
+
     #[test]
     fn loop_guard_frees_the_camera_when_the_loop_unwinds() {
+        let _ownership_lock = CAMERA_OWNERSHIP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut guard = CameraLoopGuard::new();
         let generation = match guard.step(true) {
             CameraLane::Mine(generation) => generation,
