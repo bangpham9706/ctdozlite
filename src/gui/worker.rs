@@ -3966,15 +3966,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 (crate::login::unix_now() * 1000) as i64;
                                             for voip_ev in
                                                 crate::call::extract_voip_controls(data_node)
-                                                    .into_iter()
-                                                    .filter(|ev| {
-                                                        crate::call::voip_invite_is_fresh(
-                                                            ev,
-                                                            voip_now_ms,
-                                                        )
-                                                    })
                                             {
-                                                cb.handle_control_event(voip_ev);
+                                                match crate::call::classify_ws_voip_control(
+                                                    &voip_ev,
+                                                    voip_now_ms,
+                                                ) {
+                                                    crate::call::WsVoipFreshness::Fresh => {
+                                                        cb.handle_control_event(voip_ev);
+                                                    }
+                                                    crate::call::WsVoipFreshness::MissingTs => {
+                                                        crate::call::trace_line(
+                                                            "WS_INVITE",
+                                                            format!(
+                                                                "passing ts-less invite act={}",
+                                                                voip_ev
+                                                                    .get("act")
+                                                                    .and_then(|v| v.as_str())
+                                                                    .unwrap_or("")
+                                                            ),
+                                                        );
+                                                        cb.handle_control_event(voip_ev);
+                                                    }
+                                                    crate::call::WsVoipFreshness::Stale => {}
+                                                }
                                             }
                                             crate::chat::dispatch_file_done_controls(data_node);
                                             let mute_evs = crate::chat::extract_mute_controls(
