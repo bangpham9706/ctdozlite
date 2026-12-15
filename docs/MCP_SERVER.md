@@ -107,24 +107,43 @@ ctdozlite --data-dir ~/.local/share/ctdozlite --api-port 17890 --api-only
 
 - **Xác thực Bearer Token:** mọi endpoint HTTP yêu cầu
   `Authorization: Bearer <token>`; thiếu hoặc sai trả `401 Unauthorized`. Token đọc từ
-  `CTDOZLITE_API_TOKEN` và không bao giờ được ghi log.
-- **Streamable HTTP & SSE:** `POST /mcp` (và `POST /api/v1/mcp`) nhận JSON-RPC 2.0;
-  `GET /mcp` mở luồng Server-Sent Events cho sự kiện trực tiếp; `DELETE /mcp` thu hồi phiên.
+  `CTDOZLITE_API_TOKEN` và không bao giờ được ghi log. Kiểm tra Bearer chạy trước cả
+  preflight `OPTIONS`: request `OPTIONS` thiếu/sai token cũng trả `401`, chỉ preflight
+  có Bearer hợp lệ mới trả `204`.
+- **Streamable HTTP & SSE — bắt tay phiên (`Mcp-Session-Id`):**
+  1. Gửi `POST /mcp` (hoặc `POST /api/v1/mcp`) với một yêu cầu `initialize` mà chưa cần
+     header phiên; máy chủ trả kết quả `initialize` kèm header phản hồi
+     `Mcp-Session-Id` — client phải lưu giá trị này.
+  2. Mọi `POST /mcp` không phải `initialize` sau đó phải gửi
+     `Mcp-Session-Id: <giá trị đã lưu>`; thiếu header ở bước này trả `400`, phiên không
+     tồn tại/đã bị thu hồi trả `404`.
+  3. `GET /mcp` với cùng header mở luồng Server-Sent Events cho sự kiện trực tiếp;
+     `GET /api/v1/mcp/events` là alias tương đương của luồng này. Thiếu header trả
+     `400`, phiên không tồn tại trả `404`.
+  4. `DELETE /mcp` (hoặc `DELETE /api/v1/mcp`) với cùng header sẽ thu hồi phiên và đóng
+     luồng SSE; thiếu header trả `400`, phiên không tồn tại trả `404`.
 - **Read-only:** khi bật `--mcp-read-only`, mọi công cụ ghi (gửi tin, đồng bộ, hẹn giờ,
   auto-reply, quyền riêng tư, xóa/thu hồi) và các thao tác ghi qua REST đều bị từ chối.
+- **Phạm vi theo hội thoại qua REST:** ở bound mode (`--thread`), các route auto-reply
+  (`GET|POST|DELETE /api/v1/autoreply`) và `GET /api/v1/export` bị từ chối vì là dữ liệu
+  toàn cục; danh sách lịch hẹn và kết quả export được lọc theo thread được phép. Hủy một
+  lịch hẹn chỉ thành công khi lịch hẹn đó thuộc thread được phép.
 - **REST API cục bộ (`/api/v1/*`):** bảng route ổn định của bản này:
 
   | Phương thức & đường dẫn | Chức năng |
   | :--- | :--- |
-  | `GET /health`, `GET /api/v1/status` | Trạng thái phiên đăng nhập và thống kê dữ liệu cục bộ |
+  | `GET /health`, `GET /api/v1/health` (alias), `GET /api/v1/status` | Trạng thái phiên đăng nhập và thống kê dữ liệu cục bộ |
   | `GET /api/v1/threads` | Danh sách hội thoại (hỗ trợ `?limit=`) |
   | `GET /api/v1/threads/{id}/messages` | Tin nhắn của hội thoại (mặc định `limit=100`) |
   | `GET /api/v1/search?q=...` | Tìm kiếm tin nhắn trong lịch sử cục bộ |
-  | `POST /api/v1/messages/send` | Gửi tin nhắn |
-  | `POST /api/v1/messages/schedule` | Hẹn giờ gửi tin nhắn |
+  | `GET /api/v1/attachments` | Liệt kê đính kèm đã lưu (`thread_id`, `kind`, `limit`, `offset`) |
+  | `GET /api/v1/events` | Sự kiện đã đệm trong event bus (`?since_cursor=`, `?limit=`) |
+  | `POST /api/v1/messages/send` (alias `POST /api/v1/send`) | Gửi tin nhắn |
+  | `POST /api/v1/messages/schedule` (alias `POST /api/v1/schedule`) | Hẹn giờ gửi tin nhắn |
   | `GET /api/v1/scheduled` | Danh sách tin nhắn đang chờ (`?thread_id=`) |
-  | `DELETE /api/v1/scheduled/{id}` | Hủy một tin nhắn hẹn giờ |
+  | `DELETE /api/v1/scheduled/{id}` | Hủy một tin nhắn hẹn giờ (thao tác ghi) |
   | `GET /api/v1/autoreply` · `POST /api/v1/autoreply` | Đọc / ghi quy tắc auto-reply |
+  | `DELETE /api/v1/autoreply` | Xóa toàn bộ quy tắc auto-reply (thao tác ghi) |
   | `GET /api/v1/export` | Xuất dữ liệu tài khoản (threads, lịch hẹn, auto-reply) |
   | `POST /api/v1/mcp` | JSON-RPC 2.0 qua HTTP (cùng giao thức với stdio) |
 
@@ -172,45 +191,130 @@ Ghi chú an toàn:
 | `zalo_privacy` | Xem/bật/tắt quyền LLM đọc ảnh/file của một hội thoại (`action`, `thread_id`) |
 | `zalo_configure_autoreply` | Xem/thêm/xóa quy tắc auto-reply (`action`, `keyword`, `reply_text`, `match_mode`) |
 
-### Các nhóm công cụ được mở rộng
+### Các công cụ mở rộng (18)
 
-Bản port bổ sung thêm công cụ theo các nhóm sau (transport, tools và runtime hợp nhất):
+| Tool | Mô tả |
+| :--- | :--- |
+| `zalo_list_friends` | Liệt kê bạn bè Zalo (lọc theo tên/ID, tùy chọn làm mới từ máy chủ) |
+| `zalo_list_groups` | Liệt kê nhóm chat đang tham gia |
+| `zalo_get_group_info` | Thông tin một nhóm: tên, trưởng/phó nhóm, số thành viên, danh sách UID |
+| `zalo_find_user_by_phone` | Tìm tài khoản Zalo theo số điện thoại |
+| `zalo_get_user_status` | Trạng thái kết bạn và hoạt động gần đây của một người dùng |
+| `zalo_manage_friend` | Gửi/chấp nhận/từ chối/hủy lời mời kết bạn |
+| `zalo_sync_messages` | Đồng bộ tin nhắn mới nhất (hoặc sâu hơn cho một hội thoại) từ máy chủ vào SQLite |
+| `zalo_manage_thread` | Ghim, tắt/bật thông báo, ẩn/hiện, đánh dấu đã xem/chưa đọc, đang nhập, xóa lịch sử hội thoại |
+| `zalo_forward_message` | Chuyển tiếp một tin nhắn/nhãn dán đã lưu sang hội thoại khác |
+| `zalo_react_message` | Thả cảm xúc vào một tin nhắn |
+| `zalo_recall_message` | Thu hồi tin nhắn đã gửi cho mọi người |
+| `zalo_delete_message` | Xóa tin nhắn (trên máy chủ Zalo và/hoặc SQLite cục bộ) |
+| `zalo_search_stickers` | Tìm nhãn dán theo từ khóa tiếng Việt/Anh/emoji |
+| `zalo_send_sticker` | Gửi một nhãn dán tới người dùng hoặc nhóm |
+| `zalo_send_file` | Gửi ảnh/video/tập tin từ đường dẫn cục bộ đã cấu hình hoặc dữ liệu base64 |
+| `zalo_list_attachments` | Liệt kê ảnh, tập tin, video, tin thoại và liên kết trong lịch sử đã lưu |
+| `zalo_download_file` | Tải đính kèm về thư mục sandbox đã cấu hình (tùy chọn trả khối ảnh MCP/base64) |
+| `zalo_manage_scheduled` | Xem danh sách hoặc hủy tin nhắn đang chờ gửi theo lịch hẹn |
 
-- **Hội thoại / tin nhắn / danh bạ / tìm kiếm / tệp / đính kèm / quyền riêng tư / hẹn giờ**:
-  mở rộng danh mục trên nền các API `chat`, `store`, `scheduler`, `media`, `session` hiện có.
-- **Gọi thoại / video (headless)**: thao tác qua `CallBridge` của tiến trình chủ sở hữu; khi
-  không có bridge (ví dụ tiến trình `--mcp` độc lập) công cụ trả lỗi tiếng Việt "không khả dụng",
-  không bao giờ giả lập thành công và không mở cửa sổ GUI.
-- **Sự kiện trực tiếp**: đẩy sự kiện theo cơ chế SSE/event bus cho client đang kết nối.
+### Công cụ gọi thoại/video (7)
+
+Thao tác qua `CallBridge` của tiến trình chủ sở hữu; khi không có bridge (ví dụ tiến trình
+`--mcp` độc lập) công cụ trả lỗi tiếng Việt "không khả dụng", không bao giờ giả lập thành
+công và không mở cửa sổ GUI. Riêng `zalo_call_audio` và `zalo_call_virtual_media` là stub
+chưa hỗ trợ: chúng trả lỗi "chưa hỗ trợ" ngay cả khi tiến trình có `CallBridge`, vì chưa có
+API điều khiển âm thanh/nguồn media ảo tương ứng trên bridge.
+
+| Tool | Mô tả |
+| :--- | :--- |
+| `zalo_call_make` | Bắt đầu cuộc gọi thoại/video tới một người hoặc nhóm |
+| `zalo_call_answer` | Chấp nhận hoặc từ chối cuộc gọi đến |
+| `zalo_call_media` | Bật/tắt micro và camera trong cuộc gọi đang diễn ra |
+| `zalo_call_invite` | Mời thêm thành viên vào cuộc gọi nhóm |
+| `zalo_call_end` | Kết thúc hoặc hủy cuộc gọi hiện tại |
+| `zalo_call_audio` | Phát/thu âm thanh cuộc gọi (chưa hỗ trợ — thiếu API CallBridge âm thanh) |
+| `zalo_call_virtual_media` | Nguồn camera/micro ảo (chưa hỗ trợ — thiếu API CallBridge media ảo) |
+
+### Công cụ phiên và sự kiện (bổ sung khi hợp nhất lane runtime)
+
+Nhóm này được lane runtime bổ sung vào cùng danh mục `tools/list` (tổng danh mục sau hợp
+nhất là 39 công cụ: 8 legacy + 18 mở rộng + 7 gọi + 6 phiên/sự kiện):
+
+| Tool | Mô tả |
+| :--- | :--- |
+| `zalo_validate_session` | Kiểm tra phiên Zalo còn hợp lệ hay đã hết hạn, không gửi tin nhắn |
+| `zalo_login_qr` | Bắt đầu/lấy trạng thái luồng đăng nhập QR của tiến trình MCP độc lập |
+| `zalo_accounts` | Liệt kê/chuyển tài khoản đã lưu của tiến trình chủ sở hữu |
+| `zalo_get_events` | Đọc các sự kiện đã đệm trong event bus theo `since_cursor`/`limit` |
+| `zalo_wait_for_events` | Chờ tối đa timeout để có sự kiện mới rồi trả về cùng lúc |
 
 Mọi công cụ thay đổi dữ liệu đều tuân theo `--mcp-read-only`; công cụ theo hội thoại tuân theo
-`--thread`; truy cập SQLite đi qua kiểm tra chủ sở hữu profile của tài khoản.
+`--thread`; truy cập SQLite đi qua kiểm tra chủ sở hữu profile của tài khoản. Các sự kiện
+đọc qua `zalo_get_events`/`zalo_wait_for_events` và luồng SSE chỉ gồm sự kiện tiến trình chủ
+đã phát vào event bus (ví dụ cập nhật cuộc gọi, lịch hẹn, auto-reply từ các thao tác MCP/REST
+trực tiếp); sự kiện tin nhắn đến trực tiếp từ đồng bộ nền chưa khả dụng trên bản này (xem
+mục 7) — các công cụ chỉ trả dữ liệu đã có tại thời điểm gọi, không hứa thông báo tức thời.
 
 ---
 
-## 6. MCP Resources
+## 6. MCP Resources, Templates, Prompts và Logging
 
-Các tài nguyên tĩnh ổn định (`resources/list`, `resources/read`):
+Các tài nguyên tĩnh ổn định (`resources/list`, `resources/read`) — đủ 5 URI:
 
 | URI | Nội dung |
 | :--- | :--- |
 | `zalo://threads` | Danh sách hội thoại đã lưu (mảng JSON; rỗng khi chưa có dữ liệu) |
 | `zalo://scheduled` | Tin nhắn hẹn giờ đang chờ |
-| `zalo://autoreply` | Quy tắc tự động trả lời hiện tại |
+| `zalo://autoreply` | Quy tắc tự động trả lời hiện tại (file theo tài khoản, nối tiếp `./autoreply_rules.json` khi file tài khoản chưa có; bị từ chối ở bound mode) |
+| `zalo://status` | Trạng thái đăng nhập, thống kê SQLite và lịch hẹn chờ (như `zalo_status`) |
+| `zalo://inbox/events` | Sự kiện mới nhất trong event bus (`latest_cursor`, `count`, mảng `events` đã lọc theo phạm vi thread) |
 
-URI không xác định trả nội dung lỗi dạng văn bản thay vì làm sập server.
+URI không xác định trả nội dung lỗi dạng văn bản `{"error":"Unknown resource URI: <uri>"}`
+thay vì làm sập server.
+
+**Resource templates** (`resources/templates/list`) — cả hai template đều đọc được thật:
+
+| Template | Nội dung |
+| :--- | :--- |
+| `zalo://threads/{thread_id}/messages` | Tin nhắn gần nhất của hội thoại từ SQLite (`?limit=`, `?is_group=`) |
+| `zalo://threads/{thread_id}/attachments` | Đính kèm của hội thoại qua cùng seam liệt kê với `zalo_list_attachments` (`?limit=`, `?is_group=`) |
+
+**Prompts** (`prompts/list`, `prompts/get`) — 4 prompt:
+
+- `zalo_summarize_thread`: tóm tắt nội dung, quyết định và việc cần làm của một hội thoại.
+- `zalo_draft_reply`: soạn thảo phương án trả lời theo ngữ cảnh và giọng điệu mong muốn.
+- `zalo_search_and_answer`: tìm kiếm lịch sử theo khóa rồi tổng hợp câu trả lời kèm nguồn.
+- `zalo_triage_unread`: phân loại mức ưu tiên các hội thoại chưa đọc/gần đây.
+
+**Đăng ký nhận cập nhật & logging:** `initialize` quảng bá `resources.subscribe: true`;
+`resources/subscribe`/`resources/unsubscribe` nhận các URI tĩnh trên và template theo
+thread (URI ngoài phạm vi bound/allow hoặc `zalo://autoreply` ở bound mode bị từ chối),
+luồng SSE phát `notifications/resources/updated` khi dữ liệu liên quan đổi.
+`logging/setLevel` đặt mức log (`debug`, `info`, `notice`, `warning`, `error`, `critical`,
+`alert`, `emergency`) cho các notification log trên luồng SSE.
 
 ---
 
 ## 7. Giao thức JSON-RPC 2.0
 
 - `initialize` trả `protocolVersion: "2024-11-05"`, `serverInfo.name: "ctdozlite-mcp"` và
-  capabilities `tools`/`resources` (`listChanged: false`).
+  capabilities `tools`, `resources` (`subscribe: true`, `listChanged: false`), `prompts`
+  (`listChanged: false`) và `logging`.
 - `ping` trả `{}`.
-- Notification (không có `id`) không bao giờ nhận phản hồi.
-- Lỗi JSON đầu vào trả `-32700`; phương thức không hỗ trợ trả `-32601`.
+- Notification không bao giờ nhận phản hồi: một thông điệp là notification khi không có
+  `id`, hoặc khi `method` bắt đầu bằng `notifications/` (kể cả khi có `id`/`id: null`).
+- Lỗi JSON đầu vào trả `-32700`; phương thức không hỗ trợ trả `-32601`; tham số không hợp
+  lệ trả `-32602`; truy cập hồ sơ SQLite của tài khoản khác/chưa đăng nhập trả `-32000`.
+- **App Lock:** khi ứng dụng đang khóa bằng PIN, `tools/call`, `resources/read`,
+  `resources/subscribe` và `prompts/get` trả lỗi `-32001` (luồng SSE qua HTTP cũng bị
+  đóng/từ chối khởi tạo khi đang khóa).
 - Kết quả `tools/call` giữ envelope cũ: `result.isError` (boolean) + `result.content[]`
   (`type: "text"`, nội dung JSON).
+- **Sự kiện trực tiếp có giới hạn trên bản này:** các điểm cuối sự kiện
+  (`GET /api/v1/events`, luồng SSE `/mcp`, `zalo_get_events`/`zalo_wait_for_events` sau khi
+  hợp nhất) chỉ phát các sự kiện tiến trình chủ đã phát vào event bus — ví dụ cập nhật
+  cuộc gọi và thay đổi lịch hẹn/auto-reply do thao tác MCP/REST trực tiếp. Sự kiện tin
+  nhắn đến theo thời gian thực chưa chạy được vì các API đồng bộ nền cơ sở (WebSocket/
+  polling push vào event bus) chưa có trên bản này; các lệnh gọi công cụ trực tiếp vẫn
+  trả lời bình thường. Tài liệu này không hứa khả năng thông báo tin nhắn tức thời cho
+  tới khi đồng bộ nền sẵn sàng.
 
 Ví dụ gọi `zalo_status`:
 

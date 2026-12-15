@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use zalo_rust::api_mcp::{
-    handle_mcp_request, handle_rest_request, match_autoreply_rule, save_autoreply_rules,
-    AutoReplyRule,
+    handle_mcp_request, handle_rest_request, handle_rest_request_with_runtime,
+    match_autoreply_rule, save_autoreply_rules, AutoReplyRule, McpConfig, McpRuntime,
 };
 use zalo_rust::session::Session;
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
@@ -250,6 +250,7 @@ async fn mcp_tools_list_keeps_the_legacy_catalog() {
 async fn mcp_resources_list_and_read_serve_static_uris() {
     let dir = tempfile::tempdir().unwrap();
     let db = temp_db(&dir);
+    seed_store(&db);
     let session = test_session();
 
     let (status, _) = handle_rest_request(
@@ -280,7 +281,13 @@ async fn mcp_resources_list_and_read_serve_static_uris() {
         .iter()
         .filter_map(|resource| resource["uri"].as_str())
         .collect();
-    for uri in ["zalo://threads", "zalo://scheduled", "zalo://autoreply"] {
+    for uri in [
+        "zalo://threads",
+        "zalo://scheduled",
+        "zalo://autoreply",
+        "zalo://status",
+        "zalo://inbox/events",
+    ] {
         assert!(uris.contains(&uri), "{uri} must stay listed");
     }
 
@@ -315,7 +322,39 @@ async fn mcp_resources_list_and_read_serve_static_uris() {
     .await;
     let text = threads["result"]["contents"][0]["text"].as_str().unwrap();
     let parsed: Value = serde_json::from_str(text).unwrap();
-    assert!(parsed.as_array().unwrap().is_empty());
+    let thread_rows = parsed.as_array().unwrap();
+    assert!(
+        !thread_rows.is_empty(),
+        "seeded threads must appear in zalo://threads"
+    );
+    let thread_ids: Vec<&str> = thread_rows
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(thread_ids.contains(&"u1"), "u1 missing from {thread_ids:?}");
+    assert!(thread_ids.contains(&"u2"), "u2 missing from {thread_ids:?}");
+
+    let attachments = call_mcp(
+        &session,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 70,
+            "method": "resources/read",
+            "params": { "uri": "zalo://threads/u1/attachments" }
+        }),
+        &db,
+    )
+    .await;
+    let text = attachments["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["thread_id"], "u1");
+    assert!(
+        parsed["count"].as_u64().unwrap_or(0) >= 1,
+        "seeded file attachment must be listed: {parsed}"
+    );
+    assert_eq!(parsed["attachments"][0]["attachment"]["kind"], "file");
 
     let unknown = call_mcp(
         &session,
@@ -329,7 +368,10 @@ async fn mcp_resources_list_and_read_serve_static_uris() {
     )
     .await;
     let text = unknown["result"]["contents"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Unknown resource URI"));
+    assert_eq!(
+        text,
+        "{\"error\":\"Unknown resource URI: zalo://khong-ton-tai\"}"
+    );
 }
 
 #[tokio::test]
@@ -523,4 +565,154 @@ async fn rest_unknown_route_lists_available_endpoints() {
     let endpoints = body["available_endpoints"].as_array().unwrap();
     assert!(endpoints.iter().any(|e| e.as_str() == Some("POST /api/v1/mcp")));
     assert!(endpoints.iter().any(|e| e.as_str() == Some("GET /api/v1/status")));
+}
+
+#[tokio::test]
+async fn list_threads_limit_one_is_honored_by_tool_and_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = temp_db(&dir);
+    seed_store(&db);
+    let session = test_session();
+
+    let tool = call_mcp(
+        &session,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_list_threads",
+                "arguments": { "limit": 1 }
+            }
+        }),
+        &db,
+    )
+    .await;
+    assert_eq!(tool["result"]["isError"], false);
+    let payload: Value =
+        serde_json::from_str(tool["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload["threads"].as_array().unwrap().len(),
+        1,
+        "tool limit=1 must return exactly one thread"
+    );
+
+    let (status, body) =
+        handle_rest_request(&session, "GET", "/api/v1/threads?limit=1", "", &db).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["threads"].as_array().unwrap().len(),
+        1,
+        "REST ?limit=1 must return exactly one thread"
+    );
+}
+
+#[tokio::test]
+async fn bound_rest_denies_global_routes_and_scopes_scheduled() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = temp_db(&dir);
+    seed_store(&db);
+    let session = test_session();
+
+    let (status, first) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/schedule",
+        &json!({ "to_id": "u1", "text": "Việc của u1", "when": "+15m" }).to_string(),
+        &db,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let own_id = first["scheduled"]["id"].as_i64().unwrap();
+
+    let (status, second) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/schedule",
+        &json!({ "to_id": "u2", "text": "Việc của u2", "when": "+15m" }).to_string(),
+        &db,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let foreign_id = second["scheduled"]["id"].as_i64().unwrap();
+
+    let runtime = McpRuntime::new(
+        Arc::clone(&session),
+        db.clone(),
+        McpConfig {
+            bound_thread: Some("u1".into()),
+            ..McpConfig::default()
+        },
+    );
+
+    let (status, body) =
+        handle_rest_request_with_runtime(&runtime, "GET", "/api/v1/scheduled", "").await;
+    assert_eq!(status, 200);
+    let scheduled = body["scheduled"].as_array().unwrap();
+    assert_eq!(
+        scheduled.len(),
+        1,
+        "bound list must only contain u1: {body}"
+    );
+    assert_eq!(scheduled[0]["thread_id"], "u1");
+
+    let (status, body) = handle_rest_request_with_runtime(
+        &runtime,
+        "DELETE",
+        &format!("/api/v1/scheduled/{foreign_id}"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "foreign scheduled cancel must be denied: {body}"
+    );
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("wrong_thread"));
+
+    let (status, body) = handle_rest_request(&session, "GET", "/api/v1/scheduled", "", &db).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["scheduled"].as_array().unwrap().len(),
+        2,
+        "denied cancel must not delete the foreign scheduled message"
+    );
+
+    let (status, body) = handle_rest_request_with_runtime(
+        &runtime,
+        "DELETE",
+        &format!("/api/v1/scheduled/{own_id}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "own scheduled cancel must succeed: {body}");
+    assert_eq!(body["cancelled"], true);
+
+    for (method, path, payload) in [
+        ("GET", "/api/v1/autoreply", ""),
+        ("POST", "/api/v1/autoreply", "{\"rules\":[]}"),
+        ("DELETE", "/api/v1/autoreply", ""),
+        ("GET", "/api/v1/export", ""),
+    ] {
+        let (status, body) =
+            handle_rest_request_with_runtime(&runtime, method, path, payload).await;
+        assert_eq!(status, 403, "{method} {path} must be denied in bound mode");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("wrong_thread"),
+            "{method} {path} denial must name wrong_thread: {body}"
+        );
+        assert!(
+            body.get("threads").is_none(),
+            "{method} {path} must not leak export data"
+        );
+        assert!(
+            body.get("rules").is_none(),
+            "{method} {path} must not leak rules"
+        );
+    }
 }

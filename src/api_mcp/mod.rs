@@ -79,11 +79,10 @@ pub async fn handle_mcp_request_bound(
     db_path: &str,
     bound: &BoundThread,
 ) -> Option<Value> {
-    let cfg = McpConfig {
-        bound_thread: bound.clone(),
-        single_request: true,
-        ..McpConfig::default()
-    };
+    let args: Vec<String> = std::env::args().collect();
+    let mut cfg = McpConfig::from_cli_and_env(&args).unwrap_or_default();
+    cfg.single_request = true;
+    cfg.bound_thread = bound.clone();
     let runtime = McpRuntime::new(Arc::clone(session), db_path.to_string(), cfg);
     let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     protocol::handle_mcp_message(&runtime, req).await
@@ -97,10 +96,9 @@ pub async fn handle_rest_request(
     body: &str,
     db_path: &str,
 ) -> (u16, Value) {
-    let cfg = McpConfig {
-        single_request: true,
-        ..McpConfig::default()
-    };
+    let args: Vec<String> = std::env::args().collect();
+    let mut cfg = McpConfig::from_cli_and_env(&args).unwrap_or_default();
+    cfg.single_request = true;
     let runtime = McpRuntime::new(Arc::clone(session), db_path.to_string(), cfg);
     let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     transport::handle_rest_request_with_runtime(&runtime, method, path_and_query, body).await
@@ -129,9 +127,12 @@ pub async fn run_mcp_stdio_server_bound(
     if bound.is_some() {
         cfg.bound_thread = bound;
     }
+    let enable_background_sync = cfg.enable_background_sync;
     let runtime = McpRuntime::new(session, db_path.to_string(), cfg);
     let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
-    runtime.start_background_workers();
+    if enable_background_sync {
+        runtime.start_background_workers();
+    }
     transport::run_mcp_stdio_server_with_runtime(runtime).await
 }
 

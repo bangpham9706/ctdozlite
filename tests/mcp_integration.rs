@@ -16,6 +16,29 @@ use zalo_rust::session::Session;
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
 use zalo_rust::thread_script;
 
+/// Restores an environment variable when dropped, including on test panic.
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Output {
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -217,6 +240,25 @@ fn stdio_binary_emits_only_valid_jsonrpc_when_started_in_dev_mode() {
     assert_eq!(payload["app"], "ctdozlite");
 }
 
+fn assert_read_only_denials(output: &Output) {
+    assert!(
+        output.status.success(),
+        "stdio session must exit successfully"
+    );
+    let responses = parse_stdout_responses(output);
+    assert_eq!(response_with_id(&responses, 1)["result"]["isError"], false);
+    assert_eq!(
+        response_with_id(&responses, 2)["result"]["isError"],
+        true,
+        "zalo_schedule_message must be denied in read-only mode"
+    );
+    assert_eq!(
+        response_with_id(&responses, 3)["result"]["isError"],
+        true,
+        "zalo_configure_autoreply must be denied in read-only mode"
+    );
+}
+
 #[test]
 fn stdio_read_only_denies_mutating_tools_but_allows_status() {
     let requests = [
@@ -234,24 +276,15 @@ fn stdio_read_only_denies_mutating_tools_but_allows_status() {
     assert_eq!(response_with_id(&normal, 2)["result"]["isError"], false);
     assert_eq!(response_with_id(&normal, 3)["result"]["isError"], false);
 
-    let read_only = run_stdio_session(
+    let flag_only = run_stdio_session(
         &["--mcp-read-only"],
-        &[("CTDOZLITE_MCP_READ_ONLY", "1")],
+        &[("CTDOZLITE_MCP_READ_ONLY", "")],
         &requests,
     );
-    assert!(read_only.status.success());
-    let read_only = parse_stdout_responses(&read_only);
-    assert_eq!(response_with_id(&read_only, 1)["result"]["isError"], false);
-    assert_eq!(
-        response_with_id(&read_only, 2)["result"]["isError"],
-        true,
-        "zalo_schedule_message must be denied in read-only mode"
-    );
-    assert_eq!(
-        response_with_id(&read_only, 3)["result"]["isError"],
-        true,
-        "zalo_configure_autoreply must be denied in read-only mode"
-    );
+    assert_read_only_denials(&flag_only);
+
+    let env_only = run_stdio_session(&[], &[("CTDOZLITE_MCP_READ_ONLY", "1")], &requests);
+    assert_read_only_denials(&env_only);
 }
 
 #[tokio::test]
@@ -485,7 +518,7 @@ async fn bound_mode_blocks_autoreply_tool() {
 #[tokio::test]
 async fn http_server_requires_bearer_token_before_dispatch() {
     let token = "test-token-not-a-secret";
-    std::env::set_var("CTDOZLITE_API_TOKEN", token);
+    let _env_guard = EnvVarGuard::set("CTDOZLITE_API_TOKEN", token);
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reserved.local_addr().unwrap().port();
@@ -535,6 +568,24 @@ async fn http_server_requires_bearer_token_before_dispatch() {
     let payload: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(payload["logged_in"], false);
 
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    stream
+        .write_all(b"OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let (status, _body) = read_http_response(&mut stream).await;
+    assert_eq!(
+        status, 401,
+        "OPTIONS preflight without bearer must be rejected"
+    );
+
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let request = format!(
+        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let (status, _body) = read_http_response(&mut stream).await;
+    assert_eq!(status, 204, "OPTIONS preflight with bearer must succeed");
+
     server.abort();
-    std::env::remove_var("CTDOZLITE_API_TOKEN");
 }

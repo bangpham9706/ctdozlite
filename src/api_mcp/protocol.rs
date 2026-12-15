@@ -3,6 +3,7 @@
 //! Owned by the transport slice. Tool execution is delegated to the `tools` seam and live
 //! runtime state to the `runtime` seam; this module only implements the protocol surface.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -12,7 +13,7 @@ use crate::scheduler;
 use super::config::is_group_thread_alias;
 use super::runtime::{
     is_profile_access_denied_err, load_account_threads_on_store, load_autoreply_rules_strict_from,
-    HistoryAccess, McpRuntime, PROFILE_ACCESS_ERROR, PROFILE_ACCESS_RPC_CODE,
+    HistoryAccess, McpRuntime, AUTOREPLY_FILE, PROFILE_ACCESS_ERROR, PROFILE_ACCESS_RPC_CODE,
 };
 
 fn rpc_profile_or_param(msg: String) -> (i64, String) {
@@ -96,9 +97,8 @@ async fn handle_single_request(runtime: &Arc<McpRuntime>, req: &Value) -> Option
     let id_opt = req.get("id");
     let method_opt = req.get("method").and_then(Value::as_str);
 
-    let is_notification = id_opt.is_none()
-        || (id_opt == Some(&Value::Null)
-            && method_opt.is_some_and(|m| m.starts_with("notifications/")));
+    let is_notification =
+        id_opt.is_none() || method_opt.is_some_and(|m| m.starts_with("notifications/"));
     if is_notification {
         return None;
     }
@@ -223,17 +223,31 @@ async fn handle_single_request(runtime: &Arc<McpRuntime>, req: &Value) -> Option
                 return Some(rpc_err(id, -32602, "Thiếu tham số bắt buộc: uri"));
             };
             match Box::pin(read_resource(runtime, uri)).await {
-                Ok(payload) => Some(rpc_ok(
-                    id,
-                    json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": "application/json",
-                            "text": serde_json::to_string_pretty(&payload)
-                                .unwrap_or_else(|_| payload.to_string()),
-                        }]
-                    }),
-                )),
+                Ok(payload) => {
+                    let is_unknown_resource = payload.as_object().is_some_and(|obj| {
+                        obj.len() == 1
+                            && obj
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .is_some_and(|msg| msg.starts_with("Unknown resource URI:"))
+                    });
+                    let text = if is_unknown_resource {
+                        payload.to_string()
+                    } else {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    };
+                    Some(rpc_ok(
+                        id,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": text,
+                            }]
+                        }),
+                    ))
+                }
                 Err((code, msg)) => Some(rpc_err(id, code, msg)),
             }
         }
@@ -537,11 +551,20 @@ async fn read_resource(runtime: &Arc<McpRuntime>, uri: &str) -> Result<Value, (i
             }
             let ctx = runtime.snapshot_session_context().await;
             let rules_path = runtime.config.autoreply_rules_file_path_for_uin(&ctx.uin);
-            let rules =
-                tokio::task::spawn_blocking(move || load_autoreply_rules_strict_from(&rules_path))
-                    .await
-                    .map_err(|e| (-32602, format!("Lỗi đọc quy tắc tự động trả lời: {e}")))?
-                    .map_err(|e| (-32602, format!("Lỗi đọc autoreply_rules.json: {e}")))?;
+            let effective_path = if !rules_path.exists()
+                && !ctx.uin.trim().is_empty()
+                && Path::new(AUTOREPLY_FILE).exists()
+            {
+                PathBuf::from(AUTOREPLY_FILE)
+            } else {
+                rules_path
+            };
+            let rules = tokio::task::spawn_blocking(move || {
+                load_autoreply_rules_strict_from(&effective_path)
+            })
+            .await
+            .map_err(|e| (-32602, format!("Lỗi đọc quy tắc tự động trả lời: {e}")))?
+            .map_err(|e| (-32602, format!("Lỗi đọc autoreply_rules.json: {e}")))?;
             Ok(json!(rules))
         }
         other => {
@@ -613,10 +636,42 @@ async fn read_resource(runtime: &Arc<McpRuntime>, uri: &str) -> Result<Value, (i
                         "messages": enriched,
                     }))
                 }
-                "attachments" => Err((
-                    -32602,
-                    "Tài nguyên tệp đính kèm chưa khả dụng trên cơ sở dữ liệu hiện tại".into(),
-                )),
+                "attachments" => {
+                    let mut tool_args = json!({
+                        "thread_id": tid,
+                        "limit": limit,
+                    });
+                    if let Some(is_group) = expected_is_group {
+                        tool_args["is_group"] = json!(is_group);
+                    }
+                    let att_tool =
+                        super::tools::execute_tool(runtime, "zalo_list_attachments", &tool_args)
+                            .await;
+                    if att_tool.profile_access_denied {
+                        return Err((PROFILE_ACCESS_RPC_CODE, PROFILE_ACCESS_ERROR.to_string()));
+                    }
+                    if att_tool.is_error {
+                        let msg = att_tool
+                            .json_payload
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| att_tool.json_payload.to_string());
+                        let (code, msg) = rpc_profile_or_param(msg);
+                        return Err((code, msg));
+                    }
+                    let attachments = att_tool
+                        .json_payload
+                        .get("attachments")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    let count = attachments.as_array().map(Vec::len).unwrap_or(0);
+                    Ok(json!({
+                        "thread_id": tid,
+                        "count": count,
+                        "attachments": attachments,
+                    }))
+                }
                 _ => Err((-32602, format!("Resource không tồn tại: {other}"))),
             }
         }

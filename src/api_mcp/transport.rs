@@ -176,16 +176,6 @@ pub fn request_is_mutating(item: &Value) -> bool {
     }
 }
 
-fn jsonrpc_contains_tool_call(raw: &Value) -> bool {
-    match raw {
-        Value::Object(_) => raw.get("method").and_then(Value::as_str) == Some("tools/call"),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| item.get("method").and_then(Value::as_str) == Some("tools/call")),
-        _ => false,
-    }
-}
-
 /// Drive the MCP JSON-RPC 2.0 request loop over injected line channels.
 ///
 /// Responses are written sequentially in request order so stdio output stays byte-compatible
@@ -220,10 +210,7 @@ pub async fn run_mcp_stdio_with_channels(
             continue;
         }
         let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => {
-                let _ = jsonrpc_contains_tool_call(&req);
-                handle_mcp_message(&runtime, &req).await
-            }
+            Ok(req) => handle_mcp_message(&runtime, &req).await,
             Err(e) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": null,
@@ -289,7 +276,7 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
         }
     });
     let result = run_mcp_stdio_with_channels(runtime, in_rx, sync_tx, STDIO_DRAIN_TIMEOUT).await;
-    let _ = reader.await;
+    reader.abort();
     let _ = forwarder.await;
     let _ = writer.await;
     result
@@ -561,18 +548,39 @@ pub async fn handle_rest_request_with_runtime(
         ("GET", "/api/v1/scheduled") => {
             let tid = query_params.get("thread_id").cloned();
             let ctx = runtime.snapshot_session_context().await;
+            let bound_hint = if runtime.config.bound_thread.is_some() {
+                match runtime.resolve_bound_thread_is_group_for_ctx(&ctx).await {
+                    Ok(hint) => hint,
+                    Err(e) if e == PROFILE_ACCESS_ERROR => {
+                        return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
+                    }
+                    Err(e) => return (400, json!({ "ok": false, "error": e })),
+                }
+            } else {
+                None
+            };
             match runtime
                 .with_history_for_ctx(&ctx, HistoryAccess::ReadScheduled, move |store, _| {
                     scheduler::list_pending_scheduled_on(&store.conn, tid.as_deref())
                 })
                 .await
             {
-                Ok(list) => (
-                    200,
-                    json!({ "ok": true, "scheduled": list.unwrap_or_default() }),
-                ),
+                Ok(list) => {
+                    let filtered: Vec<_> = list
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|item| {
+                            runtime.config.is_thread_allowed_typed(
+                                &item.thread_id,
+                                item.is_group,
+                                bound_hint,
+                            )
+                        })
+                        .collect();
+                    (200, json!({ "ok": true, "scheduled": filtered }))
+                }
                 Err(error) if is_profile_access_denied_err(&error) => {
-                    (403, json!({ "ok": false, "error": PROFILE_ACCESS_ERROR }))
+                    (403, json!({ "error": PROFILE_ACCESS_ERROR }))
                 }
                 Err(error) => (500, json!({ "ok": false, "error": error.to_string() })),
             }
@@ -587,6 +595,46 @@ pub async fn handle_rest_request_with_runtime(
             };
             let ctx = runtime.snapshot_session_context().await;
             match runtime
+                .with_history_for_ctx(&ctx, HistoryAccess::ReadScheduled, |store, _| {
+                    scheduler::list_pending_scheduled_on(&store.conn, None)
+                })
+                .await
+            {
+                Err(error) if is_profile_access_denied_err(&error) => {
+                    return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
+                }
+                Err(error) => return (500, json!({ "ok": false, "error": error.to_string() })),
+                Ok(maybe_list) => {
+                    if let Some(item) = maybe_list
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|item| item.id == id)
+                    {
+                        if let Err(e) = runtime.config.check_thread_allowed(&item.thread_id) {
+                            return (403, json!({ "ok": false, "error": e }));
+                        }
+                        if runtime.config.bound_thread.is_some() {
+                            let bound_hint =
+                                match runtime.resolve_bound_thread_is_group_for_ctx(&ctx).await {
+                                    Ok(hint) => hint,
+                                    Err(e) if e == PROFILE_ACCESS_ERROR => {
+                                        return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
+                                    }
+                                    Err(e) => return (400, json!({ "ok": false, "error": e })),
+                                };
+                            if let Err(e) = runtime.config.check_thread_bound_typed_with_hint(
+                                "scheduled/cancel",
+                                Some(&item.thread_id),
+                                item.is_group,
+                                bound_hint,
+                            ) {
+                                return (403, json!({ "ok": false, "error": e }));
+                            }
+                        }
+                    }
+                }
+            }
+            match runtime
                 .with_history_for_ctx(&ctx, HistoryAccess::WriteScheduled, move |store, _| {
                     scheduler::cancel_scheduled_message_on(&store.conn, id)
                 })
@@ -598,16 +646,36 @@ pub async fn handle_rest_request_with_runtime(
                     json!({ "ok": false, "error": "Chưa đăng nhập phiên Zalo" }),
                 ),
                 Err(error) if is_profile_access_denied_err(&error) => {
-                    (403, json!({ "ok": false, "error": PROFILE_ACCESS_ERROR }))
+                    (403, json!({ "error": PROFILE_ACCESS_ERROR }))
                 }
                 Err(error) => (500, json!({ "ok": false, "error": error.to_string() })),
             }
         }
-        ("GET", "/api/v1/autoreply") => (
-            200,
-            json!({ "ok": true, "rules": super::runtime::load_autoreply_rules() }),
-        ),
+        ("GET", "/api/v1/autoreply") => {
+            if runtime.config.bound_thread.is_some() {
+                return (
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "wrong_thread: autoreply is global-only (run unbound --mcp)"
+                    }),
+                );
+            }
+            (
+                200,
+                json!({ "ok": true, "rules": super::runtime::load_autoreply_rules() }),
+            )
+        }
         ("DELETE", "/api/v1/autoreply") => {
+            if runtime.config.bound_thread.is_some() {
+                return (
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "wrong_thread: autoreply is global-only (run unbound --mcp)"
+                    }),
+                );
+            }
             if let Err(e) = runtime.config.check_write_allowed("autoreply/clear") {
                 return (403, json!({ "ok": false, "error": e }));
             }
@@ -617,6 +685,15 @@ pub async fn handle_rest_request_with_runtime(
             }
         }
         ("POST", "/api/v1/autoreply") => {
+            if runtime.config.bound_thread.is_some() {
+                return (
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "wrong_thread: autoreply is global-only (run unbound --mcp)"
+                    }),
+                );
+            }
             if let Err(e) = runtime.config.check_write_allowed("autoreply/save") {
                 return (403, json!({ "ok": false, "error": e }));
             }
@@ -637,6 +714,15 @@ pub async fn handle_rest_request_with_runtime(
             }
         }
         ("GET", "/api/v1/export") => {
+            if runtime.config.bound_thread.is_some() {
+                return (
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "wrong_thread: export is global-only (run unbound --mcp)"
+                    }),
+                );
+            }
             let ctx = runtime.snapshot_session_context().await;
             let result = runtime
                 .with_history_for_ctx(&ctx, HistoryAccess::ReadMessages, |store, uin| {
@@ -646,12 +732,22 @@ pub async fn handle_rest_request_with_runtime(
                     ))
                 })
                 .await;
-            let (threads, scheduled) = match result {
+            let (mut threads, mut scheduled) = match result {
                 Err(error) if is_profile_access_denied_err(&error) => {
-                    return (403, json!({ "ok": false, "error": PROFILE_ACCESS_ERROR }))
+                    return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
                 }
                 _ => result.ok().flatten().unwrap_or_default(),
             };
+            threads.retain(|t| {
+                runtime
+                    .config
+                    .is_thread_allowed_typed(&t.id, t.is_group, None)
+            });
+            scheduled.retain(|item| {
+                runtime
+                    .config
+                    .is_thread_allowed_typed(&item.thread_id, item.is_group, None)
+            });
             let autoreply = super::runtime::load_autoreply_rules();
             (
                 200,
@@ -687,16 +783,23 @@ pub async fn handle_rest_request_with_runtime(
                 "error": format!("Endpoint not found: {method} {path}"),
                 "available_endpoints": [
                     "GET /api/v1/status",
+                    "GET /api/v1/health",
                     "GET /api/v1/threads",
                     "GET /api/v1/threads/{id}/messages",
                     "GET /api/v1/search?q=<keyword>",
+                    "GET /api/v1/attachments",
+                    "GET /api/v1/events",
                     "POST /api/v1/messages/send",
+                    "POST /api/v1/send",
                     "POST /api/v1/messages/schedule",
+                    "POST /api/v1/schedule",
                     "GET /api/v1/scheduled",
                     "DELETE /api/v1/scheduled/{id}",
                     "GET /api/v1/autoreply",
                     "POST /api/v1/autoreply",
+                    "DELETE /api/v1/autoreply",
                     "GET /api/v1/export",
+                    "GET /api/v1/mcp/events",
                     "POST /api/v1/mcp"
                 ]
             }),
@@ -1105,6 +1208,62 @@ async fn write_sse_chunk<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Write one permitted event to an SSE stream as resource-update, event, and log frames.
+///
+/// Returns `false` when the stream, runtime shutdown, or session closure stops the write;
+/// callers treat that as the end of the SSE connection.
+async fn write_sse_event<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    runtime: &Arc<McpRuntime>,
+    ev: &McpEvent,
+    shut: &mut tokio::sync::watch::Receiver<bool>,
+    session_closed: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    for uri in subscribed_uris_for_event(runtime, ev) {
+        let upd = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": { "uri": uri },
+        });
+        let sse_upd = format!("id: {}\nevent: message\ndata: {upd}\n\n", ev.cursor);
+        if !write_sse_chunk(stream, sse_upd.as_bytes(), shut, session_closed).await {
+            return false;
+        }
+    }
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/zalo/event",
+        "params": ev,
+    });
+    let data_line = payload.to_string();
+    let sse = format!("id: {}\nevent: message\ndata: {data_line}\n\n", ev.cursor);
+    if !write_sse_chunk(stream, sse.as_bytes(), shut, session_closed).await {
+        return false;
+    }
+    let ev_level = event_log_level(&ev.kind);
+    let min_level = runtime
+        .log_level
+        .lock()
+        .map(|l| l.to_string())
+        .unwrap_or_else(|_| "info".into());
+    if log_level_rank(ev_level) >= log_level_rank(&min_level) && ev.kind != "status" {
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+                "level": ev_level,
+                "logger": "ctdozlite",
+                "data": ev,
+            }
+        });
+        let sse_log = format!("event: message\ndata: {notif}\n\n");
+        if !write_sse_chunk(stream, sse_log.as_bytes(), shut, session_closed).await {
+            return false;
+        }
+    }
+    true
+}
+
 async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     runtime: Arc<McpRuntime>,
@@ -1113,6 +1272,7 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     cors_origin: Option<String>,
 ) {
     let mut ev_rx = runtime.events.subscribe();
+    let mut last_cursor = runtime.events.latest_cursor().saturating_sub(1);
     let mut shut = runtime.subscribe_shutdown();
     if *shut.borrow() || *session_closed_rx.borrow() || runtime.is_app_locked() {
         return;
@@ -1188,6 +1348,10 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         if runtime.is_app_locked() {
                             break;
                         }
+                        if ev.cursor <= last_cursor {
+                            continue;
+                        }
+                        last_cursor = ev.cursor;
                         let bound_hint = if runtime.config.bound_thread.is_some() {
                             match runtime.resolve_bound_thread_is_group().await {
                                 Ok(h) => h,
@@ -1199,50 +1363,69 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         if !runtime.is_event_permitted(&ev, bound_hint) {
                             continue;
                         }
-                        for uri in subscribed_uris_for_event(&runtime, &ev) {
-                            let upd = json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/resources/updated",
-                                "params": { "uri": uri },
-                            });
-                            let sse_upd = format!("id: {}\nevent: message\ndata: {upd}\n\n", ev.cursor);
-                            if !write_sse_chunk(&mut stream, sse_upd.as_bytes(), &mut shut, &mut session_closed_rx).await {
-                                return;
-                            }
-                        }
-                        let payload = json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/zalo/event",
-                            "params": ev,
-                        });
-                        let data_line = payload.to_string();
-                        let sse = format!("id: {}\nevent: message\ndata: {data_line}\n\n", ev.cursor);
-                        if !write_sse_chunk(&mut stream, sse.as_bytes(), &mut shut, &mut session_closed_rx).await {
+                        if !write_sse_event(
+                            &mut stream,
+                            &runtime,
+                            &ev,
+                            &mut shut,
+                            &mut session_closed_rx,
+                        )
+                        .await
+                        {
                             break;
                         }
-                        let ev_level = event_log_level(&ev.kind);
-                        let min_level = runtime
-                            .log_level
-                            .lock()
-                            .map(|l| l.to_string())
-                            .unwrap_or_else(|_| "info".into());
-                        if log_level_rank(ev_level) >= log_level_rank(&min_level) && ev.kind != "status" {
-                            let notif = json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/message",
-                                "params": {
-                                    "level": ev_level,
-                                    "logger": "ctdozlite",
-                                    "data": ev,
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if runtime.is_app_locked() {
+                            break;
+                        }
+                        let bound_hint = if runtime.config.bound_thread.is_some() {
+                            match runtime.resolve_bound_thread_is_group().await {
+                                Ok(h) => h,
+                                Err(_) => continue,
+                            }
+                        } else {
+                            None
+                        };
+                        let mut replay_failed = false;
+                        loop {
+                            let (replay, latest) = runtime.events.events_since_filtered(
+                                last_cursor,
+                                None,
+                                None,
+                                200,
+                                |ev| runtime.is_event_permitted(ev, bound_hint),
+                            );
+                            if replay.is_empty() {
+                                last_cursor = latest.max(last_cursor);
+                                break;
+                            }
+                            for ev in &replay {
+                                if ev.cursor <= last_cursor {
+                                    continue;
                                 }
-                            });
-                            let sse_log = format!("event: message\ndata: {notif}\n\n");
-                            if !write_sse_chunk(&mut stream, sse_log.as_bytes(), &mut shut, &mut session_closed_rx).await {
+                                last_cursor = ev.cursor;
+                                if !write_sse_event(
+                                    &mut stream,
+                                    &runtime,
+                                    ev,
+                                    &mut shut,
+                                    &mut session_closed_rx,
+                                )
+                                .await
+                                {
+                                    replay_failed = true;
+                                    break;
+                                }
+                            }
+                            if replay_failed || last_cursor >= latest {
                                 break;
                             }
                         }
+                        if replay_failed {
+                            break;
+                        }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1291,17 +1474,6 @@ pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
     }
 
     let method_up = req.method.to_ascii_uppercase();
-    if method_up == "OPTIONS" {
-        let extra = [
-            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
-            (
-                "Access-Control-Allow-Headers",
-                "Content-Type, Authorization, Mcp-Session-Id",
-            ),
-        ];
-        write_http_response(&mut stream, 204, &[], &extra, cors.as_deref()).await;
-        return;
-    }
 
     let expected_token = rt.config.api_token.as_deref().unwrap_or("");
     if !is_bearer_authorized(&req.headers, expected_token) {
@@ -1314,6 +1486,18 @@ pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
             cors.as_deref(),
         )
         .await;
+        return;
+    }
+
+    if method_up == "OPTIONS" {
+        let extra = [
+            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+            (
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, Mcp-Session-Id",
+            ),
+        ];
+        write_http_response(&mut stream, 204, &[], &extra, cors.as_deref()).await;
         return;
     }
 
@@ -1550,6 +1734,7 @@ pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListe
         anyhow::bail!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP");
     }
     let mut shut = runtime.subscribe_shutdown();
+    let mut accept_error_logged = false;
 
     loop {
         tokio::select! {
@@ -1560,8 +1745,20 @@ pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListe
             }
             accept_res = listener.accept() => {
                 let (stream, _) = match accept_res {
-                    Ok(conn) => conn,
-                    Err(_) => continue,
+                    Ok(conn) => {
+                        accept_error_logged = false;
+                        conn
+                    }
+                    Err(error) => {
+                        if !accept_error_logged {
+                            eprintln!(
+                                "⚠️ Lỗi chấp nhận kết nối HTTP tạm thời, sẽ thử lại sau 100 ms: {error}"
+                            );
+                            accept_error_logged = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 };
                 let rt = Arc::clone(&runtime);
                 tokio::spawn(async move {

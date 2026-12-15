@@ -16,11 +16,32 @@ use zalo_rust::store::{self, MessageStore, StoredMessage, StoredThread};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+/// Restores an environment variable when dropped, including on test panic.
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 #[tokio::test]
 async fn local_http_requires_an_api_token_before_listening() {
-    if std::env::var("CTDOZLITE_API_TOKEN").is_ok_and(|value| !value.trim().is_empty()) {
-        return;
-    }
+    let _env_guard = EnvVarGuard::unset("CTDOZLITE_API_TOKEN");
     let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(1),
