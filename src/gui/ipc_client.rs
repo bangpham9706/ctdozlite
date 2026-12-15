@@ -139,7 +139,9 @@ impl ReaderGui {
 /// receipt on thread open, invisible by design) and `LoadLocalHistory`
 /// (automatic deep hydration on thread open) are ambient too: toasting on
 /// every thread open while detached would be noise, and the disconnect toast
-/// already explains the state.
+/// already explains the state. `SearchThreadMessages` (in-chat search fired
+/// per search round), `LoadDraft` (ambient per thread open) and
+/// `FlushDrafts` (exit-only drain ack, never forwarded) are silent likewise.
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -170,6 +172,9 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchGroupMembers { .. }
             | WorkerCmd::SendSeen { .. }
             | WorkerCmd::LoadLocalHistory(..)
+            | WorkerCmd::SearchThreadMessages { .. }
+            | WorkerCmd::LoadDraft { .. }
+            | WorkerCmd::FlushDrafts { .. }
     )
 }
 
