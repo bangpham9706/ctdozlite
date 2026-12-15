@@ -6990,11 +6990,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             size,
                                             pixels.as_slice(),
                                         );
+                                        let anim_key = key.clone();
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                             key,
                                             image: color_img,
                                         });
                                         ctx_clone.request_repaint();
+                                        if anim_key.starts_with("thumb_") {
+                                            if let Some((frames, delays)) =
+                                                decode_animation_frames(&bytes)
+                                            {
+                                                crate::gui::messages::register_animation(
+                                                    anim_key.clone(),
+                                                    &delays,
+                                                );
+                                                for (idx, frame) in
+                                                    frames.into_iter().enumerate()
+                                                {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::StickerImageReady {
+                                                            key: format!(
+                                                                "{anim_key}#a{}",
+                                                                idx + 1
+                                                            ),
+                                                            image: frame,
+                                                        },
+                                                    );
+                                                }
+                                                ctx_clone.request_repaint();
+                                            }
+                                        }
                                     }
                                 })
                                 .await;
@@ -10213,6 +10238,222 @@ fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>
         FFMPEG_TRANSCODE_TIMEOUT,
         MAX_TRANSCODE_PNG_BYTES,
     )
+}
+
+/// Frames kept per animated image: bounded texture memory while motion is still visible.
+const ANIM_MAX_FRAMES: usize = 8;
+/// Longest edge of one animation frame; bubbles draw thumbnails rather than full photos.
+const ANIM_FRAME_MAX_DIM: u32 = 320;
+/// Delay used when a container carries no usable per-frame duration.
+const ANIM_DEFAULT_DELAY_MS: u32 = 100;
+
+/// Clamp one frame delay into a range that neither freezes nor spins the repaint loop.
+fn anim_delay(ms: u32) -> u32 {
+    if ms == 0 {
+        ANIM_DEFAULT_DELAY_MS
+    } else {
+        ms.clamp(20, 1000)
+    }
+}
+
+/// Downscale one decoded frame to [`ANIM_FRAME_MAX_DIM`] and convert it for `egui`.
+fn anim_frame_color_image(frame: &image::RgbaImage) -> egui::ColorImage {
+    let scaled;
+    let rgba = if frame.width() > ANIM_FRAME_MAX_DIM || frame.height() > ANIM_FRAME_MAX_DIM {
+        scaled = image::imageops::thumbnail(frame, ANIM_FRAME_MAX_DIM, ANIM_FRAME_MAX_DIM);
+        &scaled
+    } else {
+        frame
+    };
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )
+}
+
+/// Decode a bounded number of frames (and their delays) from an animated GIF or WebP.
+fn decode_animation_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return decode_gif_frames(bytes);
+    }
+    if is_animated_webp(bytes) {
+        return decode_webp_frames(bytes);
+    }
+    None
+}
+
+fn decode_gif_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    use image::AnimationDecoder;
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut images = Vec::new();
+    let mut delays = Vec::new();
+    for frame in decoder.into_frames().take(ANIM_MAX_FRAMES) {
+        let Ok(frame) = frame else { break };
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let ms = if denom == 0 { 0 } else { numer / denom };
+        delays.push(anim_delay(ms));
+        images.push(anim_frame_color_image(frame.buffer()));
+    }
+    (images.len() > 1).then_some((images, delays))
+}
+
+/// Walk RIFF chunks: whether the WebP container declares an `ANIM` animation chunk.
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        pos = pos.saturating_add(8).saturating_add(size).saturating_add(size & 1);
+    }
+    false
+}
+
+/// Per-frame durations from the `ANMF` chunks of an animated WebP.
+fn webp_frame_delays(bytes: &[u8]) -> Vec<u32> {
+    let mut delays = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        let payload = pos + 8;
+        if fourcc == b"ANMF" && size >= 16 && payload + size <= bytes.len() {
+            let d = &bytes[payload + 12..payload + 15];
+            let ms = u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16);
+            delays.push(anim_delay(ms));
+        }
+        pos = payload.saturating_add(size).saturating_add(size & 1);
+    }
+    delays
+}
+
+fn decode_webp_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    let pngs = webp_frames_to_png(bytes)?;
+    let delays = webp_frame_delays(bytes);
+    let mut images = Vec::new();
+    for png in pngs.iter().take(ANIM_MAX_FRAMES) {
+        let Ok(img) = image::load_from_memory(png) else {
+            continue;
+        };
+        images.push(anim_frame_color_image(&img.to_rgba8()));
+    }
+    if images.len() < 2 {
+        return None;
+    }
+    let delays = (0..images.len())
+        .map(|i| delays.get(i).copied().unwrap_or(ANIM_DEFAULT_DELAY_MS))
+        .collect();
+    Some((images, delays))
+}
+
+/// Extract the first [`ANIM_MAX_FRAMES`] WebP frames as PNG through the system ffmpeg.
+fn webp_frames_to_png(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if !crate::media::is_ffmpeg_available() {
+        return None;
+    }
+    let mut cmd = crate::media::ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i", "pipe:0"])
+        .args(["-vsync", "0", "-frames:v"])
+        .arg(ANIM_MAX_FRAMES.to_string())
+        .args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
+    let out = crate::media::run_bounded_pipe_command(
+        &mut cmd,
+        Some(bytes),
+        FFMPEG_TRANSCODE_TIMEOUT,
+        MAX_TRANSCODE_PNG_BYTES,
+    )?;
+    let frames = split_png_stream(&out);
+    (!frames.is_empty()).then(|| frames.into_iter().map(|f| f.to_vec()).collect())
+}
+
+/// Split concatenated PNG streams (ffmpeg `image2pipe` output) at their IEND boundaries.
+fn split_png_stream(data: &[u8]) -> Vec<&[u8]> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while let Some(offset) = data
+        .get(pos..)
+        .and_then(|rest| rest.windows(8).position(|w| w == PNG_SIG))
+    {
+        let start = pos + offset;
+        let mut cur = start + PNG_SIG.len();
+        let mut end = None;
+        while cur + 8 <= data.len() {
+            let len = u32::from_be_bytes([
+                data[cur],
+                data[cur + 1],
+                data[cur + 2],
+                data[cur + 3],
+            ]) as usize;
+            let chunk_end = cur.saturating_add(12).saturating_add(len);
+            if chunk_end > data.len() {
+                break;
+            }
+            let is_end = &data[cur + 4..cur + 8] == b"IEND";
+            cur = chunk_end;
+            if is_end {
+                end = Some(cur);
+                break;
+            }
+        }
+        let Some(end) = end else { break };
+        frames.push(&data[start..end]);
+        pos = end;
+    }
+    frames
+}
+
+#[cfg(test)]
+mod animation_format_tests {
+    use super::*;
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(w, h))
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn concatenated_png_frames_split_at_iend() {
+        let mut stream = png_bytes(2, 2);
+        stream.extend(png_bytes(3, 3));
+        let frames = split_png_stream(&stream);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(image::load_from_memory(frames[1]).unwrap().width(), 3);
+    }
+
+    #[test]
+    fn gif_frames_are_decoded_with_delays() {
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frames = (0..3).map(|i| {
+                let mut buf = image::RgbaImage::new(4, 4);
+                buf.put_pixel(i, 0, image::Rgba([255, 0, 0, 255]));
+                image::Frame::from_parts(
+                    buf,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                )
+            });
+            enc.encode_frames(frames).unwrap();
+        }
+        let (images, delays) = decode_gif_frames(&gif).unwrap();
+        assert_eq!(images.len(), 3);
+        assert_eq!(delays, vec![100, 100, 100]);
+    }
 }
 
 

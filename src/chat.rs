@@ -3481,6 +3481,227 @@ pub async fn send_attachment_ext(
     send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None).await
 }
 
+/// Photo extensions the `photo_original` endpoint accepts without conversion.
+const NATIVE_PHOTO_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+/// A temporary JPEG prepared for one photo send; the file is deleted on drop.
+struct PreparedPhotoUpload {
+    path: std::path::PathBuf,
+    ext: String,
+}
+
+impl Drop for PreparedPhotoUpload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// How the photo upload path may use an image file.
+enum PhotoUploadPrep {
+    /// Upload the original file unchanged.
+    Original,
+    /// Upload a temporary JPEG instead (converted or rotated; the original is untouched).
+    Prepared(PreparedPhotoUpload),
+    /// No uploadable JPEG could be produced: send the file as a document instead.
+    Unusable,
+}
+
+/// Above this size an EXIF-rotated JPEG is sent unrotated rather than decoded into memory.
+const MAX_EXIF_ROTATE_BYTES: u64 = 96 * 1024 * 1024;
+
+/// Prepare an image for the photo endpoint on a blocking thread: JPEGs carrying an EXIF
+/// orientation are rotated upright and formats the endpoint cannot take (HEIC/AVIF/JXL/TIFF...)
+/// are transcoded to JPEG through the system ffmpeg. Never lets raw non-JPEG bytes reach the
+/// photo path: without ffmpeg the caller falls back to the document path.
+async fn prepare_photo_upload(path: &std::path::Path, ext: &str) -> PhotoUploadPrep {
+    let path = path.to_path_buf();
+    let ext = ext.to_string();
+    tokio::task::spawn_blocking(move || prepare_photo_upload_blocking(&path, &ext))
+        .await
+        .unwrap_or(PhotoUploadPrep::Unusable)
+}
+
+fn prepare_photo_upload_blocking(path: &std::path::Path, ext: &str) -> PhotoUploadPrep {
+    let is_jpeg = matches!(ext, "jpg" | "jpeg");
+    let native = NATIVE_PHOTO_EXTS.contains(&ext);
+    let orientation = if is_jpeg {
+        jpeg_exif_orientation_from_file(path)
+    } else {
+        None
+    };
+    if native && (!is_jpeg || orientation.unwrap_or(1) <= 1) {
+        return PhotoUploadPrep::Original;
+    }
+    let jpeg_bytes = if is_jpeg {
+        match orientation.filter(|o| (2..=8).contains(o)) {
+            Some(o) => match rotate_photo_upright(path, o) {
+                Some(bytes) => Some(bytes),
+                None => return PhotoUploadPrep::Original,
+            },
+            None => None,
+        }
+    } else {
+        transcode_photo_to_jpeg(path)
+    };
+    let Some(jpeg_bytes) = jpeg_bytes else {
+        return PhotoUploadPrep::Unusable;
+    };
+    let Some(temp_path) = photo_temp_path() else {
+        return PhotoUploadPrep::Unusable;
+    };
+    if std::fs::write(&temp_path, &jpeg_bytes).is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return PhotoUploadPrep::Unusable;
+    }
+    PhotoUploadPrep::Prepared(PreparedPhotoUpload {
+        path: temp_path,
+        ext: "jpg".to_string(),
+    })
+}
+
+/// Unique temp path for a prepared photo under `<media cache>/tmp`.
+fn photo_temp_path() -> Option<std::path::PathBuf> {
+    static PHOTO_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = crate::account_manager::ensure_media_cache_dir().join("tmp");
+    std::fs::create_dir_all(&dir).ok()?;
+    let seq = PHOTO_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(dir.join(format!("send_photo_{}_{seq}.jpg", std::process::id())))
+}
+
+/// Transcode one image to JPEG bytes with the system ffmpeg, bounded in time and size.
+fn transcode_photo_to_jpeg(input: &std::path::Path) -> Option<Vec<u8>> {
+    if !crate::media::is_ffmpeg_available() {
+        return None;
+    }
+    let mut cmd = crate::media::ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "pipe:1",
+        ]);
+    crate::media::run_bounded_pipe_command(
+        &mut cmd,
+        None,
+        std::time::Duration::from_secs(20),
+        32 * 1024 * 1024,
+    )
+}
+
+/// Decode a JPEG, apply its EXIF orientation and re-encode it at high quality.
+fn rotate_photo_upright(path: &std::path::Path, orientation: u16) -> Option<Vec<u8>> {
+    if std::fs::metadata(path).ok()?.len() > MAX_EXIF_ROTATE_BYTES {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let upright = apply_exif_orientation(img, orientation);
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    encoder.encode_image(&upright).ok()?;
+    Some(out)
+}
+
+/// Map EXIF orientation 1-8 to the matching rotate/mirror composition.
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u16) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate90().flipv(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+/// Read at most the EXIF scan window (256 KiB) from the file before parsing orientation.
+fn jpeg_exif_orientation_from_file(path: &std::path::Path) -> Option<u16> {
+    use std::io::Read;
+    const EXIF_SCAN_BYTES: usize = 256 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = vec![0u8; EXIF_SCAN_BYTES];
+    let read = file.read(&mut head).ok()?;
+    head.truncate(read);
+    jpeg_exif_orientation(&head)
+}
+
+/// Minimal read-only EXIF orientation parse: walk JPEG APP segments to APP1 `Exif`, then read
+/// IFD0 tag 0x0112 from the TIFF header. Returns `None` when absent or malformed.
+fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        let marker = bytes[i + 1];
+        i += 2;
+        match marker {
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            0xDA | 0xD9 => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if len < 2 || i + len > bytes.len() {
+            return None;
+        }
+        let segment = &bytes[i + 2..i + len];
+        if marker == 0xE1 {
+            if let Some(tiff) = segment.strip_prefix(b"Exif\0\0") {
+                if let Some(o) = tiff_ifd0_orientation(tiff) {
+                    return Some(o);
+                }
+            }
+        }
+        i += len;
+    }
+    None
+}
+
+/// Read IFD0 tag 0x0112 (orientation) from a TIFF/EXIF block, honouring both byte orders.
+fn tiff_ifd0_orientation(tiff: &[u8]) -> Option<u16> {
+    let little = match tiff.get(0..4)? {
+        [b'I', b'I', 0x2A, 0x00] => true,
+        [b'M', b'M', 0x00, 0x2A] => false,
+        _ => return None,
+    };
+    let rd16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if little {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if little {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let ifd0 = rd32(4)? as usize;
+    let count = rd16(ifd0)? as usize;
+    for entry in 0..count {
+        let base = ifd0.checked_add(2)?.checked_add(entry.checked_mul(12)?)?;
+        if rd16(base)? == 0x0112 {
+            return rd16(base + 8);
+        }
+    }
+    None
+}
+
 /// Upload and send one attachment; when `layout` is set and the file is a photo sent via
 /// `photo_original/send`, it joins that album. Videos, files and the single-shot photo
 /// fallback ignore `layout`.
@@ -3508,10 +3729,12 @@ pub async fn send_attachment_in_layout(
 /// Resolve `(photo_branch, video_branch)` for a send-kind override and a lowercased
 /// extension. [`SendKind::Auto`] keeps the historical extension split.
 fn resolve_send_branch(kind: SendKind, ext: &str) -> (bool, bool) {
-    let ext_image = matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
-    let ext_video = matches!(ext, "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
+    let family = attachment_family(ext);
     match kind {
-        SendKind::Auto => (ext_image, ext_video),
+        SendKind::Auto => (
+            family == AttachmentFamily::Image,
+            family == AttachmentFamily::Video,
+        ),
         SendKind::Photo => (true, false),
         SendKind::File => (false, false),
         SendKind::Video => (false, true),
@@ -3536,11 +3759,6 @@ pub async fn send_attachment_item(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let mut upload_file = std::fs::File::open(file_path)?;
-    let total_size = upload_file.metadata()?.len();
-    if total_size == 0 {
-        anyhow::bail!("Tập tin rỗng (0 byte)");
-    }
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -3552,7 +3770,37 @@ pub async fn send_attachment_item(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (is_image, is_video) = resolve_send_branch(item.kind, &ext);
+    let (mut is_image, is_video) = resolve_send_branch(item.kind, &ext);
+    let mut photo_source = file_path.to_path_buf();
+    let mut photo_ext = ext.clone();
+    let mut prepared_photo: Option<PreparedPhotoUpload> = None;
+    if is_image {
+        match prepare_photo_upload(file_path, &ext).await {
+            PhotoUploadPrep::Original => {}
+            PhotoUploadPrep::Prepared(prepared) => {
+                photo_source = prepared.path.clone();
+                photo_ext = prepared.ext.clone();
+                prepared_photo = Some(prepared);
+            }
+            PhotoUploadPrep::Unusable => {
+                is_image = false;
+            }
+        }
+    }
+    let upload_name = if prepared_photo.is_some() {
+        let stem = file_path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("photo");
+        format!("{stem}.jpg")
+    } else {
+        file_name.clone()
+    };
+    let mut upload_file = std::fs::File::open(&photo_source)?;
+    let total_size = upload_file.metadata()?.len();
+    if total_size == 0 {
+        anyhow::bail!("Tập tin rỗng (0 byte)");
+    }
 
     let file_host = if s.domains.file.is_empty() {
         "https://tt-files-wpa.zaloapp.com"
@@ -3574,8 +3822,8 @@ pub async fn send_attachment_item(
     let target_type = if is_group { 11 } else { 2 };
 
     if is_image {
-        let (width, height) = image::image_dimensions(file_path).unwrap_or((800, 600));
-        let mime = match ext.as_str() {
+        let (width, height) = image::image_dimensions(&photo_source).unwrap_or((800, 600));
+        let mime = match photo_ext.as_str() {
             "png" => "image/png",
             "webp" => "image/webp",
             "gif" => "image/gif",
@@ -3597,7 +3845,7 @@ pub async fn send_attachment_item(
             }
             let mut m = serde_json::Map::new();
             m.insert("totalChunk".into(), json!(total_chunks));
-            m.insert("fileName".into(), json!(file_name));
+            m.insert("fileName".into(), json!(upload_name));
             m.insert("clientId".into(), json!(client_id));
             m.insert("totalSize".into(), json!(total_size));
             m.insert("imei".into(), json!(s.imei));
@@ -3615,7 +3863,7 @@ pub async fn send_attachment_item(
                 COMMON_PARAMS
             );
             let up_raw = s
-                .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
+                .post_multipart(&url, "chunkContent", &upload_name, mime, &chunk_buf)
                 .await?;
             last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
             uploaded += read_len as u64;
@@ -3716,9 +3964,9 @@ pub async fn send_attachment_item(
                 "{file_host}{single_ep}?{}&params={params}&type={target_type}",
                 COMMON_PARAMS
             );
-            let fallback_bytes = std::fs::read(file_path)?;
+            let fallback_bytes = std::fs::read(&photo_source)?;
             let r = s
-                .post_multipart(&url, "fileContent", &file_name, mime, &fallback_bytes)
+                .post_multipart(&url, "fileContent", &upload_name, mime, &fallback_bytes)
                 .await?;
             s.maybe_decrypt(r, s.session_key_bytes()).await
         };
@@ -3752,7 +4000,7 @@ pub async fn send_attachment_item(
         let cache_key = format!("thumb_{}", crate::crypto::md5_hex(&final_thumb));
         // Best effort: a failed cache write only costs one thumbnail re-download.
         let _ = std::fs::copy(
-            file_path,
+            &photo_source,
             crate::account_manager::ensure_media_cache_dir().join(format!("{cache_key}.png")),
         );
 
@@ -5675,11 +5923,8 @@ fn is_video_url_like(url: &str) -> bool {
 
 fn is_image_filename_only(s: &str) -> bool {
     let l = s.trim().to_ascii_lowercase();
-    [
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".jfif", ".tiff", ".heic", ".avif",
-    ]
-    .iter()
-    .any(|ext| l.ends_with(ext))
+    let ext = l.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    attachment_family(ext) == AttachmentFamily::Image
 }
 
 fn is_raw_json_literal(s: &str) -> bool {
@@ -8873,10 +9118,95 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
 }
 
 pub(crate) fn is_video_file_extension(ext: &str) -> bool {
-    matches!(
-        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
-        "mp4" | "mov" | "mkv" | "webm" | "avi"
-    )
+    attachment_family(ext) == AttachmentFamily::Video
+}
+
+/// Coarse media family of a file extension, shared by the send path and the receive-side
+/// bubble classifier so both agree on what is an image, video, audio, voice or document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentFamily {
+    Image,
+    Video,
+    Voice,
+    Audio,
+    Document,
+}
+
+/// Classify a file extension (leading dot optional, any case) into [`AttachmentFamily`].
+///
+/// The image set matches what the receive path can open (`heic`/`avif`/`jxl`/`tiff` included);
+/// callers that transport images must still check whether the photo endpoint accepts the bytes.
+pub fn attachment_family(ext: &str) -> AttachmentFamily {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "jfif" | "tif" | "tiff"
+        | "tga" | "qoi" | "pnm" | "avif" | "heic" | "heif" | "jxl" => AttachmentFamily::Image,
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => AttachmentFamily::Video,
+        "amr" | "awb" | "opus" => AttachmentFamily::Voice,
+        "mp3" | "m4a" | "wav" | "ogg" | "flac" | "aac" => AttachmentFamily::Audio,
+        _ => AttachmentFamily::Document,
+    }
+}
+
+#[cfg(test)]
+mod attachment_family_tests {
+    use super::*;
+
+    #[test]
+    fn families_cover_the_send_and_receive_sets() {
+        for ext in [
+            "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "jfif", "tif", "tiff", "tga", "qoi",
+            "pnm", "avif", "heic", "heif", "jxl", ".HEIC",
+        ] {
+            assert_eq!(attachment_family(ext), AttachmentFamily::Image, "{ext}");
+        }
+        for ext in ["mp4", "mov", "mkv", "webm", "avi", "m4v"] {
+            assert_eq!(attachment_family(ext), AttachmentFamily::Video, "{ext}");
+        }
+        assert_eq!(attachment_family("amr"), AttachmentFamily::Voice);
+        assert_eq!(attachment_family("mp3"), AttachmentFamily::Audio);
+        assert_eq!(attachment_family("pdf"), AttachmentFamily::Document);
+        assert_eq!(attachment_family(""), AttachmentFamily::Document);
+    }
+
+    fn jpeg_with_orientation(orientation: u16) -> Vec<u8> {
+        let mut tiff = vec![b'I', b'I', 0x2A, 0x00, 8, 0, 0, 0];
+        tiff.extend([1, 0]);
+        tiff.extend([0x12, 0x01]);
+        tiff.extend([3, 0]);
+        tiff.extend([1, 0, 0, 0]);
+        tiff.extend(orientation.to_le_bytes());
+        tiff.extend([0, 0]);
+        tiff.extend([0, 0, 0, 0]);
+        let mut app1 = vec![0xFF, 0xE1, 0, 0];
+        app1.extend(b"Exif\0\0");
+        app1.extend(tiff);
+        let len = (app1.len() - 2) as u16;
+        app1[2..4].copy_from_slice(&len.to_be_bytes());
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(app1);
+        jpeg.extend([0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn exif_orientation_is_read_from_ifd0() {
+        assert_eq!(jpeg_exif_orientation(&jpeg_with_orientation(6)), Some(6));
+        assert_eq!(jpeg_exif_orientation(&jpeg_with_orientation(1)), Some(1));
+        assert_eq!(jpeg_exif_orientation(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+    }
+
+    #[test]
+    fn exif_orientation_rotates_and_mirrors_upright() {
+        let mut img = image::RgbaImage::new(3, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let dyn_img = image::DynamicImage::ImageRgba8(img);
+        let rotated = apply_exif_orientation(dyn_img.clone(), 6).to_rgba8();
+        assert_eq!(rotated.dimensions(), (2, 3));
+        assert_eq!(rotated.get_pixel(1, 0), &image::Rgba([255, 0, 0, 255]));
+        let mirrored = apply_exif_orientation(dyn_img, 2).to_rgba8();
+        assert_eq!(mirrored.dimensions(), (3, 2));
+        assert_eq!(mirrored.get_pixel(2, 0), &image::Rgba([255, 0, 0, 255]));
+    }
 }
 
 /// Extract rich link/media card metadata (`link_url`, `link_title`, `link_desc`, `link_thumb`, `link_src`)
