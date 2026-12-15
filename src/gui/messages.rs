@@ -6545,6 +6545,7 @@ pub(super) fn render_chat_bubble(
                 thread_name
             };
             let sender_accent = avatar_color_for(display_sender, false);
+            let mut sender_action = None;
 
             // Sender Avatar (only on first message of a consecutive group)
             if !prev_same_sender {
@@ -6559,6 +6560,22 @@ pub(super) fn render_chat_bubble(
                     sticker_textures,
                     loading_stickers,
                 );
+                if avatar_click_overlay(
+                    ui,
+                    ("sender_avatar", idx),
+                    av_rect.center(),
+                    15.0,
+                    sender_avatar,
+                )
+                .is_some_and(|resp| resp.clicked())
+                {
+                    if let Some(avatar) = sender_avatar {
+                        sender_action = Some(BubbleAction::OpenAvatar {
+                            name: display_sender.to_string(),
+                            avatar: avatar.to_string(),
+                        });
+                    }
+                }
             } else {
                 let _ = ui.allocate_exact_size(Vec2::new(30.0, 1.0), Sense::hover());
             }
@@ -6585,7 +6602,6 @@ pub(super) fn render_chat_bubble(
                 ui.set_max_width(total_bubble_w);
                 let mut card_action = None;
                 let mut quote_action = None;
-                let mut sender_action = None;
                 let mut reaction_action = None;
                 let fr = egui::Frame::none()
                     .fill(fill)
@@ -6804,6 +6820,11 @@ pub(super) enum BubbleAction {
     },
     OpenMentionProfile {
         name: String,
+    },
+    /// Open the shared image viewer on a sender's avatar (only emitted for openable URLs).
+    OpenAvatar {
+        name: String,
+        avatar: String,
     },
     /// An action picked on one photo of an album row; `idx` is that photo's message index.
     AlbumMember {

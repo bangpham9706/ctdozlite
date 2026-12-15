@@ -674,6 +674,22 @@ pub fn image_viewer_fetch_exhausted(
     has_any && thumb_done && hd_done
 }
 
+/// Zoom change per wheel notch in the image viewer, the same step the toolbar buttons use.
+pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
+
+/// Applies one frame of wheel input to the image viewer zoom.
+///
+/// `scroll_y` is the raw wheel delta in points and `notch` the points one wheel notch produces
+/// (`line_scroll_speed`). Each full notch moves the zoom by
+/// [`IMAGE_VIEWER_WHEEL_ZOOM_STEP`] within 25%..800%; partial trackpad deltas are carried in the
+/// returned accumulator until they add up to a notch.
+pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32) -> (f32, f32) {
+    let total = accum + scroll_y / notch.max(1.0);
+    let steps = total.trunc();
+    let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
+    (new_zoom, total - steps)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhoneSyncUiAction {
     None,
@@ -873,6 +889,66 @@ fn render_labeled_progress_bar(ui: &mut egui::Ui, frac: f32, label: &str, pal: &
     );
 }
 
+/// Vietnamese labels for the social profile fields the parser actually returns.
+///
+/// Empty values are skipped instead of rendered as placeholders: a missing field means the
+/// server did not send it, and the profile card must not invent phone/address/bio rows.
+/// The numeric `gender` field is deliberately not rendered: Zalo's encoding (whether 1 means
+/// male or female) is unverified, and presenting a guess as fact would mislabel people.
+fn profile_detail_rows(
+    prof: &crate::feed::SocialUserProfile,
+    include_status: bool,
+) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let uid = crate::feed::clean_feed_uid(&prof.uid);
+    if !uid.is_empty() {
+        rows.push(("UID".to_string(), uid));
+    }
+    if !prof.username.trim().is_empty() {
+        rows.push(("Tên tài khoản".to_string(), prof.username.trim().to_string()));
+    }
+    let zalo_name = prof.zalo_name.trim();
+    if !zalo_name.is_empty() && !zalo_name.eq_ignore_ascii_case(prof.display_name.trim()) {
+        rows.push(("Tên Zalo".to_string(), zalo_name.to_string()));
+    }
+    if !prof.sdob.trim().is_empty() {
+        rows.push(("Ngày sinh".to_string(), prof.sdob.trim().to_string()));
+    }
+    if include_status && !prof.status.trim().is_empty() {
+        rows.push(("Trạng thái".to_string(), prof.status.trim().to_string()));
+    }
+    rows.push((
+        "Mối quan hệ".to_string(),
+        if prof.is_friend { "Bạn bè" } else { "Chưa kết bạn" }.to_string(),
+    ));
+    if let Some(ts) = prof.last_action_time.filter(|v| *v > 0) {
+        let when = crate::feed::format_vn_timestamp_ms(ts as i64);
+        if !when.is_empty() {
+            rows.push(("Hoạt động lần cuối".to_string(), when));
+        }
+    }
+    rows
+}
+
+/// `true` when the parsed profile carries nothing beyond a bare uid and display name.
+fn profile_is_sparse(prof: &crate::feed::SocialUserProfile) -> bool {
+    prof.username.trim().is_empty()
+        && prof.zalo_name.trim().is_empty()
+        && prof.sdob.trim().is_empty()
+        && prof.status.trim().is_empty()
+        && prof.last_action_time.filter(|v| *v > 0).is_none()
+        && profile_cover_url(prof).is_none()
+}
+
+/// Cover url usable as a banner: present and not one of Zalo's default placeholders.
+fn profile_cover_url(prof: &crate::feed::SocialUserProfile) -> Option<&str> {
+    let cover = prof.cover_url.trim();
+    if cover.is_empty() || cover.ends_with("/default") || cover.contains("default_cover") {
+        return None;
+    }
+    Some(cover)
+}
+
 impl ZaloGuiApp {
     pub(super) fn render_profile_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.profile_menu_open {
@@ -905,28 +981,65 @@ impl ZaloGuiApp {
                         } else {
                             &self.user_name
                         };
-                        ui.label(
-                            RichText::new(display_user)
-                                .size(14.0)
-                                .color(pal.text_primary)
-                                .strong(),
-                        );
+                        let own_avatar = self
+                            .user_avatar
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let mut open_avatar_viewer = false;
                         ui.horizontal(|ui| {
-                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dr.center(), 3.8, pal.accent_online);
-                            ui.label(
-                                RichText::new("Đang hoạt động")
-                                    .size(11.5)
-                                    .color(pal.text_secondary),
+                            let (av_rect, av_resp) =
+                                ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+                            paint_user_avatar(
+                                ui.painter(),
+                                av_rect.center(),
+                                26.0,
+                                display_user,
+                                false,
+                                own_avatar,
+                                &self.sticker_textures,
+                                &mut self.loading_stickers,
                             );
+                            if avatar_viewer_target(own_avatar).is_some()
+                                && av_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Xem ảnh đại diện")
+                                    .clicked()
+                            {
+                                open_avatar_viewer = true;
+                            }
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(display_user)
+                                        .size(14.0)
+                                        .color(pal.text_primary)
+                                        .strong(),
+                                );
+                                ui.horizontal(|ui| {
+                                    let (dr, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter()
+                                        .circle_filled(dr.center(), 3.8, pal.accent_online);
+                                    ui.label(
+                                        RichText::new("Đang hoạt động")
+                                            .size(11.5)
+                                            .color(pal.text_secondary),
+                                    );
+                                });
+                                if !self.user_uin.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("UIN: {}", self.user_uin))
+                                            .size(10.5)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            });
                         });
-                        if !self.user_uin.is_empty() {
-                            ui.label(
-                                RichText::new(format!("UIN: {}", self.user_uin))
-                                    .size(10.5)
-                                    .color(pal.text_muted),
-                            );
+                        if open_avatar_viewer {
+                            let name = display_user.to_string();
+                            let avatar = own_avatar.map(str::to_string);
+                            self.open_avatar_image_viewer(&name, avatar.as_deref());
                         }
 
                         ui.add_space(6.0);
@@ -12330,7 +12443,7 @@ impl ZaloGuiApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.image_viewer.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.mention_profile_sheet = None;
             return;
         }
@@ -12356,11 +12469,43 @@ impl ZaloGuiApp {
         let mut action_open_dm = false;
         let mut action_call_free = false;
         let mut action_insert_mention = false;
+        let mut action_retry_profile = false;
+        let mut avatar_view: Option<String> = None;
+        let mut cover_view: Option<(String, String, String)> = None;
         let card_w = 312.0_f32.min((screen.width() - 32.0).max(240.0));
         let is_self_account = !sheet.uid.is_empty() && sheet.uid == self.user_uin;
         let can_view_profile = !sheet.uid.is_empty();
         let can_dm_or_call = !sheet.uid.is_empty() && !is_self_account;
         let can_tag = sheet.is_group_context && !sheet.name.is_empty();
+
+        let sheet_uid = crate::feed::clean_feed_uid(&sheet.uid);
+        let sheet_profile = if sheet_uid.is_empty() {
+            None
+        } else {
+            self.feed_profile
+                .as_ref()
+                .filter(|p| crate::feed::clean_feed_uid(&p.uid) == sheet_uid)
+                .cloned()
+                .or_else(|| {
+                    self.feed_friend_profiles
+                        .iter()
+                        .find(|p| crate::feed::clean_feed_uid(&p.uid) == sheet_uid)
+                        .cloned()
+                })
+        };
+        let profile_target_match = !sheet_uid.is_empty()
+            && crate::feed::clean_feed_uid(&self.feed_target_uid) == sheet_uid;
+        let profile_loading = self.feed_loading_profile && profile_target_match;
+        let profile_error = if profile_loading || !profile_target_match {
+            None
+        } else {
+            self.feed_profile_error.clone()
+        };
+        let avatar_url = sheet_profile
+            .as_ref()
+            .map(|p| p.avatar_url.trim())
+            .filter(|u| !u.is_empty())
+            .or_else(|| sheet.avatar.as_deref().map(str::trim).filter(|u| !u.is_empty()));
 
         let sheet_shadow = egui::epaint::Shadow {
             offset: Vec2::new(0.0, 12.0),
@@ -12384,30 +12529,93 @@ impl ZaloGuiApp {
                     .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
                         ui.set_width(card_w);
+                        let cover_used = if let Some(cover) =
+                            sheet_profile.as_ref().and_then(profile_cover_url)
+                        {
+                            let ckey = format!("cov_{}", crate::crypto::md5_hex(cover));
+                            if !self.sticker_textures.contains_key(&ckey)
+                                && self.loading_stickers.insert(ckey.clone())
+                            {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::FetchStickerImage {
+                                        key: ckey.clone(),
+                                        url: cover.to_string(),
+                                    });
+                                }
+                            }
+                            let top_only = Rounding {
+                                nw: 16.0,
+                                ne: 16.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            };
+                            let resp = if let Some(tex) = self.sticker_textures.get(&ckey) {
+                                crate::gui::mark_texture_used(&ckey);
+                                let ts = tex.size_vec2();
+                                let uv = feed_cover_uv(ts.x, ts.y, card_w, 104.0);
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .uv(uv)
+                                        .fit_to_exact_size(Vec2::new(card_w, 104.0))
+                                        .maintain_aspect_ratio(false)
+                                        .rounding(top_only)
+                                        .sense(Sense::click()),
+                                )
+                            } else {
+                                let (r, resp) = ui
+                                    .allocate_exact_size(Vec2::new(card_w, 104.0), Sense::click());
+                                ui.painter().rect_filled(r, top_only, pal.bg_input);
+                                resp
+                            };
+                            if resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Xem ảnh bìa")
+                                .clicked()
+                            {
+                                cover_view = Some((
+                                    cover.to_string(),
+                                    ckey,
+                                    format!("Ảnh bìa của {}", sheet.name),
+                                ));
+                            }
+                            true
+                        } else {
+                            false
+                        };
                         ui.vertical_centered(|ui| {
-                            ui.add_space(18.0);
-                            let (av_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
+                            ui.add_space(if cover_used { 14.0 } else { 18.0 });
+                            let (av_rect, av_resp) =
+                                ui.allocate_exact_size(Vec2::splat(88.0), Sense::click());
                             paint_user_avatar(
                                 ui.painter(),
                                 av_rect.center(),
-                                28.0,
+                                44.0,
                                 &sheet.name,
                                 false,
-                                sheet.avatar.as_deref(),
+                                avatar_url,
                                 &self.sticker_textures,
                                 &mut self.loading_stickers,
                             );
                             if matches!(sheet.role_kind.as_str(), "creator" | "admin") {
-                                let badge_c = av_rect.center() + Vec2::new(19.0, 19.0);
+                                let badge_c = av_rect.center() + Vec2::new(31.0, 31.0);
                                 let badge_col = if sheet.role_kind == "creator" {
                                     Color32::from_rgb(245, 158, 11)
                                 } else {
                                     Color32::from_rgb(148, 163, 184)
                                 };
-                                ui.painter().circle_filled(badge_c, 10.0, pal.bg_elevated);
-                                ui.painter().circle_filled(badge_c, 8.5, Color32::from_rgb(71, 85, 105));
-                                draw_lucide_icon(ui.painter(), badge_c, lucide::SHIELD_CHECK, 9.5, badge_col);
+                                ui.painter().circle_filled(badge_c, 13.0, pal.bg_elevated);
+                                ui.painter().circle_filled(badge_c, 11.0, Color32::from_rgb(71, 85, 105));
+                                draw_lucide_icon(ui.painter(), badge_c, lucide::SHIELD_CHECK, 12.0, badge_col);
+                            }
+                            if avatar_viewer_target(avatar_url).is_some()
+                                && av_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Xem ảnh đại diện")
+                                    .clicked()
+                            {
+                                if let Some(url) = avatar_url {
+                                    avatar_view = Some(url.to_string());
+                                }
                             }
                             ui.add_space(10.0);
                             ui.label(
@@ -12422,7 +12630,122 @@ impl ZaloGuiApp {
                                     .size(12.5)
                                     .color(pal.text_secondary),
                             );
-                            ui.add_space(16.0);
+                            ui.add_space(10.0);
+                            if let Some(p) = &sheet_profile {
+                                if profile_is_sparse(p) {
+                                    ui.label(
+                                        RichText::new("Hồ sơ này chưa chia sẻ thông tin công khai")
+                                            .size(11.5)
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                } else {
+                                    let rows = profile_detail_rows(p, true);
+                                    let line_h = 19.0;
+                                    let (d_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(
+                                            (card_w - 32.0).max(160.0),
+                                            12.0 + line_h * rows.len() as f32,
+                                        ),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        d_rect,
+                                        Rounding::same(10.0),
+                                        pal.bg_input,
+                                    );
+                                    for (i, (label, value)) in rows.iter().enumerate() {
+                                        let y = d_rect.top() + 6.0 + line_h * (i as f32 + 0.5);
+                                        ui.painter().text(
+                                            Pos2::new(d_rect.left() + 10.0, y),
+                                            egui::Align2::LEFT_CENTER,
+                                            format!("{label}:"),
+                                            FontId::proportional(11.5),
+                                            pal.text_muted,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(d_rect.right() - 10.0, y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            truncate_chars(value, 26),
+                                            FontId::proportional(11.5),
+                                            pal.text_primary,
+                                        );
+                                    }
+                                    ui.add_space(10.0);
+                                }
+                            } else if !profile_loading && profile_error.is_none() {
+                                ui.label(
+                                    RichText::new("Chưa có thông tin hồ sơ công khai")
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                if can_view_profile && !is_self_account {
+                                    let (rb, rb_resp) = ui.allocate_exact_size(
+                                        Vec2::new((card_w - 32.0).max(160.0), 32.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rb,
+                                        Rounding::same(8.0),
+                                        pal.bg_input,
+                                    );
+                                    ui.painter().text(
+                                        rb.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Tải hồ sơ",
+                                        FontId::proportional(12.5),
+                                        pal.link_text,
+                                    );
+                                    if rb_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        action_retry_profile = true;
+                                    }
+                                    ui.add_space(8.0);
+                                }
+                            }
+                            if profile_loading {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(13.0).color(pal.primary));
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Đang tải hồ sơ…")
+                                            .size(11.5)
+                                            .color(pal.text_secondary),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                            }
+                            if let Some(err) = &profile_error {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Không tải được hồ sơ: {}",
+                                        truncate_chars(err, 120)
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.danger),
+                                );
+                                ui.add_space(6.0);
+                                let (rb, rb_resp) = ui.allocate_exact_size(
+                                    Vec2::new((card_w - 32.0).max(160.0), 32.0),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(rb, Rounding::same(8.0), pal.bg_input);
+                                ui.painter().text(
+                                    rb.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Thử lại",
+                                    FontId::proportional(12.5),
+                                    pal.link_text,
+                                );
+                                if rb_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    action_retry_profile = true;
+                                }
+                                ui.add_space(8.0);
+                            }
+                            ui.add_space(6.0);
                         });
 
                         let mut draw_row = |label: &str| -> bool {
@@ -12485,6 +12808,30 @@ impl ZaloGuiApp {
                         }
                     });
             });
+
+        if let Some((url, tex_key, title)) = cover_view {
+            let sender = sheet.name.clone();
+            self.show_image_viewer(tex_key, url, title, sender);
+        }
+        if let Some(url) = avatar_view {
+            let name = sheet.name.clone();
+            self.open_avatar_image_viewer(&name, Some(&url));
+        }
+
+        if action_retry_profile {
+            if self.remote {
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            } else if !sheet.uid.is_empty() {
+                self.feed_target_uid = sheet.uid.clone();
+                self.feed_loading_profile = true;
+                self.feed_profile_error = None;
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchSocialProfile {
+                        target_uid: sheet.uid.clone(),
+                    });
+                }
+            }
+        }
 
         if action_view_profile {
             // Remote gate: FetchSocialProfile is not wire-mapped; refuse before opening the modal.
@@ -12674,18 +13021,15 @@ impl ZaloGuiApp {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
 
-        // Mouse-wheel zoom (zooms smoothly around cursor without clamping disp_w/disp_h to max_stage)
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
-        });
-        if scroll_y.abs() > 0.1 {
+        // Wheel zoom around the cursor, raw delta only: `smooth_scroll_delta` replays one notch
+        // across several frames and would apply it many times.
+        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+        let notch = ctx.options(|o| o.line_scroll_speed);
+        let (new_zoom, accum) =
+            image_viewer_wheel_zoom(viewer.zoom, viewer.wheel_accum, scroll_y, notch);
+        viewer.wheel_accum = accum;
+        if new_zoom != viewer.zoom {
             let old_zoom = viewer.zoom;
-            let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if stage_area_rect.contains(ptr) {
                     let rel = ptr - (stage_area_rect.center() + viewer.pan);
@@ -12732,6 +13076,30 @@ impl ZaloGuiApp {
                     );
                     painter.rect_stroke(img_rect, Rounding::ZERO, Stroke::new(1.0_f32, pal.border));
 
+                    let hd_pending = viewer.hd_tex_key.as_ref().is_some_and(|hk| {
+                        !hk.is_empty()
+                            && !self.sticker_textures.contains_key(hk)
+                            && !image_viewer_fetch_exhausted(Some(hk), "", &self.failed_stickers)
+                    });
+                    if hd_pending {
+                        let pill = Rect::from_min_size(
+                            Pos2::new(bg_rect.left() + 14.0, bg_rect.top() + 14.0),
+                            Vec2::new(172.0, 28.0),
+                        );
+                        painter.rect_filled(
+                            pill,
+                            Rounding::same(14.0),
+                            Color32::from_black_alpha(150),
+                        );
+                        painter.text(
+                            pill.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Đang tải bản đầy đủ…",
+                            FontId::proportional(12.0),
+                            Color32::WHITE,
+                        );
+                    }
+
                     if bg_resp.dragged_by(egui::PointerButton::Primary) {
                         viewer.pan += bg_resp.drag_delta();
                         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
@@ -12745,10 +13113,12 @@ impl ZaloGuiApp {
 
                     if bg_resp.double_clicked() {
                         if (viewer.zoom - 1.0).abs() < 0.05 {
-                            viewer.zoom = 2.0;
+                            viewer.zoom =
+                                (1.0 + 4.0 * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
                         } else {
                             viewer.zoom = 1.0;
                             viewer.pan = Vec2::ZERO;
+                            viewer.wheel_accum = 0.0;
                         }
                     } else if bg_resp.clicked() {
                         let ptr = bg_resp
@@ -13170,7 +13540,8 @@ impl ZaloGuiApp {
                                     .on_hover_text("Phóng to (+25%)")
                                     .clicked()
                                 {
-                                    viewer.zoom = (viewer.zoom + 0.25).min(8.0);
+                                    viewer.zoom = (viewer.zoom + IMAGE_VIEWER_WHEEL_ZOOM_STEP)
+                                        .clamp(0.25, 8.0);
                                 }
 
                                 let zoom_pct = format!("{:.0}%", viewer.zoom * 100.0);
@@ -13192,6 +13563,7 @@ impl ZaloGuiApp {
                                 {
                                     viewer.zoom = 1.0;
                                     viewer.pan = Vec2::ZERO;
+                                    viewer.wheel_accum = 0.0;
                                 }
 
                                 let zout_btn = egui::Button::new(
@@ -13209,7 +13581,8 @@ impl ZaloGuiApp {
                                     .on_hover_text("Thu nhỏ (-25%)")
                                     .clicked()
                                 {
-                                    viewer.zoom = (viewer.zoom - 0.25).max(0.25);
+                                    viewer.zoom = (viewer.zoom - IMAGE_VIEWER_WHEEL_ZOOM_STEP)
+                                        .clamp(0.25, 8.0);
                                     if viewer.zoom <= 1.0 {
                                         viewer.pan = Vec2::ZERO;
                                     }
@@ -13593,6 +13966,7 @@ impl ZaloGuiApp {
         viewer.time = photo.time;
         viewer.zoom = 1.0;
         viewer.pan = Vec2::ZERO;
+        viewer.wheel_accum = 0.0;
         if !photo.thumb_url.is_empty() {
             self.request_sticker_image(photo.tex_key, photo.thumb_url);
         }
@@ -15301,6 +15675,8 @@ impl ZaloGuiApp {
                 {
                     self.feed_target_uid.clear();
                     self.feed_profile = None;
+                    self.feed_profile_error = None;
+                    self.feed_loading_profile = false;
                 }
 
                 ui.add_space(10.0);
@@ -15416,6 +15792,8 @@ impl ZaloGuiApp {
                                 resolved_prof.display_name = resolved_name;
                                 resolved_prof.avatar_url = resolved_ava;
                                 self.feed_profile = Some(resolved_prof);
+                                self.feed_profile_error = None;
+                                self.feed_loading_profile = false;
                             }
                         }
                     });
@@ -15530,19 +15908,48 @@ impl ZaloGuiApp {
 
     fn render_feed_timeline_column(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, col_w: f32) {
         // 1. Selected Friend Header Banner (if filtering by a specific friend)
-        if let Some(prof) = self.feed_profile.clone() {
-            let (prof_name, prof_ava) = resolve_feed_author_identity(
-                &prof.uid,
-                &prof.display_name,
-                &prof.zalo_name,
-                &prof.avatar_url,
-                &self.user_uin,
-                &self.user_name,
-                self.user_avatar.as_deref(),
-                &self.feed_friend_profiles,
-                &self.threads,
-                &self.group_members_map,
-            );
+        let target_uid = crate::feed::clean_feed_uid(&self.feed_target_uid);
+        let shown_profile = self
+            .feed_profile
+            .clone()
+            .filter(|p| {
+                target_uid.is_empty() || crate::feed::clean_feed_uid(&p.uid) == target_uid
+            })
+            .or_else(|| {
+                self.feed_friend_profiles
+                    .iter()
+                    .find(|p| crate::feed::clean_feed_uid(&p.uid) == target_uid)
+                    .cloned()
+            });
+        let profile_loading = self.feed_loading_profile
+            && (target_uid.is_empty()
+                || crate::feed::clean_feed_uid(&self.feed_target_uid) == target_uid);
+        let profile_error = self.feed_profile_error.clone();
+        let timeline_error = self.feed_timeline_error.clone();
+        let mut retry_profile: Option<String> = None;
+        let mut open_avatar_image: Option<(String, String)> = None;
+        let mut open_cover_image: Option<(String, String, String, String)> = None;
+        if !target_uid.is_empty() || shown_profile.is_some() {
+            let (prof_name, prof_ava) = match &shown_profile {
+                Some(prof) => resolve_feed_author_identity(
+                    &prof.uid,
+                    &prof.display_name,
+                    &prof.zalo_name,
+                    &prof.avatar_url,
+                    &self.user_uin,
+                    &self.user_name,
+                    self.user_avatar.as_deref(),
+                    &self.feed_friend_profiles,
+                    &self.threads,
+                    &self.group_members_map,
+                ),
+                None => (String::new(), String::new()),
+            };
+            let display_prof_name = if prof_name.trim().is_empty() {
+                "Người dùng Zalo"
+            } else {
+                prof_name.as_str()
+            };
             egui::Frame::none()
                 .fill(pal.bg_elevated)
                 .stroke(Stroke::new(1.0_f32, pal.border))
@@ -15550,15 +15957,15 @@ impl ZaloGuiApp {
                 .inner_margin(Margin::same(18.0))
                 .show(ui, |ui| {
                     ui.set_width(col_w - 36.0);
-                    if !prof.cover_url.is_empty() && !prof.cover_url.ends_with("/default") {
-                        let ckey = format!("cov_{}", crate::crypto::md5_hex(&prof.cover_url));
+                    if let Some(cover) = shown_profile.as_ref().and_then(profile_cover_url) {
+                        let ckey = format!("cov_{}", crate::crypto::md5_hex(cover));
                         if !self.sticker_textures.contains_key(&ckey)
                             && self.loading_stickers.insert(ckey.clone())
                         {
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: ckey.clone(),
-                                    url: prof.cover_url.clone(),
+                                    url: cover.to_string(),
                                 });
                             }
                         }
@@ -15575,61 +15982,66 @@ impl ZaloGuiApp {
                                     .rounding(Rounding::same(10.0))
                                     .sense(Sense::click()),
                             );
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                let hd = self.request_hd_texture(&prof.cover_url);
-                                self.image_viewer = Some(ImageViewerModal {
-                                    tex_key: ckey,
-                                    hd_tex_key: hd,
-                                    full_url: prof.cover_url.clone(),
-                                    title: format!("Ảnh bìa của {prof_name}"),
-                                    sender: prof_name.clone(),
-                                    time: String::new(),
-                                    zoom: 1.0,
-                                    pan: Vec2::ZERO,
-                                    gallery: Vec::new(),
-                                    gallery_index: 0,
-                                });
+                            if resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Xem ảnh bìa")
+                                .clicked()
+                            {
+                                open_cover_image = Some((
+                                    cover.to_string(),
+                                    ckey.clone(),
+                                    format!("Ảnh bìa của {display_prof_name}"),
+                                    display_prof_name.to_string(),
+                                ));
                             }
                             ui.add_space(12.0);
                         }
                     }
                     ui.horizontal(|ui| {
-                        let (av_r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                        let (av_r, av_resp) =
+                            ui.allocate_exact_size(Vec2::splat(84.0), Sense::click());
                         paint_user_avatar(
                             ui.painter(),
                             av_r.center(),
-                            28.0,
-                            &prof_name,
+                            42.0,
+                            display_prof_name,
                             false,
                             (!prof_ava.is_empty()).then_some(prof_ava.as_str()),
                             &self.sticker_textures,
                             &mut self.loading_stickers,
                         );
-                        ui.add_space(6.0);
+                        if av_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Xem ảnh đại diện")
+                            .clicked()
+                            && !prof_ava.is_empty()
+                        {
+                            open_avatar_image =
+                                Some((display_prof_name.to_string(), prof_ava.clone()));
+                        }
+                        ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(&prof_name)
+                                RichText::new(display_prof_name)
                                     .size(16.5)
                                     .color(pal.text_primary)
                                     .strong(),
                             );
-                            if !prof.status.is_empty() {
-                                ui.label(
-                                    RichText::new(&prof.status)
-                                        .size(13.0)
-                                        .color(pal.text_secondary),
-                                );
+                            if let Some(prof) = &shown_profile {
+                                if !prof.status.is_empty() {
+                                    ui.label(
+                                        RichText::new(&prof.status)
+                                            .size(13.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                }
                             }
                             ui.label(
-                                RichText::new(format!(
-                                    "UID: {}  ·  Ngày sinh: {}",
-                                    prof.uid,
-                                    if prof.sdob.is_empty() {
-                                        "Ẩn"
-                                    } else {
-                                        &prof.sdob
-                                    }
-                                ))
+                                RichText::new(if target_uid.is_empty() {
+                                    "Hồ sơ Zalo".to_string()
+                                } else {
+                                    format!("UID: {target_uid}")
+                                })
                                 .size(11.8)
                                 .color(pal.text_muted),
                             );
@@ -15651,11 +16063,115 @@ impl ZaloGuiApp {
                             {
                                 self.feed_target_uid.clear();
                                 self.feed_profile = None;
+                                self.feed_profile_error = None;
+                                self.feed_loading_profile = false;
                             }
                         });
                     });
+                    if let Some(prof) = &shown_profile {
+                        if profile_is_sparse(prof) {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Hồ sơ này chưa chia sẻ thông tin công khai")
+                                    .size(11.8)
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            ui.add_space(8.0);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for (label, value) in profile_detail_rows(prof, false) {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{label}:"))
+                                            .size(11.8)
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(truncate_chars(&value, 44))
+                                                    .size(11.8)
+                                                    .color(pal.text_primary),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    if profile_loading {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(13.0).color(pal.primary));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Đang tải hồ sơ…")
+                                    .size(11.8)
+                                    .color(pal.text_secondary),
+                            );
+                        });
+                    }
+                    if let Some(err) = &profile_error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Không tải được hồ sơ: {}",
+                                truncate_chars(err, 120)
+                            ))
+                            .size(11.5)
+                            .color(pal.danger),
+                        );
+                    }
+                    let needs_retry = shown_profile.is_none()
+                        || (profile_error.is_some() && !profile_loading);
+                    if needs_retry {
+                        ui.add_space(8.0);
+                        let retry_uid = shown_profile
+                            .as_ref()
+                            .map(|p| p.uid.clone())
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| target_uid.clone());
+                        let retry = egui::Button::new(
+                            RichText::new(format!("{}  Thử lại", lucide::REFRESH))
+                                .size(12.0)
+                                .color(pal.text_primary),
+                        )
+                        .fill(pal.bg_input)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(108.0, 30.0));
+                        if ui
+                            .add_enabled(!profile_loading, retry)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            retry_profile = Some(retry_uid);
+                        }
+                    }
                 });
             ui.add_space(14.0);
+        }
+        if let Some((url, key, title, sender)) = open_cover_image {
+            self.show_image_viewer(key, url, title, sender);
+        }
+        if let Some((name, url)) = open_avatar_image {
+            self.open_avatar_image_viewer(&name, Some(&url));
+        }
+        if let Some(uid) = retry_profile {
+            if self.remote {
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            } else {
+                self.feed_target_uid = uid.clone();
+                self.feed_loading_profile = true;
+                self.feed_profile_error = None;
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
+                }
+                if self.feed_timeline_error.is_some() {
+                    self.trigger_feed_timeline_load();
+                }
+            }
         }
 
         egui::Frame::none()
@@ -15707,6 +16223,35 @@ impl ZaloGuiApp {
             });
 
         ui.add_space(14.0);
+
+        if let Some(err) = timeline_error {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Không tải được Nhật ký: {}",
+                        truncate_chars(&err, 120)
+                    ))
+                    .size(11.5)
+                    .color(pal.danger),
+                );
+                let retry = egui::Button::new(
+                    RichText::new(format!("{}  Thử lại", lucide::REFRESH))
+                        .size(11.5)
+                        .color(pal.text_primary),
+                )
+                .fill(pal.bg_input)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(8.0));
+                if ui
+                    .add_enabled(!self.feed_loading_timeline, retry)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.trigger_feed_timeline_load();
+                }
+            });
+            ui.add_space(8.0);
+        }
 
         if self.feed_loading_timeline && self.feed_items.is_empty() {
             ui.label(
@@ -16131,6 +16676,8 @@ impl ZaloGuiApp {
                             {
                                 self.feed_target_uid.clear();
                                 self.feed_profile = None;
+                                self.feed_profile_error = None;
+                                self.feed_loading_profile = false;
                             }
                         }
                     });
@@ -16185,6 +16732,7 @@ impl ZaloGuiApp {
                 time: String::new(),
                 zoom: 1.0,
                 pan: Vec2::ZERO,
+                wheel_accum: 0.0,
                 gallery: Vec::new(),
                 gallery_index: 0,
             });
@@ -16217,13 +16765,71 @@ impl ZaloGuiApp {
                         .clicked()
                     {
                         self.feed_loading_avatars = true;
+                        self.feed_avatars_error = None;
                         if let Some(tx) = WORKER_TX.get() {
                             let _ = tx.send(WorkerCmd::FetchMySocialAvatars { page: 1, count: 20 });
                         }
                     }
+                    if self.feed_loading_avatars {
+                        ui.add(egui::Spinner::new().size(13.0).color(pal.primary));
+                    }
                 });
                 ui.add_space(10.0);
                 let avatars_snap = self.feed_avatars.clone();
+                if let Some(err) = self.feed_avatars_error.clone() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Không tải được kho ảnh: {}",
+                            truncate_chars(&err, 140)
+                        ))
+                        .size(12.5)
+                        .color(pal.danger),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{}  Thử lại", lucide::REFRESH))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.feed_avatars_error = None;
+                        self.feed_loading_avatars = true;
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::FetchMySocialAvatars { page: 1, count: 20 });
+                        }
+                    }
+                    if avatars_snap.is_empty() {
+                        return;
+                    }
+                }
+                if avatars_snap.is_empty() {
+                    if self.feed_loading_avatars {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(13.0).color(pal.primary));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Đang tải kho ảnh…")
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("Chưa có ảnh nào trong Kho ảnh Nhật ký của bạn.")
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                    }
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     for item in &avatars_snap {
                         let tkey = format!("fava_{}", crate::crypto::md5_hex(&item.thumbnail));
@@ -16271,6 +16877,7 @@ impl ZaloGuiApp {
                                 time: String::new(),
                                 zoom: 1.0,
                                 pan: Vec2::ZERO,
+                                wheel_accum: 0.0,
                                 gallery: Vec::new(),
                                 gallery_index: 0,
                             });

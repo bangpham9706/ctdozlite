@@ -1302,6 +1302,19 @@ pub fn avatar_url_time(avatar: Option<&str>) -> i64 {
     max_ts
 }
 
+/// `true` when `incoming` names the same avatar file as `cached` but carries a newer
+/// `?time=` query token, so pixels cached under that shared file key may be stale.
+pub fn avatar_url_is_fresher(cached: Option<&str>, incoming: Option<&str>) -> bool {
+    let Some(inc) = incoming.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(cur) = cached.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    normalize_avatar_signature(cur) == normalize_avatar_signature(inc)
+        && avatar_url_time(Some(inc)) > avatar_url_time(Some(cur))
+}
+
 /// Count how many real `http(s)://` image URLs (excluding `/default`) an avatar string contains.
 pub fn avatar_http_url_count(avatar: Option<&str>) -> usize {
     let Some(raw) = avatar.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1372,7 +1385,7 @@ pub fn should_replace_avatar(current: Option<&str>, incoming: Option<&str>) -> b
         return false;
     }
     if normalize_avatar_signature(cur) == normalize_avatar_signature(inc) {
-        return false;
+        return avatar_url_is_fresher(Some(cur), Some(inc));
     }
     avatar_url_time(Some(inc)) > avatar_url_time(Some(cur))
 }
@@ -1729,6 +1742,22 @@ pub fn adopt_thread_name(target: &mut Thread, name: String, is_contact_name: boo
             || (is_generic_thread_name(&target.name) && !is_generic_thread_name(trimmed)))
     {
         target.name = name;
+    }
+}
+
+/// Adopt a profile-fetched name onto a thread: a local contact alias always wins, a generic
+/// name never downgrades a real one, but a genuine rename replaces the stored name.
+pub fn adopt_profile_thread_name(target: &mut Thread, name: &str) {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || target.presentation.contact_name
+        || is_placeholder_thread_name(trimmed, &target.id)
+        || target.name.trim() == trimmed
+    {
+        return;
+    }
+    if is_placeholder_thread_name(&target.name, &target.id) || !is_generic_thread_name(trimmed) {
+        target.name = trimmed.to_string();
     }
 }
 
@@ -15458,5 +15487,64 @@ mod attachment_tests {
         assert_eq!(attachment_file_extension("README"), "");
         assert_eq!(attachment_file_extension(".gitignore"), "");
         assert_eq!(attachment_file_extension("file."), "");
+    }
+}
+
+#[cfg(test)]
+mod avatar_freshness_tests {
+    use super::*;
+
+    const AVATAR_V1: &str = "https://avatar.example.com/p/abc123456789.jpg?time=100&key=a";
+    const AVATAR_V2: &str = "https://avatar.example.com/p/abc123456789.jpg?time=200&key=b";
+    const OTHER_AVATAR: &str = "https://avatar.example.com/p/fff987654321.jpg?time=200";
+
+    #[test]
+    fn same_file_key_with_newer_token_replaces_avatar() {
+        assert!(should_replace_avatar(Some(AVATAR_V1), Some(AVATAR_V2)));
+        assert!(!should_replace_avatar(Some(AVATAR_V2), Some(AVATAR_V1)));
+        assert!(!should_replace_avatar(Some(AVATAR_V1), Some(AVATAR_V1)));
+    }
+
+    #[test]
+    fn avatar_url_is_fresher_requires_same_file_and_newer_token() {
+        assert!(avatar_url_is_fresher(Some(AVATAR_V1), Some(AVATAR_V2)));
+        assert!(!avatar_url_is_fresher(Some(AVATAR_V2), Some(AVATAR_V1)));
+        assert!(!avatar_url_is_fresher(Some(AVATAR_V1), Some(OTHER_AVATAR)));
+        assert!(!avatar_url_is_fresher(None, Some(AVATAR_V2)));
+        assert!(!avatar_url_is_fresher(Some(AVATAR_V1), Some("")));
+    }
+
+    fn thread_with_name(id: &str, name: &str) -> Thread {
+        Thread {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn profile_name_adopts_real_rename_but_never_downgrades() {
+        let mut t = thread_with_name("u1", "Tên cũ");
+        adopt_profile_thread_name(&mut t, "Tên mới");
+        assert_eq!(t.name, "Tên mới");
+
+        let mut generic = thread_with_name("u1", "Tên mới");
+        adopt_profile_thread_name(&mut generic, "Người dùng abc");
+        assert_eq!(
+            generic.name, "Tên mới",
+            "generic names never downgrade a real one"
+        );
+
+        let mut placeholder = thread_with_name("u1", "Người dùng u1");
+        adopt_profile_thread_name(&mut placeholder, "");
+        assert_eq!(placeholder.name, "Người dùng u1", "empty names are ignored");
+    }
+
+    #[test]
+    fn profile_name_keeps_local_contact_alias() {
+        let mut t = thread_with_name("u1", "Alias của tôi");
+        t.presentation.contact_name = true;
+        adopt_profile_thread_name(&mut t, "Tên trên Zalo");
+        assert_eq!(t.name, "Alias của tôi");
     }
 }

@@ -6800,9 +6800,25 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     crate::account_manager::ensure_media_cache_dir()
                                 };
                                 let cache_path = cache_dir.join(format!("{key}.png"));
+                                let provenance_path = cache_provenance_path(&cache_path);
+                                let recorded_url = std::fs::read_to_string(&provenance_path)
+                                    .ok()
+                                    .map(|u| u.trim().to_string())
+                                    .filter(|u| !u.is_empty());
+                                let refresh_cached = key.starts_with("avt_")
+                                    && cached_avatar_source_is_stale(
+                                        recorded_url.as_deref(),
+                                        &url,
+                                    );
+                                let cached_disk = if refresh_cached {
+                                    None
+                                } else {
+                                    std::fs::read(&cache_path).ok()
+                                };
+                                let had_cached_disk = cached_disk.is_some();
 
                                 let (bytes_opt, from_network, permanent_fail, decode_hint) =
-                                    if let Ok(disk_bytes) = std::fs::read(&cache_path) {
+                                    if let Some(disk_bytes) = cached_disk {
                                         (Some(disk_bytes), false, false, url.clone())
                                     } else if !url.starts_with("http://")
                                         && !url.starts_with("https://")
@@ -6936,9 +6952,32 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ctx_clone.request_repaint();
                                         return;
                                     };
+                                    let current_provenance = std::fs::read_to_string(&provenance_path)
+                                        .ok()
+                                        .map(|u| u.trim().to_string())
+                                        .filter(|u| !u.is_empty());
+                                    if provenance_blocks_install(
+                                        current_provenance.as_deref(),
+                                        &url,
+                                    ) {
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                            key,
+                                            permanent: false,
+                                        });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
                                         let _ = std::fs::write(&cache_path, to_cache);
+                                        if key.starts_with("avt_") && url.starts_with("http") {
+                                            let _ = std::fs::write(&provenance_path, &url);
+                                        }
+                                    } else if had_cached_disk
+                                        && recorded_url.is_none()
+                                        && url.starts_with("http")
+                                    {
+                                        let _ = std::fs::write(&provenance_path, &url);
                                     }
                                     let max_dim = target_decode_max_dim(&key);
                                     if !key.starts_with("ava_")
@@ -9370,6 +9409,43 @@ async fn download_preview_bytes(
     Ok(buf)
 }
 
+/// Sidecar recording the source URL that produced a cached image file, so a rotating
+/// `?time=`/expiry token under an unchanged texture key can invalidate the pixels.
+fn cache_provenance_path(cache_path: &std::path::Path) -> std::path::PathBuf {
+    cache_path.with_extension("url")
+}
+
+/// Whether a cached avatar must be refetched because the incoming URL is fresher.
+///
+/// Directional and signature-based: only a newer `?time=` token for the same avatar file
+/// invalidates the cached pixels, so an older snapshot from another surface can never
+/// replace newer ones and CDN spellings (`s120` vs `s160`, query order) compare equal.
+/// A pre-existing cache without a provenance sidecar counts as stale when the incoming URL
+/// carries a time token: the pixels predate token tracking and are refetched once instead
+/// of being relabelled as fresh.
+fn cached_avatar_source_is_stale(recorded: Option<&str>, incoming: &str) -> bool {
+    if !incoming.starts_with("http") {
+        return false;
+    }
+    match recorded.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(recorded) => crate::chat::avatar_url_is_fresher(Some(recorded), Some(incoming)),
+        None => crate::chat::avatar_url_time(Some(incoming)) > 0,
+    }
+}
+
+/// Whether an in-flight avatar fetch must drop its result: the provenance sidecar already
+/// records a different source URL that is not older than this task's, so installing these
+/// pixels would regress a concurrent, fresher fetch under the same texture key.
+fn provenance_blocks_install(current: Option<&str>, incoming: &str) -> bool {
+    if !incoming.starts_with("http") {
+        return false;
+    }
+    let Some(current) = current.map(str::trim).filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    current != incoming && !crate::chat::avatar_url_is_fresher(Some(current), Some(incoming))
+}
+
 /// Maximum pixel dimension for decoded GUI textures by key prefix.
 pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     if key.starts_with("avt_") || key.starts_with("ava_") {
@@ -9898,4 +9974,63 @@ fn export_print_page_png_blocking(
     }
 
     Ok((final_name, dest_path.display().to_string()))
+}
+
+#[cfg(test)]
+mod cache_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_sidecar_sits_beside_the_cached_image() {
+        let path = std::path::Path::new("/tmp/cache/avt_abc.png");
+        assert_eq!(
+            cache_provenance_path(path),
+            std::path::PathBuf::from("/tmp/cache/avt_abc.url")
+        );
+    }
+
+    const AVATAR_V1: &str = "https://cdn.example.com/abc123456789.jpg?time=100";
+    const AVATAR_V2: &str = "https://cdn.example.com/abc123456789.jpg?time=200";
+    const OTHER_AVATAR: &str = "https://cdn.example.com/fff987654321.jpg?time=999";
+
+    #[test]
+    fn rotated_token_marks_cached_avatar_stale_only_when_newer() {
+        assert!(cached_avatar_source_is_stale(Some(AVATAR_V1), AVATAR_V2));
+        assert!(!cached_avatar_source_is_stale(Some(AVATAR_V2), AVATAR_V1));
+        assert!(!cached_avatar_source_is_stale(Some(AVATAR_V2), AVATAR_V2));
+        assert!(!cached_avatar_source_is_stale(
+            Some(AVATAR_V1),
+            "local:///tmp/ava.png"
+        ));
+        assert!(!cached_avatar_source_is_stale(Some(AVATAR_V1), OTHER_AVATAR));
+    }
+
+    #[test]
+    fn different_cdn_spelling_of_the_same_file_compares_by_signature() {
+        let alt_spelling = "https://s160.avatar.example.com/abc123456789.jpg?key=z&time=200";
+        assert!(cached_avatar_source_is_stale(
+            Some("https://s120.avatar.example.com/abc123456789.jpg?time=100"),
+            alt_spelling
+        ));
+    }
+
+    #[test]
+    fn preexisting_cache_without_sidecar_is_stale_when_url_has_time_token() {
+        assert!(cached_avatar_source_is_stale(None, AVATAR_V2));
+        assert!(cached_avatar_source_is_stale(Some(""), AVATAR_V2));
+        assert!(!cached_avatar_source_is_stale(
+            None,
+            "https://cdn.example.com/abc123456789.jpg"
+        ));
+    }
+
+    #[test]
+    fn concurrent_install_is_dropped_only_for_a_non_older_source() {
+        assert!(provenance_blocks_install(Some(AVATAR_V2), AVATAR_V1));
+        assert!(!provenance_blocks_install(Some(AVATAR_V1), AVATAR_V2));
+        assert!(!provenance_blocks_install(Some(AVATAR_V1), AVATAR_V1));
+        assert!(!provenance_blocks_install(None, AVATAR_V1));
+        assert!(!provenance_blocks_install(Some(AVATAR_V1), "local:///tmp/ava.png"));
+        assert!(provenance_blocks_install(Some(OTHER_AVATAR), AVATAR_V2));
+    }
 }
