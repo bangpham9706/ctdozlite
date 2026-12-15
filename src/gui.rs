@@ -1083,8 +1083,8 @@ pub enum GuiEvent {
         thread_id: String,
         text: String,
         error: String,
-        /// Stored outbox cli id for a recovered send surfaced at startup;
-        /// `None` for a live send that just failed.
+        /// Stored outbox cli id of the failed attempt, for live sends and for
+        /// sends recovered at startup; `None` only when no row was stored.
         client_message_id: Option<String>,
     },
     SessionExpired(String),
@@ -7586,7 +7586,11 @@ impl ZaloGuiApp {
                     error,
                     client_message_id,
                 } => {
-                    let marked = self.mark_pending_bubble_failed(&thread_id, &text);
+                    let marked = self.mark_pending_bubble_failed(
+                        &thread_id,
+                        &text,
+                        client_message_id.as_deref(),
+                    );
                     let recovered = client_message_id
                         .as_deref()
                         .is_some_and(|cli| !cli.is_empty());
@@ -7598,7 +7602,11 @@ impl ZaloGuiApp {
                         );
                     if !surfaced && !recovered && self.input_message.is_empty() && !text.is_empty()
                     {
-                        self.input_message = text;
+                        self.input_message = match worker::parse_outbox_retry_key(&text) {
+                            Some(worker::OutboxRetryKey::Quote { body, .. })
+                            | Some(worker::OutboxRetryKey::Forward { body, .. }) => body,
+                            None => text,
+                        };
                     }
                     self.status_msg = format!("Không gửi được: {error}");
                 }
@@ -8815,6 +8823,57 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Optimistic Pending bubble for a queued quote send, carrying the quoted
+    /// reference the same way a sent quote bubble does, so a failed quote
+    /// retries as a quote instead of falling back to plain text. When the
+    /// quoted source is not loaded in the thread at retry time, the retry
+    /// falls back to a plain text send that still claims its row by cli id,
+    /// losing only the quote linkage.
+    fn queue_pending_quote_bubble(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        quoted: &ChatMessage,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let reply_to_thumb = quoted
+            .link_thumb
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                quoted
+                    .link_url
+                    .clone()
+                    .filter(|u| crate::chat::is_zalo_photo_cdn_url(u))
+            });
+        let reply_to_text = {
+            let preview = crate::chat::quote_preview_text(quoted);
+            if preview.trim().is_empty() {
+                Some(quoted.text.clone())
+            } else {
+                Some(preview)
+            }
+        };
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.messages.push(ChatMessage {
+                id: format!("out_pending_{}", crate::chat::next_client_message_id()),
+                sender: "Tôi".into(),
+                text: text.to_string(),
+                time: crate::ui::clock(),
+                is_outgoing: true,
+                ts: crate::login::unix_now() * 1000,
+                delivery: crate::message_model::DeliveryState::Pending,
+                reply_to_id: Some(quoted.id.clone()),
+                reply_to_sender: Some(quoted.sender.clone()),
+                reply_to_text,
+                reply_to_thumb,
+                ..Default::default()
+            });
+        }
+    }
+
     /// Adopt the worker's client id on the optimistic bubble so the ack merges into it.
     fn adopt_pending_bubble(&mut self, thread_id: &str, text: &str, client_message_id: &str) {
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -8831,7 +8890,16 @@ impl ZaloGuiApp {
     }
 
     /// Mark the optimistic bubble for `text` as Failed; returns true when one was found.
-    fn mark_pending_bubble_failed(&mut self, thread_id: &str, text: &str) -> bool {
+    ///
+    /// A numeric stored cli id is adopted onto the bubble (`out_<cli>`), so a
+    /// later retry reuses the stored row instead of claiming by text, which a
+    /// quote row (stored under its retry key) would miss.
+    fn mark_pending_bubble_failed(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) -> bool {
         let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
             return false;
         };
@@ -8843,6 +8911,14 @@ impl ZaloGuiApp {
             return false;
         };
         m.delivery = crate::message_model::DeliveryState::Failed;
+        if m.client_message_id.is_empty() {
+            if let Some(cli) = client_message_id
+                .filter(|cli| !cli.is_empty() && cli.bytes().all(|b| b.is_ascii_digit()))
+            {
+                m.client_message_id = cli.to_string();
+                m.id = format!("out_{cli}");
+            }
+        }
         true
     }
 
@@ -8850,7 +8926,10 @@ impl ZaloGuiApp {
     ///
     /// Returns true when the row is already visible (pushed here or appended by the
     /// thread-open history load under the same `out_<cli>` id), false when there is no
-    /// client id or no such thread to attach it to.
+    /// client id or no such thread to attach it to. A stored quote/forward retry key
+    /// surfaces stripped: quotes keep `reply_to_id` and forwards keep their source
+    /// marker, mirroring the thread-open append in the worker, so either retry
+    /// replays its original command type. An empty body never pushes a blank bubble.
     fn push_failed_bubble_if_absent(
         &mut self,
         thread_id: &str,
@@ -8871,14 +8950,34 @@ impl ZaloGuiApp {
         {
             return true;
         }
+        let (body, reply_to_id, history_source) = match worker::parse_outbox_retry_key(text) {
+            Some(worker::OutboxRetryKey::Quote { quoted_id, body, .. }) => {
+                (body, Some(quoted_id), None)
+            }
+            Some(worker::OutboxRetryKey::Forward {
+                source_id,
+                source_ts,
+                body,
+            }) => (
+                body,
+                None,
+                Some(worker::forward_source_marker(&source_id, source_ts)),
+            ),
+            None => (text.to_string(), None, None),
+        };
+        if body.trim().is_empty() {
+            return false;
+        }
         thread.messages.push(ChatMessage {
             id: bubble_id,
             client_message_id: cli.to_string(),
             sender: "Tôi".into(),
-            text: text.to_string(),
+            text: body,
             time: crate::ui::clock(),
             is_outgoing: true,
             ts: crate::login::unix_now() * 1000,
+            reply_to_id,
+            history_source,
             delivery: crate::message_model::DeliveryState::Failed,
             ..Default::default()
         });

@@ -2178,6 +2178,11 @@ impl MessageStore {
     }
 
     /// Startup list of every failed or still-pending text/media send across threads.
+    ///
+    /// Media rows stay listed for diagnostics only: their retry payloads cannot
+    /// be replayed (a voice recording is deleted after a failed attempt), so
+    /// surfacing callers must exclude `Media` rows from user-facing counts and
+    /// bubbles instead of deleting the rows silently.
     pub(crate) fn unresolved_pending_sends(&self) -> Result<Vec<PendingSend>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
@@ -3223,6 +3228,10 @@ impl MessageStore {
     // ── Search operators (WaveA2) ─────────────────────────────────
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
+    ///
+    /// Free words match as diacritic-folded substrings of the text, unioned
+    /// with any FTS5 prefix hits inside the filtered set, so a mid-word hit
+    /// ("hao" in "chao") survives even when a token-prefix hit exists.
     pub fn search_messages_advanced(&self, query: &crate::store::SearchQuery, limit: usize) -> Result<Vec<StoredMessage>> {
         let mut sql = String::from(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json FROM messages WHERE 1 = 1",
@@ -3275,27 +3284,51 @@ impl MessageStore {
             sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
             args.push(P::S(like(&format!("#{tag}"))));
         }
-        let words_fts = if query.words.is_empty() || !self.has_messages_fts() {
-            None
-        } else {
-            let tokens: Vec<String> = query
+        if !query.words.is_empty() {
+            let folded_words: Vec<String> = query
                 .words
                 .iter()
-                .flat_map(|word| Self::search_query_tokens(word))
+                .map(|word| Self::fold_vn_search(word))
                 .collect();
-            Self::fts_match_expr(&tokens, Some("text")).filter(|expr| self.fts_has_match(expr))
-        };
-        match words_fts {
-            Some(expr) => {
-                sql.push_str(
-                    " AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
-                );
-                args.push(P::S(expr));
-            }
-            None => {
-                for w in &query.words {
-                    sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-                    args.push(P::S(like(w)));
+            let like_conds = folded_words
+                .iter()
+                .map(|folded| {
+                    format!(
+                        "{} LIKE ? ESCAPE '\\'",
+                        Self::folded_like_expr("text", folded)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let words_fts = if !self.has_messages_fts() {
+                None
+            } else {
+                let tokens: Vec<String> = folded_words
+                    .iter()
+                    .flat_map(|word| Self::search_query_tokens(word))
+                    .collect();
+                Self::fts_match_expr(&tokens, Some("text"))
+                    .filter(|expr| self.fts_has_match(expr))
+            };
+            match words_fts {
+                Some(expr) => {
+                    sql.push_str(
+                        " AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR (",
+                    );
+                    sql.push_str(&like_conds);
+                    sql.push_str("))");
+                    args.push(P::S(expr));
+                    for folded in &folded_words {
+                        args.push(P::S(Self::like_pattern(folded)));
+                    }
+                }
+                None => {
+                    sql.push_str(" AND (");
+                    sql.push_str(&like_conds);
+                    sql.push(')');
+                    for folded in &folded_words {
+                        args.push(P::S(Self::like_pattern(folded)));
+                    }
                 }
             }
         }

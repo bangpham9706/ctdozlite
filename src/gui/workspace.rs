@@ -1741,6 +1741,11 @@ impl ZaloGuiApp {
                         t.presentation.last_message_ts.hash(&mut h);
                         t.messages.last().map(|m| m.ts).hash(&mut h);
                     });
+                    self.threads.iter().for_each(|t| {
+                        t.messages.len().hash(&mut h);
+                        t.presentation.last_message_ts.hash(&mut h);
+                        t.messages.last().map(|m| m.ts).hash(&mut h);
+                    });
                     if let Some(t) = self.threads.get(self.selected_thread_index) {
                         t.id.hash(&mut h);
                         t.messages.len().hash(&mut h);
@@ -8219,15 +8224,72 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     }
-                                    self.queue_pending_bubble(&thread_id, &text);
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::SendMessage {
-                                            to_id: thread_id.clone(),
-                                            text,
-                                            is_group,
-                                            client_message_id: (!bubble_id.is_empty())
-                                                .then(|| bubble_id.clone()),
-                                        });
+                                    let retry_cli = (!bubble_id.is_empty()
+                                        && bubble_id.bytes().all(|b| b.is_ascii_digit()))
+                                    .then(|| bubble_id.clone());
+                                    if let Some((source_id, source_ts)) =
+                                        super::worker::forward_source_from_bubble(&m)
+                                    {
+                                        self.queue_pending_bubble(&thread_id, &text);
+                                        let target_name = self
+                                            .threads
+                                            .iter()
+                                            .find(|t| t.id == thread_id)
+                                            .map(|t| t.name.clone())
+                                            .unwrap_or_else(|| thread_id.clone());
+                                        let source = crate::chat::ChatMessage {
+                                            id: source_id,
+                                            ts: source_ts,
+                                            text: text.clone(),
+                                            ..Default::default()
+                                        };
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::Forward {
+                                                target_id: thread_id.clone(),
+                                                target_is_group: is_group,
+                                                msg: source,
+                                                target_name,
+                                            });
+                                        }
+                                    } else if let Some(quoted) =
+                                        m.reply_to_id.as_deref().and_then(|rid| {
+                                            self.threads
+                                                .iter()
+                                                .find(|t| t.id == thread_id)
+                                                .and_then(|t| {
+                                                    t.messages.iter().find(|cand| {
+                                                        cand.id == rid
+                                                            || crate::message_navigation::message_matches_reference(
+                                                                cand, rid,
+                                                            )
+                                                    })
+                                                })
+                                                .cloned()
+                                        })
+                                    {
+                                        self.queue_pending_quote_bubble(
+                                            &thread_id, &text, &quoted,
+                                        );
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::SendQuote {
+                                                to_id: thread_id.clone(),
+                                                text,
+                                                quoted,
+                                                is_group,
+                                                client_message_id: retry_cli,
+                                            });
+                                        }
+                                    } else {
+                                        self.queue_pending_bubble(&thread_id, &text);
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::SendMessage {
+                                                to_id: thread_id.clone(),
+                                                text,
+                                                is_group,
+                                                client_message_id: (!bubble_id.is_empty())
+                                                    .then(|| bubble_id.clone()),
+                                            });
+                                        }
                                     }
                                 }
                                 BubbleAction::Reply => {
@@ -10167,12 +10229,15 @@ impl ZaloGuiApp {
                                                     });
                                                 }
                                             } else if let Some(quoted) = quoted {
-                                                self.queue_pending_bubble(&thread_id, &text);
+                                                self.queue_pending_quote_bubble(
+                                                    &thread_id, &text, &quoted,
+                                                );
                                                 let _ = tx.send(WorkerCmd::SendQuote {
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     quoted,
                                                     is_group,
+                                                    client_message_id: None,
                                                 });
                                             } else {
                                                 self.queue_pending_bubble(&thread_id, &text);

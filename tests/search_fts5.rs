@@ -266,3 +266,54 @@ fn advanced_search_uses_fts_for_words_and_keeps_operators() {
         ["m2", "m1"]
     );
 }
+
+/// An FTS token-prefix hit must not hide mid-word folded hits on the advanced path.
+#[test]
+fn advanced_midword_hit_survives_when_prefix_token_exists() {
+    let corpus = [
+        message("m1", "An Nguyen", "Xin chào bạn", 1000),
+        message("m2", "Pham Van", "hảo hảo", 2000),
+        message("m3", "An Nguyen", "không liên quan", 3000),
+    ];
+    let store = store_with(&corpus);
+    let query = zalo_rust::store::parse_search_query("hao");
+    assert_eq!(
+        ids(store.search_messages_advanced(&query, 10).unwrap()),
+        ["m2", "m1"]
+    );
+}
+
+/// Without any FTS prefix token, accented mid-word queries still match folded text.
+#[test]
+fn advanced_accented_midword_matches_via_folded_fallback() {
+    let corpus = [
+        message("m1", "S", "chao buoi sang", 1000),
+        message("m2", "S", "hoàn toàn khác", 2000),
+    ];
+    let store = store_with(&corpus);
+    let accented = zalo_rust::store::parse_search_query("hào");
+    assert_eq!(
+        ids(store.search_messages_advanced(&accented, 10).unwrap()),
+        ["m1"]
+    );
+    let plain = zalo_rust::store::parse_search_query("hao");
+    assert_eq!(
+        ids(store.search_messages_advanced(&plain, 10).unwrap()),
+        ["m1"]
+    );
+}
+
+/// The FTS/LIKE union applies inside the filtered set, not across all senders.
+#[test]
+fn advanced_midword_union_respects_from_filter() {
+    let corpus = [
+        message("m1", "An Nguyen", "Xin chào bạn", 1000),
+        message("m2", "Pham Vo", "hảo hảo", 2000),
+    ];
+    let store = store_with(&corpus);
+    let query = zalo_rust::store::parse_search_query("hao from:an");
+    assert_eq!(
+        ids(store.search_messages_advanced(&query, 10).unwrap()),
+        ["m1"]
+    );
+}
