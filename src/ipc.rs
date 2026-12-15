@@ -1238,6 +1238,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         WorkerCmd::PickDesktopBackup { .. }
         | WorkerCmd::RecoverDesktopBackupKey { .. }
         | WorkerCmd::ImportDesktopBackup { .. }
+        | WorkerCmd::PickOwnBackupDest { .. }
+        | WorkerCmd::ExportOwnBackup { .. }
         | WorkerCmd::ReadNotificationAuthorization { .. }
         | WorkerCmd::RequestNotificationAuthorization { .. }
         | WorkerCmd::RequestQr
