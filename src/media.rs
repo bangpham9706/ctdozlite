@@ -6,6 +6,9 @@
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ctdozlite_native_video_ingress::fanout::{
+    VideoAu as FanoutVideoAu, VideoFanout, VideoFanoutRx,
+};
 use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket;
@@ -1402,13 +1405,48 @@ pub fn push_video_rtp_to_ingress(
     marker: bool,
     payload: &[u8],
 ) -> bool {
+    push_video_rtp_to_ingress_tapped(ingress, queue, None, seq, ts, marker, payload)
+}
+
+/// Tap destination for assembled peer video: fanout, stream key and the
+/// per-stream access-unit counter carried to the remote viewer.
+type VideoAuTap<'a> = Option<(&'a VideoFanout, &'a str, &'a mut u32)>;
+
+/// As [`push_video_rtp_to_ingress`], also publishing every assembled unit
+/// (including a post-loss recovery unit) to the encoded-AU fanout.
+pub fn push_video_rtp_to_ingress_tapped(
+    ingress: &mut ctdozlite_native_video_ingress::ingress::VideoIngress,
+    queue: &ctdozlite_native_video_ingress::decode_queue::DecodeQueue,
+    mut tap: VideoAuTap<'_>,
+    seq: u16,
+    ts: u32,
+    marker: bool,
+    payload: &[u8],
+) -> bool {
+    fn publish(tap: &mut VideoAuTap<'_>, au: &[u8], ts: u32) {
+        if let Some((fanout, stream_key, au_seq)) = tap {
+            let keyframe = au_has_idr(au);
+            fanout.publish(FanoutVideoAu {
+                stream_key: (*stream_key).to_string(),
+                data: Arc::new(au.to_vec()),
+                keyframe,
+                seq: **au_seq,
+                ts,
+            });
+            **au_seq = (**au_seq).wrapping_add(1);
+        }
+    }
     match ingress.push(seq, ts, marker, payload) {
-        Ok(Some(au)) => !queue.push(au),
+        Ok(Some(au)) => {
+            publish(&mut tap, &au, ts);
+            !queue.push(au)
+        }
         Ok(None) => false,
         Err(_) => {
             queue.reset();
             ingress.reset();
             if let Ok(Some(recovery_au)) = ingress.push(seq, ts, marker, payload) {
+                publish(&mut tap, &recovery_au, ts);
                 let _ = queue.push(recovery_au);
             }
             true
@@ -1422,6 +1460,8 @@ struct ExtraVideoStream {
     ingress: ctdozlite_native_video_ingress::ingress::VideoIngress,
     queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
     last_rx: Option<std::time::Instant>,
+    /// Per-stream access-unit counter carried to the remote viewer.
+    au_seq: u32,
 }
 
 /// Middle 32 bits of the NTP timestamp of the first Sender Report in a (compound) RTCP packet (the `LSR`
@@ -2538,6 +2578,28 @@ fn select_outbound_video_au(
     }
 }
 
+/// Bounded encoded-AU fanout depth per consumer; the IPC mailbox coalesces downstream.
+const CALL_VIDEO_FANOUT_CAPACITY: usize = 8;
+
+/// Forwards encoded call AUs to the GUI/IPC path, never blocking the media loop.
+fn forward_call_video_aus(stop: Arc<AtomicBool>, rx: VideoFanoutRx, gui_tx: crate::gui::GuiTx) {
+    while !stop.load(Ordering::Relaxed) {
+        let Some(au) = rx.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let event = crate::gui::GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+            stream_key: au.stream_key,
+            au: (*au.data).clone(),
+            keyframe: au.keyframe,
+            seq: au.seq,
+            ts: au.ts,
+        });
+        if gui_tx.send(event).is_err() {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
@@ -2559,6 +2621,14 @@ fn run_media_loop(
 ) {
     let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
     let video_synced = primary_video_queue.synced.clone();
+    let video_fanout = VideoFanout::new(CALL_VIDEO_FANOUT_CAPACITY);
+    if let Some(tx) = gui_tx.clone() {
+        let rx = video_fanout.subscribe();
+        let stop_f = stop.clone();
+        thread::spawn(move || forward_call_video_aus(stop_f, rx, tx));
+    }
+    let mut primary_au_seq: u32 = 0;
+    let mut cam_au_seq: u32 = 0;
     let (cam_au_tx, cam_au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
     let want_keyframe = Arc::new(AtomicBool::new(false));
     let mut decoder_active = false;
@@ -2888,9 +2958,18 @@ fn run_media_loop(
         if is_video || cam_on {
             if cam_on {
                 while let Ok(au) = cam_au_rx.try_recv() {
-                    if au_has_idr(&au) {
+                    let keyframe = au_has_idr(&au);
+                    if keyframe {
                         last_cam_idr = Some(au.clone());
                     }
+                    video_fanout.publish(FanoutVideoAu {
+                        stream_key: "call_local_video".to_string(),
+                        data: Arc::new(au.clone()),
+                        keyframe,
+                        seq: cam_au_seq,
+                        ts: vid_ts,
+                    });
+                    cam_au_seq = cam_au_seq.wrapping_add(1);
                     outbound_cam_queue.push(au);
                 }
                 if slot_idx > 0 && outbound_cam_queue.is_empty() {
@@ -3448,9 +3527,10 @@ fn run_media_loop(
                         if let (Some(payload), Some(ref h)) =
                             (dec_vid_payload.as_deref(), parsed_h.as_ref())
                         {
-                            if push_video_rtp_to_ingress(
+                            if push_video_rtp_to_ingress_tapped(
                                 &mut primary_video_ingress,
                                 &primary_video_queue,
+                                Some((&video_fanout, "call_remote_video", &mut primary_au_seq)),
                                 h.seq,
                                 h.ts,
                                 h.marker,
@@ -3492,6 +3572,7 @@ fn run_media_loop(
                                     ingress: ctdozlite_native_video_ingress::ingress::VideoIngress::new(),
                                     queue: queue_n,
                                     last_rx: None,
+                                    au_seq: 0,
                                 });
                                 Some(extra_vid_streams.len() - 1)
                             } else {
@@ -3506,9 +3587,10 @@ fn run_media_loop(
                             {
                                 let stream = &mut extra_vid_streams[i];
                                 stream.last_rx = Some(std::time::Instant::now());
-                                if push_video_rtp_to_ingress(
+                                if push_video_rtp_to_ingress_tapped(
                                     &mut stream.ingress,
                                     &stream.queue,
+                                    Some((&video_fanout, &stream.tex_key, &mut stream.au_seq)),
                                     h.seq,
                                     h.ts,
                                     h.marker,

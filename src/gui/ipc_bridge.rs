@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 
 /// Live-event queue bound: at most this many frames waiting for the writer.
 const MAX_QUEUED_FRAMES: usize = 256;
+/// Streams the latest-per-key call-AU mailbox can hold (one per participant
+/// video stream plus headroom). One entry per key bounds it by construction.
+const MAX_MAILBOX_STREAMS: usize = 8;
 /// Live-event queue bound: at most this many serialized bytes queued.
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 /// The first frame on a connection must arrive within this window.
@@ -686,12 +689,87 @@ fn publish_watch_lists(cache: &SnapshotCache) {
     }
 }
 
+/// Latest encoded call AU per stream key, bounded by stream count.
+///
+/// Newest wins: a newer unit for the same key replaces (and drops) the stale
+/// one, and a new key evicts the oldest when full. Frames the writer queue
+/// cannot take stay here instead of overflowing the viewer queue: video is
+/// lossy, so a slow viewer misses units, it is not disconnected.
+struct AuMailbox {
+    entries: VecDeque<(String, ServerMsg)>,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl AuMailbox {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity: capacity.max(1),
+            dropped: 0,
+        }
+    }
+
+    /// Stores the newest unit for `key`, coalescing a pending stale one and
+    /// enforcing the frame cap on the base64 payload as a final boundary.
+    fn insert(&mut self, key: String, msg: ServerMsg) {
+        if let ServerMsg::Event(WireEvent::CallVideoAu { au_b64, .. }) = &msg {
+            if au_b64.len() > ipc::MAX_CALL_AU_B64_CHARS {
+                self.dropped += 1;
+                return;
+            }
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|(pending, _)| *pending == key) {
+            entry.1 = msg;
+            self.dropped += 1;
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back((key, msg));
+    }
+
+    fn pop_front(&mut self) -> Option<(String, ServerMsg)> {
+        self.entries.pop_front()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Hands mailbox entries to the writer until it fills. A full writer drops the
+/// unit: the next one for that stream is newer anyway, so the bridge thread
+/// never blocks on a slow viewer and no stale frame is delivered late.
+fn flush_au_mailbox(mailbox: &mut AuMailbox, slot: &ClientHandle) {
+    while let Some((_, msg)) = mailbox.pop_front() {
+        if !slot.queue.video_has_room() {
+            mailbox.dropped += 1;
+            break;
+        }
+        match slot.enqueue(msg) {
+            QueueOutcome::Queued(_) | QueueOutcome::Dropped => {}
+            QueueOutcome::Overflow => {
+                mailbox.dropped += 1;
+                break;
+            }
+            QueueOutcome::Closed => {
+                mailbox.clear();
+                break;
+            }
+        }
+    }
+}
+
 /// Sole consumer of the daemon's `GuiEvent` channel (ADR 0005, D6).
 fn consumer_loop(
     rx: mpsc::Receiver<GuiEvent>,
     mut notifier: Notifier,
     shared: Arc<BridgeShared>,
 ) {
+    let mut au_mailbox = AuMailbox::new(MAX_MAILBOX_STREAMS);
     for event in rx.iter() {
         // A delayed LoginSuccess for a previous account must not reach the
         // viewer (or its notifications) either: the cache guard applies here.
@@ -706,6 +784,15 @@ fn consumer_loop(
             if cache.apply(&event) {
                 publish_watch_lists(&cache);
             }
+        }
+        // Queued video belongs to one call only: drop it at any call boundary.
+        if matches!(
+            event,
+            GuiEvent::CallStateChanged(_)
+                | GuiEvent::CallRejected { .. }
+                | GuiEvent::IncomingCall { .. }
+        ) {
+            au_mailbox.clear();
         }
         // Clear then stop: a detach racing this call-end may have resumed the
         // ring between the notifier's stop and the cache clear.
@@ -728,6 +815,16 @@ fn consumer_loop(
         let Some(wire) = WireEvent::from_gui_event(&event) else {
             continue;
         };
+        if let WireEvent::CallVideoAu { stream_key, .. } = &wire {
+            let stream_key = stream_key.clone();
+            let Some(slot) = current_client(&shared) else {
+                au_mailbox.clear();
+                continue;
+            };
+            au_mailbox.insert(stream_key, ServerMsg::Event(wire));
+            flush_au_mailbox(&mut au_mailbox, &slot);
+            continue;
+        }
         let Some(slot) = current_client(&shared) else {
             continue;
         };
@@ -1159,6 +1256,12 @@ impl WriterQueue {
         });
         self.ready.notify_one();
         QueueOutcome::Queued(seq)
+    }
+
+    /// Whether video may enter: half the frame bound stays reserved for
+    /// control and message frames, so a video burst never starves them.
+    fn video_has_room(&self) -> bool {
+        lock(&self.state).frames.len() < MAX_QUEUED_FRAMES / 2
     }
 
     /// Pop the next frame, blocking until one arrives or the queue closes
@@ -1972,5 +2075,56 @@ mod tests {
             expired: false,
         };
         assert_eq!(chunk_wire_event(empty).len(), 1);
+    }
+
+    fn au_msg(key: &str, seq: u32) -> ServerMsg {
+        ServerMsg::Event(WireEvent::CallVideoAu {
+            stream_key: key.to_string(),
+            au_b64: "AAAAAQ==".to_string(),
+            keyframe: true,
+            seq,
+            ts: seq,
+        })
+    }
+
+    fn au_seq(msg: &ServerMsg) -> u32 {
+        match msg {
+            ServerMsg::Event(WireEvent::CallVideoAu { seq, .. }) => *seq,
+            other => panic!("expected call AU, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn au_mailbox_keeps_newest_per_key_and_bounds_streams() {
+        let mut mailbox = AuMailbox::new(2);
+        mailbox.insert("a".to_string(), au_msg("a", 1));
+        mailbox.insert("a".to_string(), au_msg("a", 2));
+        assert_eq!(mailbox.entries.len(), 1, "same key coalesces");
+        assert_eq!(mailbox.dropped, 1);
+        let (_, newest) = mailbox.pop_front().unwrap();
+        assert_eq!(au_seq(&newest), 2, "newest wins");
+
+        mailbox.insert("b".to_string(), au_msg("b", 1));
+        mailbox.insert("c".to_string(), au_msg("c", 1));
+        assert_eq!(mailbox.entries.len(), 2, "bounded by stream count");
+        let (key, _) = mailbox.pop_front().unwrap();
+        assert_eq!(key, "b", "oldest stream evicted first");
+    }
+
+    #[test]
+    fn au_mailbox_rejects_oversize_payload() {
+        let mut mailbox = AuMailbox::new(2);
+        mailbox.insert(
+            "a".to_string(),
+            ServerMsg::Event(WireEvent::CallVideoAu {
+                stream_key: "a".to_string(),
+                au_b64: "A".repeat(ipc::MAX_CALL_AU_B64_CHARS + 1),
+                keyframe: true,
+                seq: 1,
+                ts: 1,
+            }),
+        );
+        assert!(mailbox.entries.is_empty());
+        assert_eq!(mailbox.dropped, 1);
     }
 }
