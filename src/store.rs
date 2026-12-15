@@ -178,7 +178,7 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -603,10 +603,35 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
     serde_json::Value::Object(incoming_obj).to_string()
 }
 
+/// SQL shape chosen for one free-text message search.
+enum MessageSearchPlan {
+    /// FTS5 MATCH expression, already folded and tokenized.
+    Fts(String),
+    /// Escaped `%...%` pattern for the substring fallback.
+    Like(String),
+}
+
 impl MessageStore {
     /// Messages per thread loaded at startup / on refresh. The list only needs the newest one
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
+
+    /// Newest-first projection driven by the FTS5 index.
+    const SEARCH_FTS_SQL: &str =
+        "SELECT m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts, m.is_outgoing, m.raw_json
+         FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+         WHERE messages_fts MATCH ?1
+         ORDER BY m.ts DESC
+         LIMIT ?2";
+
+    /// Exact substring fallback over text and sender name.
+    const SEARCH_LIKE_SQL: &str =
+        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+         FROM messages
+         WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
+            OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
+         ORDER BY ts DESC
+         LIMIT ?2";
 
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
@@ -830,8 +855,11 @@ impl MessageStore {
                     "CREATE INDEX IF NOT EXISTS idx_messages_thread_cli ON messages(thread_id, cli_msg_id) WHERE cli_msg_id != '';",
                 )?;
                 Self::heal_v8_duplicates_and_senders(conn)?;
-                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            if version < 9 {
+                Self::ensure_fts5_schema(conn)?;
+            }
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         })();
         match migration {
@@ -840,6 +868,66 @@ impl MessageStore {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Create the FTS5 index over `messages` plus its external-content sync triggers
+    /// (`user_version = 9`).
+    ///
+    /// The virtual table keeps tokens only; rows stay in `messages`
+    /// (`content = 'messages'`). `messages.msg_id` is a TEXT primary key, so the
+    /// table's implicit integer `rowid` is the only usable `content_rowid`.
+    ///
+    /// `unicode61 remove_diacritics 2` folds Vietnamese vowel marks on both index and
+    /// query, but it never maps `đ`/`Đ` to `d`/`D` (they are distinct letters, not
+    /// diacritics). The triggers therefore normalize `đ` with `replace()` and
+    /// [`Self::fold_vn_search`] does the same on the query side.
+    fn ensure_fts5_schema(conn: &Connection) -> Result<()> {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                 text, sender_name,
+                 content = 'messages', content_rowid = 'rowid',
+                 tokenize = 'unicode61 remove_diacritics 2'
+             );",
+        )?;
+        conn.execute_batch(
+            r#"CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                   INSERT INTO messages_fts(rowid, text, sender_name)
+                   VALUES (new.rowid,
+                           replace(replace(COALESCE(new.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(new.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+               END;
+               CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                   INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+                   VALUES ('delete', old.rowid,
+                           replace(replace(COALESCE(old.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(old.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+               END;
+               CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, sender_name ON messages BEGIN
+                   INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+                   VALUES ('delete', old.rowid,
+                           replace(replace(COALESCE(old.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(old.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+                   INSERT INTO messages_fts(rowid, text, sender_name)
+                   VALUES (new.rowid,
+                           replace(replace(COALESCE(new.text, ''), 'đ', 'd'), 'Đ', 'D'),
+                           replace(replace(COALESCE(new.sender_name, ''), 'đ', 'd'), 'Đ', 'D'));
+               END;"#,
+        )?;
+        if !exists {
+            conn.execute_batch(
+                "INSERT INTO messages_fts(rowid, text, sender_name)
+                 SELECT rowid,
+                        replace(replace(COALESCE(text, ''), 'đ', 'd'), 'Đ', 'D'),
+                        replace(replace(COALESCE(sender_name, ''), 'đ', 'd'), 'Đ', 'D')
+                 FROM messages;",
+            )?;
         }
         Ok(())
     }
@@ -2153,6 +2241,149 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Fold Vietnamese text to lowercase ASCII: `"Nguyễn Văn Đẹp"` becomes `"nguyen van dep"`.
+    ///
+    /// Mirrors the FTS5 index normalization (`remove_diacritics 2` plus the `đ`/`Đ`
+    /// replace in the sync triggers) so accented and unaccented spellings meet on
+    /// the same token. Standalone combining marks (decomposed input) are dropped.
+    fn fold_vn_search(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for raw in input.chars() {
+            for lower in raw.to_lowercase() {
+                let mapped = match lower {
+                    'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă'
+                    | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+                    'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+                    'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+                    'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ'
+                    | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
+                    'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+                    'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+                    'đ' => 'd',
+                    other => other,
+                };
+                if !('\u{0300}'..='\u{036F}').contains(&mapped) {
+                    out.push(mapped);
+                }
+            }
+        }
+        out
+    }
+
+    /// Folded alphanumeric tokens of a search query, shared by both query paths.
+    fn search_query_tokens(query: &str) -> Vec<String> {
+        Self::fold_vn_search(query)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// FTS5 MATCH expression for a query, or `None` when a token is shorter than 3
+    /// characters: such stems match most of the index, so the exact LIKE path is
+    /// both cheaper and more precise.
+    fn fts_match_expr(tokens: &[String], column: Option<&str>) -> Option<String> {
+        if tokens.is_empty() || tokens.iter().any(|token| token.chars().count() < 3) {
+            return None;
+        }
+        let terms = tokens
+            .iter()
+            .map(|token| format!("{token}*"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        Some(match column {
+            Some(name) => format!("{name} : ({terms})"),
+            None => terms,
+        })
+    }
+
+    /// Whether this database carries the FTS5 index. Databases opened through
+    /// [`Self::open_no_migrate`] before the `user_version = 9` migration do not.
+    fn has_messages_fts(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Whether the FTS5 expression matches at least one indexed row.
+    fn fts_has_match(&self, expr: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages_fts WHERE messages_fts MATCH ?1)",
+                params![expr],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Escape `%`, `_` and `\` so a user query is one literal LIKE pattern.
+    fn like_pattern(query: &str) -> String {
+        format!(
+            "%{}%",
+            query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        )
+    }
+
+    /// Pick the SQL shape for one free-text search.
+    ///
+    /// FTS5 answers whole-token queries that hit the index; everything else keeps
+    /// the exact substring LIKE fallback (short tokens, mid-word fragments, and
+    /// databases without the index).
+    fn plan_message_search(&self, query: &str) -> MessageSearchPlan {
+        let trimmed = query.trim();
+        if self.has_messages_fts() {
+            let tokens = Self::search_query_tokens(trimmed);
+            if let Some(expr) = Self::fts_match_expr(&tokens, None) {
+                if self.fts_has_match(&expr) {
+                    return MessageSearchPlan::Fts(expr);
+                }
+            }
+        }
+        MessageSearchPlan::Like(Self::like_pattern(trimmed))
+    }
+
+    /// Map one `messages` projection row (msg_id..raw_json) to [`StoredMessage`].
+    fn stored_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+        let is_outgoing_num: i64 = row.get(7)?;
+        Ok(StoredMessage {
+            msg_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            sender_id: row.get(2).unwrap_or_default(),
+            sender_name: row.get(3).unwrap_or_default(),
+            text: row.get(4).unwrap_or_default(),
+            msg_type: row.get(5).unwrap_or_default(),
+            ts: row.get(6)?,
+            is_outgoing: is_outgoing_num != 0,
+            raw_json: row.get(8).unwrap_or_default(),
+        })
+    }
+
+    /// FTS5 search over both indexed columns, newest message first.
+    fn search_messages_fts(&self, expr: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(Self::SEARCH_FTS_SQL)?;
+        let rows = stmt.query_map(params![expr, limit as i64], Self::stored_message_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Exact substring LIKE search over text and sender name, newest message first.
+    fn search_messages_like(&self, pattern: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(Self::SEARCH_LIKE_SQL)?;
+        let rows = stmt.query_map(params![pattern, limit as i64], Self::stored_message_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     // ── Search operators (WaveA2) ─────────────────────────────────
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
@@ -2208,9 +2439,29 @@ impl MessageStore {
             sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
             args.push(P::S(like(&format!("#{tag}"))));
         }
-        for w in &query.words {
-            sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-            args.push(P::S(like(w)));
+        let words_fts = if query.words.is_empty() || !self.has_messages_fts() {
+            None
+        } else {
+            let tokens: Vec<String> = query
+                .words
+                .iter()
+                .flat_map(|word| Self::search_query_tokens(word))
+                .collect();
+            Self::fts_match_expr(&tokens, Some("text")).filter(|expr| self.fts_has_match(expr))
+        };
+        match words_fts {
+            Some(expr) => {
+                sql.push_str(
+                    " AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+                );
+                args.push(P::S(expr));
+            }
+            None => {
+                for w in &query.words {
+                    sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
+                    args.push(P::S(like(w)));
+                }
+            }
         }
         sql.push_str(" ORDER BY ts DESC LIMIT ?");
         args.push(P::I(limit as i64));
@@ -2803,42 +3054,42 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Search messages across all threads by keyword (case-insensitive substring match) (#35).
+    /// Search messages across all threads by keyword (#35).
+    ///
+    /// Whole-token queries (every token 3+ characters, at least one indexed match)
+    /// run on the FTS5 index with prefix matching over folded text, so `"dep"` finds
+    /// `"đẹp"` and `"đẹp"` finds `"dep"`. Short tokens, mid-word fragments and
+    /// unmatched queries keep the exact substring LIKE behaviour over the raw text.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
-        let q = query.trim();
-        if q.is_empty() {
+        if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        // The backslash is the escape character itself, so it is escaped first.
-        let pattern = format!(
-            "%{}%",
-            q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-        );
-        let mut stmt = self.conn.prepare(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-             FROM messages
-             WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
-                OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
-             ORDER BY ts DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
-            let is_outgoing_num: i64 = row.get(7)?;
-            Ok(StoredMessage {
-                msg_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                sender_id: row.get(2).unwrap_or_default(),
-                sender_name: row.get(3).unwrap_or_default(),
-                text: row.get(4).unwrap_or_default(),
-                msg_type: row.get(5).unwrap_or_default(),
-                ts: row.get(6)?,
-                is_outgoing: is_outgoing_num != 0,
-                raw_json: row.get(8).unwrap_or_default(),
-            })
-        })?;
+        match self.plan_message_search(query) {
+            MessageSearchPlan::Fts(expr) => self.search_messages_fts(&expr, limit),
+            MessageSearchPlan::Like(pattern) => self.search_messages_like(&pattern, limit),
+        }
+    }
+
+    /// Test-support: `EXPLAIN QUERY PLAN` detail lines for the statement
+    /// [`Self::search_messages`] would execute for `query` against this store.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot prepare the statement.
+    #[doc(hidden)]
+    pub fn explain_search_messages(&self, query: &str) -> Result<Vec<String>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sql, arg) = match self.plan_message_search(trimmed) {
+            MessageSearchPlan::Fts(expr) => (Self::SEARCH_FTS_SQL, expr),
+            MessageSearchPlan::Like(pattern) => (Self::SEARCH_LIKE_SQL, pattern),
+        };
+        let mut stmt = self.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let mut rows = stmt.query(params![arg, 25i64])?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        while let Some(row) = rows.next()? {
+            out.push(row.get::<_, String>(3)?);
         }
         Ok(out)
     }
