@@ -12677,6 +12677,19 @@ pub struct Sync2QuerySpec {
 /// `1 = NORMAL`), monotonic `ussidx`, and incremental `from`/`to` queries.
 ///
 /// Enforces `1 <= queries.len() <= SYNC2_MAX_QUERIES_PER_REQUEST` (strictly `< 30`).
+///
+/// Device-list research note (backup-export slice): the `deviceName` below is
+/// only the local label sent with sync requests. Grepping this file and
+/// `src/endpoints.rs` found no evidenced device-list or device-revoke
+/// endpoint, and `re-notes/` has no capture of one. Until then Settings ships
+/// guidance-only text telling the user to revoke sessions in the official app.
+///
+/// blocked_on: devices-endpoint-evidence
+/// blocked_kind: capture-evidence
+/// blocked_plan: capture the official client's device-management request
+/// (host, path, params, signing) from an authenticated session; only then add
+/// the host to `src/endpoints.rs`, wrap it here, and replace the guidance-only
+/// Settings text. Never invent device params or mutate devices without it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sync_v2_payload_from_parts(
     sync_id: &str,

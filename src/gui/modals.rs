@@ -1,5 +1,41 @@
 use super::*;
 
+/// In-memory own-backup export fields.
+///
+/// The App struct (in `src/gui.rs`, outside this slice's exclusive files)
+/// carries the import fields, but the export password must never share the
+/// UIN import field: password, confirmation and the destination they belong
+/// to live here, zeroized on every replacement and cleared once export
+/// starts. Nothing in this struct is persisted.
+struct OwnBackupExportState {
+    password: zeroize::Zeroizing<String>,
+    confirm: zeroize::Zeroizing<String>,
+    last_dest: Option<std::path::PathBuf>,
+    account: String,
+}
+
+impl Default for OwnBackupExportState {
+    fn default() -> Self {
+        Self {
+            password: zeroize::Zeroizing::new(String::new()),
+            confirm: zeroize::Zeroizing::new(String::new()),
+            last_dest: None,
+            account: String::new(),
+        }
+    }
+}
+
+static OWN_BACKUP_EXPORT_STATE: std::sync::OnceLock<
+    std::sync::Mutex<OwnBackupExportState>,
+> = std::sync::OnceLock::new();
+
+fn lock_own_backup_export_state() -> std::sync::MutexGuard<'static, OwnBackupExportState> {
+    OWN_BACKUP_EXPORT_STATE
+        .get_or_init(|| std::sync::Mutex::new(OwnBackupExportState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     if pal.is_dark {
         pal.bg_hover
@@ -3617,15 +3653,19 @@ impl ZaloGuiApp {
                                                 ui.label("2. Trong Chrome/Edge, mở chrome://inspect, kết nối localhost:9229, chọn trang Zalo chính. Dùng đoạn JavaScript trong hướng dẫn để lấy UIN nội bộ.");
                                                 ui.label("3. Thoát phiên Zalo có debugger, mở Zalo bình thường, rồi nhập UIN vào ô bên dưới. Không chia sẻ UIN.");
                                             });
+                                            let import_backup_file = self.backup_file.clone().filter(|path| {
+                                                path.extension().and_then(|ext| ext.to_str())
+                                                    != Some(crate::backup::OWN_BACKUP_EXTENSION)
+                                            });
                                             let backup_busy = self.backup_operation.is_some();
                                             let backup_ready = self.is_logged_in && !self.user_uin.is_empty() && !backup_busy;
                                             if ui.add_enabled(backup_ready, egui::Button::new("Chọn bản sao lưu…")).clicked() {
                                                 self.start_backup_operation("Đang chọn bản sao lưu…", |operation| WorkerCmd::PickDesktopBackup { operation });
                                             }
-                                            if let Some(path) = &self.backup_file { ui.label(path.file_name().unwrap_or_default().to_string_lossy()); }
+                                            if let Some(path) = &import_backup_file { ui.label(path.file_name().unwrap_or_default().to_string_lossy()); }
                                             ui.label("Thoát Zalo hoàn toàn từ khay hệ thống, rồi chọn Tự tìm khóa. Ứng dụng sẽ mở Zalo tạm thời và tự xác minh khóa trên máy này.");
-                                            if ui.add_enabled(backup_ready && self.backup_operation.is_none() && self.backup_file.is_some(), egui::Button::new("Tự tìm khóa từ Zalo")).clicked() {
-                                                if let Some(path) = self.backup_file.clone() {
+                                            if ui.add_enabled(backup_ready && self.backup_operation.is_none() && import_backup_file.is_some(), egui::Button::new("Tự tìm khóa từ Zalo")).clicked() {
+                                                if let Some(path) = import_backup_file.clone() {
                                                     self.start_backup_operation("Đang mở Zalo và tìm khóa…", |operation| WorkerCmd::RecoverDesktopBackupKey { path, operation });
                                                 }
                                             }
@@ -3637,15 +3677,90 @@ impl ZaloGuiApp {
                                                     self.backup_status = "Đang dừng tác vụ…".into();
                                                 }
                                             } else {
-                                                let ready = backup_ready && self.backup_file.is_some() && self.backup_key.len() == 32;
+                                                let ready = backup_ready && import_backup_file.is_some() && self.backup_key.len() == 32;
                                                 if ui.add_enabled(ready, egui::Button::new("Nhập bản sao lưu")).clicked() {
-                                                    if let Some(path) = self.backup_file.clone() {
+                                                    if let Some(path) = import_backup_file.clone() {
                                                         let key = zeroize::Zeroizing::new(std::mem::take(&mut *self.backup_key));
                                                         self.start_backup_operation("Đang nhập bản sao lưu…", |operation| WorkerCmd::ImportDesktopBackup { path, key, operation });
                                                     }
                                                 }
                                             }
                                             if !self.backup_status.is_empty() { ui.label(RichText::new(&self.backup_status).color(pal.text_secondary).size(12.0)); }
+                                            });
+                                            ui.add_space(14.0);
+                                            ui.label(RichText::new("Xuất bản sao lưu của ctdozlite (.ctdozlite-backup)").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(6.0);
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ui.set_min_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                ui.label(RichText::new("Định dạng riêng của ctdozlite, không phải tệp .zl.zip của Zalo chính thức: ứng dụng Zalo khác không mở được tệp này. Dữ liệu được mã hóa bằng mật khẩu của bạn (AES-256-GCM, khóa suy ra bằng PBKDF2) gồm ảnh chụp nhất quán lịch sử cục bộ và manifest kiểm tra toàn vẹn cho từng tệp phương tiện.").color(pal.text_secondary).size(12.2));
+                                                ui.add_space(8.0);
+                                                ui.label(RichText::new("Mật khẩu không được lưu ở đâu cả và không gửi đi nơi nào. Quên mật khẩu nghĩa là không khôi phục được bản sao lưu này.").color(pal.text_secondary).size(12.2));
+                                                ui.add_space(10.0);
+                                                let export_dest = self.backup_file.clone().filter(|path| {
+                                                    path.extension().and_then(|ext| ext.to_str())
+                                                        == Some(crate::backup::OWN_BACKUP_EXTENSION)
+                                                });
+                                                let export_base_ready = self.is_logged_in && !self.user_uin.is_empty() && self.backup_operation.is_none();
+                                                if ui.add_enabled(export_base_ready, egui::Button::new("Chọn nơi lưu bản sao lưu…")).clicked() {
+                                                    self.start_backup_operation("Đang chọn nơi lưu bản sao lưu…", |operation| WorkerCmd::PickOwnBackupDest { operation });
+                                                }
+                                                if let Some(path) = &export_dest {
+                                                    ui.label(RichText::new(format!("Nơi lưu: {}", path.display())).color(pal.text_secondary).size(12.0));
+                                                }
+                                                ui.label(RichText::new("Hãy chọn nơi lưu trước, rồi nhập mật khẩu ở dưới (mật khẩu bị xóa khi đổi nơi lưu hoặc sau khi xuất).").color(pal.text_secondary).size(12.0));
+                                                ui.add_space(6.0);
+                                                let mut start_export: Option<(std::path::PathBuf, zeroize::Zeroizing<String>)> = None;
+                                                {
+                                                    let mut state = lock_own_backup_export_state();
+                                                    if state.account != self.user_uin {
+                                                        state.account = self.user_uin.clone();
+                                                        state.last_dest = None;
+                                                        state.password = zeroize::Zeroizing::new(String::new());
+                                                        state.confirm = zeroize::Zeroizing::new(String::new());
+                                                    }
+                                                    if state.last_dest != export_dest {
+                                                        state.last_dest = export_dest.clone();
+                                                        state.password = zeroize::Zeroizing::new(String::new());
+                                                        state.confirm = zeroize::Zeroizing::new(String::new());
+                                                    }
+                                                    ui.add(egui::TextEdit::singleline(&mut *state.password).password(true).hint_text("Mật khẩu bản sao lưu (ít nhất 8 ký tự)"));
+                                                    ui.add_space(6.0);
+                                                    ui.add(egui::TextEdit::singleline(&mut *state.confirm).password(true).hint_text("Nhập lại mật khẩu"));
+                                                    let confirm_match = !state.confirm.is_empty() && state.confirm.as_str() == state.password.as_str();
+                                                    let password_len = state.password.chars().count();
+                                                    if !state.password.is_empty() && !confirm_match {
+                                                        ui.label(RichText::new("Hai mật khẩu chưa khớp nhau.").color(pal.text_secondary).size(12.0));
+                                                    }
+                                                    ui.add_space(8.0);
+                                                    if let Some(operation) = &self.backup_operation {
+                                                        ui.spinner();
+                                                        if ui.add_enabled(!operation.is_cancelled(), egui::Button::new("Dừng tác vụ")).clicked() {
+                                                            operation.cancel();
+                                                            self.backup_status = "Đang dừng tác vụ…".into();
+                                                        }
+                                                    } else {
+                                                        let dest_ready = export_base_ready && export_dest.is_some() && (8..=256).contains(&password_len) && confirm_match;
+                                                        if ui.add_enabled(dest_ready, egui::Button::new("Xuất bản sao lưu…")).clicked() {
+                                                            if let Some(dest) = export_dest.clone() {
+                                                                start_export = Some((dest, zeroize::Zeroizing::new(std::mem::take(&mut *state.password))));
+                                                                state.confirm = zeroize::Zeroizing::new(String::new());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some((dest, password)) = start_export {
+                                                    self.start_backup_operation("Đang xuất bản sao lưu…", |operation| WorkerCmd::ExportOwnBackup { dest, password, operation });
+                                                }
+                                                if !self.backup_status.is_empty() { ui.label(RichText::new(&self.backup_status).color(pal.text_secondary).size(12.0)); }
+                                            });
+                                            ui.add_space(14.0);
+                                            ui.label(RichText::new("Thiết bị đã đăng nhập").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(6.0);
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ui.set_min_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                ui.label(RichText::new("ctdozlite không liệt kê và không thu hồi được các phiên đăng nhập trên thiết bị khác từ đây. Để xem và đăng xuất thiết bị lạ, mở ứng dụng Zalo chính thức trên điện thoại (phần Cài đặt, chỗ quản lý thiết bị/đăng nhập) và đăng xuất phiên mình không nhận ra.").color(pal.text_secondary).size(12.2));
                                             });
                                         }
                                         SettingsTab::DataStorage => {
