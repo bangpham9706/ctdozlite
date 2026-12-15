@@ -1436,7 +1436,7 @@ pub(super) fn render_toggle_switch(
     value: &mut bool,
     pal: &ThemePalette,
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
     if resp.clicked() {
         *value = !*value;
         resp.mark_changed();
@@ -1444,15 +1444,19 @@ pub(super) fn render_toggle_switch(
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     let bg = if *value {
-        pal.primary
-    } else if pal.is_dark {
-        Color32::from_rgb(58, 63, 75)
+        if resp.hovered() {
+            pal.primary_hover
+        } else {
+            pal.primary
+        }
+    } else if resp.hovered() {
+        pal.text_muted.gamma_multiply(0.65)
     } else {
-        Color32::from_rgb(203, 213, 225)
+        pal.border
     };
     ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
 
-    let knob_radius = 7.5_f32;
+    let knob_radius = 7.0_f32;
     let knob_x = if *value {
         rect.right() - 10.0
     } else {

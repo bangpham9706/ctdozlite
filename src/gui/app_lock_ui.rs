@@ -2087,9 +2087,9 @@ impl ZaloGuiApp {
 
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Khoá bảo mật (App Lock)")
+            RichText::new("Khoá bảo mật ứng dụng")
                 .color(pal.text_primary)
-                .size(13.5)
+                .size(12.5)
                 .strong(),
         );
         ui.add_space(6.0);
@@ -2097,44 +2097,51 @@ impl ZaloGuiApp {
         let secondary_fill = if pal.is_dark {
             pal.bg_hover
         } else {
-            Color32::from_rgb(241, 245, 249)
+            pal.bg_input_track
         };
 
         egui::Frame::none()
             .fill(pal.bg_elevated)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
                 if !self.app_lock_config.enabled {
                     if self.app_lock_ui.settings_action != AppLockSettingsAction::Enabling {
-                        ui.label(
-                            RichText::new(
-                                "Bảo vệ ứng dụng bằng mã PIN 4 số hoặc mật khẩu khi khởi động, máy ngủ, hoặc không thao tác.",
-                            )
-                            .color(pal.text_secondary)
-                            .size(12.2),
-                        );
-                        ui.add_space(10.0);
-                        let enable_btn = egui::Button::new(
-                            RichText::new("Bật khoá bảo mật")
-                                .color(pal.primary_fg)
-                                .size(12.5)
-                                .strong(),
-                        )
-                        .fill(pal.primary)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(7.0))
-                        .min_size(Vec2::new(0.0, 30.0));
-                        if ui
-                            .add(enable_btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.open_app_lock_setup_modal(ctx);
-                        }
+                        let desc_w = (ui.available_width() - 156.0).max(140.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(desc_w);
+                                ui.label(
+                                    RichText::new(
+                                        "Bảo vệ ứng dụng bằng mã PIN 4 số hoặc mật khẩu khi khởi động, máy ngủ hoặc không thao tác.",
+                                    )
+                                    .color(pal.text_secondary)
+                                    .size(12.0),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let enable_btn = egui::Button::new(
+                                    RichText::new("Bật khoá bảo mật")
+                                        .color(pal.primary_fg)
+                                        .size(12.5)
+                                        .strong(),
+                                )
+                                .fill(pal.primary)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(136.0, 30.0));
+                                if ui
+                                    .add(enable_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.open_app_lock_setup_modal(ctx);
+                                }
+                            });
+                        });
                     } else {
                         if render_segmented_mode_selector(
                             ui,
@@ -2227,7 +2234,7 @@ impl ZaloGuiApp {
                             )
                             .fill(secondary_fill)
                             .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(7.0))
+                            .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui
                                 .add(cancel_btn)
@@ -2271,7 +2278,7 @@ impl ZaloGuiApp {
                         )
                         .fill(pal.primary)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(7.0))
+                        .rounding(Rounding::same(8.0))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui
                             .add(lock_btn)
@@ -2299,7 +2306,7 @@ impl ZaloGuiApp {
                             1.0_f32,
                             if changing_active { pal.primary } else { pal.border },
                         ))
-                        .rounding(Rounding::same(7.0))
+                        .rounding(Rounding::same(8.0))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui
                             .add(change_btn)
@@ -2341,7 +2348,7 @@ impl ZaloGuiApp {
                                 pal.border
                             },
                         ))
-                        .rounding(Rounding::same(7.0))
+                        .rounding(Rounding::same(8.0))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui
                             .add(disable_btn)
@@ -2515,8 +2522,15 @@ impl ZaloGuiApp {
                                     }
                                 }
                             }
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Huỷ").size(12.5).color(pal.text_primary),
+                            )
+                            .fill(secondary_fill)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(0.0, 30.0));
                             if ui
-                                .button("Huỷ")
+                                .add(cancel_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -2633,8 +2647,15 @@ impl ZaloGuiApp {
                                     }
                                 }
                             }
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Huỷ").size(12.5).color(pal.text_primary),
+                            )
+                            .fill(secondary_fill)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(0.0, 30.0));
                             if ui
-                                .button("Huỷ")
+                                .add(cancel_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -2652,7 +2673,7 @@ impl ZaloGuiApp {
 
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Tự khoá khi máy ngủ (sleep)")
+                                RichText::new("Tự khoá khi máy ở chế độ ngủ")
                                     .color(pal.text_primary)
                                     .size(13.0),
                             );
@@ -2680,7 +2701,8 @@ impl ZaloGuiApp {
                                 let prev_idle = self.app_lock_config.idle_timeout_secs;
                                 egui::ComboBox::from_id_salt("app_lock_idle_timeout_combo")
                                     .selected_text(idle_timeout_label(prev_idle))
-                                    .width(130.0)
+                                    .width(136.0)
+                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         for &preset in &IDLE_PRESETS_SECS {
                                             ui.selectable_value(

@@ -487,27 +487,7 @@ pub(super) fn open_external_url_with_monitor(
 pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        // IFileDialog với FOS_PICKFOLDERS qua PowerShell (tránh COM-FFI tay):
-        // mở dialog chọn thư mục, in ra FullName khi OK.
-        let title_esc = title.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = '{title_esc}'; $d.ShowNewFolderButton = $true; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
-        );
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(std::path::PathBuf::from(s));
-                }
-            }
-        }
-        None
+        super::attachments::win::browse_for_folder(title)
     }
     #[cfg(target_os = "macos")]
     {
@@ -553,23 +533,29 @@ pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBu
     }
 }
 
-/// Kết quả folder picker: phân biệt user cancel với launch fail (#3609).
-pub(super) enum FolderPick {
+/// Folder picker outcome distinguishing user cancellation from helper launch failure (#3609).
+pub enum FolderPick {
     Picked(std::path::PathBuf),
     Cancelled,
     LaunchFailed(String),
+}
+
+/// Which Settings action a background picker result belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickPurpose {
+    DownloadDir,
+    StorageRoot,
+    MigrateDir,
+    MigrateFile,
 }
 
 pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
     match pick_native_folder_dialog(title) {
         Some(p) => FolderPick::Picked(p),
         None => {
-            // Thiếu helper → launch fail có hướng dẫn; user bấm Cancel vẫn là Cancel.
+            // Missing helper yields a launch-failure hint; explicit user cancellation stays Cancelled.
             #[cfg(target_os = "windows")]
-            let missing = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "exit 0"])
-                .output()
-                .is_err();
+            let missing = false;
             #[cfg(target_os = "macos")]
             let missing = std::process::Command::new("osascript")
                 .args(["-e", "return 1"])
@@ -589,7 +575,7 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
             #[cfg(target_os = "macos")]
             let hint = "Không mở được hộp chọn thư mục (osascript lỗi)";
             #[cfg(target_os = "windows")]
-            let hint = "Không mở được hộp chọn thư mục (thiếu PowerShell)";
+            let hint = "Không mở được hộp chọn thư mục";
             if missing {
                 return FolderPick::LaunchFailed(hint.into());
             }
@@ -1942,7 +1928,6 @@ fn render_markdown_inline_rich_opts(
     clicked_mention
 }
 
-#[allow(dead_code)]
 pub(super) fn render_chat_markdown_block(
     ui: &mut egui::Ui,
     raw: &str,
@@ -1978,6 +1963,10 @@ pub(super) fn render_chat_markdown_block_opts(
             MdBlock::Lines(lines) => {
                 for line in &lines {
                     let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        ui.label(RichText::new(" ").size(14.0));
+                        continue;
+                    }
                     let t_start = trimmed.trim_start();
                     let line_hit = if let Some(h3) = t_start.strip_prefix("### ") {
                         render_markdown_inline_rich_opts(ui, h3, 15.0, text_col, pal, zalo_bold)
@@ -2453,19 +2442,25 @@ fn render_location_card(
     action
 }
 
+/// Replace bracketed media markers and raw sticker tokens with readable labels.
+///
+/// Whitespace between tokens is kept verbatim so multi-line messages keep their line
+/// breaks and blank lines; only the leading and trailing whitespace is trimmed.
 fn sanitize_message_markers(text: &str) -> String {
-    text.replace("[Hình ảnh]", "Hình ảnh")
-        .replace("[Tập tin]", "Tập tin")
-        .split_whitespace()
-        .map(|token| {
-            if token.contains("#ami_") || (token.starts_with("[^") && token.ends_with("^]")) {
-                "Nhãn dán"
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let replaced = text
+        .replace("[Hình ảnh]", "Hình ảnh")
+        .replace("[Tập tin]", "Tập tin");
+    let mut out = String::with_capacity(replaced.len());
+    for piece in replaced.trim().split_inclusive(char::is_whitespace) {
+        let token = piece.trim_end_matches(char::is_whitespace);
+        if token.contains("#ami_") || (token.starts_with("[^") && token.ends_with("^]")) {
+            out.push_str("Nhãn dán");
+            out.push_str(&piece[token.len()..]);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    out
 }
 
 pub(super) struct MessageBodyOpts<'a> {
@@ -7753,7 +7748,11 @@ pub(super) fn resolve_quote_view(
         }
     }
 
-    let final_text = sanitize_message_markers(text.as_deref()?);
+    // The quote strip is a single-line preview, so line breaks collapse to spaces here.
+    let final_text = sanitize_message_markers(text.as_deref()?)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let is_recalled_quote = matches!(
         final_text.trim(),
         "[Tin nhắn đã thu hồi]" | "[Tin nhắn đã bị xóa]" | "[Tin nhắn đã tự xóa]"
@@ -8404,6 +8403,26 @@ pub(super) fn render_reactions(
     });
 
     action
+}
+
+#[cfg(test)]
+mod sanitize_marker_tests {
+    use super::sanitize_message_markers;
+
+    #[test]
+    fn keeps_line_breaks_and_blank_lines() {
+        let pasted = "Dòng 1\nDòng 2\n\nĐoạn mới\r\n  thụt lề";
+        assert_eq!(sanitize_message_markers(pasted), "Dòng 1\nDòng 2\n\nĐoạn mới\r\n  thụt lề");
+    }
+
+    #[test]
+    fn rewrites_markers_without_touching_separators() {
+        let raw = "  [Hình ảnh]\nxem #ami_01ab nhé\n[^12^]\t[Tập tin]  ";
+        assert_eq!(
+            sanitize_message_markers(raw),
+            "Hình ảnh\nxem Nhãn dán nhé\nNhãn dán\tTập tin"
+        );
+    }
 }
 
 #[cfg(test)]

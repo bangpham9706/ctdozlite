@@ -16,15 +16,14 @@ Electron이나 Chromium 없이 순수 **Rust**(`eframe`/`egui` + `ratatui`)로 �
 
 ---
 
-## v0.1.7 주요 업데이트
+## v0.1.8 주요 업데이트
 
-- **순수 Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274) · `#274`):** 모바일 iOS Sync V2 복호화 및 기록 동기화를 순수 Rust로 구현(`@Keinamvy`), 기본 Wasmtime 의존성 제거.
-- **macOS `Cmd+V` & `NSImage` 붙여넣기 수정 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) · `#273`):** `Cmd+V` 단축키 및 스크린샷/클립보드 이미지 직접 붙여넣기 지원(`@NguyenThoaizippro`).
-- **알림 음소거 양방향 동기화 및 `download_dir` 지원 ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269) · `#269`, [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275) · `#275`):** Zalo PC 양방향 음소거 동기화 및 설정된 다운로드 폴더(`download_dir`) 저장 지원(`@thanhtrieunguyen`).
-- **`session_vault` 암호화 & SQLite v8 다중 계정 격리:** `session.json` 로컬 암호화(Windows DPAPI / macOS·Linux 기기·사용자 키), `storage_meta` 기반 `owner_uin` 검증, 중복·오류 발신자 정리, 요약 전용 `accounts/<uin>_threads.json` 및 계정별 설정 분리.
-- **~97 MB RAM, 40+ 포맷 미리보기 & UI 개선:** 메모리 상주량 압축(`src/mem_compact.rs`), PDF(`hayro`)·SVG(`resvg`)·Office/압축/코드 내장 미리보기, 만료된 로그인 QR 자동 블러, OA `ZInstant` 카드 개선.
+- **OpenH264 음성·영상 통화 전면 개편:** 수신 영상 및 PIP 네이티브 OpenH264 디코딩(세로 1080p 지원), GOP 내 P-frame 순서를 보장하는 저지연 `640×480 @ 24fps` 웹캠 송신, 오디오 지연 수정, RTCP `SR+SDES` · TWCC 피드백 · Audio/Video NACK 재전송 · Opus FEC 및 프로덕션 로그 비식별화.
+- **앱 내 직접 이미지 인쇄 창 (`#277`):** 실시간 WYSIWYG 미리보기, 회전/반전, DPI 추정, 8종 용지 규격, `1`/`2`/`4`/`9`분할 배치, 문서 모드, PNG 저장 및 Win32 GDI / CUPS `lp` 직접 인쇄 지원.
+- **동기화 · 기록 · UI 안정성 개선:** 그룹 ID 표준화 마이그레이션 ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296)), Sync V2 WebSocket 복구 및 `502` 중복 억제 ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), 재시작 후 그룹 대화 기록 복원 ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264)), 메시지 병합 시 스크롤 위치 유지 ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), 일반 텍스트 줄바꿈 유지 ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)), 설정 폴더 선택 비동기 처리 ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283)).
+- **이전 `v0.1.7` 기반 기능:** 순수 Rust iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V` 붙여넣기 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273)), 알림 음소거 양방향 동기화 및 `download_dir` ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)), `session_vault` 암호화, SQLite v8 격리, 40+ 포맷 미리보기.
 
-## ⚡ 성능 요약 (`v0.1.7`)
+## ⚡ 성능 요약 (`v0.1.8`)
 
 | 항목 (Windows 11, `--release`) | 공식 Electron 앱 | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |

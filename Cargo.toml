@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.8-beta"
+version = "0.1.9-beta"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -98,6 +98,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lib]
 name = "zalo_rust"

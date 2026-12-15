@@ -763,7 +763,6 @@ pub fn parse_github_release_value(
                 best_url = Some(dl.to_string());
                 best_name = Some(name.to_string());
                 best_size = sz;
-                // Extract SHA-256 from `latest.json` (`sha256`) or GitHub API asset (`digest: "sha256:..."`)
                 best_sha256 = a
                     .get("sha256")
                     .and_then(|v| v.as_str())
@@ -778,7 +777,6 @@ pub fn parse_github_release_value(
         }
     }
 
-    // Legacy single-asset `latest.json` fallback when `assets` array is absent
     if best_url.is_none() && rel.get("assets").is_none() {
         let fallback_name = match target_os {
             "windows" => format!("ctdozlite-{latest_ver}-portable-windows-x86_64.exe"),

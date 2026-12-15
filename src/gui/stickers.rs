@@ -11,6 +11,7 @@ pub(super) enum StickerTab {
     Pack(u64),
     Search,
     Store,
+    Emoji,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +71,7 @@ pub(super) fn get_ami_fat_cat_gif(sticker_id: u64) -> Option<(&'static str, &'st
 }
 
 pub(super) const FEATURED_PACK_TABS: &[(u64, &str)] = &[
-    (AMI_FAT_CAT_CATE_ID, "🐱 Mèo Ami Bụng Bự (GIF)"),
+    (AMI_FAT_CAT_CATE_ID, "Mèo Ami Bụng Bự (GIF)"),
     (61900, "Zapy Dô Tri"),
     (12815, "Bé Hai"),
     (12748, "Cò Lõ Đi Làm"),
@@ -912,14 +913,15 @@ pub(super) fn instant_contextual_stickers_exact(trimmed: &str) -> Option<(&'stat
 }
 
 impl ZaloGuiApp {
-    pub(super) fn render_sticker_picker(
+    pub(super) fn render_sticker_picker_popover(
         &mut self,
-        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        composer_rect: Rect,
+        toggle_btn_rect: Rect,
         thread_id: &str,
         is_group: bool,
         pal: &ThemePalette,
     ) {
-        // Trigger background store catalog load once when drawer opens
         if !self.sticker_store_attempted
             && self.sticker_store_packs.is_empty()
             && !self.sticker_store_loading
@@ -930,562 +932,1212 @@ impl ZaloGuiApp {
             }
         }
 
+        if self.sticker_picker_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.sticker_picker_open = false;
+            self.composer_focus_pending = true;
+        }
+
         let open_t = self.anim_bool(
-            ui.ctx(),
+            ui_ctx_or(ctx),
             Id::new("sticker_picker_open_anim"),
             self.sticker_picker_open,
-            0.16,
+            0.14,
         );
-        let max_picker_h = (ui.ctx().screen_rect().height() * 0.38).clamp(160.0, 248.0);
-        let animated_h = (max_picker_h * open_t).max(1.0);
+        if open_t <= 0.01 && !self.sticker_picker_open {
+            self.sticker_picker_last_rect = None;
+            return;
+        }
+
+        let layout = compute_sticker_popover_layout(
+            ctx.screen_rect(),
+            composer_rect,
+            self.sticker_picker_expanded,
+        );
+        let y_offset = (1.0 - open_t) * 10.0;
+        let anchor_pos = Pos2::new(layout.rect.left(), layout.rect.top() + y_offset);
+        let shadow_alpha = if pal.is_dark { 100 } else { 32 };
+        let popover_h = layout.rect.height();
+        let popover_w = layout.rect.width();
+
+        let area_resp = egui::Area::new(Id::new("zalo_sticker_picker_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor_pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(Rounding::same(12.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 4.0),
+                        blur: 14.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(shadow_alpha),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(popover_w);
+                        ui.set_height(popover_h);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        self.render_sticker_popover_header(ui, pal);
+                        ui.painter().hline(
+                            ui.max_rect().left()..=ui.max_rect().right(),
+                            ui.cursor().top(),
+                            Stroke::new(1.0_f32, pal.border),
+                        );
+                        ui.add_space(1.0);
+
+                        let is_store_mode = self.sticker_tab == StickerTab::Store;
+                        let is_emoji_mode = self.sticker_tab == StickerTab::Emoji;
+                        let footer_h = if !is_store_mode && !is_emoji_mode { 46.0 } else { 0.0 };
+                        let body_h = (ui.available_height() - footer_h).max(120.0);
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(popover_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                egui::Frame::none()
+                                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((popover_w - 24.0).max(120.0));
+                                        ui.set_min_height((body_h - 16.0).max(100.0));
+                                        if is_store_mode {
+                                            self.render_sticker_store_panel(ui, layout.rect.width(), pal);
+                                        } else if is_emoji_mode {
+                                            self.render_emoji_tab_panel(ui, layout.rect.width(), pal);
+                                        } else {
+                                            self.render_sticker_body_panel(
+                                                ui,
+                                                &layout,
+                                                thread_id,
+                                                is_group,
+                                                pal,
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+
+                        if !is_store_mode && !is_emoji_mode {
+                            self.render_sticker_bottom_dock(ui, popover_w, pal);
+                        }
+                    });
+            });
+
+        let actual_rect = area_resp.response.rect;
+        self.sticker_picker_last_rect = Some(actual_rect);
+
+        if self.sticker_picker_open && ctx.input(|i| i.pointer.primary_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !actual_rect.contains(pos) && !toggle_btn_rect.contains(pos) {
+                    self.sticker_picker_open = false;
+                }
+            }
+        }
+    }
+
+    fn render_sticker_popover_header(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        egui::Frame::none()
+            .inner_margin(Margin::symmetric(12.0, 7.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let sticker_active = matches!(
+                        self.sticker_tab,
+                        StickerTab::Popular
+                            | StickerTab::Onion
+                            | StickerTab::Pack(_)
+                            | StickerTab::Search
+                    );
+                    let emoji_active = self.sticker_tab == StickerTab::Emoji;
+                    let store_active = self.sticker_tab == StickerTab::Store;
+
+                    if sticker_mode_tab_btn(
+                        ui,
+                        lucide::SPARKLES,
+                        "Sticker",
+                        sticker_active,
+                        pal,
+                    )
+                    .clicked()
+                        && !sticker_active
+                    {
+                        self.sticker_tab = StickerTab::Popular;
+                    }
+                    if sticker_mode_tab_btn(ui, lucide::SMILE, "Emoji", emoji_active, pal).clicked()
+                    {
+                        self.sticker_tab = StickerTab::Emoji;
+                    }
+                    let store_lbl = if self.sticker_store_packs.is_empty() {
+                        "Kho nhãn".to_string()
+                    } else {
+                        format!("Kho ({})", self.sticker_store_packs.len())
+                    };
+                    if sticker_mode_tab_btn(ui, lucide::STORE, &store_lbl, store_active, pal)
+                        .clicked()
+                    {
+                        self.sticker_tab = StickerTab::Store;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (close_rect, close_resp) =
+                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        if close_resp.hovered() {
+                            ui.painter().rect_filled(
+                                close_rect,
+                                Rounding::same(6.0),
+                                pal.bg_hover,
+                            );
+                        }
+                        draw_lucide_icon(
+                            ui.painter(),
+                            close_rect.center(),
+                            lucide::X,
+                            13.5,
+                            if close_resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if close_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Đóng (Esc)")
+                            .clicked()
+                        {
+                            self.sticker_picker_open = false;
+                            self.composer_focus_pending = true;
+                        }
+
+                        let (exp_rect, exp_resp) =
+                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        if exp_resp.hovered() {
+                            ui.painter().rect_filled(
+                                exp_rect,
+                                Rounding::same(6.0),
+                                pal.bg_hover,
+                            );
+                        }
+                        draw_expand_arrows_icon(
+                            ui.painter(),
+                            exp_rect.center(),
+                            self.sticker_picker_expanded,
+                            if exp_resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if exp_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(if self.sticker_picker_expanded {
+                                "Thu gọn khung nhãn dán"
+                            } else {
+                                "Mở rộng khung nhãn dán"
+                            })
+                            .clicked()
+                        {
+                            self.sticker_picker_expanded = !self.sticker_picker_expanded;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_sticker_body_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &StickerPopoverLayout,
+        thread_id: &str,
+        is_group: bool,
+        pal: &ThemePalette,
+    ) {
+        let mut trigger_kw: Option<String> = None;
+        let mut clear_search = false;
+        let search_outer_w = ui.available_width();
 
         egui::Frame::none()
-            .fill(pal.bg_sidebar)
+            .fill(pal.bg_input)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .inner_margin(Margin::symmetric(14.0, 8.0))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(9.0, 5.0))
             .show(ui, |ui| {
-                ui.set_height(animated_h);
+                ui.set_width((search_outer_w - 18.0).max(120.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    draw_lucide_icon(ui.painter(), ic_r.center(), lucide::SEARCH, 13.0, pal.text_muted);
 
-                ui.horizontal_wrapped(|ui| {
-                    let store_count_lbl = if !self.sticker_store_packs.is_empty() {
-                        format!("{} Kho Nhãn Dán ({})", lucide::STORE, self.sticker_store_packs.len())
-                    } else {
-                        format!("{} Kho Nhãn Dán", lucide::STORE)
-                    };
+                    let has_q = !self.sticker_search_query.is_empty();
+                    let edit_w = (ui.available_width() - if has_q { 22.0 } else { 4.0 }).max(80.0);
+                    let te = egui::TextEdit::singleline(&mut self.sticker_search_query)
+                        .frame(false)
+                        .hint_text("Tìm nhãn dán (xin chào, cảm ơn, buồn…)")
+                        .text_color(pal.text_primary)
+                        .font(FontId::proportional(12.5))
+                        .desired_width(edit_w);
+                    let resp = ui.add(te);
+                    if resp.changed() {
+                        self.last_sticker_search_edit_at = std::time::Instant::now();
+                        if self.sticker_search_query.trim().is_empty() {
+                            if self.sticker_tab == StickerTab::Search {
+                                self.sticker_tab = StickerTab::Popular;
+                            }
+                            self.sticker_search_results.clear();
+                            self.last_sticker_search_dispatched.clear();
+                            self.sticker_search_loading = false;
+                        } else {
+                            self.sticker_tab = StickerTab::Search;
+                        }
+                    }
+                    let enter = (resp.lost_focus() || resp.has_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter && !self.sticker_search_query.trim().is_empty() {
+                        self.sticker_tab = StickerTab::Search;
+                        trigger_kw = Some(self.sticker_search_query.trim().to_string());
+                    }
 
-                    for (tab, title) in [
-                        (StickerTab::Popular, format!("{} Phổ biến", lucide::FLAME)),
-                        (StickerTab::Onion, "Củ hành (30)".to_string()),
-                        (StickerTab::Search, format!("{} Tìm nhãn", lucide::SEARCH)),
-                        (StickerTab::Store, store_count_lbl),
-                    ] {
-                        let active = self.sticker_tab == tab;
+                    if has_q {
+                        let (clr_r, clr_resp) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                        if clr_resp.hovered() {
+                            ui.painter().circle_filled(clr_r.center(), 8.0, pal.bg_hover);
+                        }
+                        draw_lucide_icon(
+                            ui.painter(),
+                            clr_r.center(),
+                            lucide::X,
+                            11.5,
+                            if clr_resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if clr_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Xóa từ khóa tìm kiếm")
+                            .clicked()
+                        {
+                            clear_search = true;
+                        }
+                    }
+                });
+            });
+
+        if clear_search {
+            self.sticker_search_query.clear();
+            self.sticker_search_results.clear();
+            self.last_sticker_search_dispatched.clear();
+            self.sticker_search_loading = false;
+            if self.sticker_tab == StickerTab::Search {
+                self.sticker_tab = StickerTab::Popular;
+            }
+        }
+
+        let q_trimmed = self.sticker_search_query.trim().to_string();
+        if !q_trimmed.is_empty() {
+            if self.sticker_tab != StickerTab::Search {
+                self.sticker_tab = StickerTab::Search;
+            }
+            if trigger_kw.is_none() && q_trimmed != self.last_sticker_search_dispatched {
+                let elapsed = self.last_sticker_search_edit_at.elapsed();
+                let debounce = Duration::from_millis(200);
+                if elapsed >= debounce {
+                    trigger_kw = Some(q_trimmed);
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(debounce - elapsed + Duration::from_millis(10));
+                }
+            }
+        }
+
+        if let Some(kw) = trigger_kw {
+            self.last_sticker_search_dispatched = kw.clone();
+            self.sticker_search_loading = true;
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SearchStickers { keyword: kw });
+            }
+        }
+
+        ui.add_space(6.0);
+
+        match self.sticker_tab {
+            StickerTab::Search => {
+                if self.sticker_search_query.trim().is_empty() {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("sticker_search_quick_chips")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for chip in [
+                                    "xin chào",
+                                    "cảm ơn",
+                                    "haha",
+                                    "ok",
+                                    "yêu",
+                                    "buồn",
+                                    "cố lên",
+                                    "ngủ ngon",
+                                ] {
+                                    let btn = egui::Button::new(
+                                        RichText::new(chip).size(11.5).color(pal.text_secondary),
+                                    )
+                                    .fill(pal.bg_input_track)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(11.0))
+                                    .min_size(Vec2::new(0.0, 24.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.sticker_search_query = chip.to_string();
+                                        self.last_sticker_search_dispatched = chip.to_string();
+                                        self.sticker_search_loading = true;
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::SearchStickers {
+                                                keyword: chip.to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+                let items = self.sticker_search_results.clone();
+                if self.sticker_search_loading {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Đang tìm nhãn dán phù hợp…")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                    });
+                } else if items.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.label(
+                            RichText::new(
+                                "Nhập từ khóa hoặc chọn gợi ý phía trên để tìm nhãn dán Zalo.",
+                            )
+                            .size(12.5)
+                            .color(pal.text_muted),
+                        );
+                    });
+                } else {
+                    self.render_sticker_items_grid_columns(
+                        ui,
+                        &items,
+                        layout,
+                        thread_id,
+                        is_group,
+                        pal,
+                    );
+                }
+            }
+            StickerTab::Popular | StickerTab::Onion => {
+                let (title, presets) = if self.sticker_tab == StickerTab::Popular {
+                    ("Phổ biến", POPULAR_STICKERS)
+                } else {
+                    ("Củ hành", ONION_STICKERS)
+                };
+                render_pack_subheader(ui, title, presets.len(), false, pal);
+                ui.add_space(4.0);
+                let items: Vec<crate::chat::StickerItem> = presets
+                    .iter()
+                    .map(|p| crate::chat::StickerItem {
+                        sticker_id: p.sticker_id,
+                        cate_id: p.cate_id,
+                        sticker_type: p.sticker_type,
+                        label: p.label.to_string(),
+                    })
+                    .collect();
+                self.render_sticker_items_grid_columns(
+                    ui,
+                    &items,
+                    layout,
+                    thread_id,
+                    is_group,
+                    pal,
+                );
+            }
+            StickerTab::Pack(cid) => {
+                let pack_name = self
+                    .pinned_sticker_packs
+                    .iter()
+                    .find(|(id, _)| *id == cid)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| format!("Bộ #{cid}"));
+                let is_builtin_pack = FEATURED_PACK_TABS.iter().any(|&(id, _)| id == cid);
+                if let Some(items) = self.sticker_pack_items.get(&cid).cloned() {
+                    if render_pack_subheader(ui, &pack_name, items.len(), !is_builtin_pack, pal) {
+                        self.pinned_sticker_packs.retain(|(id, _)| *id != cid);
+                        self.sticker_tab = StickerTab::Popular;
+                        return;
+                    }
+                    ui.add_space(4.0);
+                    self.render_sticker_items_grid_columns(
+                        ui,
+                        &items,
+                        layout,
+                        thread_id,
+                        is_group,
+                        pal,
+                    );
+                } else if self.loading_sticker_packs.contains(&cid) {
+                    if render_pack_subheader(ui, &pack_name, 0, !is_builtin_pack, pal) {
+                        self.pinned_sticker_packs.retain(|(id, _)| *id != cid);
+                        self.sticker_tab = StickerTab::Popular;
+                        return;
+                    }
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Đang tải bộ nhãn dán từ máy chủ Zalo…")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                    });
+                } else {
+                    if render_pack_subheader(ui, &pack_name, 0, !is_builtin_pack, pal) {
+                        self.pinned_sticker_packs.retain(|(id, _)| *id != cid);
+                        self.sticker_tab = StickerTab::Popular;
+                        return;
+                    }
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(
+                            RichText::new("Không tải được bộ nhãn dán này.")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{} Thử tải lại", lucide::REFRESH))
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_input)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.failed_sticker_packs.remove(&cid);
+                            if self.loading_sticker_packs.insert(cid) {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::FetchStickerPack {
+                                        cate_id: cid,
+                                        name: pack_name,
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            StickerTab::Store | StickerTab::Emoji => {}
+        }
+    }
+
+    fn render_sticker_store_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        popover_w: f32,
+        pal: &ThemePalette,
+    ) {
+        let search_outer_w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let bar_w = (search_outer_w - 34.0).max(120.0);
+            egui::Frame::none()
+                .fill(pal.bg_input)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(9.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_width((bar_w - 18.0).max(90.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        draw_lucide_icon(
+                            ui.painter(),
+                            ic_r.center(),
+                            lucide::SEARCH,
+                            13.0,
+                            pal.text_muted,
+                        );
+                        let has_q = !self.sticker_store_filter.is_empty();
+                        let edit_w = (ui.available_width() - if has_q { 22.0 } else { 4.0 }).max(60.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sticker_store_filter)
+                                .frame(false)
+                                .hint_text("Tìm trong kho nhãn dán Zalo (VD: Zapy, Mèo, Tết…)")
+                                .text_color(pal.text_primary)
+                                .font(FontId::proportional(12.5))
+                                .desired_width(edit_w),
+                        );
+                        if has_q {
+                            let (clr_r, clr_resp) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                            if clr_resp.hovered() {
+                                ui.painter().circle_filled(clr_r.center(), 8.0, pal.bg_hover);
+                            }
+                            draw_lucide_icon(
+                                ui.painter(),
+                                clr_r.center(),
+                                lucide::X,
+                                11.5,
+                                pal.text_muted,
+                            );
+                            if clr_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.sticker_store_filter.clear();
+                            }
+                        }
+                    });
+                });
+
+            let (ref_r, ref_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            ui.painter().rect_filled(
+                ref_r,
+                Rounding::same(8.0),
+                if ref_resp.hovered() { pal.bg_hover } else { pal.bg_input },
+            );
+            ui.painter().rect_stroke(
+                ref_r,
+                Rounding::same(8.0),
+                Stroke::new(1.0_f32, pal.border),
+            );
+            draw_lucide_icon(
+                ui.painter(),
+                ref_r.center(),
+                lucide::REFRESH,
+                13.5,
+                if ref_resp.hovered() { pal.text_primary } else { pal.text_secondary },
+            );
+            if ref_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Tải lại kho nhãn dán")
+                .clicked()
+            {
+                self.sticker_store_loading = true;
+                self.sticker_store_attempted = true;
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchStickerStore);
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        if self.sticker_store_loading && self.sticker_store_packs.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(48.0);
+                ui.spinner();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Đang tải danh mục Kho Nhãn Dán Zalo…")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+            });
+            return;
+        }
+        if self.sticker_store_packs.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(
+                    RichText::new("Không tải được danh mục Kho Nhãn Dán Zalo.")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(8.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{} Thử tải lại kho", lucide::REFRESH))
+                                .size(12.0)
+                                .color(pal.text_primary),
+                        )
+                        .fill(pal.bg_input)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(8.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.sticker_store_loading = true;
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::FetchStickerStore);
+                    }
+                }
+            });
+            return;
+        }
+
+        let q = self.sticker_store_filter.trim().to_lowercase();
+        let packs_snapshot: Vec<crate::chat::StickerPackInfo> = self
+            .sticker_store_packs
+            .iter()
+            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
+            .take(120)
+            .cloned()
+            .collect();
+
+        if packs_snapshot.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(
+                    RichText::new("Không tìm thấy bộ nhãn phù hợp.")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+            });
+            return;
+        }
+
+        let inner_w = ui.available_width().max(200.0);
+        let store_cols: usize = if popover_w >= 490.0 { 2 } else { 1 };
+        let gap = 8.0_f32;
+        let card_w = ((inner_w - gap * (store_cols.saturating_sub(1) as f32) - 8.0)
+            / store_cols as f32)
+            .max(160.0);
+
+        let mut open_pack: Option<(u64, String)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("sticker_store_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for row in packs_snapshot.chunks(store_cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for pack in row {
+                            let icon_key = format!("pack_ic_{}", pack.id);
+                            if !pack.icon_url.is_empty() {
+                                self.request_sticker_image(
+                                    icon_key.clone(),
+                                    pack.icon_url.clone(),
+                                );
+                            }
+                            let is_pinned =
+                                self.pinned_sticker_packs.iter().any(|(id, _)| *id == pack.id);
+
+                            let (card_rect, card_resp) =
+                                ui.allocate_exact_size(Vec2::new(card_w, 56.0), Sense::click());
+                            let card_bg = if card_resp.hovered() {
+                                pal.bg_hover
+                            } else {
+                                pal.bg_input
+                            };
+                            let card_border = if card_resp.hovered() {
+                                pal.primary
+                            } else {
+                                pal.border
+                            };
+                            ui.painter().rect_filled(card_rect, Rounding::same(8.0), card_bg);
+                            ui.painter().rect_stroke(
+                                card_rect,
+                                Rounding::same(8.0),
+                                Stroke::new(1.0_f32, card_border),
+                            );
+
+                            let ic_rect = Rect::from_min_size(
+                                Pos2::new(card_rect.left() + 8.0, card_rect.top() + 8.0),
+                                Vec2::splat(40.0),
+                            );
+                            if let Some(tex) = self.sticker_textures.get(&icon_key) {
+                                crate::gui::mark_texture_used(&icon_key);
+                                paint_aspect_texture(ui.painter(), tex, ic_rect, 40.0);
+                            } else {
+                                ui.painter().rect_filled(
+                                    ic_rect,
+                                    Rounding::same(6.0),
+                                    pal.bg_input_track,
+                                );
+                                draw_icon_sticker(
+                                    ui.painter(),
+                                    ic_rect.center(),
+                                    16.0,
+                                    pal.text_muted,
+                                );
+                            }
+
+                            let text_x = card_rect.left() + 56.0;
+                            let max_chars = ((card_w - 118.0) / 7.2).round().max(12.0) as usize;
+                            ui.painter().text(
+                                Pos2::new(text_x, card_rect.top() + 19.0),
+                                egui::Align2::LEFT_CENTER,
+                                truncate_chars(&pack.name, max_chars),
+                                FontId::proportional(12.5),
+                                pal.text_primary,
+                            );
+                            ui.painter().text(
+                                Pos2::new(text_x, card_rect.top() + 38.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{} nhãn dán", pack.total_image),
+                                FontId::proportional(11.0),
+                                pal.text_muted,
+                            );
+
+                            let action_lbl = if is_pinned { "Mở" } else { "+ Thêm" };
+                            let action_col = if is_pinned { pal.text_secondary } else { pal.primary };
+                            ui.painter().text(
+                                Pos2::new(card_rect.right() - 10.0, card_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                action_lbl,
+                                FontId::proportional(11.5),
+                                action_col,
+                            );
+
+                            if card_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(&pack.name)
+                                .clicked()
+                            {
+                                open_pack = Some((pack.id, pack.name.clone()));
+                            }
+                        }
+                    });
+                }
+            });
+
+        if let Some((cid, pname)) = open_pack {
+            if !self.pinned_sticker_packs.iter().any(|(id, _)| *id == cid) {
+                self.pinned_sticker_packs.insert(0, (cid, pname.clone()));
+            }
+            self.sticker_tab = StickerTab::Pack(cid);
+            if !self.sticker_pack_items.contains_key(&cid)
+                && !self.failed_sticker_packs.contains(&cid)
+                && self.loading_sticker_packs.insert(cid)
+            {
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchStickerPack {
+                        cate_id: cid,
+                        name: pname,
+                    });
+                }
+            }
+        }
+    }
+
+    fn render_emoji_tab_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        popover_w: f32,
+        pal: &ThemePalette,
+    ) {
+        let active_cat = self
+            .sticker_emoji_category
+            .min(EMOJI_CATEGORIES.len().saturating_sub(1));
+
+        egui::ScrollArea::horizontal()
+            .id_salt("sticker_emoji_cat_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (idx, &(cat_name, _)) in EMOJI_CATEGORIES.iter().enumerate() {
+                        let is_sel = idx == active_cat;
                         let btn = egui::Button::new(
-                            RichText::new(title)
-                                .size(12.2)
-                                .color(if active {
-                                    pal.primary_fg
-                                } else {
-                                    pal.text_primary
-                                })
+                            RichText::new(cat_name)
+                                .size(11.5)
+                                .color(if is_sel { pal.primary } else { pal.text_secondary })
                                 .strong(),
                         )
-                        .fill(if active { pal.primary } else { pal.bg_input })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if active { pal.primary } else { pal.border },
-                        ))
-                        .rounding(Rounding::same(6.0));
+                        .fill(if is_sel { pal.bg_selected } else { pal.bg_input_track })
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(0.0, 26.0));
                         if ui
                             .add(btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.sticker_tab = tab;
+                            self.sticker_emoji_category = idx;
                         }
-                    }
-
-                    if ui
-                        .small_button(format!("{} Đóng", lucide::X))
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.sticker_picker_open = false;
                     }
                 });
+            });
 
-                ui.add_space(3.0);
+        ui.add_space(6.0);
+        let (_, emojis) = EMOJI_CATEGORIES[active_cat];
+        let inner_w = ui.available_width().max(180.0);
+        let cols: usize = if popover_w >= 490.0 {
+            10
+        } else if popover_w >= 330.0 {
+            8
+        } else {
+            6
+        };
+        let gap = 4.0_f32;
+        let cell_side =
+            ((inner_w - gap * (cols.saturating_sub(1) as f32) - 8.0) / cols as f32)
+                .clamp(32.0, 44.0);
 
-                // 1b. Pinned / Featured Pack Strip (10+ packs + any pack opened from the Store)
-                egui::ScrollArea::horizontal()
-                    .id_salt("sticker_pack_tabs_scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let pinned_snapshot = self.pinned_sticker_packs.clone();
-                            for (cid, pname) in pinned_snapshot {
-                                let tab = StickerTab::Pack(cid);
-                                let active = self.sticker_tab == tab;
-                                let btn = egui::Button::new(
-                                    RichText::new(&pname)
-                                        .size(11.8)
-                                        .color(if active {
-                                            pal.primary_fg
-                                        } else {
-                                            pal.text_secondary
-                                        })
-                                        .strong(),
-                                )
-                                .fill(if active {
-                                    pal.primary
-                                } else {
-                                    pal.bg_elevated
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if active { pal.primary } else { pal.border },
-                                ))
-                                .rounding(Rounding::same(6.0));
-                                if ui
-                                    .add(btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.sticker_tab = tab;
-                                    if !self.sticker_pack_items.contains_key(&cid)
-                                        && !self.failed_sticker_packs.contains(&cid)
-                                        && self.loading_sticker_packs.insert(cid)
-                                    {
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::FetchStickerPack {
-                                                cate_id: cid,
-                                                name: pname,
-                                            });
-                                        }
-                                    }
-                                }
+        let mut picked_emoji: Option<&'static str> = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("sticker_emoji_grid", active_cat))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+                for row in emojis.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &emoji in row {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(cell_side), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, Rounding::same(8.0), pal.bg_hover);
                             }
-                        });
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                emoji,
+                                FontId::proportional(if resp.hovered() { 23.0 } else { 21.0 }),
+                                pal.text_primary,
+                            );
+                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                picked_emoji = Some(emoji);
+                            }
+                        }
                     });
-
-                ui.add_space(4.0);
-
-                match self.sticker_tab {
-                    StickerTab::Store => {
-                        let filter_w = (ui.available_width() - 140.0).clamp(130.0, 340.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new("Lọc bộ nhãn:")
-                                    .size(12.0)
-                                    .color(pal.text_secondary),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.sticker_store_filter)
-                                    .hint_text("Tìm trong 390+ bộ nhãn Zalo (VD: Zapy, Mèo, Gấu, Tết…)")
-                                    .desired_width(filter_w),
-                            );
-                            if !self.sticker_store_filter.is_empty()
-                                && ui.small_button("Xóa").clicked()
-                            {
-                                self.sticker_store_filter.clear();
-                            }
-                            if ui
-                                .small_button(format!("{} Tải lại kho", lucide::REFRESH))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.sticker_store_loading = true;
-                                self.sticker_store_attempted = true;
-                                if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::FetchStickerStore);
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-
-                        if self.sticker_store_loading && self.sticker_store_packs.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(36.0);
-                                ui.spinner();
-                                ui.label("Đang tải danh mục Kho Nhãn Dán Zalo…");
-                            });
-                            return;
-                        }
-                        if self.sticker_store_packs.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(28.0);
-                                ui.label(
-                                    RichText::new("Không tải được danh mục Kho Nhãn Dán Zalo.")
-                                        .size(12.5)
-                                        .color(pal.text_muted),
-                                );
-                                ui.add_space(8.0);
-                                if ui
-                                    .button(format!("{} Thử tải lại kho", lucide::REFRESH))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.sticker_store_loading = true;
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::FetchStickerStore);
-                                    }
-                                }
-                            });
-                            return;
-                        }
-
-                        let q = self.sticker_store_filter.trim().to_lowercase();
-                        let packs_snapshot: Vec<crate::chat::StickerPackInfo> = self
-                            .sticker_store_packs
-                            .iter()
-                            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
-                            .take(120)
-                            .cloned()
-                            .collect();
-
-                        let mut open_pack: Option<(u64, String)> = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("sticker_store_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                                    for pack in &packs_snapshot {
-                                        let icon_key = format!("pack_ic_{}", pack.id);
-                                        if !pack.icon_url.is_empty() {
-                                            self.request_sticker_image(
-                                                icon_key.clone(),
-                                                pack.icon_url.clone(),
-                                            );
-                                        }
-
-                                        let (card_rect, card_resp) = ui.allocate_exact_size(
-                                            Vec2::new(195.0, 56.0),
-                                            Sense::click(),
-                                        );
-                                        let card_bg = if card_resp.hovered() {
-                                            pal.bg_hover
-                                        } else {
-                                            pal.bg_elevated
-                                        };
-                                        let card_border = if card_resp.hovered() {
-                                            pal.primary
-                                        } else {
-                                            pal.border
-                                        };
-                                        ui.painter().rect_filled(
-                                            card_rect,
-                                            Rounding::same(8.0),
-                                            card_bg,
-                                        );
-                                        ui.painter().rect_stroke(
-                                            card_rect,
-                                            Rounding::same(8.0),
-                                            Stroke::new(1.0_f32, card_border),
-                                        );
-
-                                        let ic_rect = Rect::from_min_size(
-                                            Pos2::new(card_rect.left() + 6.0, card_rect.top() + 6.0),
-                                            Vec2::splat(44.0),
-                                        );
-                                        if let Some(tex) = self.sticker_textures.get(&icon_key) {
-                                            ui.painter().image(
-                                                tex.id(),
-                                                ic_rect,
-                                                Rect::from_min_max(
-                                                    Pos2::ZERO,
-                                                    Pos2::new(1.0, 1.0),
-                                                ),
-                                                Color32::WHITE,
-                                            );
-                                        } else {
-                                            ui.painter().rect_filled(
-                                                ic_rect,
-                                                Rounding::same(6.0),
-                                                pal.soft_tint(pal.primary),
-                                            );
-                                            draw_icon_sticker(
-                                                ui.painter(),
-                                                ic_rect.center(),
-                                                18.0,
-                                                pal.primary_hover,
-                                            );
-                                        }
-
-                                        ui.painter().text(
-                                            Pos2::new(
-                                                card_rect.left() + 56.0,
-                                                card_rect.top() + 19.0,
-                                            ),
-                                            egui::Align2::LEFT_CENTER,
-                                            truncate_chars(&pack.name, 18),
-                                            FontId::proportional(12.5),
-                                            pal.text_primary,
-                                        );
-                                        ui.painter().text(
-                                            Pos2::new(
-                                                card_rect.left() + 56.0,
-                                                card_rect.top() + 38.0,
-                                            ),
-                                            egui::Align2::LEFT_CENTER,
-                                            format!("{} nhãn · Bấm để mở", pack.total_image),
-                                            FontId::proportional(11.0),
-                                            pal.primary,
-                                        );
-
-                                        if card_resp
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "Mở bộ nhãn \"{}\" (ID: {})",
-                                                pack.name, pack.id
-                                            ))
-                                            .clicked()
-                                        {
-                                            open_pack = Some((pack.id, pack.name.clone()));
-                                        }
-                                    }
-                                });
-                            });
-
-                        if let Some((cid, pname)) = open_pack {
-                            if !self.pinned_sticker_packs.iter().any(|(id, _)| *id == cid) {
-                                self.pinned_sticker_packs.insert(0, (cid, pname.clone()));
-                            }
-                            self.sticker_tab = StickerTab::Pack(cid);
-                            if !self.sticker_pack_items.contains_key(&cid)
-                                && !self.failed_sticker_packs.contains(&cid)
-                                && self.loading_sticker_packs.insert(cid)
-                            {
-                                if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::FetchStickerPack {
-                                        cate_id: cid,
-                                        name: pname,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    StickerTab::Search => {
-                        let mut trigger_kw: Option<String> = None;
-                        let search_w = (ui.available_width() - 90.0).clamp(130.0, 250.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let te = egui::TextEdit::singleline(&mut self.sticker_search_query)
-                                .hint_text("Gõ để tự động tìm nhãn dán (xin chào, cảm ơn, khóc, nhớ, cố lên, mệt quá…)")
-                                .desired_width(search_w);
-                            let resp = ui.add(te);
-                            if resp.changed() {
-                                self.last_sticker_search_edit_at = std::time::Instant::now();
-                            }
-                            let enter = (resp.lost_focus() || resp.has_focus())
-                                && ui.input(|i| i.key_pressed(Key::Enter));
-                            if (ui
-                                .button(format!("{} Tìm", lucide::SEARCH))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                                || enter)
-                                && !self.sticker_search_query.trim().is_empty()
-                            {
-                                trigger_kw = Some(self.sticker_search_query.trim().to_string());
-                            }
-
-                            for chip in [
-                                "xin chào",
-                                "cảm ơn",
-                                "haha",
-                                "ok",
-                                "yêu",
-                                "buồn",
-                                "khóc",
-                                "nhớ",
-                                "cố lên",
-                                "mệt quá",
-                                "ngủ ngon",
-                                "chúc mừng",
-                            ] {
-                                if ui
-                                    .small_button(chip)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.sticker_search_query = chip.to_string();
-                                    trigger_kw = Some(chip.to_string());
-                                }
-                            }
-                        });
-
-                        let q_trimmed = self.sticker_search_query.trim();
-                        if trigger_kw.is_none()
-                            && !q_trimmed.is_empty()
-                            && q_trimmed != self.last_sticker_search_dispatched
-                        {
-                            let elapsed = self.last_sticker_search_edit_at.elapsed();
-                            let debounce = Duration::from_millis(200);
-                            if elapsed >= debounce {
-                                trigger_kw = Some(q_trimmed.to_string());
-                            } else {
-                                ui.ctx().request_repaint_after(
-                                    debounce - elapsed + Duration::from_millis(10),
-                                );
-                            }
-                        }
-
-                        if let Some(kw) = trigger_kw {
-                            self.last_sticker_search_dispatched = kw.clone();
-                            self.sticker_search_loading = true;
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::SearchStickers { keyword: kw });
-                            }
-                        }
-                        ui.add_space(4.0);
-                        let items = self.sticker_search_results.clone();
-                        if self.sticker_search_loading {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(28.0);
-                                ui.spinner();
-                                ui.label("Đang tìm nhãn dán phù hợp…");
-                            });
-                        } else if items.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(28.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Chọn một từ khóa gợi ý bên trên hoặc nhập từ khóa để tìm nhãn dán Zalo.",
-                                    )
-                                    .size(12.5)
-                                    .color(pal.text_muted),
-                                );
-                            });
-                        } else {
-                            self.render_sticker_items_grid(ui, &items, thread_id, is_group, pal);
-                        }
-                    }
-                    StickerTab::Popular | StickerTab::Onion => {
-                        let presets = if self.sticker_tab == StickerTab::Popular {
-                            POPULAR_STICKERS
-                        } else {
-                            ONION_STICKERS
-                        };
-                        let items: Vec<crate::chat::StickerItem> = presets
-                            .iter()
-                            .map(|p| crate::chat::StickerItem {
-                                sticker_id: p.sticker_id,
-                                cate_id: p.cate_id,
-                                sticker_type: p.sticker_type,
-                                label: p.label.to_string(),
-                            })
-                            .collect();
-                        self.render_sticker_items_grid(ui, &items, thread_id, is_group, pal);
-                    }
-                    StickerTab::Pack(cid) => {
-                        if let Some(items) = self.sticker_pack_items.get(&cid).cloned() {
-                            self.render_sticker_items_grid(ui, &items, thread_id, is_group, pal);
-                        } else if self.loading_sticker_packs.contains(&cid) {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(36.0);
-                                ui.spinner();
-                                ui.label("Đang tải bộ nhãn dán từ máy chủ Zalo…");
-                            });
-                        } else {
-                            let pack_name = self
-                                .pinned_sticker_packs
-                                .iter()
-                                .find(|(id, _)| *id == cid)
-                                .map(|(_, n)| n.clone())
-                                .unwrap_or_else(|| format!("Bộ #{cid}"));
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(28.0);
-                                ui.label(
-                                    RichText::new("Không tải được bộ nhãn dán này.")
-                                        .size(12.5)
-                                        .color(pal.text_muted),
-                                );
-                                ui.add_space(8.0);
-                                if ui
-                                    .button(format!("{} Thử tải lại", lucide::REFRESH))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.failed_sticker_packs.remove(&cid);
-                                    if self.loading_sticker_packs.insert(cid) {
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::FetchStickerPack {
-                                                cate_id: cid,
-                                                name: pack_name,
-                                            });
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    }
                 }
+            });
+
+        if let Some(emoji) = picked_emoji {
+            self.input_message.push_str(emoji);
+            self.composer_focus_pending = true;
+        }
+    }
+
+    fn render_sticker_bottom_dock(
+        &mut self,
+        ui: &mut egui::Ui,
+        popover_w: f32,
+        pal: &ThemePalette,
+    ) {
+        ui.painter().hline(
+            ui.max_rect().left()..=ui.max_rect().right(),
+            ui.cursor().top(),
+            Stroke::new(1.0_f32, pal.border),
+        );
+
+        egui::Frame::none()
+            .fill(pal.bg_sidebar)
+            .rounding(Rounding {
+                nw: 0.0,
+                ne: 0.0,
+                sw: 12.0,
+                se: 12.0,
+            })
+            .inner_margin(Margin::symmetric(10.0, 5.0))
+            .show(ui, |ui| {
+                ui.set_width((popover_w - 20.0).max(160.0));
+                ui.set_height(34.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    let pop_active = self.sticker_tab == StickerTab::Popular;
+                    let (pop_r, pop_resp) =
+                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    if pop_active {
+                        ui.painter().rect_filled(pop_r, Rounding::same(8.0), pal.bg_selected);
+                        ui.painter().rect_stroke(
+                            pop_r,
+                            Rounding::same(8.0),
+                            Stroke::new(1.5_f32, pal.primary),
+                        );
+                    } else if pop_resp.hovered() {
+                        ui.painter().rect_filled(pop_r, Rounding::same(8.0), pal.bg_hover);
+                    }
+                    draw_lucide_icon(
+                        ui.painter(),
+                        pop_r.center(),
+                        lucide::FLAME,
+                        16.0,
+                        if pop_active { pal.primary } else { pal.text_secondary },
+                    );
+                    if pop_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Nhãn dán phổ biến")
+                        .clicked()
+                    {
+                        self.sticker_tab = StickerTab::Popular;
+                    }
+
+                    let (left_r, left_resp) =
+                        ui.allocate_exact_size(Vec2::new(20.0, 34.0), Sense::click());
+                    if left_resp.hovered() {
+                        ui.painter().rect_filled(left_r, Rounding::same(6.0), pal.bg_hover);
+                    }
+                    draw_lucide_icon(
+                        ui.painter(),
+                        left_r.center(),
+                        lucide::CHEVRON_LEFT,
+                        14.0,
+                        if left_resp.hovered() { pal.text_primary } else { pal.text_muted },
+                    );
+                    if left_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Cuộn bộ nhãn sang trái")
+                        .clicked()
+                    {
+                        self.sticker_dock_scroll_delta = 140.0;
+                    }
+
+                    let scroll_w = (ui.available_width() - 62.0).max(60.0);
+                    let pending_dock_delta = std::mem::take(&mut self.sticker_dock_scroll_delta);
+                    let pinned_snapshot = self.pinned_sticker_packs.clone();
+                    let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+
+                    egui::ScrollArea::horizontal()
+                        .id_salt("sticker_bottom_dock_scroll")
+                        .max_width(scroll_w)
+                        .max_height(34.0)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if pending_dock_delta.abs() > 0.1 {
+                                ui.scroll_with_delta(Vec2::new(pending_dock_delta, 0.0));
+                            } else if wheel_y.abs() > 0.1
+                                && ui.rect_contains_pointer(ui.max_rect())
+                            {
+                                ui.scroll_with_delta(Vec2::new(wheel_y, 0.0));
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+
+                                let onion_active = self.sticker_tab == StickerTab::Onion;
+                                let onion_key = "stk_0_1".to_string();
+                                self.request_sticker_image(onion_key.clone(), sticker_thumb_url(0, 1));
+                                let (on_r, on_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                                paint_dock_pack_tile(
+                                    ui.painter(),
+                                    on_r,
+                                    onion_active,
+                                    on_resp.hovered(),
+                                    self.sticker_textures.get(&onion_key),
+                                    pal,
+                                );
+                                if self.sticker_textures.contains_key(&onion_key) {
+                                    crate::gui::mark_texture_used(&onion_key);
+                                }
+                                if on_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Củ hành (30)")
+                                    .clicked()
+                                {
+                                    self.sticker_tab = StickerTab::Onion;
+                                }
+
+                                for (cid, pname) in pinned_snapshot {
+                                    let tab = StickerTab::Pack(cid);
+                                    let active = self.sticker_tab == tab;
+                                    let (thumb_key, thumb_url) = self.resolve_pack_thumb(cid);
+                                    if let (Some(k), Some(u)) = (thumb_key.clone(), thumb_url) {
+                                        self.request_sticker_image(k, u);
+                                    }
+                                    let tex = thumb_key
+                                        .as_deref()
+                                        .and_then(|k| self.sticker_textures.get(k));
+                                    if let Some(k) = thumb_key.as_deref() {
+                                        if tex.is_some() {
+                                            crate::gui::mark_texture_used(k);
+                                        }
+                                    }
+
+                                    let (p_r, p_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                                    paint_dock_pack_tile(
+                                        ui.painter(),
+                                        p_r,
+                                        active,
+                                        p_resp.hovered(),
+                                        tex,
+                                        pal,
+                                    );
+                                    if p_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(&pname)
+                                        .clicked()
+                                    {
+                                        self.sticker_tab = tab;
+                                        if !self.sticker_pack_items.contains_key(&cid)
+                                            && !self.failed_sticker_packs.contains(&cid)
+                                            && self.loading_sticker_packs.insert(cid)
+                                        {
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::FetchStickerPack {
+                                                    cate_id: cid,
+                                                    name: pname,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
+
+                    let (right_r, right_resp) =
+                        ui.allocate_exact_size(Vec2::new(20.0, 34.0), Sense::click());
+                    if right_resp.hovered() {
+                        ui.painter().rect_filled(right_r, Rounding::same(6.0), pal.bg_hover);
+                    }
+                    draw_lucide_icon(
+                        ui.painter(),
+                        right_r.center(),
+                        lucide::CHEVRON_RIGHT,
+                        14.0,
+                        if right_resp.hovered() { pal.text_primary } else { pal.text_muted },
+                    );
+                    if right_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Cuộn bộ nhãn sang phải")
+                        .clicked()
+                    {
+                        self.sticker_dock_scroll_delta = -140.0;
+                    }
+
+                    let store_active = self.sticker_tab == StickerTab::Store;
+                    let (add_r, add_resp) =
+                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    if store_active || add_resp.hovered() {
+                        ui.painter().rect_filled(
+                            add_r,
+                            Rounding::same(8.0),
+                            if store_active { pal.bg_selected } else { pal.bg_hover },
+                        );
+                    }
+                    draw_lucide_icon(
+                        ui.painter(),
+                        add_r.center(),
+                        lucide::PLUS,
+                        16.0,
+                        if store_active { pal.primary } else { pal.text_secondary },
+                    );
+                    if add_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Mở Kho Nhãn Dán Zalo")
+                        .clicked()
+                    {
+                        self.sticker_tab = StickerTab::Store;
+                    }
+                });
             });
     }
 
-    pub(super) fn render_sticker_items_grid(
+    fn resolve_pack_thumb(&self, cate_id: u64) -> (Option<String>, Option<String>) {
+        if let Some(pack) = self.sticker_store_packs.iter().find(|p| p.id == cate_id) {
+            if !pack.icon_url.is_empty() {
+                return (Some(format!("pack_ic_{cate_id}")), Some(pack.icon_url.clone()));
+            }
+        }
+        if let Some(first) = self
+            .sticker_pack_items
+            .get(&cate_id)
+            .and_then(|items| items.first())
+        {
+            let key = format!("stk_{}_{}", first.cate_id, first.sticker_id);
+            let url = sticker_thumb_url(first.cate_id, first.sticker_id);
+            return (Some(key), Some(url));
+        }
+        (None, None)
+    }
+
+    fn render_sticker_items_grid_columns(
         &mut self,
         ui: &mut egui::Ui,
         items: &[crate::chat::StickerItem],
+        layout: &StickerPopoverLayout,
         thread_id: &str,
         is_group: bool,
         pal: &ThemePalette,
     ) {
+        let cols = layout.cols.max(1);
+        let cell_size = layout.cell_size;
+        let gap = layout.grid_gap;
+        let mut send_choice: Option<crate::chat::StickerItem> = None;
+
         egui::ScrollArea::vertical()
             .id_salt(("sticker_items_grid", self.sticker_tab_salt()))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for item in items {
-                        let key = format!("stk_{}_{}", item.cate_id, item.sticker_id);
-                        let url = if item.cate_id == 0 && (1..=30).contains(&item.sticker_id) {
-                            format!(
-                                "https://stc-chat.zdn.vn/images/stickers/default/thumb/{}.png",
-                                item.sticker_id
-                            )
-                        } else {
-                            format!(
-                                "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={}&size=130",
-                                item.sticker_id
-                            )
-                        };
+                ui.spacing_mut().item_spacing.y = gap;
+                for row in items.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for item in row {
+                            let key = format!("stk_{}_{}", item.cate_id, item.sticker_id);
+                            let url = sticker_thumb_url(item.cate_id, item.sticker_id);
+                            self.request_sticker_image(key.clone(), url);
 
-                        self.request_sticker_image(key.clone(), url);
+                            let (cell_rect, cell_resp) =
+                                ui.allocate_exact_size(Vec2::splat(cell_size), Sense::click());
+                            if cell_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    cell_rect,
+                                    Rounding::same(8.0),
+                                    pal.bg_hover,
+                                );
+                            }
 
-                        let (cell_rect, cell_resp) =
-                            ui.allocate_exact_size(Vec2::new(68.0, 68.0), Sense::click());
-                        if cell_resp.hovered() {
-                            ui.painter().rect_filled(
-                                cell_rect,
-                                Rounding::same(8.0),
-                                pal.bg_hover,
-                            );
-                            ui.painter().rect_stroke(
-                                cell_rect,
-                                Rounding::same(8.0),
-                                Stroke::new(1.0_f32, pal.primary),
-                            );
-                        }
+                            if let Some(tex) = self.sticker_textures.get(&key) {
+                                crate::gui::mark_texture_used(&key);
+                                let max_side =
+                                    (cell_size - if cell_resp.hovered() { 4.0 } else { 8.0 })
+                                        .max(24.0);
+                                paint_aspect_texture(ui.painter(), tex, cell_rect, max_side);
+                            } else {
+                                ui.painter().rect_filled(
+                                    cell_rect.shrink(8.0),
+                                    Rounding::same(8.0),
+                                    pal.bg_input_track,
+                                );
+                            }
 
-                        if let Some(tex) = self.sticker_textures.get(&key) {
-                            let img_rect = cell_rect.shrink(4.0);
-                            ui.painter().image(
-                                tex.id(),
-                                img_rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            ui.painter().text(
-                                cell_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                truncate_chars(&item.label, 10),
-                                FontId::proportional(10.5),
-                                pal.text_secondary,
-                            );
-                        }
-
-                        if cell_resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "Gửi nhãn dán: {} (ID: {})",
-                                item.label, item.sticker_id
-                            ))
-                            .clicked()
-                        {
-                            self.sticker_picker_open = false;
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::SendSticker {
-                                    to_id: thread_id.to_string(),
-                                    sticker_id: item.sticker_id,
-                                    cate_id: item.cate_id,
-                                    sticker_type: item.sticker_type,
-                                    is_group,
-                                });
+                            if cell_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(&item.label)
+                                .clicked()
+                            {
+                                send_choice = Some(item.clone());
                             }
                         }
-                    }
-                });
+                    });
+                }
             });
+
+        if let Some(item) = send_choice {
+            self.sticker_picker_open = false;
+            self.composer_focus_pending = true;
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SendSticker {
+                    to_id: thread_id.to_string(),
+                    sticker_id: item.sticker_id,
+                    cate_id: item.cate_id,
+                    sticker_type: item.sticker_type,
+                    is_group,
+                });
+            }
+        }
     }
 
     /// Resolve contextual sticker suggestions for the current `self.input_message` (matching Zalo Web App's
@@ -1635,7 +2287,7 @@ impl ZaloGuiApp {
 
         let strip_h = 80.0_f32;
         let strip_w = composer_rect.width().max(200.0);
-        let pos = Pos2::new(composer_rect.left(), (composer_rect.top() - strip_h).max(48.0));
+        let pos = Pos2::new(composer_rect.left(), (composer_rect.top() - strip_h - 6.0).max(48.0));
 
         let mut send_item: Option<crate::chat::StickerItem> = None;
         let mut dismiss_clicked = false;
@@ -1648,31 +2300,24 @@ impl ZaloGuiApp {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(if pal.is_dark {
-                        Color32::from_rgba_unmultiplied(33, 37, 43, 248)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 250)
-                    })
+                    .fill(pal.bg_elevated)
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .rounding(Rounding {
-                        nw: 12.0,
-                        ne: 12.0,
-                        sw: 0.0,
-                        se: 0.0,
-                    })
+                    .rounding(Rounding::same(12.0))
                     .shadow(egui::epaint::Shadow {
-                        offset: Vec2::new(0.0, -4.0),
+                        offset: Vec2::new(0.0, 4.0),
                         blur: 14.0,
                         spread: 0.0,
-                        color: Color32::from_black_alpha(if pal.is_dark { 95 } else { 28 }),
+                        color: Color32::from_black_alpha(if pal.is_dark { 100 } else { 32 }),
                     })
                     .inner_margin(Margin::symmetric(14.0, 7.0))
                     .show(ui, |ui| {
                         let inner_w = (strip_w - 28.0).max(160.0);
                         ui.set_width(inner_w);
                         ui.set_max_height(64.0);
-                        ui.horizontal_top(|ui| {
-                            let scroll_w = (inner_w - 64.0).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Gợi ý").size(11.5).color(pal.text_muted));
+                            ui.add_space(6.0);
+                            let scroll_w = (inner_w - 108.0).max(100.0);
                             let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
                             egui::ScrollArea::horizontal()
                                 .id_salt("contextual_sticker_suggest_scroll")
@@ -1695,19 +2340,8 @@ impl ZaloGuiApp {
                                                 "stk_{}_{}",
                                                 item.cate_id, item.sticker_id
                                             );
-                                            let url = if item.cate_id == 0
-                                                && (1..=30).contains(&item.sticker_id)
-                                            {
-                                                format!(
-                                                    "https://stc-chat.zdn.vn/images/stickers/default/thumb/{}.png",
-                                                    item.sticker_id
-                                                )
-                                            } else {
-                                                format!(
-                                                    "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={}&size=130",
-                                                    item.sticker_id
-                                                )
-                                            };
+                                            let url =
+                                                sticker_thumb_url(item.cate_id, item.sticker_id);
 
                                             self.request_sticker_image(key.clone(), url);
 
@@ -1894,7 +2528,333 @@ impl ZaloGuiApp {
             StickerTab::Onion => 2,
             StickerTab::Search => 3,
             StickerTab::Store => 4,
+            StickerTab::Emoji => 5,
             StickerTab::Pack(cid) => 1000 + cid,
         }
+    }
+}
+
+/// Geometry calculated for [`ZaloGuiApp::render_sticker_picker_popover`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct StickerPopoverLayout {
+    pub rect: Rect,
+    pub cols: usize,
+    pub cell_size: f32,
+    pub grid_gap: f32,
+}
+
+/// Compute non-clipping popover bounds anchored above `composer_rect` within `screen_rect`.
+pub(super) fn compute_sticker_popover_layout(
+    screen_rect: Rect,
+    composer_rect: Rect,
+    expanded: bool,
+) -> StickerPopoverLayout {
+    let max_w = (screen_rect.width() - 16.0).max(260.0);
+    let target_w: f32 = if expanded { 540.0 } else { 384.0 };
+    let width = target_w.min(max_w);
+
+    let max_h = (composer_rect.top() - screen_rect.top() - 50.0).max(220.0);
+    let target_h: f32 = if expanded { 468.0 } else { 408.0 };
+    let height = target_h.min(max_h);
+
+    let min_left = screen_rect.left() + 8.0;
+    let max_left = (screen_rect.right() - 8.0 - width).max(min_left);
+    let left = composer_rect.left().clamp(min_left, max_left);
+
+    let min_top = screen_rect.top() + 44.0;
+    let top = (composer_rect.top() - 6.0 - height).max(min_top);
+    let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
+
+    let inner_grid_w = (width - 28.0).max(180.0);
+    let grid_gap = 8.0_f32;
+    let cols: usize = if width >= 490.0 {
+        6
+    } else if width >= 330.0 {
+        4
+    } else {
+        3
+    };
+    let cell_max = 82.0_f32;
+    let raw_cell = (inner_grid_w - grid_gap * (cols.saturating_sub(1) as f32) - 8.0) / (cols as f32);
+    let cell_size = raw_cell.clamp(52.0_f32.min(cell_max), cell_max);
+
+    StickerPopoverLayout {
+        rect,
+        cols,
+        cell_size,
+        grid_gap,
+    }
+}
+
+fn sticker_thumb_url(cate_id: u64, sticker_id: u64) -> String {
+    if cate_id == 0 && (1..=30).contains(&sticker_id) {
+        format!(
+            "https://stc-chat.zdn.vn/images/stickers/default/thumb/{sticker_id}.png"
+        )
+    } else {
+        format!(
+            "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={sticker_id}&size=130"
+        )
+    }
+}
+
+fn ui_ctx_or(ctx: &egui::Context) -> &egui::Context {
+    ctx
+}
+
+fn sticker_mode_tab_btn(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    pal: &ThemePalette,
+) -> egui::Response {
+    let text_col = if active { pal.primary } else { pal.text_secondary };
+    let btn = egui::Button::new(
+        RichText::new(format!("{icon} {label}"))
+            .size(12.5)
+            .color(text_col)
+            .strong(),
+    )
+    .fill(if active { pal.bg_selected } else { Color32::TRANSPARENT })
+    .stroke(Stroke::NONE)
+    .rounding(Rounding::same(8.0))
+    .min_size(Vec2::new(0.0, 28.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn render_pack_subheader(
+    ui: &mut egui::Ui,
+    title: &str,
+    count: usize,
+    show_remove: bool,
+    pal: &ThemePalette,
+) -> bool {
+    let mut remove_clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new(title)
+                .size(12.5)
+                .color(pal.text_primary)
+                .strong(),
+        );
+        if count > 0 {
+            egui::Frame::none()
+                .fill(pal.bg_input_track)
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::symmetric(6.0, 1.5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(count.to_string())
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
+                });
+        }
+        if show_remove {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let del_btn = egui::Button::new(
+                    RichText::new(format!("{} Xoá", lucide::TRASH_2))
+                        .size(11.5)
+                        .color(pal.danger)
+                        .strong(),
+                )
+                .fill(pal.soft_tint(pal.danger))
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(6.0))
+                .min_size(Vec2::new(0.0, 22.0));
+                if ui
+                    .add(del_btn)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Gỡ bộ nhãn khỏi thanh nhanh")
+                    .clicked()
+                {
+                    remove_clicked = true;
+                }
+            });
+        }
+    });
+    remove_clicked
+}
+
+fn paint_dock_pack_tile(
+    painter: &egui::Painter,
+    rect: Rect,
+    active: bool,
+    hovered: bool,
+    tex: Option<&TextureHandle>,
+    pal: &ThemePalette,
+) {
+    if active {
+        painter.rect_filled(rect, Rounding::same(8.0), pal.bg_selected);
+        painter.rect_stroke(
+            rect,
+            Rounding::same(8.0),
+            Stroke::new(1.5_f32, pal.primary),
+        );
+    } else if hovered {
+        painter.rect_filled(rect, Rounding::same(8.0), pal.bg_hover);
+    }
+    if let Some(tex) = tex {
+        paint_aspect_texture(painter, tex, rect, 26.0);
+    } else {
+        draw_icon_sticker(
+            painter,
+            rect.center(),
+            15.0,
+            if active { pal.primary } else { pal.text_muted },
+        );
+    }
+}
+
+fn paint_aspect_texture(
+    painter: &egui::Painter,
+    tex: &TextureHandle,
+    container: Rect,
+    max_side: f32,
+) {
+    let [tw, th] = tex.size();
+    let tw_f = tw.max(1) as f32;
+    let th_f = th.max(1) as f32;
+    let scale = (max_side / tw_f).min(max_side / th_f);
+    let draw_rect = Rect::from_center_size(container.center(), Vec2::new(tw_f * scale, th_f * scale));
+    painter.image(
+        tex.id(),
+        draw_rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn draw_expand_arrows_icon(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {
+    let s = Stroke::new(1.4_f32, color);
+    let d = 5.0_f32;
+    if expanded {
+        painter.line_segment(
+            [Pos2::new(center.x - d, center.y + d), Pos2::new(center.x - 1.5, center.y + 1.5)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + d, center.y - d), Pos2::new(center.x + 1.5, center.y - 1.5)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x - 1.5, center.y + 1.5), Pos2::new(center.x - 5.0, center.y + 1.5)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x - 1.5, center.y + 1.5), Pos2::new(center.x - 1.5, center.y + 5.0)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + 1.5, center.y - 1.5), Pos2::new(center.x + 5.0, center.y - 1.5)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + 1.5, center.y - 1.5), Pos2::new(center.x + 1.5, center.y - 5.0)],
+            s,
+        );
+    } else {
+        painter.line_segment(
+            [Pos2::new(center.x - d, center.y + d), Pos2::new(center.x + d, center.y - d)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + 1.5, center.y - d), Pos2::new(center.x + d, center.y - d)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + d, center.y - 1.5), Pos2::new(center.x + d, center.y - d)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x - 1.5, center.y + d), Pos2::new(center.x - d, center.y + d)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x - d, center.y + 1.5), Pos2::new(center.x - d, center.y + d)],
+            s,
+        );
+    }
+}
+
+const EMOJI_CATEGORIES: &[(&str, &[&str])] = &[
+    (
+        "Cảm xúc",
+        &[
+            "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣",
+            "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰",
+            "😘", "😗", "😙", "😋", "😛", "😜", "🤪", "🤨",
+            "🧐", "🤓", "😎", "🥳", "😏", "😒", "😞", "😔",
+            "😢", "😭", "😡", "🤔",
+        ],
+    ),
+    (
+        "Cử chỉ & Tim",
+        &[
+            "👍", "👎", "👌", "✌️", "🤞", "🤟", "🤘", "👏",
+            "🙌", "🙏", "🤝", "👋", "💪", "🫡", "🫶", "❤️",
+            "🧡", "💛", "💚", "💙", "💜", "🔥", "✨", "💯",
+        ],
+    ),
+    (
+        "Động vật & Đồ ăn",
+        &[
+            "🐱", "🐶", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
+            "🐸", "🐥", "🌸", "🌹", "🍀", "🌈", "☕", "🧋",
+            "🍺", "🍰", "🍕", "🍜", "🍙", "🍓", "🍉", "🍊",
+        ],
+    ),
+    (
+        "Công việc",
+        &[
+            "✅", "❌", "⭐", "🎉", "🎊", "🚀", "💡", "📌",
+            "📎", "📝", "📅", "⏰", "💻", "📱", "🎧", "📷",
+            "🔍", "🔒", "🔔", "💬", "⚡", "🏆", "🎯", "💼",
+        ],
+    ),
+];
+
+#[cfg(test)]
+mod sticker_popover_layout_tests {
+    use super::compute_sticker_popover_layout;
+    use eframe::egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn compact_layout_uses_4_cols_inside_standard_window() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1020.0, 700.0));
+        let composer = Rect::from_min_size(Pos2::new(362.0, 616.0), Vec2::new(658.0, 84.0));
+        let layout = compute_sticker_popover_layout(screen, composer, false);
+        assert_eq!(layout.cols, 4);
+        assert!(layout.rect.bottom() <= composer.top());
+        assert!(layout.rect.left() >= screen.left() + 8.0);
+        assert!(layout.rect.right() <= screen.right() - 8.0);
+        assert!(layout.rect.top() >= screen.top() + 44.0);
+    }
+
+    #[test]
+    fn expanded_layout_uses_6_cols_and_grows_within_screen() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1020.0, 700.0));
+        let composer = Rect::from_min_size(Pos2::new(362.0, 616.0), Vec2::new(658.0, 84.0));
+        let compact = compute_sticker_popover_layout(screen, composer, false);
+        let expanded = compute_sticker_popover_layout(screen, composer, true);
+        assert_eq!(expanded.cols, 6);
+        assert!(expanded.rect.width() > compact.rect.width());
+        assert!(expanded.rect.height() >= compact.rect.height());
+        assert!(expanded.rect.right() <= screen.right() - 8.0);
+        assert!(expanded.rect.top() >= screen.top() + 44.0);
+    }
+
+    #[test]
+    fn narrow_pane_layout_never_clips_or_overflows() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 360.0));
+        let composer = Rect::from_min_size(Pos2::new(68.0, 286.0), Vec2::new(412.0, 74.0));
+        let layout = compute_sticker_popover_layout(screen, composer, false);
+        assert!(layout.rect.left() >= screen.left() + 8.0);
+        assert!(layout.rect.right() <= screen.right() - 8.0);
+        assert!(layout.rect.top() >= screen.top() + 44.0);
+        assert!(layout.cols >= 3);
+        assert!(layout.cell_size >= 52.0);
     }
 }

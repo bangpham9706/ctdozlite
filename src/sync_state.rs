@@ -456,6 +456,21 @@ pub enum SessionRecordWaitState {
     Failed(SyncFailureReason),
 }
 
+/// Summary of pure-`502` error receipts observed during a Sync V2 session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Empty502Evidence {
+    /// True if the session produced any usable metadata, data batch, or imported message.
+    pub has_usable_data: bool,
+    /// True if any `SyncV2Error` carried an error code other than `502`.
+    pub saw_non_502_error: bool,
+    /// True if an unindexed (`idx == None`) final (`is_last == true`) `502` arrived.
+    pub unindexed_final_502: bool,
+    /// Distinct explicit batch indices that reported `err == 502`.
+    pub indexed_502_ids: HashSet<u32>,
+    /// Expected total batches (`last_idx + 1`) once `is_last == true` was observed.
+    pub total_batches: Option<u32>,
+}
+
 /// Per-`sync_id` Sync V2 session state machine.
 ///
 /// Owns the ephemeral [`SyncCurveKeyPair`], optional [`Sync2SessionRecord`], deduplicated
@@ -485,6 +500,14 @@ pub struct SyncV2SessionState {
     accepted_data_batches: u32,
     /// Most recent per-batch error code observed for error-only grace expiry reporting.
     last_error_code: Option<i32>,
+    /// WebSocket connection identifier bound to this session once `cmd 590` is ACKed.
+    ws_conn_id: Option<u64>,
+    /// Distinct explicit batch indices that reported `err == 502`.
+    indexed_502_ids: HashSet<u32>,
+    /// True if any `SyncV2Error` carried a non-`502` error code.
+    saw_non_502_error: bool,
+    /// True if an unindexed (`idx == None`) final (`is_last == true`) `502` arrived.
+    unindexed_final_502: bool,
     progress_tx: watch::Sender<SyncProgressSnapshot>,
     session_record_tx: watch::Sender<SessionRecordWaitState>,
 }
@@ -532,6 +555,10 @@ impl SyncV2SessionState {
             next_unindexed_idx: u32::MAX,
             accepted_data_batches: 0,
             last_error_code: None,
+            ws_conn_id: None,
+            indexed_502_ids: HashSet::new(),
+            saw_non_502_error: false,
+            unindexed_final_502: false,
             progress_tx,
             session_record_tx,
         }
@@ -565,6 +592,39 @@ impl SyncV2SessionState {
     #[must_use]
     pub fn failure_reason(&self) -> Option<&SyncFailureReason> {
         self.failure_reason.as_ref()
+    }
+
+    /// Returns the most recent per-batch error code observed for this session, if any.
+    #[must_use]
+    pub fn last_error_code(&self) -> Option<i32> {
+        self.last_error_code
+    }
+
+    /// Returns the WebSocket connection identifier bound to this session, if any.
+    #[must_use]
+    pub fn ws_conn_id(&self) -> Option<u64> {
+        self.ws_conn_id
+    }
+
+    /// Binds this session to active WebSocket connection `conn_id` unless already released.
+    pub fn set_ws_conn_id(&mut self, conn_id: u64) {
+        if !self.step.already_released() {
+            self.ws_conn_id = Some(conn_id);
+        }
+    }
+
+    /// Returns a snapshot of `502` empty-partition evidence observed during this session.
+    #[must_use]
+    pub fn empty_502_evidence(&self) -> Empty502Evidence {
+        Empty502Evidence {
+            has_usable_data: self.session_record.is_some()
+                || self.accepted_data_batches > 0
+                || self.imported_messages > 0,
+            saw_non_502_error: self.saw_non_502_error,
+            unindexed_final_502: self.unindexed_final_502,
+            indexed_502_ids: self.indexed_502_ids.clone(),
+            total_batches: self.total_batches,
+        }
     }
 
     /// Returns whether mobile is currently in `Idle` state.
@@ -810,6 +870,7 @@ impl SyncV2SessionState {
         self.session_record = None;
         self.pending_batches.clear();
         self.responsed_batch_ids.clear();
+        self.indexed_502_ids.clear();
         self.batch_timer.clear();
         self.mobile_idle = false;
         self.step = SyncSessionStep::Released;
@@ -1158,9 +1219,26 @@ impl SyncV2SessionState {
                     self.mark_fallback_v1(Some(SyncFailureReason::ProtocolError(code)));
                     return true;
                 }
+                if code != 502 {
+                    self.saw_non_502_error = true;
+                }
+                if let Some(batch_idx) = idx {
+                    if self.responsed_batch_ids.contains(batch_idx)
+                        && (!*is_last || self.total_batches.is_some())
+                    {
+                        return true;
+                    }
+                }
                 self.mobile_idle = false;
                 self.last_activity_at = Some(now);
                 self.last_error_code = Some(code);
+                if code == 502 {
+                    if let Some(batch_idx) = idx {
+                        self.indexed_502_ids.insert(*batch_idx);
+                    } else if *is_last {
+                        self.unindexed_final_502 = true;
+                    }
+                }
                 if let Some(batch_idx) = idx {
                     self.responsed_batch_ids.insert(*batch_idx);
                     if *is_last {
@@ -1481,6 +1559,20 @@ impl SyncSessionRegistry {
                 session.mark_failed(SyncFailureReason::SocketClosed);
             }
         }
+    }
+
+    /// Marks all non-terminal sessions bound to WebSocket connection `conn_id` failed with
+    /// [`SyncFailureReason::SocketClosed`], leaving sessions on other connections untouched.
+    pub fn fail_sessions_for_conn_on_socket_closed(&self, conn_id: u64) -> usize {
+        let mut guard = self.lock_inner();
+        let mut failed = 0_usize;
+        for session in guard.sessions.values_mut() {
+            if session.ws_conn_id() == Some(conn_id) && !session.step().is_terminal() {
+                session.mark_failed(SyncFailureReason::SocketClosed);
+                failed += 1;
+            }
+        }
+        failed
     }
 
     /// Clears all session records, drops/zeroizes all [`SyncCurveKeyPair`] and

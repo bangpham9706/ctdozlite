@@ -8,7 +8,7 @@
 
 `ctdozlite`'s PC-phone message synchronization (Sync V2) currently delegates cryptographic operations to an external Zalo PC WebAssembly module (`libzproto_wasm_bg.*.wasm`) executed through `wasmtime` (`src/zproto_host.rs`). Requiring users to supply a proprietary third-party `.wasm` binary breaks out-of-the-box Sync V2 on Linux, macOS, and Windows, prevents redistributing a self-contained native client, and adds runtime fragility when the binary is missing.
 
-Static reverse-engineering analysis of `ZaloPC/reference_src` (`shared-worker.0cd2e653e67efaa4bf4b.js` and `libzproto_wasm_bg` call-sites) together with golden-vector verification (`GV-055` / `GV-056`) establishes the exact cryptographic wire contract required by Zalo Mobile for Sync V2 (documented in `docs/re-notes/45_phone_sync_v2_protocol.md`). Under `docs/standards/security-and-cryptography.md`, introducing or replacing cryptographic primitives requires an ADR, constant-time secret comparisons, OS CSPRNG randomness, explicit key zeroization, dependency justification, and known-answer tests.
+Static reverse-engineering analysis of `ZaloPC/reference_src` (`shared-worker.0cd2e653e67efaa4bf4b.js` and `libzproto_wasm_bg` call-sites) together with golden-vector verification (`GV-055` / `GV-056`) establishes the exact cryptographic wire contract required by Zalo Mobile for Sync V2 (documented in `docs/re-notes/45_phone_sync_v2_protocol.md`). Under the repository cryptographic guardrails (`AGENTS.md`), introducing or replacing cryptographic primitives requires an ADR, constant-time secret comparisons, OS CSPRNG randomness, explicit key zeroization, dependency justification, and known-answer tests.
 
 ## Decision
 

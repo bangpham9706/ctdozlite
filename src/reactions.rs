@@ -619,7 +619,7 @@ pub fn parse_reaction_events(value: &Value) -> Vec<ReactionEvent> {
             if group_id.is_empty() {
                 continue;
             }
-            item["idTo"] = Value::String(format!("g{group_id}"));
+            item["idTo"] = Value::String(crate::chat::group_wire_id(&group_id));
             events.extend(parse_reaction_events(&item));
         }
         return events;

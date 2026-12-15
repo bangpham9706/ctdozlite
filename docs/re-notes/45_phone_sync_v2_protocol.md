@@ -42,7 +42,7 @@ All HTTP requests go through `ParamCipher v2` -> `signkey` -> session cookie att
 | `12054` | `GET /api/gid/decrypt` | `profile` | `{ globalUids: JSON.stringify(ids) }` | Chunked at 100 IDs per request (up to 2 retries). |
 | `12053` | `GET /api/gid/encrypt` | `profile` | `{ noiseUids }` | Global noise ID encryption. |
 | `12390` | `GET /api/znoise` | `zwid` (`https://zwid.api.zalo.me`) / `profile` | `{ fids, gids }` | Resolves friend/group noise IDs. |
-| `12888` | HTTP Sync V2 request | `chat` / sync host | Same `< 30` query payload as `590` | Transport fallback when WS `590` fails. |
+| `12888` | HTTP Sync V2 request (`/api/transfer-sync-v2/request-sync`) | `file` (deprecated / unused) | Same `< 30` query payload as `590` | Returns HTTP 404 Not Found (nginx) on `tt-files-wpa.chat.zalo.me`; `ctdozlite` dispatches Sync V2 exclusively via WS `cmd 590` with reconnect backoff reset and bounded retries. |
 
 ## Timeouts, Mobile Status Codes & Control Events
 

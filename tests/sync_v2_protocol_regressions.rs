@@ -2,9 +2,12 @@
 //! for Phone Sync V2 (`GV-056`, `GV-057`, `GV-064`, `GV-065`, `GV-067`).
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 use zalo_rust::chat::{
     build_confirm_sync_msg_body, build_decrypt_global_noise_ids_body,
     build_sync_media_actions_body, build_sync_v2_payload_from_parts, build_znoise_ids_body,
@@ -16,13 +19,18 @@ use zalo_rust::chat::{
 use zalo_rust::endpoints::{
     is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, service, AUTH, SYNC_ACTION,
 };
+use zalo_rust::history_sync::{dispatch_sync_v2_cmd_590_with, Cmd590DispatchResult};
 use zalo_rust::session::Session;
 use zalo_rust::socket::{
     build_mobile_wakeup_body, build_sync_ack_delete_body, build_sync_request_body,
     clear_pending_sync_ack_waiters, complete_sync_ack_from_payload, decode_frame, encode_frame,
-    next_sync_req_id, register_sync_ack_waiter, WsSyncAck, WsSyncAckError, CMD_SYNC_ACK_DELETE,
-    CMD_SYNC_MOBILE_WAKE_UP, CMD_SYNC_REQUEST, SYNC_DISPOSE_SUCCESS,
+    is_conn_active, is_connected, next_sync_req_id, register_active_connection,
+    register_sync_ack_waiter, send_sync_message_ws_request,
+    send_sync_message_ws_request_and_wait_with_conn, wait_until_connected, WsSyncAck,
+    WsSyncAckError, CMD_SYNC_ACK_DELETE, CMD_SYNC_MOBILE_WAKE_UP, CMD_SYNC_REQUEST,
+    SYNC_DISPOSE_SUCCESS,
 };
+
 use zalo_rust::sync_proto::{
     backfill_sync2_partition_quotes, decode_sync2_conversation_chunk, decode_sync2_message_chunk,
     map_sync2_msg_type, normalize_mention_uid, normalize_sync2_conv_id,
@@ -42,6 +50,8 @@ use zalo_rust::sync_state::{
 use zalo_rust::sync_v2_crypto::{
     split_sync_v2_frames, Sync2SessionRecord, SyncCurveKeyPair,
 };
+
+static SOCKET_STATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const GV056_MSG_GL_FRAME_HEX: &str = "5400000028b52ffd04583d0200c4030801124a0a0c67726f75705f393030303031123a0a063110e9ef94d6b8321801200128e8320c353530313a1058696e206368616f2053796e63205632030038d25cee6f5b9a86a13811";
 const GV056_CONV_CHUNK_ZSTD_HEX: &str = "28b52ffd04589101000801122e0a0c67726f75705f3930303030311002180120e8ef94d6b8322a0c35353030303030303030303130e9ef94d6b8323c37f1ed";
@@ -145,7 +155,7 @@ fn gv056_and_gv067_chunks_decode_and_normalize_accurately() {
     assert_eq!(c0.last_global_id, "550000000001");
     let norm_conv = normalize_sync2_conversation(c0, &ZNoiseIdMap::default())
         .expect("canonical group conversation normalizes");
-    assert_eq!(norm_conv.thread_id, "g900001");
+    assert_eq!(norm_conv.thread_id, "900001");
     assert!(norm_conv.is_group);
 
     // GV-067 multi-partition, multi-message chunk.
@@ -212,7 +222,7 @@ fn gv056_and_gv067_chunks_decode_and_normalize_accurately() {
         &noise,
     )
     .expect("5504 normalizes");
-    assert_eq!(p1_m0.thread_id, "g900001");
+    assert_eq!(p1_m0.thread_id, "900001");
     assert!(p1_m0.is_group);
     assert_eq!(p1_m0.msg_type, "chat.recommended");
 
@@ -506,14 +516,14 @@ fn gv065_drops_unresolved_base32_global_noised_ids_and_resolves_mapped_ones() {
     resolved_map.insert_pair("2227094117515267641", unresolved_1_to_1);
     resolved_map.insert_pair("g900001", "K83N04RPFH5K6UOE4IMFHCRK2BJ0CBG0");
 
-    // (INV-4) Mapped globalNoisedId values resolve to canonical numeric / g<gid> thread IDs.
+    // (INV-4) Mapped globalNoisedId values resolve to canonical numeric UID / bare GID thread IDs.
     assert_eq!(
         normalize_sync2_conv_id(unresolved_1_to_1, Some(1), &resolved_map),
         Some(("2227094117515267641".to_string(), false))
     );
     assert_eq!(
         normalize_sync2_conv_id(unresolved_group, Some(2), &resolved_map),
-        Some(("g900001".to_string(), true))
+        Some(("900001".to_string(), true))
     );
     let mapped_conv = normalize_sync2_conversation(&unmapped_conv, &resolved_map)
         .expect("mapped conversation normalizes");
@@ -906,6 +916,7 @@ fn idle_active_timer_enforces_10s_resume_floor_deterministically() {
 
 #[test]
 fn state_machine_orders_out_of_order_batches_handles_v1_fallback_and_registry_resets() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.blocking_lock();
     let t0 = Instant::now();
     let kp = SyncCurveKeyPair::from_private_bytes([0x11_u8; 32]);
     let mut state =
@@ -1480,4 +1491,743 @@ fn sync_v2_session_state_refreshes_last_activity_at_on_session_record_and_import
     assert_eq!(s2.step(), &SyncSessionStep::ReceivingBackup);
     assert_eq!(s2.check_timeout_at(t0 + Duration::from_secs(6)), None);
     assert_eq!(s2.step(), &SyncSessionStep::Fulfilled);
+}
+
+#[test]
+fn next_reconnect_backoff_resets_after_healthy_connection() {
+    use zalo_rust::socket::next_reconnect_backoff;
+
+    assert_eq!(next_reconnect_backoff(1, None), (1, 2));
+    assert_eq!(
+        next_reconnect_backoff(2, Some(Duration::from_secs(9))),
+        (2, 4)
+    );
+    assert_eq!(next_reconnect_backoff(4, None), (4, 8));
+    assert_eq!(next_reconnect_backoff(8, None), (8, 16));
+    assert_eq!(next_reconnect_backoff(16, None), (16, 30));
+    assert_eq!(next_reconnect_backoff(30, None), (30, 30));
+    assert_eq!(
+        next_reconnect_backoff(30, Some(Duration::from_secs(10))),
+        (1, 2)
+    );
+    assert_eq!(
+        next_reconnect_backoff(30, Some(Duration::from_secs(60))),
+        (1, 2)
+    );
+    assert_eq!(next_reconnect_backoff(0, None), (1, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_until_connected_returns_false_immediately_when_cancelled() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_cb = Arc::clone(&checks);
+    let start = tokio::time::Instant::now();
+    let cancelled = wait_until_connected(Duration::from_secs(5), move || {
+        checks_cb.fetch_add(1, Ordering::SeqCst);
+        true
+    })
+    .await;
+    assert!(!cancelled);
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_until_connected_waits_before_exiting_when_cancelled_after_first_poll() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    assert!(
+        !is_connected(),
+        "test assumes global active socket is disconnected"
+    );
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_cb = Arc::clone(&checks);
+    let start = tokio::time::Instant::now();
+    let handle = tokio::spawn(async move {
+        wait_until_connected(Duration::from_secs(5), move || {
+            checks_cb.fetch_add(1, Ordering::SeqCst) >= 1
+        })
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(Duration::from_millis(249)).await;
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(handle.is_finished());
+    let delayed_cancel = handle.await.expect("wait task completed");
+    assert!(!delayed_cancel);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_until_connected_stays_pending_until_deadline_when_disconnected() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    assert!(
+        !is_connected(),
+        "test assumes global active socket is disconnected"
+    );
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_cb = Arc::clone(&checks);
+    let start = tokio::time::Instant::now();
+    let handle = tokio::spawn(async move {
+        wait_until_connected(Duration::from_millis(600), move || {
+            checks_cb.fetch_add(1, Ordering::SeqCst);
+            false
+        })
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    assert_eq!(checks.load(Ordering::SeqCst), 3);
+
+    tokio::time::advance(Duration::from_millis(99)).await;
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    assert_eq!(checks.load(Ordering::SeqCst), 3);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(handle.is_finished());
+    let timed_out = handle.await.expect("wait task completed");
+    assert!(!timed_out);
+    assert_eq!(checks.load(Ordering::SeqCst), 4);
+    assert_eq!(start.elapsed(), Duration::from_millis(600));
+}
+
+#[test]
+fn sync_v2_duplicate_error_does_not_reset_grace_timer() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-dup-502".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x67_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "Điện thoại báo lỗi đồng bộ".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "Điện thoại báo lỗi đồng bộ".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert_eq!(state.last_error_code(), Some(502));
+    assert_eq!(state.total_batches(), Some(26));
+
+    // Duplicate delivery at t0 + 4_000ms must not extend the 8s error-only grace window.
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "Điện thoại báo lỗi đồng bộ".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(4_000),
+    ));
+    // (INV-7) Duplicate SyncV2Error deliveries do not extend the 8s grace window.
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_300)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+    // (INV-7) Error-only grace expiry transitions the session into terminal Failed(502).
+    assert_eq!(
+        state.step(),
+        &SyncSessionStep::Failed(SyncFailureReason::ProtocolError(502))
+    );
+}
+
+#[test]
+fn sync_v2_late_is_last_error_populates_total_batches_when_index_already_seen() {
+    let t0 = Instant::now();
+    let mut deferred_last = SyncV2SessionState::new(
+        "sync-dup-502-last".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x68_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    deferred_last.mark_requested_at(t0);
+    assert!(deferred_last.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502-last".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert_eq!(deferred_last.total_batches(), None);
+    assert!(deferred_last.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502-last".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    // (INV-7) A late is_last=true notification for a known index establishes total_batches.
+    assert_eq!(deferred_last.total_batches(), Some(26));
+}
+
+#[test]
+fn sync_v2_duplicate_non_502_error_records_evidence_without_extending_grace_timer() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-dup-503".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x69_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-503".to_string(),
+            idx: Some(0),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-503".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-503".to_string(),
+            idx: Some(0),
+            err: 503,
+            message: "busy".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(5_000),
+    ));
+    // (INV-7) A duplicate-index non-502 error records saw_non_502_error without resetting the grace timer.
+    assert!(state.empty_502_evidence().saw_non_502_error);
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_200)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_rejects_send_before_active_socket_authenticates() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = register_active_connection(tx);
+    assert!(!is_connected());
+    assert!(!is_conn_active(handle.conn_id()));
+    assert!(!send_sync_message_ws_request(&json!({"k": 1})));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        send_sync_message_ws_request_and_wait_with_conn(&json!({"k": 1})).await,
+        Err(WsSyncAckError::NotConnected)
+    );
+    assert!(rx.try_recv().is_err());
+
+    drop(handle);
+    assert!(!is_connected());
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn register_active_connection_resets_readiness_from_authenticated_connection() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let h1 = register_active_connection(tx1);
+    assert!(h1.mark_authenticated());
+    assert!(is_connected());
+    assert!(is_conn_active(h1.conn_id()));
+
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let h2 = register_active_connection(tx2);
+    assert!(!is_connected());
+    assert!(!is_conn_active(h1.conn_id()));
+    assert!(!is_conn_active(h2.conn_id()));
+    assert!(!send_sync_message_ws_request(&json!({"k": 2})));
+    assert!(rx2.try_recv().is_err());
+    assert_eq!(
+        send_sync_message_ws_request_and_wait_with_conn(&json!({"k": 2})).await,
+        Err(WsSyncAckError::NotConnected)
+    );
+    assert!(rx2.try_recv().is_err());
+
+    drop(h2);
+    drop(h1);
+    assert!(!is_connected());
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn stale_connection_handle_cannot_authenticate_after_replacement() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let h1 = register_active_connection(tx1);
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let h2 = register_active_connection(tx2);
+
+    assert!(!h1.mark_authenticated());
+    assert!(!is_connected());
+    assert!(!is_conn_active(h1.conn_id()));
+    assert!(!is_conn_active(h2.conn_id()));
+
+    drop(h2);
+    drop(h1);
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn cmd_590_delivers_frame_and_ack_after_socket_authenticates() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = register_active_connection(tx);
+    assert!(handle.mark_authenticated());
+    assert!(is_connected());
+    assert!(is_conn_active(handle.conn_id()));
+
+    let responder = tokio::spawn(async move {
+        let frame = rx.recv().await.expect("cmd 590 frame delivered");
+        let (_, cmd, _, body) = decode_frame(&frame).expect("valid frame");
+        assert_eq!(cmd, CMD_SYNC_REQUEST);
+        let req_id = body
+            .get("reqId")
+            .and_then(Value::as_str)
+            .expect("reqId")
+            .to_string();
+        assert!(complete_sync_ack_from_payload(
+            CMD_SYNC_REQUEST,
+            &json!({ "reqId": req_id, "error_code": 0, "data": {} })
+        ));
+        rx
+    });
+
+    let (acked_conn_id, ack) = send_sync_message_ws_request_and_wait_with_conn(&json!({"k": 3}))
+        .await
+        .expect("authenticated socket delivers cmd 590 ACK");
+    assert_eq!(acked_conn_id, handle.conn_id());
+    assert!(ack.is_ok());
+
+    let mut rx = responder.await.expect("responder finished");
+    assert!(send_sync_message_ws_request(&json!({"k": 4})));
+    assert!(rx.try_recv().is_ok());
+
+    drop(handle);
+    assert!(!is_connected());
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn cmd_590_startup_does_not_send_when_readiness_times_out() {
+    let wait_calls = AtomicUsize::new(0);
+    let send_calls = AtomicUsize::new(0);
+
+    let outcome = dispatch_sync_v2_cmd_590_with(
+        || false,
+        |_| async {
+            wait_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        },
+        |_| async {},
+        || async {
+            send_calls.fetch_add(1, Ordering::SeqCst);
+            Err(WsSyncAckError::NotConnected)
+        },
+        || false,
+    )
+    .await;
+
+    assert_eq!(
+        outcome,
+        Cmd590DispatchResult::Failed(WsSyncAckError::NotConnected)
+    );
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        0,
+        "cmd 590 must never enqueue when readiness times out"
+    );
+    assert_eq!(wait_calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_send_during_initial_reconnect_delay() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || false,
+        |_| async { true },
+        |_| {
+            let flag = Arc::clone(&cancel_sleep);
+            async move {
+                flag.store(1, Ordering::SeqCst);
+            }
+        },
+        || {
+            let cnt = Arc::clone(&send_fn);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                Err(WsSyncAckError::NotConnected)
+            }
+        },
+        || cancel_chk.load(Ordering::SeqCst) != 0,
+    )
+    .await;
+
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        0,
+        "cancelling during initial 250ms reconnect settle delay must not send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_retry_during_transport_reconnect_delay() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || true,
+        |_| async { true },
+        |_| {
+            let flag = Arc::clone(&cancel_sleep);
+            async move {
+                flag.store(1, Ordering::SeqCst);
+            }
+        },
+        || {
+            let cnt = Arc::clone(&send_fn);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                Err(WsSyncAckError::SocketClosed)
+            }
+        },
+        || cancel_chk.load(Ordering::SeqCst) != 0,
+    )
+    .await;
+
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        1,
+        "cancelling during transport-retry 250ms delay must not perform a second send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_retry_during_timeout_reconnect_delay() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let conn_polls = AtomicUsize::new(0);
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || conn_polls.fetch_add(1, Ordering::SeqCst) == 0,
+        |_| async { true },
+        |_| {
+            let flag = Arc::clone(&cancel_sleep);
+            async move {
+                flag.store(1, Ordering::SeqCst);
+            }
+        },
+        || {
+            let cnt = Arc::clone(&send_fn);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                Err(WsSyncAckError::Timeout {
+                    cmd: CMD_SYNC_REQUEST,
+                    timeout_ms: 10_000,
+                })
+            }
+        },
+        || cancel_chk.load(Ordering::SeqCst) != 0,
+    )
+    .await;
+
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        1,
+        "cancelling during timeout-retry 250ms reconnect delay must not perform a second send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_retry_during_connected_timeout_backoff() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || true,
+        |_| async { true },
+        |_| {
+            let flag = Arc::clone(&cancel_sleep);
+            async move {
+                flag.store(1, Ordering::SeqCst);
+            }
+        },
+        || {
+            let cnt = Arc::clone(&send_fn);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                Err(WsSyncAckError::Timeout {
+                    cmd: CMD_SYNC_REQUEST,
+                    timeout_ms: 10_000,
+                })
+            }
+        },
+        || cancel_chk.load(Ordering::SeqCst) != 0,
+    )
+    .await;
+
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        1,
+        "cancelling during connected timeout 1s backoff must not perform a second send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_timeout_retry_advances_transport_retry_without_sending_when_readiness_times_out() {
+    let conn_polls = AtomicUsize::new(0);
+    let wait_calls = AtomicUsize::new(0);
+    let send_calls = AtomicUsize::new(0);
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || conn_polls.fetch_add(1, Ordering::SeqCst) == 0,
+        |_| async {
+            wait_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        },
+        |_| async {},
+        || async {
+            send_calls.fetch_add(1, Ordering::SeqCst);
+            Err(WsSyncAckError::Timeout {
+                cmd: CMD_SYNC_REQUEST,
+                timeout_ms: 10_000,
+            })
+        },
+        || false,
+    )
+    .await;
+
+    assert_eq!(
+        res,
+        Cmd590DispatchResult::Failed(WsSyncAckError::NotConnected)
+    );
+    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(wait_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_preserves_ack_when_cancelled_during_ack_wait() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let cancel_on_send = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+
+    let expected_ack = WsSyncAck {
+        cmd: CMD_SYNC_REQUEST,
+        req_id: "r1".to_string(),
+        error_code: 0,
+        error_message: String::new(),
+        data: json!({}),
+    };
+    let returned_ack = expected_ack.clone();
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || true,
+        |_| async { true },
+        |_| async {},
+        || {
+            let flag = Arc::clone(&cancel_on_send);
+            let ack = returned_ack.clone();
+            async move {
+                flag.store(1, Ordering::SeqCst);
+                Ok((42, ack))
+            }
+        },
+        || cancel_chk.load(Ordering::SeqCst) != 0,
+    )
+    .await;
+
+    assert_eq!(
+        res,
+        Cmd590DispatchResult::Acked {
+            conn_id: 42,
+            ack: expected_ack,
+        }
+    );
+}
+
+#[tokio::test]
+async fn active_ws_connection_drop_fails_bound_sync_sessions_without_clobbering_replacement() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+    SyncSessionRegistry::global().reset_for_account_switch();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let h1 = register_active_connection(tx1);
+    assert!(h1.mark_authenticated());
+
+    let rx1 = SyncSessionRegistry::global().register_session(
+        "sync-conn-1".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x71_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    SyncSessionRegistry::global().with_session_mut("sync-conn-1", |st| {
+        st.set_ws_conn_id(h1.conn_id());
+        st.mark_requested();
+    });
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let h2 = register_active_connection(tx2);
+    assert!(h2.mark_authenticated());
+
+    let rx2 = SyncSessionRegistry::global().register_session(
+        "sync-conn-2".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x72_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    SyncSessionRegistry::global().with_session_mut("sync-conn-2", |st| {
+        st.set_ws_conn_id(h2.conn_id());
+        st.mark_requested();
+    });
+
+    drop(h1);
+    // (INV-7) Dropping the older WebSocket fails only Sync V2 sessions bound to its conn_id.
+    assert_eq!(
+        rx1.borrow().step,
+        SyncSessionStep::Failed(SyncFailureReason::SocketClosed)
+    );
+    assert_eq!(rx2.borrow().step, SyncSessionStep::Requested);
+    assert!(is_connected());
+
+    drop(h2);
+    // (INV-7) Dropping the replacement WebSocket fails active Sync V2 sessions bound to it.
+    assert_eq!(
+        rx2.borrow().step,
+        SyncSessionStep::Failed(SyncFailureReason::SocketClosed)
+    );
+    assert!(!is_connected());
+
+    SyncSessionRegistry::global().reset_for_account_switch();
+    clear_pending_sync_ack_waiters();
+}
+
+#[test]
+fn sync_registry_fail_sessions_for_conn_preserves_other_conns_unbound_and_fulfilled() {
+    let registry = SyncSessionRegistry::new();
+    let rx_conn1 = registry.register_session(
+        "conn1-active".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x73_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    registry.with_session_mut("conn1-active", |st| {
+        st.set_ws_conn_id(10);
+        st.mark_requested();
+    });
+
+    let rx_conn2 = registry.register_session(
+        "conn2-active".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x74_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    registry.with_session_mut("conn2-active", |st| {
+        st.set_ws_conn_id(20);
+        st.mark_requested();
+    });
+
+    let rx_unbound = registry.register_session(
+        "unbound-active".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x75_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    registry.with_session_mut("unbound-active", |st| {
+        st.mark_requested();
+    });
+
+    let rx_done = registry.register_session(
+        "conn1-done".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x76_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    registry.with_session_mut("conn1-done", |st| {
+        st.set_ws_conn_id(10);
+        st.mark_requested();
+    });
+    registry.apply_control_event(&SyncControlEventV2::SyncV2EmptyDone {
+        sync_id: "conn1-done".to_string(),
+        idx: None,
+    });
+
+    let failed = registry.fail_sessions_for_conn_on_socket_closed(10);
+    // (INV-7) Connection-scoped socket close fails only non-terminal sessions bound to that conn_id.
+    assert_eq!(failed, 1);
+    assert_eq!(
+        rx_conn1.borrow().step,
+        SyncSessionStep::Failed(SyncFailureReason::SocketClosed)
+    );
+    assert_eq!(rx_conn2.borrow().step, SyncSessionStep::Requested);
+    assert_eq!(rx_unbound.borrow().step, SyncSessionStep::Requested);
+    assert_eq!(rx_done.borrow().step, SyncSessionStep::Fulfilled);
 }

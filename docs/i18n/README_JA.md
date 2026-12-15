@@ -16,15 +16,14 @@ ElectronやChromiumを一切使わず、純**Rust**（`eframe`/`egui` + `ratatui
 
 ---
 
-## v0.1.7 の主な新機能
+## v0.1.8 の主な新機能
 
-- **純Rust製 Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274) · `#274`):** モバイル履歴同期 iOS Sync V2 を純 Rust 実装（`@Keinamvy`）、デフォルトで Wasmtime 不要に。
-- **macOS `Cmd+V` & `NSImage` 貼り付け対応 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) · `#273`):** `Cmd+V` ショートカットおよびスクリーンショット画像の直接貼り付けに対応（`@NguyenThoaizippro`）。
-- **通知オフ双方向同期＆保存先フォルダ対応 ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269) · `#269`, [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275) · `#275`):** Zalo PC とのミュート双方向同期および `download_dir` への正確な保存に対応（`@thanhtrieunguyen`）。
-- **`session_vault` 暗号化 & SQLite v8 マルチアカウント分離:** ローカル `session.json` の暗号化（Windows DPAPI / macOS・Linux マシン+ユーザー鍵）、`storage_meta` による `owner_uin` 検証、重複・誤送信者レコード整理、サマリー専用 `accounts/<uin>_threads.json`、アカウント別設定分離。
-- **メモリ ~97 MB・40+形式プレビュー・UI改善:** Working Set 圧縮（`src/mem_compact.rs`）、PDF（`hayro`）・SVG（`resvg`）・Office/アーカイブ/コードの組み込みプレビュー、期限切れ QR の自動ぼかし、OA `ZInstant` カード強化。
+- **OpenH264 通話・ビデオ通話の全面強化:** 受信映像および PIP のネイティブ OpenH264 デコード（縦向き最大 1080p 対応）、GOP 内 P-frame 順序を保つ低遅延 `640×480 @ 24fps` 送信、音声遅延修正、RTCP `SR+SDES`・TWCC フィードバック・Audio/Video NACK 再送・Opus FEC、本番環境ログ秘匿に対応。
+- **アプリ内ダイレクト画像印刷ウィンドウ (`#277`):** WYSIWYG プレビュー、回転・反転、DPI 推定、8 種用紙サイズ、`1`/`2`/`4`/`9` 分割レイアウト、文書モード、PNG 保存、Win32 GDI / CUPS `lp` 直接印刷を搭載。
+- **同期・履歴・UI 安定性修正:** グループ ID 正規化移行 ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296))、Sync V2 WebSocket 復旧と `502` 重複抑制 ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295))、再起動後のグループ履歴復元 ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264))、メッセージ統合時のスクロール固定 ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270))、改行保持修正 ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292))、設定フォルダ選択の非同期化 ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283))。
+- **前版 `v0.1.7` の基盤機能:** 純Rust製 iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274))、macOS `Cmd+V` 貼り付け ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273))、ミュート双方向同期・`download_dir` 対応 ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275))、`session_vault` 暗号化、SQLite v8 分離、40+形式プレビュー。
 
-## ⚡ パフォーマンス比較 (`v0.1.7`)
+## ⚡ パフォーマンス比較 (`v0.1.8`)
 
 | 指標 (Windows 11, `--release`) | 公式 Electron 版 | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |

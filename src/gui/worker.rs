@@ -157,6 +157,25 @@ pub(super) async fn handle_mobile_sync_controls(
             }
         )
         .then(crate::history_sync::SyncV2InflightGuard::enter);
+        let (duplicate_v2_error, had_prior_502) = match &sync_ev {
+            SyncControlEventV2::SyncV2Error {
+                sync_id,
+                idx,
+                is_last,
+                ..
+            } if !sync_id.is_empty() => SyncSessionRegistry::global()
+                .with_session(sync_id, |st| {
+                    let dup = st.step().is_terminal()
+                        || idx.is_some_and(|batch_idx| {
+                            st.responsed_batch_ids().contains(&batch_idx)
+                                && (!*is_last || st.total_batches().is_some())
+                        });
+                    let prior_502 = st.last_error_code() == Some(502);
+                    (dup, prior_502)
+                })
+                .unwrap_or((false, false)),
+            _ => (false, false),
+        };
         let _ = SyncSessionRegistry::global().apply_control_event(&sync_ev);
 
         match sync_ev {
@@ -559,7 +578,7 @@ pub(super) async fn handle_mobile_sync_controls(
             }
             SyncControlEventV2::SyncV2Error {
                 sync_id,
-                idx: _,
+                idx,
                 err,
                 message,
                 is_last,
@@ -567,9 +586,11 @@ pub(super) async fn handle_mobile_sync_controls(
                 if !sync_id.is_empty()
                     && crate::history_sync::active_v2_sync_id().as_deref() != Some(sync_id.as_str())
                 {
-                    crate::logger::log_sync(&format!(
-                        "bỏ qua SyncV2Error session cũ: sync={sync_id} err={err} last={is_last}"
-                    ));
+                    if is_last || idx.is_none() || matches!(idx, Some(0 | 1)) {
+                        crate::logger::log_sync(&format!(
+                            "bỏ qua SyncV2Error session cũ: sync={sync_id} idx={idx:?} err={err} last={is_last}"
+                        ));
+                    }
                     continue;
                 }
                 if sync_id.is_empty()
@@ -578,22 +599,27 @@ pub(super) async fn handle_mobile_sync_controls(
                 {
                     continue;
                 }
-                crate::logger::log_sync(&format!(
-                    "sync v2 error: sync={sync_id} err={err} last={is_last} msg={message}"
-                ));
+                if duplicate_v2_error {
+                    continue;
+                }
+                if err != 502 || !had_prior_502 || is_last {
+                    crate::logger::log_sync(&format!(
+                        "sync v2 error: sync={sync_id} idx={idx:?} err={err} last={is_last} msg={message}"
+                    ));
+                }
+                let sync_running = crate::history_sync::PHONE_SYNC_RUNNING
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let total = crate::history_sync::sync_v2_imported_count();
-                let note = if !is_last {
-                    format!(
-                        "⏳ Điện thoại bỏ qua 1 phân vùng (mã {err}) — đang tiếp tục nhận các gói tin còn lại…"
-                    )
-                } else if total > 0 {
-                    format!(
-                        "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
-                    )
-                } else {
-                    format!("⚠️ Lỗi đồng bộ từ điện thoại (mã {err}): {message}")
-                };
-                if session_matches_active(&s) {
+                if let Some(note) = crate::history_sync::v2_error_status_note(
+                    err,
+                    is_last,
+                    total,
+                    sync_running,
+                    had_prior_502,
+                    &message,
+                )
+                .filter(|_| session_matches_active(&s))
+                {
                     let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                     ctx.request_repaint();
                 }
@@ -5813,11 +5839,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 {
                                                     if has_thread_payload {
                                                         delivered_count = delivered_count.max(cnt);
+                                                        let window_edge_ts =
+                                                            crate::history_sync::history_window_edge(
+                                                                // 1-1 rows have no cloud copy: never trim them.
+                                                                db_read_ok
+                                                                    && (current_req.is_group
+                                                                        || is_send2me),
+                                                                raw_db_rows,
+                                                                load_limit,
+                                                                &t.messages,
+                                                            );
                                                         let _ = gui_tx_clone.send(
                                                             GuiEvent::HistoryThreadsLoaded {
                                                                 threads: vec![t],
                                                                 account_uin: uin.clone(),
                                                                 epoch: poll_epoch,
+                                                                user_initiated: current_req
+                                                                    .user_initiated,
+                                                                window_edge_ts,
                                                             },
                                                         );
                                                     }

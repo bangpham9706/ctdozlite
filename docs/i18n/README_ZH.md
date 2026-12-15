@@ -16,15 +16,14 @@
 
 ---
 
-## v0.1.7 更新亮点
+## v0.1.8 更新亮点
 
-- **纯 Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274) · `#274`)：** 使用纯 Rust 实现手机端 iOS Sync V2 解密与历史消息同步（`@Keinamvy`），默认不再依赖 Wasmtime。
-- **macOS `Cmd+V` 与 `NSImage` 剪贴板粘贴修复 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) · `#273`)：** 支持 `Cmd+V` 快捷键与截图/剪贴板图片直接粘贴（`@NguyenThoaizippro`）。
-- **免打扰双向同步与下载目录修复 ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269) · `#269`, [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275) · `#275`)：** 与 Zalo PC 双向同步会话静音状态，并准确保存到自定义 `download_dir`（`@thanhtrieunguyen`）。
-- **`session_vault` 本地加密与 SQLite v8 多账号隔离：** 磁盘会话加密存储（Windows DPAPI / macOS、Linux 绑定机器与用户密钥），通过 `storage_meta` 校验 `owner_uin`，清理重复与错位发送者记录，会话列表改为摘要模式 `accounts/<uin>_threads.json` 并按账号隔离设置。
-- **~97 MB 内存、40+ 格式预览与界面优化：** 工作集内存压缩（`src/mem_compact.rs`），内置 PDF（`hayro`）、SVG（`resvg`）、Office/压缩包/代码预览，登录二维码过期自动模糊防误扫，以及更完善的 OA `ZInstant` 卡片展示。
+- **OpenH264 音视频通话全面升级：** 接收视频与画中画采用原生 OpenH264 解码（支持最高 1080p 竖屏），低延迟 `640×480 @ 24fps` 严格 FIFO 推流队列，修复收发音频延迟并新增 RTCP `SR+SDES`、TWCC 反馈、Audio/Video NACK 重传、Opus FEC 及正式版通话日志脱敏。
+- **内置直接打印图片窗口 (`#277`)：** 支持所见即所得预览、旋转/翻转、DPI 估算、8 种纸张尺寸、`1`/`2`/`4`/`9` 宫格排版、文档增强模式、导出 PNG 以及 Win32 GDI / CUPS `lp` 原生打印。
+- **同步、历史与界面稳定性修复：** 统一群组标识 `group_wire_id` 迁移 ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296))、Sync V2 WebSocket 重连恢复与 `502` 错误去重 ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295))、修复重启后群组历史隐藏问题 ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264))、消息合并时保持聊天滚动位置稳定 ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270))、保留纯文本气泡换行 ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)) 及设置目录选择器后台线程化 ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283))。
+- **前置 `v0.1.7` 核心底座：** 纯 Rust iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274))、macOS `Cmd+V` 剪贴板修复 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273))、免打扰双向同步与 `download_dir` ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275))、`session_vault` 本地加密、SQLite v8 隔离与 40+ 格式预览。
 
-## ⚡ 实测性能对比 (`v0.1.7`)
+## ⚡ 实测性能对比 (`v0.1.8`)
 
 | 指标 (Windows 11, `--release`) | 官方 Electron 客户端 | `ctdozlite` (Rust 原生) |
 | :--- | :--- | :--- |

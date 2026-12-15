@@ -370,7 +370,7 @@ fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
 /// Win32 folder browser; `None` on cancel.
 #[cfg(target_os = "windows")]
 fn pick_native_folder() -> Option<PathBuf> {
-    win::browse_for_folder()
+    win::browse_for_folder("Chọn thư mục")
 }
 
 /// AppleScript `choose file`, optionally multi-select and image-only. Empty on cancel.
@@ -666,7 +666,7 @@ pub(super) mod win {
     }
 
     /// Show `SHBrowseForFolderW` with COM initialised for this thread; `None` on cancel.
-    pub(super) fn browse_for_folder() -> Option<PathBuf> {
+    pub(in crate::gui) fn browse_for_folder(title: &str) -> Option<PathBuf> {
         const COINIT_APARTMENTTHREADED: u32 = 0x2;
         const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
         const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
@@ -677,7 +677,7 @@ pub(super) mod win {
         unsafe {
             let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
             let com_ready = hr >= 0;
-            let title = wide("Chọn thư mục");
+            let title = wide(title);
             let mut display = vec![0u16; MAX_PATH_CHARS];
             let mut bi = BrowseInfoW {
                 hwnd_owner: std::ptr::null_mut(),

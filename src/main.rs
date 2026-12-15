@@ -2,7 +2,6 @@
 //!
 //! Protocol reimplemented from Zalo PC 26.10.11.
 
-#![allow(dead_code)]
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -440,7 +439,6 @@ fn main() -> Result<()> {
             tg_media,
         ));
     }
-    // `--thread <id>` locks thread-scoped MCP tools to one thread.
     let cli_uin = s
         .login
         .as_ref()

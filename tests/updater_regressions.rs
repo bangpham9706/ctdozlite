@@ -439,6 +439,33 @@ fn deferred_portable_unwind_restores_original() {
     assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 1);
 }
 
+#[test]
+fn deferred_portable_rollback_failure_retains_backup() {
+    let sandbox = Sandbox::new();
+    let destination = sandbox.destination();
+    fs::write(&destination, b"old executable").unwrap();
+    let pending = stage_portable_release(b"new executable", &destination).unwrap();
+    let res = pending.launch_and_finish(|dest| {
+        fs::remove_file(dest).unwrap();
+        fs::create_dir(dest).unwrap();
+        fs::write(dest.join("blocker"), b"x").unwrap();
+        Err("injected launch failure".into())
+    });
+    assert!(res.is_err());
+    let backup_preserved = fs::read_dir(&sandbox.0)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+                && fs::read(entry.path()).ok().as_deref() == Some(b"old executable")
+        });
+    assert!(
+        backup_preserved,
+        // (INV-rollback-failure-retains-backup)
+        "expected backup file with old executable bytes to survive failed rollback"
+    );
+}
+
 // POSIX paths are not absolute on Windows.
 #[cfg(unix)]
 #[test]

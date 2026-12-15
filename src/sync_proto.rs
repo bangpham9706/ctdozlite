@@ -508,24 +508,14 @@ impl ZNoiseIdMap {
     }
 }
 
-/// Ensure a group conversation ID has a single leading `g` prefix.
+/// Ensure a group conversation ID has a single leading `g` prefix at Zalo wire boundaries.
 #[must_use]
 pub fn ensure_group_conv_id(id: &str) -> String {
-    let trimmed = id.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let bare = trimmed
-        .strip_prefix("group/")
-        .or_else(|| trimmed.strip_prefix("group_"))
-        .or_else(|| trimmed.strip_prefix('g'))
-        .unwrap_or(trimmed);
-    format!("g{bare}")
+    crate::chat::group_wire_id(id)
 }
 
-/// Return `true` when `thread_id` is a canonical numeric UID or `g<numeric_gid>`.
-///
-/// Rejects unresolved base32 Sync V2 `globalNoisedId` values (`GV-065`).
+/// Return `true` when `thread_id` is a canonical numeric UID or bare numeric `<gid>`
+/// (or legacy `g<numeric_gid>`). Rejects unresolved base32 Sync V2 `globalNoisedId` (`GV-065`).
 #[must_use]
 pub fn is_canonical_thread_id(thread_id: &str) -> bool {
     let trimmed = thread_id.trim();
@@ -595,7 +585,7 @@ pub fn normalize_sync2_conv_id(
         conv_type_hint == Some(ConvType::Group.as_u32()) || resolved.starts_with('g')
     });
     let thread_id = if is_group {
-        ensure_group_conv_id(resolved)
+        crate::chat::canonical_group_id(resolved)
     } else {
         resolved.strip_prefix('g').unwrap_or(resolved).to_owned()
     };
@@ -636,7 +626,7 @@ pub fn normalize_mention_uid(raw_uid: &str, noise_map: &ZNoiseIdMap) -> String {
 /// Normalized conversation entry produced from `Sync2.Conversation.Conversation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedSync2Conversation {
-    /// Canonical thread ID (`<uid>` or `g<gid>`).
+    /// Canonical thread ID (bare `<uid>` or `<gid>`).
     pub thread_id: String,
     /// `true` when this conversation is a group.
     pub is_group: bool,
@@ -1554,7 +1544,7 @@ pub struct NormalizedSync2Message {
     pub msg_id: String,
     /// Client message ID string.
     pub cli_msg_id: String,
-    /// Canonical thread ID (`<uid>` or `g<gid>`).
+    /// Canonical thread ID (bare `<uid>` or `<gid>`).
     pub thread_id: String,
     /// Whether this message belongs to a group conversation.
     pub is_group: bool,

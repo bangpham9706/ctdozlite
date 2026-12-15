@@ -292,7 +292,6 @@ fn render_poll_body(
         if selected || (resp.hovered() && can_click) {
             painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, pal.primary));
         }
-        // Selector: a circle for single choice, a rounded square for multi choice.
         let mark_c = Pos2::new(rect.left() + 16.0, rect.center().y);
         let mark_r = 7.0;
         let mark_rect = Rect::from_center_size(mark_c, Vec2::splat(mark_r * 2.0));

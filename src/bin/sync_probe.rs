@@ -22,8 +22,9 @@ async fn main() -> Result<()> {
 
     // Nối WS để nhận events.
     let mut rx = zalo_rust::socket::spawn(s.clone());
-    // Chờ WS kết nối.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    if !zalo_rust::socket::wait_until_connected(Duration::from_secs(15), || false).await {
+        bail!("WebSocket chưa xác thực trong 15 giây");
+    }
 
     // Lấy thread cache → resolve globalId thật qua getprofiles/v2 + getmg-v2.
     let threads = zalo_rust::chat::load_threads_cache();
@@ -37,8 +38,14 @@ async fn main() -> Result<()> {
     // Mở session V2 + gửi 590 với partition thật.
     let sync_id = zalo_rust::chat::wake_phone_sync_v2(&s).await?;
     println!("✓ syncId: {sync_id}");
+    if !zalo_rust::socket::wait_until_connected(Duration::from_secs(15), || false).await {
+        bail!("WebSocket ngắt kết nối trước khi gửi cmd 590");
+    }
     let sent = zalo_rust::chat::send_sync_v2_request_with_queries(&s, &sync_id, &partitions)?;
     println!("✓ 590 đã gửi: {sent}");
+    if !sent {
+        bail!("Không gửi được cmd 590 qua WebSocket đã xác thực");
+    }
 
     // Nghe tối đa 30s (hoặc dừng sớm ngay khi import xong is_last=true).
     println!("\n--- Nghe phản hồi cho sync {sync_id} ---");

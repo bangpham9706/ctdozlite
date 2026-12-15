@@ -20,6 +20,40 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 - **Daemon giữ vai trò chủ sở hữu khi mở giao diện** (`src/main.rs`, `src/gui/daemon.rs`): daemon không còn thoát để bàn giao cho GUI. Yêu cầu mở cửa sổ được chuyển tiếp tới trình xem đang gắn kết, hoặc daemon mở một tiến trình GUI mới dạng trình xem không giữ khoá, rồi tiếp tục chạy nền (ADR 0005, D1); nhờ vậy một GUI không mở được không còn kéo theo việc giành lại khoá hay mất tiến trình nền.
 - **`--logout` trơ khi một tiến trình đang giữ khoá nay thoát với mã lỗi** (`src/main.rs`): chạy `--logout` trơ (và các lần khởi chạy không mở giao diện) khi một tiến trình đang giữ khoá (GUI/daemon) nay thoát với mã 1 thay vì 0, nên tập lệnh/gọi hệ thống phân biệt được việc đăng xuất không xảy ra.
 
+## [0.1.9-beta] - 2026-12-15
+
+> **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta để trải nghiệm sớm giao diện Cài đặt mới, bộ chọn Nhãn dán/Emoji nổi và sửa bố cục khung chat. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.8`).
+
+### Điểm nhấn giao diện & trải nghiệm (UI / UX)
+
+- **Làm mới giao diện Cài đặt** (`src/gui/modals.rs`, `src/gui/app_lock_ui.rs`, `src/gui/theme.rs`): Bố cục nhóm thẻ (grouped cards) đồng nhất Dark/Light Mode, thanh kéo tùy chỉnh gọn gàng (`settings_slider_row`), công tắc gạt & đường phân tách rõ ràng, cùng tối ưu bố cục Khóa PIN 4 số trong Cài đặt.
+- **Bộ chọn Nhãn dán & Emoji nổi theo phong cách Zalo PC** (`src/gui/stickers.rs`, `src/gui.rs`, `src/gui/workspace.rs`): Chuyển từ ngăn kéo cố định sang popover nổi (`egui::Area`) với thanh đầu 1 hàng (`Sticker` / `Emoji` / `Kho`), tìm kiếm nhãn dán tích hợp, lưới 4/6 cột giữ tỉ lệ khung hình có chế độ mở rộng, tab Emoji Twemoji theo danh mục, thanh dock thumbnail bộ nhãn dán có nút `<`/`>`/`+`, và thanh gợi ý sticker theo ngữ cảnh (`Gợi ý`) tinh gọn.
+
+### Sửa lỗi
+
+- **Sửa triệt để lỗi cắt mép phải & sát mép dưới khung nhập liệu** (`src/gui/workspace.rs`): Cách ly vùng cuộn tin nhắn (`chat_scroll_host`) để tin nhắn rộng không làm phình `ui.available_width()` của `CentralPanel`, chuẩn hóa ngân sách bề rộng (`compute_composer_layout`) & chiều cao cơ sở (`COMPOSER_BASE_HEIGHT = 118.0`), cho phép thanh công cụ Row 1 tự xuống dòng trên cửa sổ hẹp (`horizontal_wrapped`) và bổ sung unit test hồi quy (`composer_layout_tests`, `sticker_popover_layout_tests`).
+
+## [0.1.8] - 2026-12-15
+
+### Điểm nổi bật & Tính năng mới
+
+- **Nâng cấp toàn diện gọi thoại & gọi video (Call / Video Call):** Giải mã video nhận & PIP bằng OpenH264 native (hỗ trợ dọc tới 1080p, tự khôi phục IDR đầu tiên), tối ưu truyền webcam `640×480 @ 24fps` độ trễ thấp với `OutboundVideoQueue` FIFO trong từng GOP, bổ sung Audio RTCP `SR + SDES`, TWCC feedback, Audio/Video NACK retransmission, Opus in-band FEC, sửa trễ âm thanh TX/RX và ẩn nhật ký `[call]` / `call_trace.log` ở Production Mode.
+- **In ảnh trực tiếp ngay trong ứng dụng (`#277`):** Cửa sổ in ảnh native chuyên biệt hỗ trợ xem trước trực tiếp (WYSIWYG), xoay/lật, ước tính DPI, 8 khổ giấy, lưới `1`/`2`/`4`/`9` ảnh, 3 chế độ màu (gồm chế độ Tài liệu làm trắng nền), xuất PNG và gửi lệnh trực tiếp qua Win32 GDI (Windows) / CUPS `lp` (macOS & Linux).
+
+### Sửa lỗi & Ổn định sau bản beta
+
+- **Hợp nhất chuẩn mã nhóm (`group_wire_id`):** Tự động chuẩn hóa định danh nhóm và di chuyển các bản ghi trùng tiền tố `g<gid>` ([PR #296](https://github.com/ctdoteam1110/ctdozlite/pull/296) bởi `@cypherdo37`, xử lý `#287`).
+- **Phục hồi WebSocket Sync V2 & chống lặp lỗi `502`:** Khôi phục luồng kết nối Sync V2 sau ngắt mạng và loại bỏ thông báo lỗi `502` lặp lại ([PR #295](https://github.com/ctdoteam1110/ctdozlite/pull/295) bởi `@cuongdm75`).
+- **Khôi phục lịch sử nhóm sau khởi động lại:** Hiển thị đầy đủ lịch sử tin nhắn nhóm đã lưu sau khi đóng/mở lại ứng dụng ([PR #264](https://github.com/ctdoteam1110/ctdozlite/pull/264) bởi `@ziq3`).
+- **Giữ yên vị trí cuộn khung chat:** Không bị nhảy vị trí đọc khi gộp thêm tin nhắn mới hoặc tải thêm lịch sử cũ ([PR #270](https://github.com/ctdoteam1110/ctdozlite/pull/270) bởi `@ziq3`).
+- **Giữ nguyên ngắt dòng trong tin nhắn văn bản thuần:** Hiển thị đúng các dòng xuống hàng trong bong bóng chat ([PR #292](https://github.com/ctdoteam1110/ctdozlite/pull/292) bởi `@teexiii`, xử lý `#291`).
+- **Chọn thư mục trong Cài đặt không đơ giao diện:** Chuyển hộp thoại chọn thư mục lưu trữ/tải về ra luồng nền ([PR #283](https://github.com/ctdoteam1110/ctdozlite/pull/283) bởi `@thanhtrieunguyen`).
+- **Đồng bộ album, bảo mật URL & kiểm chứng hệ thống:** Bảo toàn `media_group`/`media_size` khi đồng bộ album, failover máy chủ QR + che `computer_name` trong `redact_url`, sửa đọc body HTTP phân mảnh ở REST/MCP server, mở rộng bộ kiểm tra invariants `R9`–`R12` và bổ sung kiểm thử rollback cho trình tự cập nhật ([PR #294](https://github.com/ctdoteam1110/ctdozlite/pull/294), [PR #297](https://github.com/ctdoteam1110/ctdozlite/pull/297), [PR #300](https://github.com/ctdoteam1110/ctdozlite/pull/300)).
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@cypherdo37](https://github.com/cypherdo37) ([PR #294](https://github.com/ctdoteam1110/ctdozlite/pull/294), [PR #296](https://github.com/ctdoteam1110/ctdozlite/pull/296), [PR #297](https://github.com/ctdoteam1110/ctdozlite/pull/297), [PR #300](https://github.com/ctdoteam1110/ctdozlite/pull/300)), [@cuongdm75](https://github.com/cuongdm75) ([PR #295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), [@ziq3](https://github.com/ziq3) ([PR #264](https://github.com/ctdoteam1110/ctdozlite/pull/264), [PR #270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), [@teexiii](https://github.com/teexiii) ([PR #292](https://github.com/ctdoteam1110/ctdozlite/pull/292)) và [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) ([PR #283](https://github.com/ctdoteam1110/ctdozlite/pull/283)) đã đóng góp mã nguồn và kiểm thử cho bản phát hành `v0.1.8`.
+
 ## [0.1.8-beta] - 2026-12-12
 
 > **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta hoặc muốn trải nghiệm sớm đợt nâng cấp lớn phần gọi thoại/gọi video. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.7`).

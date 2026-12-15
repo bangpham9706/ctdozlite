@@ -416,3 +416,42 @@ fn distinct_wire_server_ids_survive_when_legacy_client_alias_collides() {
         assert_eq!(threads[0].messages.len(), 2);
     }
 }
+
+fn timed(id: &str, ts: i64) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        ts,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn render_window_grows_only_by_rows_newer_than_its_newest() {
+    use zalo_rust::message_navigation::render_limit_after_merge as limit;
+    // The window held [b, d]; a merge added a above, c between and e below.
+    let msgs: Vec<_> = [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)]
+        .iter()
+        .map(|&(id, s)| timed(id, 1_700_000_000_000 + s * 1000))
+        .collect();
+    let newest = Some(msgs[3].ts);
+    assert_eq!(limit(&msgs, newest, 2, 3, false), 3);
+    // A "Tải thêm" result draws what it added.
+    assert_eq!(limit(&msgs, newest, 2, 3, true), 5);
+}
+
+#[test]
+fn render_window_ignores_rows_filling_gaps_below_its_top() {
+    use zalo_rust::message_navigation::render_limit_after_merge as limit;
+    // Just opened: 20 sparse rows under a 150-row window; socket sync fills 1 540 rows between them.
+    let msgs: Vec<_> = (0..1560)
+        .map(|i| timed(&i.to_string(), 1_700_000_000_000 + i * 1000))
+        .collect();
+    assert_eq!(limit(&msgs, Some(msgs[1559].ts), 150, 1540, false), 150);
+}
+
+#[test]
+fn render_window_keeps_its_size_for_a_thread_that_was_empty() {
+    use zalo_rust::message_navigation::render_limit_after_merge as limit;
+    let msgs = vec![timed("a", 1_700_000_000_000), timed("b", 1_700_000_001_000)];
+    assert_eq!(limit(&msgs, None, 150, 2, false), 150);
+}

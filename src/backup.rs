@@ -1179,10 +1179,11 @@ fn desktop_media_role(
         return None;
     }
     let thread = numeric_thread_id(&thread)?;
+    let wire_g = crate::chat::group_wire_id(thread);
     let variants = [
         thread.to_owned(),
-        format!("g{thread}"),
-        format!("G{thread}"),
+        wire_g.clone(),
+        wire_g.to_ascii_uppercase(),
     ];
     if matches!(record.get("msgType").and_then(Value::as_i64), Some(18 | 19)) {
         for variant in &variants {

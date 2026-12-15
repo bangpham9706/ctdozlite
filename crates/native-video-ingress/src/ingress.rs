@@ -1,5 +1,3 @@
-// Bounded H.264 RTP access-unit assembly for the observed Zalo and RFC 6184 formats.
-
 use anyhow::{bail, ensure, Result};
 
 const MAX_ACCESS_UNIT: usize = 1024 * 1024;
@@ -32,7 +30,8 @@ impl VideoIngress {
         *self = Self::default();
     }
 
-    /// Returns one complete Annex-B access unit at a marker or Zalo end fragment.
+    /// Returns one complete Annex-B access unit at a marker or Zalo end fragment
+    /// (Zalo FU header `0x1C` with `80`/`00`/`40` flags documented in `docs/re-notes/`).
     ///
     /// # Errors
     /// Returns an error on loss, malformed packetization, or a unit larger than 1 MiB.
@@ -66,8 +65,6 @@ impl VideoIngress {
                 self.append(payload)?;
                 return Ok(self.finish());
             }
-            // The captured Zalo header uses FU type zero, which RFC 6184 forbids.
-            // See re-notes/08 for the 1c 80 / 1c 00 / 1c 40 framing evidence.
             let zalo = payload.len() >= 2 && payload[0] == 0x1c && payload[1] & 0x3f == 0;
             if zalo {
                 let flags = payload[1];
@@ -186,7 +183,6 @@ impl VideoIngress {
             bytes.len() <= MAX_ACCESS_UNIT - self.unit.len(),
             "video access unit exceeds 1 MiB"
         );
-        // Vec's geometric growth can otherwise allocate almost twice the AU limit.
         if self.unit.capacity() - self.unit.len() < bytes.len() {
             let capacity = (self.unit.capacity() * 2)
                 .max(self.unit.len() + bytes.len())

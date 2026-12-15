@@ -206,7 +206,7 @@ pub fn merge_read_points(threads: &mut [Thread], data: &Value) {
             .get("isGroup")
             .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1));
         let tid = if group {
-            format!("g{}", id.trim_start_matches('g'))
+            crate::chat::group_wire_id(&id)
         } else {
             id
         };
@@ -264,7 +264,7 @@ pub fn canonical_mute_key(thread_id: &str, is_group: bool) -> String {
         return String::new();
     }
     if is_group {
-        format!("g{clean}")
+        crate::chat::group_wire_id(clean)
     } else {
         clean.to_string()
     }
@@ -414,7 +414,7 @@ pub fn normalize_muted_threads(muted_threads: &mut HashMap<String, i64>, now_uni
             continue;
         }
         let canonical = match kind {
-            MuteKeyKind::Group => format!("g{clean}"),
+            MuteKeyKind::Group => crate::chat::group_wire_id(clean),
             MuteKeyKind::User | MuteKeyKind::Bare => clean.to_string(),
         };
         muted_threads
@@ -449,7 +449,7 @@ pub fn reconcile_muted_threads_with_threads(
             .any(|t| !t.is_group && classify_mute_key(&t.id).1 == clean);
         if has_group && !has_dm {
             if let Some(until) = muted_threads.remove(&key) {
-                let g_key = format!("g{clean}");
+                let g_key = crate::chat::group_wire_id(clean);
                 muted_threads
                     .entry(g_key)
                     .and_modify(|prev| *prev = stronger_mute_until(*prev, until))
@@ -750,7 +750,7 @@ pub fn parse_manual_unread_marks(response: &Value) -> anyhow::Result<Vec<ManualU
                 .ok_or_else(|| anyhow::anyhow!("Invalid manual unread identity"))?;
             marks.push(ManualUnreadMark {
                 thread_id: if group {
-                    format!("g{}", id.trim_start_matches('g'))
+                    crate::chat::group_wire_id(&id)
                 } else {
                     id
                 },
@@ -764,7 +764,13 @@ pub fn parse_manual_unread_marks(response: &Value) -> anyhow::Result<Vec<ManualU
 
 pub fn merge_manual_unread_marks(threads: &mut [Thread], marks: &[ManualUnreadMark]) {
     for thread in threads {
-        thread.unread.marked_unread = marks.iter().any(|mark| mark.thread_id == thread.id);
+        let bare = crate::chat::canonical_thread_id(&thread.id, thread.is_group);
+        thread.unread.marked_unread = marks.iter().any(|mark| {
+            mark.thread_id == thread.id
+                || (thread.is_group
+                    && !bare.is_empty()
+                    && crate::chat::canonical_group_id(&mark.thread_id) == bare)
+        });
         thread.unread.settings_fresh = true;
         thread.unread.fresh = true;
     }

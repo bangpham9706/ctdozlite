@@ -23,22 +23,20 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.1.7 & bản thử nghiệm v0.1.8-beta
+## Có gì mới trong v0.1.8 & bản thử nghiệm v0.1.9-beta
 
-- **Thử nghiệm ([`v0.1.8-beta` Pre-release](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.8-beta)):** **Cải thiện rất lớn phần gọi thoại & gọi video (Call / Video Call) & bổ sung in ảnh trực tiếp (`#277`)** — giải mã video nhận & PIP bằng OpenH264 native (hỗ trợ dọc tới 1080p), tối ưu truyền webcam `640×480 @ 24fps` độ trễ thấp giữ nguyên thứ tự P-frame FIFO, sửa trễ âm thanh và bổ sung đầy đủ RTCP `SR+SDES`, TWCC feedback, Audio/Video NACK retransmission & Opus FEC, bổ sung cửa sổ in ảnh trực tiếp chuyên dụng (`#277` — hỗ trợ xem trước trực tiếp, xoay/lật, 8 khổ giấy, lưới 1–9 ảnh, chế độ Tài liệu, lưu PNG và in qua Win32 GDI / CUPS), cùng sửa lỗi đồng bộ/QR/HTTP server. Xem [Changelog v0.1.8-beta](CHANGELOG.md#018-beta---2026-12-12).
-- **Ổn định ([`v0.1.7`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.7) — mới nhất cho mọi người dùng):**
-  - **Đồng bộ lịch sử Pure-Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274) · `#274`):** Giải mã & đồng bộ lịch sử điện thoại hoàn toàn bằng Rust (`@Keinamvy`), không còn phụ thuộc Wasmtime mặc định.
-  - **Sửa dán ảnh clipboard `Cmd+V` & `NSImage` trên macOS ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) · `#273`):** Hỗ trợ phím tắt `Cmd+V` và dán ảnh chụp màn hình / pasteboard trực tiếp (`@NguyenThoaizippro`).
-  - **Đồng bộ & tải tệp chuẩn xác ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269) · `#269`, [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275) · `#275`):** Đồng bộ tắt thông báo hai chiều theo Zalo PC và lưu tệp đúng thư mục `download_dir` (`@thanhtrieunguyen`).
-  - **Bảo mật `session_vault` & cô lập đa tài khoản SQLite v8:** Mã hoá phiên đăng nhập cục bộ (DPAPI / macOS / Linux), khóa DB theo UIN (`storage_meta`), dọn bản ghi trùng/sai sender, chuyển JSON danh sách sang summary-only và tách cấu hình ghim/nhãn/thư mục theo từng tài khoản.
-  - **RAM ~97 MB, xem trước 40+ định dạng & cải tiến UI:** Giảm RAM hoạt động xuống `< 100 MB` Working Set (`src/mem_compact.rs`), xem trực tiếp PDF (`hayro`), SVG (`resvg`), Office/nén/mã nguồn, làm mờ mã QR khi hết hạn và hoàn thiện thẻ OA (`ZInstant`). Xem chi tiết tại [Changelog v0.1.7](CHANGELOG.md#017---2026-12-12).
-- *Các bản phát hành trước ([`v0.1.6`](CHANGELOG.md#016---2026-12-08) · [`v0.1.7-beta`](CHANGELOG.md#017-beta---2026-12-11)):* Nhập bản sao lưu Zalo Desktop (`V2`), đồng bộ hộp thư Ưu tiên / Khác ([#260](https://github.com/ctdoteam1110/ctdozlite/pull/260)), bản đồ vị trí ([#253](https://github.com/ctdoteam1110/ctdozlite/pull/253)), thu gọn xuống khay hệ thống ([#247](https://github.com/ctdoteam1110/ctdozlite/pull/247)) và loạt tối ưu đa nền tảng.
+- **Thử nghiệm ([`v0.1.9-beta` Pre-release](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9-beta)):** Làm mới giao diện **Cài đặt** theo nhóm thẻ đồng nhất Dark/Light Mode, thiết kế lại bộ chọn **Nhãn dán & Emoji** dạng popover nổi theo phong cách Zalo PC (lưới 4/6 cột mở rộng, tìm kiếm tích hợp, thanh dock bộ nhãn dán, tab Emoji Twemoji và gợi ý ngữ cảnh tinh gọn), đồng thời sửa triệt để lỗi cắt mép phải / sát mép dưới khung nhập chat. Xem [Changelog v0.1.9-beta](CHANGELOG.md#019-beta---2026-12-15).
+- **Ổn định ([`v0.1.8`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.8) — mới nhất cho mọi người dùng):**
+  - **Nâng cấp toàn diện gọi thoại & gọi video (Call / Video Call):** Giải mã video nhận & PIP bằng OpenH264 native (hỗ trợ dọc tới 1080p), tối ưu truyền webcam `640×480 @ 24fps` độ trễ thấp giữ nguyên thứ tự P-frame FIFO, sửa trễ âm thanh và bổ sung đầy đủ RTCP `SR+SDES`, TWCC feedback, Audio/Video NACK retransmission, Opus FEC cùng bảo mật log ở Production Mode.
+  - **In ảnh trực tiếp ngay trong ứng dụng (`#277`):** Cửa sổ in ảnh native chuyên dụng với xem trước trực tiếp (WYSIWYG), xoay/lật, 8 khổ giấy, lưới `1`–`9` ảnh, chế độ Tài liệu, lưu PNG và in trực tiếp qua Win32 GDI / CUPS `lp`.
+  - **Ổn định đồng bộ & trải nghiệm khung chat sau bản beta:** Hợp nhất chuẩn mã nhóm `group_wire_id` ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296)), phục hồi WebSocket Sync V2 & chống lặp lỗi `502` ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), khôi phục lịch sử nhóm đã lưu sau khởi động lại ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264)), giữ yên vị trí cuộn khi gộp tin nhắn ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), giữ ngắt dòng trong bong bóng chat ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)), chọn thư mục Cài đặt trên luồng nền ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283)) và gia cố QR / HTTP REST / kiểm chứng rollback trình cập nhật. Xem chi tiết tại [Changelog v0.1.8](CHANGELOG.md#018---2026-12-15).
+- *Các bản phát hành trước ([`v0.1.8-beta`](CHANGELOG.md#018-beta---2026-12-12) · [`v0.1.7`](CHANGELOG.md#017---2026-12-12) · [`v0.1.6`](CHANGELOG.md#016---2026-12-08)):* Pure-Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), sửa dán ảnh `Cmd+V` trên macOS ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273)), đồng bộ tắt thông báo & thư mục tải về ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)), mã hóa `session_vault`, SQLite v8 đa tài khoản và trình xem trước 40+ định dạng.
 
-## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.1.7`)
+## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.1.8`)
 
 | Chỉ số (Windows 11) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~97 MB** *(v0.1.7; tiết kiệm >94%)* |
+| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~97 MB** *(v0.1.7 / v0.1.8; tiết kiệm >94%)* |
 | **Số tiến trình nền** | 7 tiến trình | **1 tiến trình duy nhất** |
 | **Kích thước binary** | ~136 MB | **~47,6 MB** *(~17,2 MB khi strip symbols)* |
 | **Khởi động cửa sổ** | 2,5 – 4,0 giây | **~0,04 – 0,15 giây** |

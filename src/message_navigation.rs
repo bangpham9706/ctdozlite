@@ -81,3 +81,26 @@ pub fn message_reply_reference(message: &ChatMessage) -> Option<String> {
 pub(crate) fn render_limit_for_target(current: usize, count: usize, target: usize) -> usize {
     current.max(count.saturating_sub(target.saturating_sub(3)))
 }
+
+/// Newest-message window of the open chat after a merge.
+///
+/// A background merge (history, socket sync filling gaps) grows the window only by rows newer
+/// than the newest row it held, so rows landing above or between drawn rows stay undrawn and
+/// the drawn height, and the view, stay put. Growing by every added row drew them all: the
+/// view jumped up and snapped back per batch. An empty thread (`old_newest_ts` `None`) keeps
+/// its window. A "Tải thêm" result (`explicit`) grows by `added`, drawing what it fetched.
+/// Raw `ts`, as `merge_thread_into` sorts by it, so newer rows are the drawn suffix.
+pub fn render_limit_after_merge(
+    messages: &[ChatMessage],
+    old_newest_ts: Option<i64>,
+    current: usize,
+    added: usize,
+    explicit: bool,
+) -> usize {
+    if explicit {
+        return current + added;
+    }
+    old_newest_ts.map_or(current, |newest| {
+        current + messages.iter().filter(|m| m.ts > newest).count()
+    })
+}

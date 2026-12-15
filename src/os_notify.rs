@@ -588,6 +588,7 @@ fn dispatch_tagged(
 
     #[cfg(target_os = "macos")]
     {
+        let _ = linux_icon;
         let script = match mac_sound {
             Some(sound) => format!(
                 "display notification \"{}\" with title \"{}\" sound name \"{sound}\"",
@@ -620,6 +621,7 @@ fn dispatch_tagged(
 
     #[cfg(target_os = "windows")]
     {
+        let _ = (linux_icon, mac_sound);
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Pass notification text as data (environment), never as PowerShell code:

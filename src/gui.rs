@@ -839,6 +839,13 @@ pub(crate) const REMOTE_UNSUPPORTED_MSG: &str =
     "⚠️ Không hỗ trợ thao tác này khi đang xem qua tiến trình nền.";
 
 pub enum GuiEvent {
+    /// Result of a Settings folder/file picker run on a background thread.
+    SettingsPathPicked {
+        uin: String,
+        epoch: u64,
+        purpose: PickPurpose,
+        pick: FolderPick,
+    },
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
         request_id: u64,
@@ -926,6 +933,10 @@ pub enum GuiEvent {
         threads: Vec<Thread>,
         account_uin: String,
         epoch: u64,
+        /// From a "Tải thêm" click: draw the rows it adds above the open chat's window.
+        user_initiated: bool,
+        /// Trim the thread below this (`history_sync::history_window_edge`); `None` keeps all.
+        window_edge_ts: Option<i64>,
     },
     /// The Windows settings worker completed the queued write.
     #[cfg(windows)]
@@ -1497,7 +1508,13 @@ pub fn phone_sync_completion_message(
     let warning_note = report
         .warnings
         .first()
-        .map(|first| format!(" · {} cảnh báo (vd. {first})", report.warnings.len()))
+        .map(|first| {
+            format!(
+                " · {} cảnh báo (vd. {})",
+                report.warnings.len(),
+                crate::history_sync::sanitize_sync_warning(first)
+            )
+        })
         .unwrap_or_default();
 
     if cancelled || matches!(report.failure_reason, Some(SyncFailureReason::UserCancelled)) {
@@ -2667,6 +2684,7 @@ pub struct ZaloGuiApp {
     user_name: String,
     user_uin: String,
     active_account_epoch: u64,
+    settings_pick_in_flight: bool,
     account_switch_in_flight: bool,
     user_avatar: Option<String>,
     /// UIN tài khoản đang dùng trước khi bấm "Thêm tài khoản mới" (#103):
@@ -2760,6 +2778,10 @@ pub struct ZaloGuiApp {
     vanish_picker_open: bool,
     sticker_picker_open: bool,
     sticker_tab: StickerTab,
+    sticker_picker_expanded: bool,
+    sticker_emoji_category: usize,
+    sticker_dock_scroll_delta: f32,
+    sticker_picker_last_rect: Option<Rect>,
     sticker_textures: HashMap<String, TextureHandle>,
     texture_lru: crate::media_resources::ResourceLru,
     last_frame_textures: HashSet<String>,
@@ -3320,6 +3342,7 @@ impl ZaloGuiApp {
             user_name,
             user_uin,
             active_account_epoch,
+            settings_pick_in_flight: false,
             account_switch_in_flight: false,
             user_avatar,
             pending_add_account_uin: None,
@@ -3391,6 +3414,10 @@ impl ZaloGuiApp {
             vanish_picker_open: false,
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
+            sticker_picker_expanded: false,
+            sticker_emoji_category: 0,
+            sticker_dock_scroll_delta: 0.0,
+            sticker_picker_last_rect: None,
             sticker_textures: HashMap::new(),
             texture_lru: crate::media_resources::ResourceLru::new(24 * 1024 * 1024),
             last_frame_textures: HashSet::new(),
@@ -4517,6 +4544,34 @@ impl ZaloGuiApp {
         self.composer_focus_pending = false;
     }
 
+    /// Background `LoadGroupHistory` for the selected thread unless one is already running.
+    ///
+    /// Called after `RefreshThreadsDone` delivers messages because a refresh can merge a stale
+    /// `get-last-msgs` block into a thread already hydrated in this session, hiding stored rows.
+    fn reload_selected_history(&mut self) {
+        let Some(t) = self.threads.get(self.selected_thread_index) else {
+            return;
+        };
+        if t.id.is_empty()
+            || self.hydrating_threads.contains(&t.id)
+            || self.history_reached_start.contains(&t.id)
+        {
+            return;
+        }
+        let Some(tx) = WORKER_TX.get() else {
+            return;
+        };
+        let sent = tx.send(WorkerCmd::LoadGroupHistory {
+            group_id: t.id.clone(),
+            is_group: t.is_group,
+            have: t.messages.len(),
+            user_initiated: false,
+        });
+        if sent.is_ok() {
+            self.hydrating_threads.insert(t.id.clone());
+        }
+    }
+
     /// Đổi thread có giữ nháp: lưu cũ → đổi index → nạp mới (WaveA1).
     pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) {
         if new_index >= self.threads.len() {
@@ -4906,6 +4961,7 @@ impl ZaloGuiApp {
         self.remind_pick_msg = None;
         self.vanish_picker_open = false;
         self.sticker_picker_open = false;
+        self.sticker_picker_last_rect = None;
         self.in_chat_search_open = false;
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
@@ -5380,6 +5436,17 @@ impl ZaloGuiApp {
             let startup_summaries = matches!(&event, GuiEvent::StartupThreadsLoaded { .. });
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated { .. });
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
+            let history_user_initiated = matches!(
+                &event,
+                GuiEvent::HistoryThreadsLoaded {
+                    user_initiated: true,
+                    ..
+                }
+            );
+            let history_window_edge = match &event {
+                GuiEvent::HistoryThreadsLoaded { window_edge_ts, .. } => *window_edge_ts,
+                _ => None,
+            };
             let cur_epoch = crate::account_manager::account_epoch();
             let event_matches_active = !self.account_switch_in_flight && !self.user_uin.is_empty();
             // Reseed the unread counters after the snapshot merge when an account change cleared them.
@@ -5571,6 +5638,8 @@ impl ZaloGuiApp {
                     threads,
                     account_uin,
                     epoch,
+                    user_initiated,
+                    window_edge_ts,
                 } => {
                     if !event_matches_active
                         || self.user_uin != account_uin
@@ -5583,6 +5652,8 @@ impl ZaloGuiApp {
                         threads,
                         account_uin,
                         epoch,
+                        user_initiated,
+                        window_edge_ts,
                     }
                 }
                 GuiEvent::FriendsLoaded {
@@ -5681,6 +5752,22 @@ impl ZaloGuiApp {
                         }
                         Ok(_) => self.backup_status = "Đã hủy tìm khóa".into(),
                         Err(error) => self.backup_status = error,
+                    }
+                }
+                GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose,
+                    pick,
+                } => {
+                    self.settings_pick_in_flight = false;
+                    if crate::chat::matches_account_activation(
+                        &uin,
+                        epoch,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        self.apply_settings_pick(purpose, pick);
                     }
                 }
                 GuiEvent::BackupFileSelected { operation, path } => {
@@ -6002,6 +6089,12 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if let Some(edge) = history_window_edge {
+                                    crate::history_sync::trim_below_window(
+                                        &mut existing.messages,
+                                        edge,
+                                    );
+                                }
                                 merge_thread_muted_state(
                                     existing,
                                     settings_muted_until,
@@ -6156,7 +6249,14 @@ impl ZaloGuiApp {
                                         }
                                     }
                                     if existing.id == self.chat_render_window.0 {
-                                        self.chat_render_window.1 += added;
+                                        self.chat_render_window.1 =
+                                            crate::message_navigation::render_limit_after_merge(
+                                                &existing.messages,
+                                                (!was_empty).then_some(old_max_ts),
+                                                self.chat_render_window.1,
+                                                added,
+                                                history_user_initiated,
+                                            );
                                     }
                                 }
                             } else if let Some(existing) = self.threads.iter_mut().find(|t| {
@@ -7714,6 +7814,10 @@ impl ZaloGuiApp {
                     errors,
                     manual,
                 } => {
+                    if messages > 0 {
+                        self.hydrated_threads.clear();
+                        self.reload_selected_history();
+                    }
                     let msg = if errors.is_empty() {
                         format!("✅ Đã làm mới {threads} hội thoại ({messages} tin nhắn)")
                     } else {

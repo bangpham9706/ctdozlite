@@ -16,15 +16,14 @@ A lightweight, pure **Rust** Zalo Desktop client (`eframe`/`egui` + `ratatui`) c
 
 ---
 
-## What's New in v0.1.7
+## What's New in v0.1.8
 
-- **Pure-Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274) · `#274`):** Native Rust iOS Sync V2 decryption & message sync (`@Keinamvy`), dropping the default Wasmtime dependency.
-- **macOS `Cmd+V` & `NSImage` Clipboard Fix ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) · `#273`):** Seamless `Cmd+V` shortcut and screenshot/pasteboard image pasting on macOS (`@NguyenThoaizippro`).
-- **2-Way Mute Sync & Accurate Downloads ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269) · `#269`, [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275) · `#275`):** Zalo PC 2-way conversation mute sync and saving downloads into the configured `download_dir` (`@thanhtrieunguyen`).
-- **`session_vault` Encryption & SQLite v8 Multi-Account Isolation:** Encrypts `session.json` at rest (Windows DPAPI; machine/user-bound AEAD on macOS/Linux), binds `accounts/<uin>_history.db` to `owner_uin` via `storage_meta`, cleans duplicate/mismatched sender rows, switches `accounts/<uin>_threads.json` to summary-only, and isolates per-account settings.
-- **~97 MB RAM, 40+ Format Preview & UI Polish:** Working set compaction (`src/mem_compact.rs`), built-in PDF (`hayro`), SVG (`resvg`), Office/Archive/Code previews, automatic blur on expired login QR codes, and richer OA `ZInstant` cards.
+- **OpenH264 Call & Video Call Overhaul:** Native OpenH264 receive + PIP decoding (vertical streams up to 1080p), low-latency `640×480 @ 24fps` FIFO GOP webcam streaming, fixed TX/RX audio delay, full RTCP `SR+SDES`, TWCC feedback, Audio/Video NACK retransmission, Opus FEC, and Production Mode call-log redaction.
+- **Dedicated Direct Image Printing (`#277`):** Native print window with WYSIWYG preview, rotate/flip, DPI estimation, 8 paper sizes, `1`/`2`/`4`/`9`-up grids, Document mode, PNG export, and native Win32 GDI / CUPS `lp` printing.
+- **Sync, History & UI Stability Fixes:** Canonical `group_wire_id` migration ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296)), Sync V2 WebSocket recovery & `502` deduplication ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), restored group history across restarts ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264)), stable scroll anchor on message merges ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), preserved line breaks in plain-text bubbles ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)), and off-thread Settings folder pickers ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283)).
+- **Previous `v0.1.7` Milestones:** Pure-Rust iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V` clipboard fix ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273)), 2-way mute sync & `download_dir` ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)), `session_vault` encryption, SQLite v8 multi-account isolation, and 40+ format previews.
 
-## ⚡ Performance Snapshot (`v0.1.7`)
+## ⚡ Performance Snapshot (`v0.1.8`)
 
 | Metric (Windows 11, `--release`) | Official Electron Client | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
