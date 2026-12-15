@@ -60,16 +60,17 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         // Notification click: end the ring, remember the conversation, ask
         // for the window.
         let show = show_requested.clone();
-        let open_thread = open_thread.clone();
+        let clicked_thread = open_thread.clone();
         crate::os_notify::set_open_callback(move |tag| {
             stop_ringing();
             if let Some(tag) = tag {
-                *open_thread
+                *clicked_thread
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tag);
             }
             show.store(true, Ordering::Release);
         });
+        register_banner_actions(show_requested.clone(), open_thread.clone());
     }
     let mut instance_guard = instance_guard;
     // The bridge is the sole consumer of the event channel and binds IPC only
@@ -242,6 +243,63 @@ fn launch_gui(thread: Option<String>) -> bool {
     }
 }
 
+/// Arm the OS-banner action callback for this process.
+///
+/// Non-default banner actions are executed here, in the daemon: a reply rides
+/// the same show/open latch as a click, and answer/reject go straight to this
+/// process's worker, so acting on a call from a banner never needs the GUI
+/// process to be the actor.
+///
+/// Registration is deliberately not gated on notification settings or on
+/// banner suppression: suppression only stops this process from *sending*
+/// banners, and only banners actually sent can fire actions. The callback looks
+/// `WORKER_TX` up when it runs, so it is armed before the worker exists.
+fn register_banner_actions(
+    show_requested: Arc<AtomicBool>,
+    open_thread: Arc<std::sync::Mutex<Option<String>>>,
+) {
+    crate::os_notify::set_banner_action_callback(move |action| {
+        use crate::os_notify::BannerAction;
+        let call_command = banner_call_command(&action);
+        match action {
+            BannerAction::Reply { thread_id } => {
+                *open_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread_id);
+                show_requested.store(true, Ordering::Release);
+            }
+            BannerAction::AnswerCall { .. } | BannerAction::RejectCall { .. } => {
+                stop_ringing();
+                if let (Some(tx), Some(command)) = (super::WORKER_TX.get(), call_command) {
+                    let _ = tx.send(command);
+                }
+            }
+        }
+    });
+}
+
+/// The worker command a daemon-side call banner action executes.
+///
+/// Answer starts voice-only (`cam_start_off`) because the daemon has no camera
+/// to probe. Reject reuses the in-app decline command for a ringing call
+/// (`AnswerCall { accept: false }`), which is what the call engine expects
+/// before the call is established; `EndCall` is for hanging up an established
+/// call, which a ringing banner never represents.
+fn banner_call_command(action: &crate::os_notify::BannerAction) -> Option<super::WorkerCmd> {
+    use crate::os_notify::BannerAction;
+    match action {
+        BannerAction::AnswerCall { .. } => Some(super::WorkerCmd::AnswerCall {
+            accept: true,
+            cam_start_off: true,
+        }),
+        BannerAction::RejectCall { .. } => Some(super::WorkerCmd::AnswerCall {
+            accept: false,
+            cam_start_off: false,
+        }),
+        BannerAction::Reply { .. } => None,
+    }
+}
+
 /// Generation of the call ring: a new ring invalidates the previous one.
 static RING_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -325,6 +383,8 @@ impl Notifier {
             | GuiEvent::SyncThreadsUpdated { threads, .. }
             | GuiEvent::StartupThreadsLoaded { threads, .. } => self.on_snapshot(threads),
             GuiEvent::IncomingCall {
+                call_id,
+                caller_id,
                 caller_name,
                 is_video,
                 ..
@@ -337,9 +397,11 @@ impl Notifier {
                     }
                     let is_video = *is_video;
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
-                    crate::os_notify::notify(
+                    crate::os_notify::notify_call_tagged(
                         &format!("Cuộc {kind} đến từ {caller_name}"),
                         &format!("Mở ctdozlite để trả lời cuộc {kind}."),
+                        *call_id,
+                        caller_id,
                     );
                 }
             }
@@ -420,5 +482,39 @@ impl Notifier {
             }
             crate::os_notify::notify_chat_batch_tagged(&banners);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os_notify::BannerAction;
+
+    #[test]
+    fn banner_call_actions_map_to_daemon_worker_commands() {
+        match banner_call_command(&BannerAction::AnswerCall {
+            call_id: 7,
+            caller_id: "42".to_owned(),
+        }) {
+            Some(crate::gui::WorkerCmd::AnswerCall {
+                accept: true,
+                cam_start_off: true,
+            }) => {}
+            _ => panic!("answer must map to AnswerCall{{accept:true, cam_start_off:true}}"),
+        }
+        match banner_call_command(&BannerAction::RejectCall {
+            call_id: 7,
+            caller_id: "42".to_owned(),
+        }) {
+            Some(crate::gui::WorkerCmd::AnswerCall {
+                accept: false,
+                cam_start_off: false,
+            }) => {}
+            _ => panic!("reject must map to AnswerCall{{accept:false, cam_start_off:false}}"),
+        }
+        assert!(banner_call_command(&BannerAction::Reply {
+            thread_id: "42".to_owned()
+        })
+        .is_none());
     }
 }

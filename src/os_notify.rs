@@ -60,12 +60,24 @@ static OPEN_REQUESTED:
     std::sync::Mutex<Option<std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
-/// Notification ids carrying the default "open" action, oldest first.
+/// What a sent banner was tagged with, handed back when an action fires.
+///
+/// The thread id travels with the banner's notification id (the association
+/// the default click already used); a call banner additionally carries its
+/// server call id and caller id so answer/reject reach the ringing call.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BannerClick {
+    thread: Option<String>,
+    call: Option<(i64, String)>,
+}
+
+/// Notification ids carrying banner actions, oldest first.
 ///
 /// Bounded: an id that is never clicked must not accumulate for the life of
 /// the process.
 #[cfg(target_os = "linux")]
-static CLICKABLE_IDS: std::sync::Mutex<std::collections::VecDeque<(u32, Option<String>)>> =
+static CLICKABLE_IDS: std::sync::Mutex<std::collections::VecDeque<(u32, BannerClick)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 /// Most notification ids remembered at once.
@@ -80,11 +92,119 @@ const MAX_CLICKABLE_IDS: usize = 32;
 #[cfg(target_os = "linux")]
 static ARMED_CONNECTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// A non-default banner action the user invoked, carrying the ids its banner
+/// was tagged with.
+///
+/// Dispatched to the process that sent the banner (the daemon in the
+/// two-process architecture), never to a remote GUI viewer: the D-Bus signal
+/// is unicast to the sender's connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum BannerAction {
+    /// "Trả lời" on a message banner: open the GUI on `thread_id` with the
+    /// composer focused.
+    ///
+    /// GNOME has no inline reply field, so this deliberately routes through
+    /// the normal show/open path instead of fabricating one.
+    Reply {
+        /// Conversation the banner was about.
+        thread_id: String,
+    },
+    /// "Nghe máy" on a call banner.
+    AnswerCall {
+        /// Server call id the banner was tagged with.
+        call_id: i64,
+        /// Caller/conversation id the banner was tagged with.
+        caller_id: String,
+    },
+    /// "Từ chối" on a call banner.
+    RejectCall {
+        /// Server call id the banner was tagged with.
+        call_id: i64,
+        /// Caller/conversation id the banner was tagged with.
+        caller_id: String,
+    },
+}
+
+/// Callback stored by [`set_banner_action_callback`].
+#[cfg(target_os = "linux")]
+type BannerActionCallback = std::sync::Arc<dyn Fn(BannerAction) + Send + Sync>;
+
+/// Receives [`BannerAction`]s on Linux; empty on other platforms.
+#[cfg(target_os = "linux")]
+static BANNER_ACTION_REQUESTED: std::sync::Mutex<Option<BannerActionCallback>> =
+    std::sync::Mutex::new(None);
+
+/// Thread whose composer must focus once it is the selected conversation.
+///
+/// Process-local: it serves the standalone GUI, where the action listener and
+/// the window share a process. In two-process mode the daemon owns the
+/// listener, so the GUI focuses the composer through the window-arrival latch
+/// in `gui::modals` instead.
+static BANNER_REPLY_FOCUS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Ask that the composer be focused once `thread_id` is the selected thread.
+pub fn request_banner_reply_focus(thread_id: String) {
+    *BANNER_REPLY_FOCUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread_id);
+}
+
+/// The thread waiting for composer focus, if any.
+pub fn banner_reply_focus_pending() -> Option<String> {
+    BANNER_REPLY_FOCUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Clear the pending composer-focus request after the GUI applied it.
+pub fn clear_banner_reply_focus() {
+    *BANNER_REPLY_FOCUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Register what a non-default banner action does (reply / answer / reject).
+///
+/// Registration is intentionally NOT gated on [`os_banners_suppressed`]: that
+/// flag only stops this process from *sending* banners and playing its chime.
+/// The process that owns banners must always be able to arm action handling,
+/// and the listener dispatch never consults the flag either, so actions on
+/// already-displayed banners keep working even if suppression is toggled
+/// afterwards. Suppression gates sending, never receiving.
+pub fn set_banner_action_callback(callback: impl Fn(BannerAction) + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    {
+        *BANNER_ACTION_REQUESTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::new(callback));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = callback;
+}
+
+/// Action key/label pairs for a Linux banner: always the default open, plus
+/// "Trả lời" for a thread-tagged message banner, plus answer/reject for a
+/// call-tagged banner.
+///
+/// Pure so it is unit-testable without a session bus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn notification_action_list(has_thread: bool, has_call: bool) -> Vec<&'static str> {
+    let mut actions = vec!["default", "Mở ctdozlite"];
+    if has_call {
+        actions.extend(["answer_call", "Nghe máy", "reject_call", "Từ chối"]);
+    } else if has_thread {
+        actions.extend(["reply", "Trả lời"]);
+    }
+    actions
+}
+
 /// Register what activating a notification does (opening the app, optionally on
 /// the conversation the banner was about).
 ///
-/// On GNOME a notification has no action buttons, only a default click, so
-/// that is the one action.
+/// Like [`set_banner_action_callback`], registration is never gated on banner
+/// suppression: suppression stops sending, not receiving clicks.
 pub fn set_open_callback(callback: impl Fn(Option<String>) + Send + Sync + 'static) {
     #[cfg(target_os = "linux")]
     {
@@ -159,24 +279,62 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
                         else {
                             continue;
                         };
-                        if action != "default" {
+                        let click = {
+                            let ids = CLICKABLE_IDS
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            ids.iter()
+                                .find(|(known, _)| *known == id)
+                                .map(|(_, click)| click.clone())
+                        };
+                        let Some(click) = click else {
                             continue;
-                        }
-                        let tag = {
+                        };
+                        let Some(outcome) = click_outcome(&action, &click) else {
+                            continue;
+                        };
+                        {
                             let mut ids = CLICKABLE_IDS
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            match ids.iter().position(|(known, _)| *known == id) {
-                                Some(index) => ids.remove(index).and_then(|(_, tag)| tag),
-                                None => continue,
+                            if let Some(index) = ids.iter().position(|(known, _)| *known == id) {
+                                ids.remove(index);
                             }
-                        };
-                        let callback = OPEN_REQUESTED
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone();
-                        if let Some(callback) = callback {
-                            callback(tag);
+                        }
+                        match outcome {
+                            ClickOutcome::Open(tag) => {
+                                let callback = OPEN_REQUESTED
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                if let Some(callback) = callback {
+                                    callback(tag);
+                                }
+                            }
+                            ClickOutcome::Act(action) => {
+                                let reply_thread = match &action {
+                                    BannerAction::Reply { thread_id } => Some(thread_id.clone()),
+                                    _ => None,
+                                };
+                                if let Some(thread_id) = &reply_thread {
+                                    request_banner_reply_focus(thread_id.clone());
+                                }
+                                let callback = BANNER_ACTION_REQUESTED
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                if let Some(callback) = callback {
+                                    callback(action);
+                                } else if let Some(thread_id) = reply_thread {
+                                    let open = OPEN_REQUESTED
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .clone();
+                                    if let Some(open) = open {
+                                        open(Some(thread_id));
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -184,6 +342,45 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
         if let Err(err) = spawned {
             crate::logger::log_error("os_notify::action_listener", &err.to_string());
         }
+    }
+}
+
+/// What an invoked action key does, resolved against the banner's tag.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClickOutcome {
+    /// The default action: open the app, optionally on a conversation.
+    Open(Option<String>),
+    /// A non-default action (reply / answer / reject).
+    Act(BannerAction),
+}
+
+/// Map a D-Bus action key to what it invokes.
+///
+/// `None` means the key is not one this banner attached, so the caller must
+/// ignore it and keep the banner's entry. An action whose required tag is
+/// missing is also ignored rather than guessed at.
+#[cfg(target_os = "linux")]
+fn click_outcome(action: &str, click: &BannerClick) -> Option<ClickOutcome> {
+    match action {
+        "default" | "open" => Some(ClickOutcome::Open(click.thread.clone())),
+        "reply" => click
+            .thread
+            .clone()
+            .map(|thread_id| ClickOutcome::Act(BannerAction::Reply { thread_id })),
+        "answer_call" => click.call.clone().map(|(call_id, caller_id)| {
+            ClickOutcome::Act(BannerAction::AnswerCall {
+                call_id,
+                caller_id,
+            })
+        }),
+        "reject_call" => click.call.clone().map(|(call_id, caller_id)| {
+            ClickOutcome::Act(BannerAction::RejectCall {
+                call_id,
+                caller_id,
+            })
+        }),
+        _ => None,
     }
 }
 
@@ -366,6 +563,9 @@ struct Banner {
     icon: String,
     /// Conversation this banner is about, handed back when it is activated.
     tag: Option<String>,
+    /// Ringing call this banner is about: `(call_id, caller_id)`. Carries the
+    /// answer/reject actions; `None` for plain message banners.
+    call: Option<(i64, String)>,
 }
 
 /// Banners are sent from this process over D-Bus, not through `notify-send`.
@@ -532,8 +732,6 @@ fn send_banner(
     let entry = Value::Str(Str::from(desktop_entry()));
     let mut hints: HashMap<&str, &Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", &entry);
-    // A default action makes the banner clickable (GNOME shows no buttons,
-    // only the click). Its id is remembered so ActionInvoked can be matched.
     let reply = conn.call_method(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
@@ -545,7 +743,7 @@ fn send_banner(
             banner.icon.as_str(),
             banner.title.as_str(),
             banner.body.as_str(),
-            vec!["default", "Mở ctdozlite"],
+            notification_action_list(banner.tag.is_some(), banner.call.is_some()),
             hints,
             -1i32,
         ),
@@ -559,16 +757,23 @@ fn send_banner(
     while ids.len() >= MAX_CLICKABLE_IDS {
         ids.pop_front();
     }
-    ids.push_back((id, banner.tag.clone()));
+    ids.push_back((
+        id,
+        BannerClick {
+            thread: banner.tag.clone(),
+            call: banner.call.clone(),
+        },
+    ));
     Ok(())
 }
 
 #[allow(unused_variables)]
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) {
-    dispatch_tagged(title, body, linux_icon, mac_sound, None);
+    dispatch_tagged(title, body, linux_icon, mac_sound, None, None);
 }
 
-/// [`dispatch`], remembering `tag` (a conversation id) for the click handler.
+/// [`dispatch`], remembering `tag` (a conversation id) for the click handler
+/// and `call` (`(call_id, caller_id)`) for answer/reject actions.
 #[allow(unused_variables)]
 fn dispatch_tagged(
     title: &str,
@@ -576,6 +781,7 @@ fn dispatch_tagged(
     linux_icon: &str,
     mac_sound: Option<&str>,
     tag: Option<String>,
+    call: Option<(i64, String)>,
 ) {
     let title = compact_text(title, 80);
     let body = compact_text(body, 240);
@@ -615,6 +821,7 @@ fn dispatch_tagged(
             body: body.clone(),
             icon: linux_icon.to_owned(),
             tag,
+            call,
         });
     }
 
@@ -656,7 +863,7 @@ fn dispatch_tagged(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (title, body, linux_icon, mac_sound);
+        let _ = (title, body, linux_icon, mac_sound, tag, call);
     }
 }
 
@@ -727,7 +934,7 @@ pub fn notify_chat_batch_tagged(banners: &[(String, String, Option<String>)]) {
         return;
     }
     for (title, body, tag) in banners.iter().take(3) {
-        dispatch_tagged(title, body, "dialog-information", None, tag.clone());
+        dispatch_tagged(title, body, "dialog-information", None, tag.clone(), None);
     }
     if banners.len() > 3 {
         notify(
@@ -735,6 +942,26 @@ pub fn notify_chat_batch_tagged(banners: &[(String, String, Option<String>)]) {
             &format!("… và {} hội thoại khác có tin nhắn mới", banners.len() - 3),
         );
     }
+}
+
+/// Post an incoming-call banner tagged with its call and caller ids.
+///
+/// On Linux the banner carries "Nghe máy"/"Từ chối" actions in addition to the
+/// default open; invoking one dispatches [`BannerAction::AnswerCall`] /
+/// [`BannerAction::RejectCall`] to the banner-owning process (the daemon in
+/// two-process mode), which executes the call command itself. On macOS the
+/// `osascript` path has no actions (see `native_notifications.rs` for the
+/// helper capability gate) and on Windows the PowerShell balloon has no click
+/// callback, so there the banner is informational only - no action is faked.
+pub fn notify_call_tagged(title: &str, body: &str, call_id: i64, caller_id: &str) {
+    dispatch_tagged(
+        title,
+        body,
+        "dialog-information",
+        None,
+        Some(caller_id.to_owned()),
+        Some((call_id, caller_id.to_owned())),
+    );
 }
 
 /// Banner body for a reaction on one of my own messages.
@@ -842,5 +1069,93 @@ mod tests {
         assert!(os_banners_suppressed());
         set_os_banners_suppressed(false);
         assert!(!os_banners_suppressed());
+    }
+
+    #[test]
+    fn notification_action_list_by_tag_kind() {
+        assert_eq!(
+            notification_action_list(false, false),
+            ["default", "Mở ctdozlite"]
+        );
+        assert_eq!(
+            notification_action_list(true, false),
+            ["default", "Mở ctdozlite", "reply", "Trả lời"]
+        );
+        assert_eq!(
+            notification_action_list(false, true),
+            [
+                "default",
+                "Mở ctdozlite",
+                "answer_call",
+                "Nghe máy",
+                "reject_call",
+                "Từ chối"
+            ]
+        );
+        // A call banner never offers the message-reply action.
+        assert_eq!(
+            notification_action_list(true, true),
+            notification_action_list(false, true)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn click_outcome_routes_actions_to_their_tag() {
+        let message = BannerClick {
+            thread: Some("t-1".to_owned()),
+            call: None,
+        };
+        assert_eq!(
+            click_outcome("default", &message),
+            Some(ClickOutcome::Open(Some("t-1".to_owned())))
+        );
+        assert_eq!(
+            click_outcome("reply", &message),
+            Some(ClickOutcome::Act(BannerAction::Reply {
+                thread_id: "t-1".to_owned()
+            }))
+        );
+        assert_eq!(click_outcome("answer_call", &message), None);
+        assert_eq!(click_outcome("unknown", &message), None);
+        let call = BannerClick {
+            thread: Some("caller".to_owned()),
+            call: Some((9, "caller".to_owned())),
+        };
+        assert_eq!(
+            click_outcome("answer_call", &call),
+            Some(ClickOutcome::Act(BannerAction::AnswerCall {
+                call_id: 9,
+                caller_id: "caller".to_owned()
+            }))
+        );
+        assert_eq!(
+            click_outcome("reject_call", &call),
+            Some(ClickOutcome::Act(BannerAction::RejectCall {
+                call_id: 9,
+                caller_id: "caller".to_owned()
+            }))
+        );
+        let untagged = BannerClick {
+            thread: None,
+            call: None,
+        };
+        assert_eq!(
+            click_outcome("default", &untagged),
+            Some(ClickOutcome::Open(None))
+        );
+        assert_eq!(click_outcome("reply", &untagged), None);
+    }
+
+    #[test]
+    fn banner_reply_focus_round_trips() {
+        // NOTE: like the suppression test above, this is the only test
+        // touching `BANNER_REPLY_FOCUS`; it restores the empty state.
+        clear_banner_reply_focus();
+        assert_eq!(banner_reply_focus_pending(), None);
+        request_banner_reply_focus("thread-42".to_owned());
+        assert_eq!(banner_reply_focus_pending().as_deref(), Some("thread-42"));
+        clear_banner_reply_focus();
+        assert_eq!(banner_reply_focus_pending(), None);
     }
 }

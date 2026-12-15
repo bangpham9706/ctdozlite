@@ -34,6 +34,14 @@ struct Callbacks {
     main_window: HWND,
     taskbar_created: u32,
     action: Cell<Option<Action>>,
+    /// Thread the balloon currently shown is tagged with, if any.
+    ///
+    /// A Windows balloon has exactly one clickable action (the balloon
+    /// itself), so the tag lives beside it instead of inside `Action`: the
+    /// window proc reads it when the click arrives, asks for that
+    /// conversation's composer focus and opens it. `Cell` like `action`: the
+    /// window proc and the GUI thread are the only, serialized, users.
+    balloon_thread: Cell<Option<String>>,
 }
 
 /// Owns the icon and the hidden window that receives its callbacks.
@@ -44,6 +52,9 @@ pub(super) struct Tray {
     parked_window: ParkedWindow,
     parked_since_ms: i64,
     message_alerts: super::TrayMessageAlerts,
+    /// Thread of the newest eligible message alert, attached to the next
+    /// balloon so a click can open it.
+    alert_thread: Cell<Option<String>>,
 }
 
 /// The main window stays iconic for repaint events, with an empty region to hide its minimized bar.
@@ -165,6 +176,7 @@ impl Tray {
                 main_window: parked_window.hwnd,
                 taskbar_created,
                 action: Cell::new(None),
+                balloon_thread: Cell::new(None),
             });
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -192,6 +204,7 @@ impl Tray {
                 parked_window,
                 parked_since_ms: crate::clock::normalize_ts_ms(crate::login::unix_now()),
                 message_alerts: Default::default(),
+                alert_thread: Cell::new(None),
             };
             if tray.register() {
                 tray.parked_window.park()?;
@@ -211,6 +224,10 @@ impl Tray {
     }
 
     /// Record eligible live delivery separately from the unread and message stores.
+    ///
+    /// A new alert also tags the next balloon with its conversation, so
+    /// clicking that balloon can open the thread (Windows offers no per-button
+    /// balloon actions).
     pub(super) fn record_message_alerts(
         &mut self,
         account: &str,
@@ -218,8 +235,13 @@ impl Tray {
         messages: &[super::ChatMessage],
         seen: &str,
     ) -> bool {
-        self.message_alerts
-            .record(account, thread, messages, seen, self.parked_since_ms)
+        let alert = self
+            .message_alerts
+            .record(account, thread, messages, seen, self.parked_since_ms);
+        if alert {
+            self.alert_thread.set(Some(thread.to_owned()));
+        }
+        alert
     }
 
     /// Reinstall the icon after Explorer has discarded its notification area.
@@ -252,8 +274,22 @@ impl Tray {
         self.callbacks.action.take()
     }
 
-    /// Ask Windows to show a private message alert under the tray icon.
+    /// Ask Windows to show a private message alert under the tray icon,
+    /// opening the alerting conversation when the balloon is clicked.
     pub(super) fn notify(&self, body: &str) -> bool {
+        let thread = self.alert_thread.take();
+        self.notify_tagged(body, thread.as_deref())
+    }
+
+    /// [`Tray::notify`] with an explicit conversation tag.
+    ///
+    /// An empty/`"0"` id names no thread and degrades to a plain balloon.
+    pub(super) fn notify_tagged(&self, body: &str, thread: Option<&str>) -> bool {
+        let thread = thread
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "0")
+            .map(str::to_owned);
+        self.callbacks.balloon_thread.set(thread);
         let mut data = icon_data(self.hwnd);
         data.uFlags = NIF_INFO;
         data.szInfoTitle = wide_text("ctdozlite");
@@ -314,9 +350,19 @@ unsafe extern "system" fn window_proc(
             } else if message == TRAY_MESSAGE {
                 let event = (lparam as u32) & 0xffff;
                 match event {
-                    WM_LBUTTONUP | NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => {
+                    NIN_BALLOONUSERCLICK => {
+                        if let Some(thread) = callbacks.balloon_thread.take() {
+                            callbacks.ctx.memory_mut(|memory| {
+                                memory.request_focus(egui::Id::new((
+                                    "chat_composer_input",
+                                    thread.clone(),
+                                )))
+                            });
+                            super::request_open_thread(thread);
+                        }
                         Some(Action::Open)
                     }
+                    WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => Some(Action::Open),
                     WM_CONTEXTMENU => {
                         let ptr = callbacks as *const Callbacks;
                         Rc::increment_strong_count(ptr);
