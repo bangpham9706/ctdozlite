@@ -177,7 +177,12 @@ pub async fn run_cycle(
     thread_id: &str,
     seen: &mut HashSet<String>,
     can_send: bool,
+    data_scope: &crate::scheduler::ScheduledDispatchScope,
 ) -> Result<AgentDecision> {
+    anyhow::ensure!(
+        data_scope.matches_session(session),
+        "account data changed before agent cycle"
+    );
     // 1. Fresh messages since last cycle (track outgoing for operator gate).
     let fresh: Vec<(String, String, String, bool)> = threads
         .iter()
@@ -233,6 +238,9 @@ pub async fn run_cycle(
 
     let prompt = build_agent_prompt(&gctx, &fresh_texts, &scripts);
     let raw = llm_ask(AGENT_SYSTEM, &prompt).await;
+    if !data_scope.is_current_data() {
+        anyhow::bail!("account data changed while agent cycle was running");
+    }
     let mut decision = if raw.trim().is_empty() {
         let mut d = rule_fallback(&fresh_texts);
         d.reason = format!("{} (llm unreachable)", d.reason);
@@ -281,14 +289,20 @@ pub async fn run_cycle(
             if dry {
                 trace(db_path, thread_id, "agent", &format!("[dry-run] note (not saved): {}", short(&decision.arg)))?;
             } else {
-                let mut st = crate::store::MessageStore::open(db_path)?;
-                let prev = st.get_group_note(thread_id);
-                let merged = if prev.trim().is_empty() {
-                    decision.arg.clone()
-                } else {
-                    format!("{prev}\n---\n{}", decision.arg)
-                };
-                st.set_group_note(thread_id, &merged, chrono::Local::now().timestamp())?;
+                let saved = crate::thread_script::with_current_data_scope(data_scope, || {
+                    let mut st = crate::store::MessageStore::open(db_path)?;
+                    let prev = st.get_group_note(thread_id);
+                    let merged = if prev.trim().is_empty() {
+                        decision.arg.clone()
+                    } else {
+                        format!("{prev}\n---\n{}", decision.arg)
+                    };
+                    st.set_group_note(thread_id, &merged, chrono::Local::now().timestamp())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("account data changed while agent cycle was queued")
+                })?;
+                saved?;
                 trace(db_path, thread_id, "agent", &format!("noted: {}", short(&decision.arg)))?;
             }
         }
@@ -297,14 +311,22 @@ pub async fn run_cycle(
         }
         "script" if !decision.arg.trim().is_empty() => {
             let name = decision.arg.lines().next().unwrap_or("").trim().to_string();
-            let st = crate::store::MessageStore::open(db_path)?;
-            let scripts = st.list_thread_scripts(thread_id);
+            let scripts = crate::thread_script::with_current_data_scope(data_scope, || {
+                crate::store::MessageStore::open(db_path).map(|st| st.list_thread_scripts(thread_id))
+            })
+            .ok_or_else(|| anyhow::anyhow!("account data changed while script was queued"))??;
             if let Some(s) = scripts.iter().find(|s| s.name == name && s.enabled) {
                 let ev = crate::thread_script::ScriptEvent::message(
                     &fresh_texts.join("\n"),
                     "agent",
                 );
-                match crate::thread_script::run_script(db_path, threads, thread_id, s, &ev) {
+                let script_result = crate::thread_script::with_current_data_scope(data_scope, || {
+                    crate::thread_script::run_script(db_path, threads, thread_id, s, &ev)
+                })
+                .unwrap_or_else(|| {
+                    Err(anyhow::anyhow!("account data changed while script was queued"))
+                });
+                match script_result {
                     Ok(out) => {
                         let mut msg = format!("script '{name}' ok");
                         if !out.output.is_empty() {
@@ -364,8 +386,23 @@ pub async fn run_agent_loop(
 ) -> Result<()> {
     println!(
         "🤖 agent start thread={thread_id} poll={poll_secs}s {}",
-        if can_send { "[SEND ENABLED]" } else { "[dry-run]" }
+        if can_send {
+            "[SEND ENABLED]"
+        } else {
+            "[dry-run]"
+        }
     );
+    let session_uin = session
+        .login
+        .as_ref()
+        .map(|l| l.uin.clone())
+        .unwrap_or_default();
+    if crate::account_manager::is_safe_uin(&session_uin)
+        && crate::account_manager::active_uin() != session_uin
+    {
+        crate::account_manager::set_active_uin(&session_uin);
+    }
+    let data_scope = crate::scheduler::ScheduledDispatchScope::capture();
     let mut threads = crate::chat::load_threads_cache();
     crate::store::load_history_into_threads(&db_path, &mut threads, 50);
     let mut state = crate::chat::PollState::default();
@@ -376,9 +413,13 @@ pub async fn run_agent_loop(
         }
     }
     loop {
+        anyhow::ensure!(
+            data_scope.matches_session(&session),
+            "account data changed; restart agent with fresh context"
+        );
         let mut st = state.clone();
         let mut th = threads.clone();
-        match crate::chat::poll_new_messages(&session, &mut st, &mut th).await {
+        match crate::chat::poll_agent_messages(&session, &mut st, &mut th, &data_scope).await {
             Ok(()) => {
                 state = st;
                 let before: HashSet<String> = threads
@@ -395,7 +436,7 @@ pub async fn run_agent_loop(
                         .map(|m| m.id.clone())
                         .collect();
                     if !fresh_ids.is_empty() {
-                        match run_cycle(&session, &db_path, &threads, &thread_id, &mut seen, can_send).await {
+                        match run_cycle(&session, &db_path, &threads, &thread_id, &mut seen, can_send, &data_scope).await {
                             Ok(d) => println!("[agent] decision: {} — {}", d.action, d.reason),
                             Err(e) => eprintln!("[agent] cycle error: {e}"),
                         }
@@ -403,7 +444,12 @@ pub async fn run_agent_loop(
                     }
                 }
             }
-            Err(e) => eprintln!("[agent] poll error: {e}"),
+            Err(e) => {
+                if !data_scope.is_current_data() {
+                    return Err(e);
+                }
+                eprintln!("[agent] poll error: {e}");
+            }
         }
         tokio::time::sleep(Duration::from_secs(poll_secs.max(5))).await;
     }

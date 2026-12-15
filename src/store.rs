@@ -3832,6 +3832,11 @@ impl MessageStore {
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
+                let mut stored_delivery = if sm.is_outgoing {
+                    crate::message_model::DeliveryState::ServerAccepted
+                } else {
+                    crate::message_model::DeliveryState::Unknown
+                };
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -3901,6 +3906,14 @@ impl MessageStore {
                         continue;
                     }
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
+                        if sm.is_outgoing {
+                            if let Some(delivery) = val
+                                .get("local_delivery")
+                                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                            {
+                                stored_delivery = delivery;
+                            }
+                        }
                         backup_wire = val.get("backup_wire").cloned();
                         sticker_id = val
                             .get("stickerId")
@@ -4098,11 +4111,7 @@ impl MessageStore {
                     time,
                     is_outgoing: sm.is_outgoing,
                     ts: sm.ts,
-                    delivery: if sm.is_outgoing {
-                        crate::message_model::DeliveryState::ServerAccepted
-                    } else {
-                        crate::message_model::DeliveryState::Unknown
-                    },
+                    delivery: stored_delivery,
                     kind: final_kind,
                     sticker_id,
                     sticker_cate_id,
@@ -4267,6 +4276,7 @@ impl MessageStore {
                     if existing.media_group.is_none() {
                         existing.media_group = cm.media_group;
                     }
+                    existing.delivery = existing.delivery.merge(cm.delivery);
                     hydration_index.relocate(&keys_before, &HydrationKeys::of(existing), row);
                 } else {
                     hydration_index.insert(&HydrationKeys::of(&cm), t.messages.len());
@@ -4340,6 +4350,9 @@ impl From<&ChatMessage> for StoredMessage {
                 _ => "chat.text".to_string(),
             }
         };
+        if m.is_outgoing && m.delivery != crate::message_model::DeliveryState::Unknown {
+            meta.insert("local_delivery".into(), serde_json::json!(m.delivery));
+        }
         if !m.client_message_id.trim().is_empty() && m.client_message_id != "0" {
             meta.insert("cli_msg_id".into(), serde_json::json!(m.client_message_id.trim()));
         }
