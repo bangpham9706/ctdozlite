@@ -76,8 +76,6 @@ pub fn set_change_callback(callback: Box<dyn Fn() + Send + Sync>) {
 
 #[cfg(any(target_os = "linux", test))]
 fn notify_change() {
-    // Copy the `Arc` out and drop the guard first: the callback takes egui's own
-    // locks, and holding ours across it would invite a deadlock.
     let callback = ON_CHANGE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -130,9 +128,6 @@ fn ensure_linux_watcher() {
         // real preference lands, so nothing blocks the UI.
         std::thread::spawn(|| {
             while !STOP.load(Ordering::Relaxed) {
-                // A failed read must not erase a known preference: storing
-                // "unknown" would wake the UI and flip a light desktop to the
-                // dark fallback for a second.
                 if let Some(dark) = query_linux_os_dark_mode() {
                     apply_detected_os_preference(Some(dark));
                 }
@@ -182,8 +177,6 @@ pub fn linux_dark_mode_from_gsettings_values(
     match scheme.as_str() {
         "prefer-dark" => Some(true),
         "prefer-light" => Some(false),
-        // "default" and "" mean "no preference"; an unrecognised value is
-        // treated the same way rather than discarding a decisive gtk-theme.
         _ => match gtk_theme.map(normalize_gsettings_value) {
             Some(theme) if !theme.is_empty() => Some(gtk_theme_name_is_dark(&theme)),
             _ => None,
@@ -264,7 +257,6 @@ pub fn linux_dark_mode_from_sources(
         return Some(gtk_theme_name_is_dark(theme));
     }
     let color_scheme = get("color-scheme");
-    // Only fetch gtk-theme when color-scheme does not already decide the value.
     let needs_gtk_theme = !matches!(
         color_scheme
             .as_deref()

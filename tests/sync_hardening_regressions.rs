@@ -72,18 +72,18 @@ fn restart_history_trims_stale_block_to_contiguous_newest_window() {
     for i in 1..=1500_i64 {
         let id = format!("{}", 10_000 + i);
         store
-            .upsert_message(&sample_stored_msg("g1", &id, &id, BASE_TS + i * 1000))
+            .upsert_message(&sample_stored_msg("1", &id, &id, BASE_TS + i * 1000))
             .unwrap();
     }
     let mut held = Thread {
-        id: "g1".into(),
+        id: "1".into(),
         is_group: true,
         messages: (1..=20).chain(1451..=1500).map(window_row).collect(),
         ..Default::default()
     };
     let load_limit = compute_local_db_window(held.messages.len(), 0);
     let mut loaded = Thread {
-        id: "g1".into(),
+        id: "1".into(),
         is_group: true,
         ..Default::default()
     };
@@ -108,7 +108,7 @@ fn restart_history_short_read_has_no_window_edge_and_keeps_held_rows() {
     for i in 1..=100_i64 {
         let id = format!("{}", 10_000 + i);
         store
-            .upsert_message(&sample_stored_msg("g1", &id, &id, BASE_TS + i * 1000))
+            .upsert_message(&sample_stored_msg("1", &id, &id, BASE_TS + i * 1000))
             .unwrap();
     }
     // Stale block older than every stored row.
@@ -120,7 +120,7 @@ fn restart_history_short_read_has_no_window_edge_and_keeps_held_rows() {
         })
         .collect();
     let mut held = Thread {
-        id: "g1".into(),
+        id: "1".into(),
         is_group: true,
         messages: stale
             .into_iter()
@@ -130,7 +130,7 @@ fn restart_history_short_read_has_no_window_edge_and_keeps_held_rows() {
     };
     let load_limit = compute_local_db_window(held.messages.len(), 0);
     let mut loaded = Thread {
-        id: "g1".into(),
+        id: "1".into(),
         is_group: true,
         ..Default::default()
     };

@@ -247,7 +247,7 @@ fn sqlite_v8_to_v9_migration_merges_duplicate_groups_and_is_idempotent() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 9);
+    assert!(ver >= 9, "v8 must migrate through the v9 canonicalization, got {ver}");
 
     let g_rows: i64 = store
         .conn

@@ -949,6 +949,14 @@ fn profile_cover_url(prof: &crate::feed::SocialUserProfile) -> Option<&str> {
     Some(cover)
 }
 
+/// One contact as the Contacts page renders it.
+struct ContactRow<'a> {
+    tid: &'a str,
+    name: &'a str,
+    avatar: Option<&'a str>,
+    is_group: bool,
+}
+
 impl ZaloGuiApp {
     pub(super) fn render_profile_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.profile_menu_open {
@@ -15538,10 +15546,12 @@ impl ZaloGuiApp {
                                                     self.render_contact_row(
                                                         ui,
                                                         pal,
-                                                        &tid,
-                                                        &tname,
-                                                        tava.as_deref(),
-                                                        is_grp,
+                                                        ContactRow {
+                                                            tid: &tid,
+                                                            name: &tname,
+                                                            avatar: tava.as_deref(),
+                                                            is_group: is_grp,
+                                                        },
                                                         &mut open_thread_id,
                                                     );
                                                 }
@@ -15609,10 +15619,12 @@ impl ZaloGuiApp {
                                                             self.render_contact_row(
                                                                 ui,
                                                                 pal,
-                                                                &tid,
-                                                                &tname,
-                                                                tava.as_deref(),
-                                                                false,
+                                                                ContactRow {
+                                                                    tid: &tid,
+                                                                    name: &tname,
+                                                                    avatar: tava.as_deref(),
+                                                                    is_group: false,
+                                                                },
                                                                 &mut open_thread_id,
                                                             );
                                                         }
@@ -15721,17 +15733,19 @@ impl ZaloGuiApp {
 
     /// One Contacts-page row. The more-actions menu only offers actions that really run
     /// for this contact kind (open the conversation, copy the id) - no painted dead items.
-    #[allow(clippy::too_many_arguments)]
     fn render_contact_row(
         &mut self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
-        tid: &str,
-        tname: &str,
-        tava: Option<&str>,
-        is_grp: bool,
+        contact: ContactRow<'_>,
         open_thread_id: &mut Option<(String, bool)>,
     ) {
+        let ContactRow {
+            tid,
+            name: tname,
+            avatar: tava,
+            is_group: is_grp,
+        } = contact;
         let row_w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 60.0), Sense::click());
         if resp.hovered() {

@@ -16181,6 +16181,13 @@ mod thread_list_index_tests {
             if t.id.is_empty() || t.id == "0" {
                 continue;
             }
+            if t.is_group {
+                let cid = canonical_group_id(&t.id);
+                if cid.is_empty() {
+                    continue;
+                }
+                t.id = cid;
+            }
             t.messages.retain(|m| m.text != "sendBubbleMessage");
             if let Some(newest) = t.messages.last() {
                 if !newest.text.is_empty()
@@ -16195,7 +16202,7 @@ mod thread_list_index_tests {
                     return true;
                 }
                 if let Some(auth) = authoritative_ids {
-                    if is_authoritative(auth, e) && is_authoritative(auth, t) {
+                    if is_authoritative(auth, e) && is_authoritative(auth, &t) {
                         return false;
                     }
                 }

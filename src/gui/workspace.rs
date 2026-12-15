@@ -5412,10 +5412,12 @@ impl ZaloGuiApp {
                                         let _ = media_history_page(
                                             ui,
                                             media_db_id,
-                                            &self.user_uin,
-                                            d_id,
-                                            MediaTabKind::Photo,
-                                            media_oldest_ts,
+                                            MediaHistoryTarget {
+                                                uin: &self.user_uin,
+                                                thread_id: d_id,
+                                                kind: MediaTabKind::Photo,
+                                                oldest_ram_ts: media_oldest_ts,
+                                            },
                                             pal,
                                             drawer_w,
                                         );
@@ -5623,10 +5625,12 @@ impl ZaloGuiApp {
                                         let _ = media_history_page(
                                             ui,
                                             media_db_id,
-                                            &self.user_uin,
-                                            d_id,
-                                            MediaTabKind::File,
-                                            media_oldest_ts,
+                                            MediaHistoryTarget {
+                                                uin: &self.user_uin,
+                                                thread_id: d_id,
+                                                kind: MediaTabKind::File,
+                                                oldest_ram_ts: media_oldest_ts,
+                                            },
                                             pal,
                                             drawer_w,
                                         );
@@ -5810,10 +5814,12 @@ impl ZaloGuiApp {
                                         let _ = media_history_page(
                                             ui,
                                             media_db_id,
-                                            &self.user_uin,
-                                            d_id,
-                                            MediaTabKind::Link,
-                                            media_oldest_ts,
+                                            MediaHistoryTarget {
+                                                uin: &self.user_uin,
+                                                thread_id: d_id,
+                                                kind: MediaTabKind::Link,
+                                                oldest_ram_ts: media_oldest_ts,
+                                            },
                                             pal,
                                             drawer_w,
                                         );
@@ -11692,19 +11698,23 @@ fn merge_media_items<T>(
     out
 }
 
+/// Conversation and tab context for one media-history page.
+struct MediaHistoryTarget<'a> {
+    uin: &'a str,
+    thread_id: &'a str,
+    kind: MediaTabKind,
+    oldest_ram_ts: i64,
+}
+
 /// Draw one media tab's "Tải thêm từ lịch sử" control and page SQLite on click.
 ///
 /// Returns the stored rows loaded so far for this tab; the caller merges them with the
 /// RAM list. State lives in egui temp data keyed by `state_id`, so no new app field is
 /// needed and the page survives frames until the thread changes.
-#[allow(clippy::too_many_arguments)]
 fn media_history_page(
     ui: &mut egui::Ui,
     state_id: Id,
-    uin: &str,
-    thread_id: &str,
-    kind: MediaTabKind,
-    oldest_ram_ts: i64,
+    target: MediaHistoryTarget<'_>,
     pal: &ThemePalette,
     drawer_w: f32,
 ) -> Vec<crate::store::StoredMessage> {
@@ -11738,8 +11748,8 @@ fn media_history_page(
             .last()
             .map(|sm| sm.ts)
             .filter(|ts| *ts > 0)
-            .unwrap_or(oldest_ram_ts);
-        let mut next = load_media_page(uin, thread_id, kind, cursor, MEDIA_PAGE_SIZE);
+            .unwrap_or(target.oldest_ram_ts);
+        let mut next = load_media_page(target.uin, target.thread_id, target.kind, cursor, MEDIA_PAGE_SIZE);
         let has_more = next.len() >= MEDIA_PAGE_SIZE;
         let mut items = items;
         items.append(&mut next);

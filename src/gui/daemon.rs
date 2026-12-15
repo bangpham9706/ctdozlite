@@ -14,7 +14,7 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long the loop waits between flag checks. Worker events no longer wake
 /// this loop: the IPC bridge consumer thread owns the event channel.
@@ -57,8 +57,6 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let open_thread: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     {
-        // Notification click: end the ring, remember the conversation, ask
-        // for the window.
         let show = show_requested.clone();
         let open_thread = open_thread.clone();
         crate::os_notify::set_open_callback(move |tag| {
@@ -94,10 +92,9 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         let _ = tx.send(super::WorkerCmd::RefreshThreads);
     }
 
-    // Pending show intents with their first-seen time: the newest user request
-    // wins, and one that keeps failing is rotated out (`MAX_SHOW_ATTEMPTS`).
-    let mut probe_intent: Option<(Option<String>, Instant)> = None;
-    let mut latch_intent: Option<(Option<String>, Instant)> = None;
+    let mut intent_seq: u64 = 0;
+    let mut probe_intent: Option<(Option<String>, u64)> = None;
+    let mut latch_intent: Option<(Option<String>, u64)> = None;
     let mut failing: Option<((bool, Option<String>), u32)> = None;
     loop {
         let probe_show = bridge.pending_show();
@@ -109,12 +106,13 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                     .clone(),
             )
         });
-        let now = Instant::now();
         if probe_intent.as_ref().map(|(value, _)| value) != probe_show.as_ref() {
-            probe_intent = probe_show.clone().map(|value| (value, now));
+            intent_seq += 1;
+            probe_intent = probe_show.clone().map(|value| (value, intent_seq));
         }
         if latch_intent.as_ref().map(|(value, _)| value) != latch_show.as_ref() {
-            latch_intent = latch_show.clone().map(|value| (value, now));
+            intent_seq += 1;
+            latch_intent = latch_show.clone().map(|value| (value, intent_seq));
         }
         let from_probe = match (&probe_intent, &latch_intent) {
             (Some((_, probe_seen)), Some((_, latch_seen))) => probe_seen >= latch_seen,
@@ -149,7 +147,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
                 let attempts = match &failing {
                     Some((failed, count)) if *failed == key => count + 1,
                     _ => {
-                        crate::os_notify::notify(
+                        crate::os_notify::notify_background(
                             "ctdozlite",
                             "Không mở được cửa sổ. Ứng dụng vẫn chạy nền.",
                         );
@@ -189,7 +187,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         if let Some(tray) = tray_handle.as_mut() {
             tray.set_state(bridge.unread_total(), !bridge.client_attached());
         }
-        std::thread::sleep(IDLE_WAIT);
+        crate::ipc::idle_wait(IDLE_WAIT);
         crate::mem_compact::trim_process_memory(false);
     }
     drop(instance_guard);
@@ -260,7 +258,7 @@ pub(super) fn start_ringing() {
                     if RING_GENERATION.load(Ordering::Acquire) != generation {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    crate::ipc::idle_wait(Duration::from_millis(100));
                 }
             }
         });
@@ -337,13 +335,13 @@ impl Notifier {
                     }
                     let is_video = *is_video;
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
-                    crate::os_notify::notify(
+                    crate::os_notify::notify_background(
                         &format!("Cuộc {kind} đến từ {caller_name}"),
                         &format!("Mở ctdozlite để trả lời cuộc {kind}."),
                     );
                 }
             }
-            GuiEvent::SessionExpired(_) => crate::os_notify::notify(
+            GuiEvent::SessionExpired(_) => crate::os_notify::notify_background(
                 "ctdozlite",
                 "Phiên đăng nhập đã hết hạn. Mở ctdozlite để đăng nhập lại.",
             ),
@@ -379,7 +377,7 @@ impl Notifier {
                     let preview: String = first.text_preview.chars().take(80).collect();
                     format!("{preview}{extra}")
                 };
-                crate::os_notify::notify("⏰ Bạn có nhắc hẹn đến hạn", &body);
+                crate::os_notify::notify_background("⏰ Bạn có nhắc hẹn đến hạn", &body);
             }
             _ => {}
         }
@@ -395,8 +393,6 @@ impl Notifier {
             // Raw wire timestamps: normalize before comparing.
             let last_ts = crate::clock::normalize_ts_ms(last.ts);
             if !self.primed {
-                // Startup replay is baseline, not news; outgoing echoes carry
-                // the local clock and a summary-only snapshot must not prime.
                 if !last.is_outgoing {
                     self.baseline_ts = self.baseline_ts.max(last_ts);
                     self.seen.insert(thread.id.clone(), last_ts);
@@ -407,12 +403,9 @@ impl Notifier {
             if last.is_outgoing {
                 continue;
             }
-            // Keep the per-thread floor monotone; snapshots are partial.
             let previous = self.seen.get(&thread.id).copied();
             let floor = previous.unwrap_or(self.baseline_ts);
             self.seen.insert(thread.id.clone(), floor.max(last_ts));
-            // First-seen threads are judged against the baseline too, so a
-            // brand-new conversation still notifies; no timestamp = fresh.
             if last_ts > 0 && last_ts <= floor {
                 continue;
             }

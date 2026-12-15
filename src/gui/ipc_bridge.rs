@@ -22,7 +22,7 @@ use crate::ipc::{
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Live-event queue bound: at most this many frames waiting for the writer.
 const MAX_QUEUED_FRAMES: usize = 256;
@@ -69,20 +69,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Liveness timestamp shared by one attached connection's reader, writer and
 /// idle watchdog.
 struct ClientActivity {
-    last: Mutex<Instant>,
+    clock: ipc::ActivityClock,
     stop: AtomicBool,
 }
 
 impl ClientActivity {
     fn new() -> Self {
         Self {
-            last: Mutex::new(Instant::now()),
+            clock: ipc::ActivityClock::new(),
             stop: AtomicBool::new(false),
         }
     }
 
     fn touch(&self) {
-        *lock(&self.last) = Instant::now();
+        self.clock.touch();
     }
 
     fn request_stop(&self) {
@@ -94,7 +94,7 @@ impl ClientActivity {
     }
 
     fn stale(&self) -> bool {
-        lock(&self.last).elapsed() >= INBOUND_IDLE_TIMEOUT
+        self.clock.idle() >= INBOUND_IDLE_TIMEOUT
     }
 }
 
@@ -263,6 +263,9 @@ struct SnapshotCache {
     unread_total: usize,
 }
 
+/// Authoritative Startup identity fields for one account.
+type StartupIdentity<'a> = (&'a str, Option<&'a str>, &'a str, bool, bool);
+
 impl SnapshotCache {
     /// Fold one worker event into the cache. Returns `true` when the thread
     /// list changed and the worker watch-lists should be republished.
@@ -273,8 +276,6 @@ impl SnapshotCache {
                 uin,
                 avatar,
             } => {
-                // Live epoch: a delayed LoginSuccess for an old account is
-                // rejected here.
                 if crate::account_manager::active_uin() != *uin {
                     return false;
                 }
@@ -298,8 +299,7 @@ impl SnapshotCache {
                         epoch,
                     });
                     had_threads
-                } else {
-                    let account = self.account.as_mut().expect("checked above");
+                } else if let Some(account) = self.account.as_mut() {
                     if !name.trim().is_empty() {
                         account.name = name.clone();
                     }
@@ -309,6 +309,8 @@ impl SnapshotCache {
                     account.is_logged_in = true;
                     account.expired = false;
                     account.epoch = account.epoch.max(epoch);
+                    false
+                } else {
                     false
                 }
             }
@@ -325,16 +327,10 @@ impl SnapshotCache {
                 if !self.accept_threads(account, *epoch) {
                     return false;
                 }
-                // Startup carries the worker's full identity: populate it
-                // so the attach snapshot announces name/avatar/send2me.
                 self.ensure_account_with_identity(
                     account,
                     *epoch,
-                    name,
-                    avatar.as_deref(),
-                    send2me_id,
-                    *is_logged_in,
-                    *expired,
+                    (name, avatar.as_deref(), send2me_id, *is_logged_in, *expired),
                 );
                 self.merge_threads(threads);
                 self.recompute_unread();
@@ -367,9 +363,8 @@ impl SnapshotCache {
                 threads,
                 account_uin,
                 epoch,
-                window_edge_ts,
+                ..
             } => {
-                // Hydrated pages merge; a stale epoch must not roll back.
                 if self.logged_out {
                     return false;
                 }
@@ -386,15 +381,6 @@ impl SnapshotCache {
                 self.epoch_floor = (*epoch).max(self.epoch_floor);
                 self.ensure_account(account_uin, *epoch);
                 self.merge_threads(threads);
-                if let Some(edge) = *window_edge_ts {
-                    let delivered: HashSet<&str> =
-                        threads.iter().map(|t| t.id.as_str()).collect();
-                    for cached in &mut self.threads {
-                        if delivered.contains(cached.id.as_str()) {
-                            crate::history_sync::trim_below_window(&mut cached.messages, edge);
-                        }
-                    }
-                }
                 self.recompute_unread();
                 true
             }
@@ -449,8 +435,6 @@ impl SnapshotCache {
                 false
             }
             GuiEvent::LoggedOut => {
-                // The worker already bumped the live epoch: raise the floor
-                // and tombstone until the next login/switch.
                 self.epoch_floor =
                     self.epoch_floor.max(crate::account_manager::account_epoch());
                 self.reset_threads();
@@ -488,7 +472,6 @@ impl SnapshotCache {
                 true
             }
             GuiEvent::SessionExpired(_) => {
-                // Replayed on a later attach; LoginSuccess clears it.
                 if let Some(account) = &mut self.account {
                     account.expired = true;
                 }
@@ -516,7 +499,6 @@ impl SnapshotCache {
     /// that is not older than the cached one.
     fn accept_threads(&mut self, account: &str, epoch: u64) -> bool {
         if self.logged_out {
-            // Strictly newer epoch proves a new generation.
             if epoch <= self.epoch_floor {
                 return false;
             }
@@ -564,29 +546,20 @@ impl SnapshotCache {
     /// Like [`Self::ensure_account`], but takes the authoritative Startup
     /// identity fields: they populate a fresh `AccountInfo` wholesale and
     /// overwrite the profile fields of the same account.
-    #[allow(clippy::too_many_arguments)]
     fn ensure_account_with_identity(
         &mut self,
         uin: &str,
         epoch: u64,
-        name: &str,
-        avatar: Option<&str>,
-        send2me_id: &str,
-        is_logged_in: bool,
-        expired: bool,
+        identity: StartupIdentity<'_>,
     ) {
-        self.ensure_account_inner(
-            uin,
-            epoch,
-            Some((name, avatar, send2me_id, is_logged_in, expired)),
-        );
+        self.ensure_account_inner(uin, epoch, Some(identity));
     }
 
     fn ensure_account_inner(
         &mut self,
         uin: &str,
         epoch: u64,
-        identity: Option<(&str, Option<&str>, &str, bool, bool)>,
+        identity: Option<StartupIdentity<'_>>,
     ) {
         if uin.is_empty() {
             return;
@@ -597,9 +570,6 @@ impl SnapshotCache {
                 account.epoch = account.epoch.max(epoch);
                 match identity {
                     Some((name, avatar, send2me_id, is_logged_in, expired)) => {
-                        // Same-account update: only present fields overwrite
-                        // (mirrors the GUI handler); a relayed event without
-                        // identity never wipes the cached profile.
                         if !name.is_empty() {
                             account.name = name.to_string();
                         }
@@ -654,7 +624,6 @@ impl SnapshotCache {
             positions.entry(thread.id().to_string()).or_insert(idx);
         }
         for incoming in updates {
-            // Empty/"0" ids would poison the cache and every snapshot.
             if !valid_thread_id(&incoming.id) {
                 continue;
             }
@@ -730,17 +699,12 @@ fn consumer_loop(
                 publish_watch_lists(&cache);
             }
         }
-        // Clear then stop: a detach racing this call-end may have resumed the
-        // ring between the notifier's stop and the cache clear.
         if matches!(
             &event,
             GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
         ) {
             super::daemon::stop_ringing();
         }
-        // A viewer may have detached between the notifier call and the cache
-        // store above: if the call is now cached with nobody attached, ring.
-        // `start_ringing` is generation-based, so a duplicate is harmless.
         if matches!(&event, GuiEvent::IncomingCall { .. })
             && shared.ring_enabled
             && !gui_attached()
@@ -760,7 +724,7 @@ fn consumer_loop(
         // the wire cap; the writer drains between chunks.
         let msgs: Vec<ServerMsg> = chunk_wire_event(wire)
             .into_iter()
-            .map(ServerMsg::Event)
+            .map(|wire| ServerMsg::Event(Box::new(wire)))
             .collect();
         if slot.enqueue_many(msgs) == QueueOutcome::Overflow {
             // Slow viewer: disconnect rather than block the bridge thread.
@@ -786,7 +750,6 @@ fn detach_client(shared: &BridgeShared, id: u64) {
         match slot.as_ref() {
             Some(current) if current.id == id => {
                 let taken = slot.take();
-                // Under the slot lock: the flag always names the real owner.
                 GUI_ATTACHED.store(false, Ordering::Release);
                 taken
             }
@@ -1061,7 +1024,6 @@ impl WriterQueue {
         }
         let mut last = QueueOutcome::Closed;
         for body in bodies {
-            // Tagged as chunks so coalescing never re-merges them.
             last = self.push_inner(body, bounded, false, true, None);
             if matches!(last, QueueOutcome::Closed | QueueOutcome::Overflow) {
                 return last;
@@ -1082,22 +1044,20 @@ impl WriterQueue {
         if state.closed {
             return QueueOutcome::Closed;
         }
-        let incoming = match &body {
-            ServerMsg::Event(WireEvent::Threads {
+        let incoming = match body.event() {
+            Some(WireEvent::Threads {
                 kind,
                 account,
                 epoch,
                 ..
-            }) => Some((*kind, account.clone(), *epoch)),
+            }) => Some((kind, account.clone(), epoch)),
             _ => None,
         };
         if let Some((_, account, epoch)) = &incoming {
-            // Stale-epoch drop: a queued same-account frame is newer, so
-            // queueing this one could only overflow-disconnect the viewer.
             let stale = state.frames.iter().any(|queued| {
                 matches!(
-                    &queued.envelope.body,
-                    ServerMsg::Event(WireEvent::Threads {
+                    queued.envelope.body.event(),
+                    Some(WireEvent::Threads {
                         account: queued_account,
                         epoch: queued_epoch,
                         ..
@@ -1119,12 +1079,12 @@ impl WriterQueue {
             for frame in std::mem::take(&mut state.frames) {
                 let superseded = !frame.chunk
                     && matches!(
-                        &frame.envelope.body,
-                        ServerMsg::Event(WireEvent::Threads {
+                        frame.envelope.body.event(),
+                        Some(WireEvent::Threads {
                             kind: queued_kind,
                             account: queued_account,
                             ..
-                        }) if *queued_kind == kind && *queued_account == account
+                        }) if queued_kind == kind && queued_account == &account
                     );
                 if superseded {
                     drained_bytes += frame.bytes;
@@ -1135,8 +1095,8 @@ impl WriterQueue {
             }
             state.frames = kept;
             state.bytes = state.bytes.saturating_sub(drained_bytes);
-            let incoming_ids: HashSet<String> = match &body {
-                ServerMsg::Event(WireEvent::Threads { threads, .. }) => threads
+            let incoming_ids: HashSet<String> = match body.event() {
+                Some(WireEvent::Threads { threads, .. }) => threads
                     .iter()
                     .filter(|t| valid_thread_id(&t.id))
                     .map(|t| t.id.clone())
@@ -1146,7 +1106,7 @@ impl WriterQueue {
             let mut seen: HashSet<String> = HashSet::new();
             let mut carried_rev: Vec<Thread> = Vec::new();
             for frame in drained.iter().rev() {
-                if let ServerMsg::Event(WireEvent::Threads { threads, .. }) = &frame.envelope.body {
+                if let Some(WireEvent::Threads { threads, .. }) = frame.envelope.body.event() {
                     for thread in threads.iter().rev() {
                         if !valid_thread_id(&thread.id)
                             || incoming_ids.contains(&thread.id)
@@ -1159,7 +1119,7 @@ impl WriterQueue {
                 }
             }
             carried_rev.reverse();
-            if let ServerMsg::Event(WireEvent::Threads { threads, .. }) = &mut body {
+            if let Some(WireEvent::Threads { threads, .. }) = body.event_mut() {
                 let mut merged = carried_rev;
                 merged.extend(threads.drain(..).filter(|t| valid_thread_id(&t.id)));
                 *threads = merged;
@@ -1244,7 +1204,7 @@ fn writer_loop(
 /// discard partial bytes.
 fn watchdog_loop(activity: Arc<ClientActivity>, stream: ipc::IpcStream) {
     while !activity.stopped() {
-        std::thread::sleep(WATCHDOG_TICK);
+        ipc::idle_wait(WATCHDOG_TICK);
         if activity.stopped() {
             return;
         }
@@ -1282,7 +1242,6 @@ fn spawn_accept(shared: Arc<BridgeShared>) -> bool {
                         stream
                     }
                     Err(err) => {
-                        // Persistent errors (e.g. EMFILE) must not spin.
                         accept_errors = accept_errors.saturating_add(1);
                         let backoff = Duration::from_millis(100 * u64::from(accept_errors.min(10)))
                             .min(Duration::from_secs(1));
@@ -1290,7 +1249,7 @@ fn spawn_accept(shared: Arc<BridgeShared>) -> bool {
                             "gui::ipc_bridge::accept",
                             &format!("{err}; thử lại sau {backoff:?}"),
                         );
-                        std::thread::sleep(backoff);
+                        ipc::idle_wait(backoff);
                         continue;
                     }
                 };
@@ -1324,17 +1283,14 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
     };
     let _ = reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
-    // Absolute handshake deadline + frame cap: a peer drip-feeding garbage
-    // resets nothing, and at most 3 frames (good or bad) are tolerated.
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let deadline = ipc::Deadline::after(HANDSHAKE_TIMEOUT);
     let mut handshake_frames = 0usize;
-    // A decode failure is recoverable: reply and keep reading for the Hello.
     let first = loop {
         handshake_frames += 1;
         if handshake_frames > 3 {
             return;
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = deadline.remaining() else {
             return;
         };
         let _ = reader.set_read_timeout(Some(remaining));
@@ -1436,10 +1392,10 @@ fn direct_envelope(shared: &BridgeShared, body: ServerMsg) -> Envelope<ServerMsg
 fn handshake_reply(
     writer: &mut ipc::IpcStream,
     shared: &BridgeShared,
-    deadline: Instant,
+    deadline: ipc::Deadline,
     body: ServerMsg,
 ) -> bool {
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+    let Some(remaining) = deadline.remaining() else {
         return false;
     };
     let _ = writer.set_write_timeout(Some(remaining));
@@ -1458,7 +1414,6 @@ fn probe_connection(
     want_show: bool,
 ) {
     let attached = current_client(shared).is_some();
-    // Reserve the ack's sequence first: `next_seq` names the one after it.
     let seq = shared.take_seq();
     let ack = Envelope {
         v: PROTOCOL_V,
@@ -1493,11 +1448,9 @@ fn probe_connection(
                         break;
                     }
                 }
-                // Probes never attach or send commands.
                 ClientMsg::Cmd(_) | ClientMsg::Hello { .. } => {}
             },
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                // Recoverable: frame bytes were consumed exactly.
                 let reply = direct_envelope(
                     shared,
                     ServerMsg::Error {
@@ -1510,7 +1463,6 @@ fn probe_connection(
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            // InvalidInput (fatal oversize) and EOF/other errors close.
             Err(_) => break,
         }
     }
@@ -1528,7 +1480,6 @@ fn attach_connection(
     open_thread: Option<String>,
     want_show: bool,
 ) {
-    // Dead consumer: the daemon loop is about to exit, just close.
     if !shared.consumer_alive.load(Ordering::Acquire) {
         return;
     }
@@ -1540,15 +1491,10 @@ fn attach_connection(
         gate: Mutex::new(()),
         stream: shutdown_stream,
     });
-    // Snapshot gate first (lock order: gate -> client/cache/queue; live
-    // enqueue clones the handle and drops those locks before taking it).
-    // Held across claim/spawn/cache/snapshot so no live event can slip in
-    // ahead of the snapshot it postdates.
     let gate_guard = lock(&handle.gate);
     {
         let mut slot = lock(&shared.client);
         if slot.is_some() {
-            // Lost a claim race: like the busy path, forward the show first.
             drop(slot);
             drop(gate_guard);
             if want_show
@@ -1569,18 +1515,14 @@ fn attach_connection(
             return;
         }
         *slot = Some(handle.clone());
-        // Stored under the slot lock (see `detach_client`).
         GUI_ATTACHED.store(true, Ordering::Release);
     }
-    // From here every path out detaches through the guard.
     let _detach_guard = DetachGuard::new(shared.clone(), id);
-    // The viewer rings in-app now; a ring started before it attached ends.
     super::daemon::stop_ringing();
 
     let activity = Arc::new(ClientActivity::new());
     let writer_shared = shared.clone();
     let writer_activity = activity.clone();
-    // The writer thread must never wedge forever on a dead socket.
     let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
     let spawned = std::thread::Builder::new()
         .name("ipc-bridge-writer".into())
@@ -1591,7 +1533,6 @@ fn attach_connection(
         return;
     }
     if !shared.consumer_alive.load(Ordering::Acquire) {
-        // Consumer died while claiming; the guard detaches on return.
         return;
     }
 
@@ -1608,7 +1549,6 @@ fn attach_connection(
     };
     let total_threads = threads.len();
     let snapshot_ok = {
-        // `gate_guard` is still held: no live event interleaves here.
         let hello_seq = shared.take_seq();
         let mut ok = matches!(
             handle.enqueue_snapshot_seq(
@@ -1653,7 +1593,7 @@ fn attach_connection(
         if ok {
             for cached in [friends, mute, incoming_call].into_iter().flatten() {
                 if !matches!(
-                    handle.enqueue_snapshot(ServerMsg::Event(cached)),
+                    handle.enqueue_snapshot(ServerMsg::Event(Box::new(cached))),
                     QueueOutcome::Queued(_)
                 ) {
                     ok = false;
@@ -1669,7 +1609,6 @@ fn attach_connection(
         return;
     }
 
-    // Inbound-idle watchdog (see `watchdog_loop`).
     if let Ok(watchdog_stream) = handle.stream.try_clone() {
         let watchdog_activity = activity.clone();
         if let Err(err) = std::thread::Builder::new()
@@ -1686,14 +1625,12 @@ fn attach_connection(
                 activity.touch();
                 match envelope.body {
                     ClientMsg::Cmd(wire) => {
-                        let cmd = ipc::wire_cmd_to_worker(wire);
+                        let cmd = super::ipc_convert::wire_cmd_to_worker(wire);
                         match super::worker::WORKER_TX.get() {
                             Some(tx) => {
                                 let _ = tx.send(cmd);
                             }
                             None => {
-                                // Worker not installed (shutdown race): tell
-                                // the viewer instead of dropping silently.
                                 if handle.enqueue(ServerMsg::Error {
                                     code: ERR_UNKNOWN_MESSAGE.to_string(),
                                     message: "Tiến trình nền chưa sẵn sàng nhận lệnh.".to_string(),
@@ -1714,7 +1651,6 @@ fn attach_connection(
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                // Recoverable: reply through the queue (one socket writer).
                 match handle.enqueue(ServerMsg::Error {
                     code: ERR_UNKNOWN_MESSAGE.to_string(),
                     message: "Tin nhắn không xác định từ ứng dụng khách.".to_string(),
@@ -1724,7 +1660,6 @@ fn attach_connection(
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            // InvalidInput (fatal oversize) and EOF/other errors close.
             Err(_) => break,
         }
     }
@@ -1829,7 +1764,7 @@ mod tests {
     }
 
     fn threads_msg(kind: SnapshotKind, account: &str, epoch: u64, ids: &[&str]) -> ServerMsg {
-        ServerMsg::Event(WireEvent::Threads {
+        ServerMsg::Event(Box::new(WireEvent::Threads {
             kind,
             account: account.to_string(),
             epoch,
@@ -1845,7 +1780,7 @@ mod tests {
             send2me_id: String::new(),
             is_logged_in: false,
             expired: false,
-        })
+        }))
     }
 
     fn test_shared() -> BridgeShared {
@@ -1876,8 +1811,8 @@ mod tests {
     #[test]
     fn identity_update_preserves_absent_fields() {
         let mut cache = SnapshotCache::default();
-        cache.ensure_account_with_identity("123", 3, "An", Some("a.png"), "s2m", true, false);
-        cache.ensure_account_with_identity("123", 3, "", None, "", false, false);
+        cache.ensure_account_with_identity("123", 3, ("An", Some("a.png"), "s2m", true, false));
+        cache.ensure_account_with_identity("123", 3, ("", None, "", false, false));
         let account = cache.account.expect("account kept");
         assert_eq!(account.name, "An");
         assert_eq!(account.avatar.as_deref(), Some("a.png"));
@@ -1888,15 +1823,15 @@ mod tests {
     #[test]
     fn identity_update_ignores_empty_placeholders() {
         let mut cache = SnapshotCache::default();
-        cache.ensure_account_with_identity("123", 3, "An", Some("a.png"), "s2m", true, false);
-        cache.ensure_account_with_identity("123", 3, "", Some(""), "", false, false);
+        cache.ensure_account_with_identity("123", 3, ("An", Some("a.png"), "s2m", true, false));
+        cache.ensure_account_with_identity("123", 3, ("", Some(""), "", false, false));
         let account = cache.account.expect("account kept");
         assert_eq!(account.name, "An");
         assert_eq!(account.avatar.as_deref(), Some("a.png"));
         assert_eq!(account.send2me_id, "s2m");
 
         let mut fresh = SnapshotCache::default();
-        fresh.ensure_account_with_identity("456", 1, "Bình", Some(""), "", true, false);
+        fresh.ensure_account_with_identity("456", 1, ("Bình", Some(""), "", true, false));
         let account = fresh.account.expect("account created");
         assert_eq!(
             account.avatar, None,
@@ -1926,20 +1861,20 @@ mod tests {
         let state = lock(&queue.state);
         let bodies: Vec<_> = state.frames.iter().map(|f| &f.envelope.body).collect();
         assert_eq!(bodies.len(), 3, "only the two Normal/a frames merged");
-        let merged: Vec<&str> = match bodies[0] {
-            ServerMsg::Event(WireEvent::Threads { threads, .. }) => {
+        let merged: Vec<&str> = match bodies[0].event() {
+            Some(WireEvent::Threads { threads, .. }) => {
                 threads.iter().map(|t| t.id.as_str()).collect()
             }
             other => panic!("expected Threads, got {other:?}"),
         };
         assert_eq!(merged, ["t1", "t2"]);
         assert!(matches!(
-            bodies[1],
-            ServerMsg::Event(WireEvent::Threads { account, .. }) if account == "b"
+            bodies[1].event(),
+            Some(WireEvent::Threads { account, .. }) if account == "b"
         ));
         assert!(matches!(
-            bodies[2],
-            ServerMsg::Event(WireEvent::Threads {
+            bodies[2].event(),
+            Some(WireEvent::Threads {
                 kind: SnapshotKind::Live,
                 ..
             })
@@ -1965,8 +1900,8 @@ mod tests {
         let ids: Vec<String> = state
             .frames
             .iter()
-            .flat_map(|frame| match &frame.envelope.body {
-                ServerMsg::Event(WireEvent::Threads { threads, .. }) => {
+            .flat_map(|frame| match frame.envelope.body.event() {
+                Some(WireEvent::Threads { threads, .. }) => {
                     threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
                 }
                 _ => Vec::new(),

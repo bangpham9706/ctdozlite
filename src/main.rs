@@ -32,18 +32,13 @@ fn main() -> Result<()> {
     // Small arena cap before any thread allocates (see `tune_allocator`).
     mem_compact::tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `--hidden`: no window on screen (macOS stays visible: no tray).
     let hidden = args
         .iter()
         .any(|a| a == background::HIDDEN_FLAG || a == "--background")
         && !cfg!(target_os = "macos");
     let daemon_role = args.iter().any(|a| a == "--daemon");
-    // `--standalone`: refuse to attach to a running daemon (D2).
     let standalone = args.iter().any(|a| a == "--standalone");
-    // `--takeover`: the lock is being released; wait for it.
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
-    // `--open-thread <id>`: a notification asked for that conversation.
-    // A following flag is not an id, and empty/"0" name nothing.
     let open_thread = args
         .iter()
         .position(|a| a == "--open-thread")
@@ -129,7 +124,6 @@ fn main() -> Result<()> {
     let force_qr = args.iter().any(|a| a == "--qr");
     let force_logout = args.iter().any(|a| a == "--logout");
     let force_mcp = args.iter().any(|a| a == "--mcp");
-    // Manage the LLM API key (own auth, never opencode's).
     if let Some(i) = args.iter().position(|a| a == "--auth") {
         let sub = args.get(i + 1).cloned().unwrap_or_else(|| "status".into());
         match sub.as_str() {
@@ -225,8 +219,6 @@ fn main() -> Result<()> {
     }
     .launches_gui();
 
-    // Ownership probe (ADR 0005 D2/D3/D10), before the lock and session load.
-    // `--takeover` and headless modes never probe; a bare `--logout` does.
     let mut remote = false;
     let probe_eligible = !takeover
         && !agent_mode
@@ -235,7 +227,6 @@ fn main() -> Result<()> {
         && !headless_api
         && (launches_gui || force_logout);
     if probe_eligible {
-        // Carries this launch's show intent; silent launches pass false.
         let want_show = !hidden && !force_logout && !standalone;
         let probe = ipc::probe_daemon(
             std::time::Duration::from_millis(500),
@@ -266,7 +257,6 @@ fn main() -> Result<()> {
                     std::process::exit(1);
                 }
                 if hidden {
-                    // The daemon ACK already is the background instance wanted.
                     return Ok(());
                 }
                 if daemon_role && !force_gui {
@@ -275,9 +265,6 @@ fn main() -> Result<()> {
                         return Ok(());
                     }
                     if open_thread.is_none() {
-                        // D3: a second --daemon never opens a window. With no
-                        // viewer attached and no conversation named there is
-                        // nothing to show (autostart can race a live daemon).
                         return Ok(());
                     }
                     // --open-thread: fall through as a viewer so it opens.
@@ -288,13 +275,11 @@ fn main() -> Result<()> {
                     }
                     return Ok(());
                 }
-                // No client attached: attach as a lock-free remote viewer.
                 remote = true;
             }
         }
     }
 
-    // Held until exit; the kernel releases the lock when this process ends.
     let mut instance_guard = None;
     if (launches_gui || force_logout) && !remote {
         let here = std::path::Path::new(".");
@@ -328,11 +313,9 @@ fn main() -> Result<()> {
                     }
                 }
                 if instance_guard.is_none() {
-                    // A background launch never forces the window open.
                     if hidden {
                         return Ok(());
                     }
-                    // Exits right away: the in-memory log would lose this.
                     match single_instance::notify_running(here) {
                         Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
                         Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
@@ -451,8 +434,6 @@ fn main() -> Result<()> {
         || hidden
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
-    // `--api-only` runs the REST + MCP server headless; otherwise the GUI or
-    // TUI worker hosts it.
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
@@ -465,16 +446,11 @@ fn main() -> Result<()> {
         }
     }
 
-    // Resolve the notification desktop id before the event loop, off the UI
-    // thread and after the headless modes that return above.
     os_notify::prewarm();
 
-    // Open the GUI immediately; the worker does the network work.
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
-        // Keep the OS autostart entry in step; the write runs off-thread.
         background::apply_setting(gui::autostart_on_boot_setting());
-        // X11 (XWayland) needs GNOME's cursor theme passed through.
         #[cfg(target_os = "linux")]
         os_theme::apply_cursor_env();
         // `--daemon` runs headless (no window, no GL), gated on `!force_gui`.
@@ -493,7 +469,6 @@ fn main() -> Result<()> {
                 return gui::run_daemon(s, guard);
             }
         }
-        // Warm the OS-theme watcher while the window is created, off-thread.
         os_theme::prewarm();
         #[cfg(target_os = "windows")]
         if dev_mode {
@@ -546,6 +521,7 @@ fn main() -> Result<()> {
             Box::new(move |cc| {
                 if let Some(guard) = show_target {
                     let ctx = cc.egui_ctx.clone();
+                    single_instance::set_show_window_handler(gui::leave_background_mode);
                     guard.spawn_show_listener(move || single_instance::show_window(&ctx));
                 }
                 let app =

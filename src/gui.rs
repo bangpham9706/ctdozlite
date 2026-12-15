@@ -26,6 +26,7 @@ pub(crate) mod attachments;
 mod color_emoji;
 mod daemon;
 mod ipc_bridge;
+pub(crate) mod ipc_convert;
 mod ipc_client;
 pub(crate) mod messages;
 mod modals;
@@ -765,51 +766,7 @@ pub enum BackupImageError {
     Permanent,
 }
 
-/// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LocalHistoryRequest {
-    account: String,
-    thread_id: String,
-    epoch: u64,
-    sequence: u64,
-}
-
-impl LocalHistoryRequest {
-    pub fn new(account: &str, thread_id: &str, epoch: u64, sequence: u64) -> Self {
-        Self {
-            account: account.into(),
-            thread_id: thread_id.into(),
-            epoch,
-            sequence,
-        }
-    }
-
-    pub fn is_current(
-        &self,
-        pending: Option<&Self>,
-        account: &str,
-        thread_id: &str,
-        epoch: u64,
-    ) -> bool {
-        pending == Some(self) && self.targets(account, thread_id, epoch)
-    }
-
-    pub(super) fn targets(&self, account: &str, thread_id: &str, epoch: u64) -> bool {
-        self.account == account && self.thread_id == thread_id && self.epoch == epoch
-    }
-
-    pub(super) fn account(&self) -> &str {
-        &self.account
-    }
-
-    pub(super) fn thread_id(&self) -> &str {
-        &self.thread_id
-    }
-
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-}
+pub use crate::ipc::LocalHistoryRequest;
 
 /// Select the most recent non-hidden conversation when startup loads sidebar summaries without message bodies.
 pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String>) -> Option<usize> {
@@ -3204,7 +3161,7 @@ pub(crate) fn enter_background_mode(ctx: &egui::Context) {
 }
 
 /// Bring the window back on screen at its normal size.
-pub(crate) fn leave_background_mode(ctx: &egui::Context) {
+pub fn leave_background_mode(ctx: &egui::Context) {
     BACKGROUND_MODE.store(false, std::sync::atomic::Ordering::Release);
     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
         crate::background::RESTORE_MIN_WINDOW_SIZE.into(),
@@ -4096,16 +4053,20 @@ pub(crate) fn avatar_texture_key(avatar: Option<&str>) -> Option<String> {
     Some(format!("avt_{}", crate::crypto::md5_hex(&file_or_base)))
 }
 
+/// Texture caches touched when an avatar URL rotates to a fresher token.
+struct AvatarTextureCaches<'a, T> {
+    textures: &'a mut HashMap<String, T>,
+    texture_lru: &'a mut crate::media_resources::ResourceLru,
+    last_frame_textures: &'a mut HashSet<String>,
+    pending_uploads: &'a mut VecDeque<(String, PendingTextureUpload)>,
+    loading_stickers: &'a mut HashSet<String>,
+    failed_stickers: &'a mut HashMap<String, (u8, std::time::Instant)>,
+}
+
 /// Drops cached paint plus retry/upload bookkeeping for an avatar whose URL rotated to a
 /// newer query token under the same texture key, so the next paint refetches the fresh URL.
-#[allow(clippy::too_many_arguments)]
 fn invalidate_avatar_texture_for_fresher_url<T>(
-    textures: &mut HashMap<String, T>,
-    texture_lru: &mut crate::media_resources::ResourceLru,
-    last_frame_textures: &mut HashSet<String>,
-    pending_uploads: &mut VecDeque<(String, PendingTextureUpload)>,
-    loading_stickers: &mut HashSet<String>,
-    failed_stickers: &mut HashMap<String, (u8, std::time::Instant)>,
+    caches: AvatarTextureCaches<'_, T>,
     cached_url: Option<&str>,
     incoming_url: Option<&str>,
 ) -> bool {
@@ -4115,10 +4076,15 @@ fn invalidate_avatar_texture_for_fresher_url<T>(
     let Some(key) = avatar_texture_key(incoming_url) else {
         return false;
     };
-    remove_cached_texture(textures, texture_lru, last_frame_textures, &key);
-    pending_uploads.retain(|(pending_key, _)| pending_key != &key);
-    loading_stickers.remove(&key);
-    failed_stickers.remove(&key);
+    remove_cached_texture(
+        caches.textures,
+        caches.texture_lru,
+        caches.last_frame_textures,
+        &key,
+    );
+    caches.pending_uploads.retain(|(pending_key, _)| pending_key != &key);
+    caches.loading_stickers.remove(&key);
+    caches.failed_stickers.remove(&key);
     true
 }
 
@@ -5778,12 +5744,14 @@ impl ZaloGuiApp {
                             let old_own_avatar = self.user_avatar.clone();
                             self.user_avatar = avatar.clone().filter(|a| !a.trim().is_empty());
                             invalidate_avatar_texture_for_fresher_url(
-                                &mut self.sticker_textures,
-                                &mut self.texture_lru,
-                                &mut self.last_frame_textures,
-                                &mut self.pending_texture_uploads,
-                                &mut self.loading_stickers,
-                                &mut self.failed_stickers,
+                                AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                                 old_own_avatar.as_deref(),
                                 self.user_avatar.as_deref(),
                             );
@@ -6207,12 +6175,14 @@ impl ZaloGuiApp {
                         self.user_avatar = incoming_avatar;
                     }
                     invalidate_avatar_texture_for_fresher_url(
-                        &mut self.sticker_textures,
-                        &mut self.texture_lru,
-                        &mut self.last_frame_textures,
-                        &mut self.pending_texture_uploads,
-                        &mut self.loading_stickers,
-                        &mut self.failed_stickers,
+                        AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                         old_own_avatar.as_deref(),
                         self.user_avatar.as_deref(),
                     );
@@ -6467,12 +6437,14 @@ impl ZaloGuiApp {
                                     );
                                 }
                                 invalidate_avatar_texture_for_fresher_url(
-                                    &mut self.sticker_textures,
-                                    &mut self.texture_lru,
-                                    &mut self.last_frame_textures,
-                                    &mut self.pending_texture_uploads,
-                                    &mut self.loading_stickers,
-                                    &mut self.failed_stickers,
+                                    AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                                     old_avatar.as_deref(),
                                     existing.avatar.as_deref(),
                                 );
@@ -6661,12 +6633,14 @@ impl ZaloGuiApp {
                                 let old_avatar = existing.avatar.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
                                 invalidate_avatar_texture_for_fresher_url(
-                                    &mut self.sticker_textures,
-                                    &mut self.texture_lru,
-                                    &mut self.last_frame_textures,
-                                    &mut self.pending_texture_uploads,
-                                    &mut self.loading_stickers,
-                                    &mut self.failed_stickers,
+                                    AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                                     old_avatar.as_deref(),
                                     existing.avatar.as_deref(),
                                 );
@@ -6994,12 +6968,14 @@ impl ZaloGuiApp {
                     let old_own_avatar = self.user_avatar.clone();
                     self.user_avatar = avatar.filter(|a| !a.trim().is_empty());
                     invalidate_avatar_texture_for_fresher_url(
-                        &mut self.sticker_textures,
-                        &mut self.texture_lru,
-                        &mut self.last_frame_textures,
-                        &mut self.pending_texture_uploads,
-                        &mut self.loading_stickers,
-                        &mut self.failed_stickers,
+                        AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                         old_own_avatar.as_deref(),
                         self.user_avatar.as_deref(),
                     );
@@ -7967,12 +7943,14 @@ impl ZaloGuiApp {
                         if let Some(ava_url) = m.avatar.as_deref() {
                             let cached = previous_avatars.get(&m.id).and_then(|a| a.as_deref());
                             invalidate_avatar_texture_for_fresher_url(
-                                &mut self.sticker_textures,
-                                &mut self.texture_lru,
-                                &mut self.last_frame_textures,
-                                &mut self.pending_texture_uploads,
-                                &mut self.loading_stickers,
-                                &mut self.failed_stickers,
+                                AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                                 cached,
                                 Some(ava_url),
                             );
@@ -11747,12 +11725,14 @@ impl ZaloGuiApp {
                 thread.avatar = avatar.map(str::to_string);
             }
             invalidate_avatar_texture_for_fresher_url(
-                &mut self.sticker_textures,
-                &mut self.texture_lru,
-                &mut self.last_frame_textures,
-                &mut self.pending_texture_uploads,
-                &mut self.loading_stickers,
-                &mut self.failed_stickers,
+                AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                 old_avatar.as_deref(),
                 thread.avatar.as_deref(),
             );
@@ -11769,12 +11749,14 @@ impl ZaloGuiApp {
                     member.avatar = avatar.map(str::to_string);
                 }
                 invalidate_avatar_texture_for_fresher_url(
-                    &mut self.sticker_textures,
-                    &mut self.texture_lru,
-                    &mut self.last_frame_textures,
-                    &mut self.pending_texture_uploads,
-                    &mut self.loading_stickers,
-                    &mut self.failed_stickers,
+                    AvatarTextureCaches {
+                    textures: &mut self.sticker_textures,
+                    texture_lru: &mut self.texture_lru,
+                    last_frame_textures: &mut self.last_frame_textures,
+                    pending_uploads: &mut self.pending_texture_uploads,
+                    loading_stickers: &mut self.loading_stickers,
+                    failed_stickers: &mut self.failed_stickers,
+                },
                     old_avatar.as_deref(),
                     member.avatar.as_deref(),
                 );
@@ -12650,12 +12632,14 @@ mod avatar_freshness_tests {
         )]);
 
         assert!(invalidate_avatar_texture_for_fresher_url(
-            &mut textures,
-            &mut lru,
-            &mut last_frame,
-            &mut pending,
-            &mut loading,
-            &mut failed,
+            AvatarTextureCaches {
+                textures: &mut textures,
+                texture_lru: &mut lru,
+                last_frame_textures: &mut last_frame,
+                pending_uploads: &mut pending,
+                loading_stickers: &mut loading,
+                failed_stickers: &mut failed,
+            },
             Some(AVATAR_V1),
             Some(AVATAR_V2),
         ));
@@ -12667,12 +12651,14 @@ mod avatar_freshness_tests {
         assert!(!failed.contains_key(&key));
 
         assert!(!invalidate_avatar_texture_for_fresher_url(
-            &mut textures,
-            &mut lru,
-            &mut last_frame,
-            &mut pending,
-            &mut loading,
-            &mut failed,
+            AvatarTextureCaches {
+                textures: &mut textures,
+                texture_lru: &mut lru,
+                last_frame_textures: &mut last_frame,
+                pending_uploads: &mut pending,
+                loading_stickers: &mut loading,
+                failed_stickers: &mut failed,
+            },
             Some(AVATAR_V2),
             Some(AVATAR_V1),
         ));

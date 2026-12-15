@@ -12,6 +12,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -361,6 +362,15 @@ fn serve(listener: std::os::unix::net::UnixListener, on_show: impl Fn()) {
     }
 }
 
+/// GUI hook that restores the window; registered at startup so this module
+/// stays independent of the GUI layer.
+static SHOW_WINDOW_HANDLER: OnceLock<fn(&eframe::egui::Context)> = OnceLock::new();
+
+/// Register the GUI's window-restore handler (called once when the GUI starts).
+pub fn set_show_window_handler(handler: fn(&eframe::egui::Context)) {
+    let _ = SHOW_WINDOW_HANDLER.set(handler);
+}
+
 /// Bring the GUI window back from the tray, a minimized state, or behind other windows.
 pub fn show_window(ctx: &eframe::egui::Context) {
     #[cfg(windows)]
@@ -368,14 +378,15 @@ pub fn show_window(ctx: &eframe::egui::Context) {
         SHOW_REQUESTED.store(true, Ordering::Release);
     }
     #[cfg(not(windows))]
-    {
+    if let Some(handler) = SHOW_WINDOW_HANDLER.get() {
         // Restores the window size kept while it was hidden, then shows it.
-        crate::gui::leave_background_mode(ctx);
+        handler(ctx);
     }
     ctx.request_repaint();
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

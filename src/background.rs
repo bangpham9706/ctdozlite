@@ -56,14 +56,8 @@ fn autostart_command() -> Vec<String> {
         })
         .unwrap_or_else(|| "ctdozlite".to_owned());
     let mut command = vec![program];
-    // Linux autostarts as the daemon, the permanent owner in M1 (ADR 0005, D3):
-    // on Wayland `--hidden` already meant the daemon, and the role flag is
-    // correct on X11 too.
     #[cfg(target_os = "linux")]
     command.push(DAEMON_FLAG.to_owned());
-    // macOS has no tray, and its Dock only activates the process that is already
-    // running, so a hidden launch there could not be brought back by the user.
-    // Windows keeps `--hidden`: the daemon role is Linux-only in M1.
     #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
     command.push(HIDDEN_FLAG.to_owned());
     let dir = data_dir();
@@ -120,7 +114,6 @@ pub fn apply_setting(enabled: bool) {
     });
 }
 
-// ---------------------------------------------------------------- Linux -----
 
 /// The `~/.config/autostart/<entry>.desktop` path inside `config_home`.
 #[cfg(target_os = "linux")]
@@ -225,14 +218,12 @@ mod platform {
 
     pub fn sync(enabled: bool) -> std::io::Result<()> {
         match config_home() {
-            // Without a home there is nowhere to autostart from; nothing to do.
             None => Ok(()),
             Some(home) => sync_autostart_in(&home, enabled),
         }
     }
 }
 
-// -------------------------------------------------------------- Windows -----
 
 /// One Windows command line for `command`, quoting every argument.
 ///
@@ -306,7 +297,6 @@ mod platform {
         let name = to_wide(ENTRY);
         let key = match open_run_key(enabled) {
             Ok(key) => key,
-            // Disabling when the key was never created is success.
             Err(err) if !enabled && err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
                 return Ok(())
             }
@@ -331,7 +321,6 @@ mod platform {
         // SAFETY: `key` was returned by the open/create call above and is not used again.
         unsafe { RegCloseKey(key) };
         match rc {
-            // Disabling when nothing was set is success.
             ERROR_SUCCESS => Ok(()),
             ERROR_FILE_NOT_FOUND if !enabled => Ok(()),
             other => Err(io::Error::from_raw_os_error(other as i32)),
@@ -339,7 +328,6 @@ mod platform {
     }
 }
 
-// ---------------------------------------------------------------- macOS -----
 
 #[cfg(target_os = "macos")]
 mod platform {

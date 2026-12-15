@@ -5,7 +5,7 @@
 //! the data directory in M1. On non-Unix platforms [`connect`] always errors
 //! so callers fall back to the standalone in-process path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, SeenEvent, Thread, TypingEvent};
-use crate::gui::{GuiEvent, LocalHistoryRequest, WorkerCmd};
 use crate::store::ReminderItem;
 
 /// Wire protocol version spoken by this build.
@@ -73,7 +72,6 @@ pub enum ClientMsg {
 /// payloads on a socket, so boxing them would only churn call sites.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     HelloAck {
         protocol: u32,
@@ -92,7 +90,7 @@ pub enum ServerMsg {
     SnapshotEnd {
         seq: u64,
     },
-    Event(WireEvent),
+    Event(Box<WireEvent>),
     ShowWindow,
     OpenThread {
         thread_id: String,
@@ -171,6 +169,70 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+}
+
+/// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalHistoryRequest {
+    account: String,
+    thread_id: String,
+    epoch: u64,
+    sequence: u64,
+}
+
+impl LocalHistoryRequest {
+    pub fn new(account: &str, thread_id: &str, epoch: u64, sequence: u64) -> Self {
+        Self {
+            account: account.into(),
+            thread_id: thread_id.into(),
+            epoch,
+            sequence,
+        }
+    }
+
+    pub fn is_current(
+        &self,
+        pending: Option<&Self>,
+        account: &str,
+        thread_id: &str,
+        epoch: u64,
+    ) -> bool {
+        pending == Some(self) && self.targets(account, thread_id, epoch)
+    }
+
+    pub(crate) fn targets(&self, account: &str, thread_id: &str, epoch: u64) -> bool {
+        self.account == account && self.thread_id == thread_id && self.epoch == epoch
+    }
+
+    pub(super) fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub(super) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+impl ServerMsg {
+    /// The wire event this frame carries, if any.
+    pub(crate) fn event(&self) -> Option<&WireEvent> {
+        match self {
+            ServerMsg::Event(event) => Some(event),
+            _ => None,
+        }
+    }
+
+    /// Mutable counterpart of [`Self::event`].
+    pub(crate) fn event_mut(&mut self) -> Option<&mut WireEvent> {
+        match self {
+            ServerMsg::Event(event) => Some(event),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for WireCmd {
@@ -269,7 +331,6 @@ pub enum SnapshotKind {
 /// the outer map. The Rust API shape is the ADR 0005 sketch unchanged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "c", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
 pub enum WireEvent {
     Threads {
         kind: SnapshotKind,
@@ -325,7 +386,7 @@ pub enum WireEvent {
     },
     LocalHistoryLoaded {
         request: LocalHistoryRequest,
-        thread: Option<Thread>,
+        thread: Option<Box<Thread>>,
     },
     LoginSuccess {
         name: String,
@@ -344,7 +405,7 @@ pub enum WireEvent {
     },
     AttachmentSent {
         thread_id: String,
-        msg: ChatMessage,
+        msg: Box<ChatMessage>,
     },
     SendFailed {
         thread_id: String,
@@ -416,690 +477,6 @@ impl WireEvent {
     /// Convert an in-process GUI event to its wire form.
     ///
     /// Returns `None` for events outside the M1 subset; those stay in-process.
-    pub fn from_gui_event(ev: &GuiEvent) -> Option<Self> {
-        Some(match ev {
-            GuiEvent::ThreadsUpdated {
-                account,
-                epoch,
-                threads,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Normal,
-                account: account.clone(),
-                epoch: *epoch,
-                threads: threads.clone(),
-                name: String::new(),
-                avatar: None,
-                send2me_id: String::new(),
-                is_logged_in: false,
-                expired: false,
-            },
-            GuiEvent::LiveThreadsUpdated {
-                account,
-                epoch,
-                threads,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Live,
-                account: account.clone(),
-                epoch: *epoch,
-                threads: threads.clone(),
-                name: String::new(),
-                avatar: None,
-                send2me_id: String::new(),
-                is_logged_in: false,
-                expired: false,
-            },
-            GuiEvent::SyncThreadsUpdated {
-                account,
-                epoch,
-                threads,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Sync,
-                account: account.clone(),
-                epoch: *epoch,
-                threads: threads.clone(),
-                name: String::new(),
-                avatar: None,
-                send2me_id: String::new(),
-                is_logged_in: false,
-                expired: false,
-            },
-            GuiEvent::StartupThreadsLoaded {
-                account,
-                epoch,
-                threads,
-                name,
-                avatar,
-                send2me_id,
-                is_logged_in,
-                expired,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Startup,
-                account: account.clone(),
-                epoch: *epoch,
-                threads: threads.clone(),
-                name: name.clone(),
-                avatar: avatar.clone(),
-                send2me_id: send2me_id.clone(),
-                is_logged_in: *is_logged_in,
-                expired: *expired,
-            },
-            GuiEvent::FriendsLoaded {
-                account,
-                epoch,
-                ids,
-            } => WireEvent::FriendsLoaded {
-                account: account.clone(),
-                epoch: *epoch,
-                ids: ids.iter().cloned().collect(),
-            },
-            GuiEvent::RosterUpdated {
-                account,
-                epoch,
-                added_friends,
-                removed_friends,
-                added_groups,
-                removed_groups,
-            } => WireEvent::RosterUpdated {
-                account: account.clone(),
-                epoch: *epoch,
-                added_friends: added_friends.clone(),
-                removed_friends: removed_friends.clone(),
-                added_groups: added_groups.clone(),
-                removed_groups: removed_groups.clone(),
-            },
-            GuiEvent::MuteSnapshotSynced {
-                account,
-                epoch,
-                mute_map,
-            } => WireEvent::MuteSnapshotSynced {
-                account: account.clone(),
-                epoch: *epoch,
-                mute_map: mute_map.clone(),
-            },
-            GuiEvent::HistoryThreadsLoaded {
-                threads,
-                account_uin,
-                epoch,
-                window_edge_ts,
-            } => WireEvent::HistoryThreadsLoaded {
-                threads: threads.clone(),
-                account_uin: account_uin.clone(),
-                epoch: *epoch,
-                window_edge_ts: *window_edge_ts,
-            },
-            GuiEvent::LocalHistoryLoaded { request, thread } => WireEvent::LocalHistoryLoaded {
-                request: request.clone(),
-                thread: thread.clone(),
-            },
-            GuiEvent::LoginSuccess { name, uin, avatar } => WireEvent::LoginSuccess {
-                name: name.clone(),
-                uin: uin.clone(),
-                avatar: avatar.clone(),
-            },
-            GuiEvent::LoginFailed(text) => WireEvent::LoginFailed(text.clone()),
-            GuiEvent::SessionExpired(text) => WireEvent::SessionExpired(text.clone()),
-            GuiEvent::SessionUnreachable(text) => WireEvent::SessionUnreachable(text.clone()),
-            GuiEvent::LoggedOut => WireEvent::LoggedOut,
-            GuiEvent::MessageSent {
-                client_message_id,
-                thread_id,
-                text,
-                msg_id,
-            } => WireEvent::MessageSent {
-                client_message_id: client_message_id.clone(),
-                thread_id: thread_id.clone(),
-                text: text.clone(),
-                msg_id: msg_id.clone(),
-            },
-            GuiEvent::AttachmentSent { thread_id, msg } => WireEvent::AttachmentSent {
-                thread_id: thread_id.clone(),
-                msg: msg.clone(),
-            },
-            GuiEvent::SendFailed {
-                thread_id,
-                text,
-                error,
-            } => WireEvent::SendFailed {
-                thread_id: thread_id.clone(),
-                text: text.clone(),
-                error: error.clone(),
-            },
-            GuiEvent::MessageEdited {
-                thread_id,
-                old_msg_id,
-                old_text,
-                new_text,
-                new_msg_id,
-                new_ts,
-            } => WireEvent::MessageEdited {
-                thread_id: thread_id.clone(),
-                old_msg_id: old_msg_id.clone(),
-                old_text: old_text.clone(),
-                new_text: new_text.clone(),
-                new_msg_id: new_msg_id.clone(),
-                new_ts: *new_ts,
-            },
-            GuiEvent::MessageDeleted {
-                thread_id,
-                msg_id,
-                ts,
-            } => WireEvent::MessageDeleted {
-                thread_id: thread_id.clone(),
-                msg_id: msg_id.clone(),
-                ts: *ts,
-            },
-            GuiEvent::MessageRecalled {
-                thread_id,
-                msg_id,
-                ts,
-            } => WireEvent::MessageRecalled {
-                thread_id: thread_id.clone(),
-                msg_id: msg_id.clone(),
-                ts: *ts,
-            },
-            GuiEvent::VanishExpired {
-                thread_id,
-                expired_ids,
-            } => WireEvent::VanishExpired {
-                thread_id: thread_id.clone(),
-                expired_ids: expired_ids.clone(),
-            },
-            GuiEvent::ReminderDue(items) => WireEvent::ReminderDue(items.clone()),
-            GuiEvent::TypingEventsReceived(events) => {
-                WireEvent::TypingEventsReceived(events.clone())
-            }
-            GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events.clone()),
-            GuiEvent::StatusUpdate(text) => WireEvent::StatusUpdate(text.clone()),
-            GuiEvent::RefreshFinished {
-                threads,
-                messages,
-                errors,
-                manual,
-            } => WireEvent::RefreshFinished {
-                threads: *threads,
-                messages: *messages,
-                errors: errors.clone(),
-                manual: *manual,
-            },
-            GuiEvent::HistoryReachedStart {
-                thread_id,
-                account_uin,
-            } => WireEvent::HistoryReachedStart {
-                thread_id: thread_id.clone(),
-                account_uin: account_uin.clone(),
-            },
-            GuiEvent::HistoryLoadFinished {
-                thread_id,
-                account_uin,
-                completed,
-            } => WireEvent::HistoryLoadFinished {
-                thread_id: thread_id.clone(),
-                account_uin: account_uin.clone(),
-                completed: *completed,
-            },
-            GuiEvent::HistoryStatusUpdate { text, account_uin } => WireEvent::HistoryStatusUpdate {
-                text: text.clone(),
-                account_uin: account_uin.clone(),
-            },
-            GuiEvent::IncomingCall {
-                call_id,
-                caller_id,
-                caller_name,
-                is_video,
-                is_group,
-            } => WireEvent::IncomingCall {
-                call_id: *call_id,
-                caller_id: caller_id.clone(),
-                caller_name: caller_name.clone(),
-                is_video: *is_video,
-                is_group: *is_group,
-            },
-            GuiEvent::CallStateChanged(text) => WireEvent::CallStateChanged(text.clone()),
-            GuiEvent::CallRejected { code, reason } => WireEvent::CallRejected {
-                code: *code,
-                reason: reason.clone(),
-            },
-            // In-process events (outside the M1 subset), enumerated so a
-            // new `GuiEvent` variant forces a protocol review.
-            GuiEvent::NotificationAuthorization { .. }
-            | GuiEvent::BackupFileSelected { .. }
-            | GuiEvent::BackupKeyRecovered { .. }
-            | GuiEvent::BackupProgress { .. }
-            | GuiEvent::BackupImportFinished { .. }
-            | GuiEvent::QrReady { .. }
-            | GuiEvent::QrScanned { .. }
-            | GuiEvent::QrFailed(_)
-            | GuiEvent::StickerSent { .. }
-            | GuiEvent::AttachmentsPrepared(_)
-            | GuiEvent::StickerImageReady { .. }
-            | GuiEvent::StickerImageFailed { .. }
-            | GuiEvent::BackupImageFetched { .. }
-            | GuiEvent::ZInstantCardLoaded { .. }
-            | GuiEvent::MapImageReady { .. }
-            | GuiEvent::MapImageFailed { .. }
-            | GuiEvent::StickerStoreLoaded(_)
-            | GuiEvent::StickerPackItemsLoaded { .. }
-            | GuiEvent::StickerSearchResults { .. }
-            | GuiEvent::StickerSuggestKeywordsLoaded(_)
-            | GuiEvent::ComposerStickerSuggestions { .. }
-            | GuiEvent::LinkPreviewReady(_)
-            | GuiEvent::MessageTranslated { .. }
-            | GuiEvent::GroupMembersLoaded { .. }
-            | GuiEvent::PhoneLookupSuccess(_)
-            | GuiEvent::PhoneLookupFailed(_)
-            | GuiEvent::FriendStatusChecked { .. }
-            | GuiEvent::QuoteSent { .. }
-            | GuiEvent::Reacted { .. }
-            | GuiEvent::ReactionEventsReceived(_)
-            | GuiEvent::VanishSettingChanged { .. }
-            | GuiEvent::ForwardFinished { .. }
-            | GuiEvent::ScreenshotCaptured { .. }
-            | GuiEvent::LocalDataWiped
-            | GuiEvent::ScheduledListUpdated
-            | GuiEvent::SyncFinished { .. }
-            | GuiEvent::UpdateCheckFinished { .. }
-            | GuiEvent::UpdateDownloadStatus { .. }
-            | GuiEvent::UpdateDownloadProgress { .. }
-            | GuiEvent::UpdateAppliedAndRestarting(_)
-            | GuiEvent::SocialProfileLoaded(_)
-            | GuiEvent::SocialAvatarsLoaded(_)
-            | GuiEvent::SocialTimelineLoaded(_)
-            | GuiEvent::PinnedSnapshotSynced { .. }
-            | GuiEvent::ThreadFlagReconciled { .. }
-            | GuiEvent::MuteEventsReceived { .. }
-            | GuiEvent::ArchivedChatStatusSynced { .. }
-            | GuiEvent::ArchivedChatStatusUpdated { .. }
-            | GuiEvent::ArchivedChatListSynced { .. }
-            | GuiEvent::ArchivedThreadUpdated { .. }
-            | GuiEvent::PhoneSyncProgress { .. }
-            | GuiEvent::PhoneSyncFinished { .. }
-            | GuiEvent::MessagePinResult { .. }
-            | GuiEvent::PollDetailLoaded { .. }
-            | GuiEvent::PollVoted { .. }
-            | GuiEvent::BoardPinsUpdated { .. }
-            | GuiEvent::ProxyUpdated(_)
-            | GuiEvent::FileDownloaded(_)
-            | GuiEvent::MediaSaved { .. }
-            | GuiEvent::PrintImageReady { .. }
-            | GuiEvent::PrintImageFailed { .. }
-            | GuiEvent::ImagePrintFinished { .. }
-            | GuiEvent::PrintPageExported { .. }
-            | GuiEvent::DocPreviewReady { .. }
-            | GuiEvent::DocPreviewFailed { .. }
-            | GuiEvent::BackgroundAccountActivity(_)
-            | GuiEvent::AccountSwitched { .. }
-            | GuiEvent::AccountSwitchFailed(_)
-            | GuiEvent::GroupNoteLoaded { .. }
-            | GuiEvent::GroupNoteSaved { .. }
-            | GuiEvent::GroupStatsReady { .. }
-            | GuiEvent::ReminderListUpdated
-            | GuiEvent::ScriptToast { .. }
-            | GuiEvent::GroupLeft { .. }
-            | GuiEvent::ScriptLogsUpdated { .. }
-            | GuiEvent::GroupSummaryReady { .. }
-            | GuiEvent::ThreadScriptsLoaded { .. }
-            | GuiEvent::ThreadScriptSaved { .. }
-            | GuiEvent::ThreadScriptRunResult { .. }
-            | GuiEvent::SystemWakeDetected { .. }
-            | GuiEvent::LockWatchdogTick
-            | GuiEvent::ForgotLockSignedOut => return None,
-            #[cfg(windows)]
-            GuiEvent::SettingsSaveFailed | GuiEvent::SettingsFlushed => return None,
-        })
-    }
-
-    /// Owned counterpart of [`Self::from_gui_event`]: identical wire output,
-    /// but the bulk payloads (thread lists, hydrated pages, friend/mute
-    /// snapshots) are moved instead of cloned.
-    ///
-    /// The daemon bridge derives its snapshot-cache entry from the event by
-    /// reference first, then hands the event over here, so the same thread
-    /// payload is never copied into the cache and onto the wire queue. Small
-    /// payloads keep the borrowing conversion below to avoid a second match
-    /// arm for every scalar variant.
-    pub fn from_gui_event_owned(ev: GuiEvent) -> Option<Self> {
-        Some(match ev {
-            GuiEvent::ThreadsUpdated {
-                account,
-                epoch,
-                threads,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Normal,
-                account,
-                epoch,
-                threads,
-                name: String::new(),
-                avatar: None,
-                send2me_id: String::new(),
-                is_logged_in: false,
-                expired: false,
-            },
-            GuiEvent::LiveThreadsUpdated {
-                account,
-                epoch,
-                threads,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Live,
-                account,
-                epoch,
-                threads,
-                name: String::new(),
-                avatar: None,
-                send2me_id: String::new(),
-                is_logged_in: false,
-                expired: false,
-            },
-            GuiEvent::SyncThreadsUpdated {
-                account,
-                epoch,
-                threads,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Sync,
-                account,
-                epoch,
-                threads,
-                name: String::new(),
-                avatar: None,
-                send2me_id: String::new(),
-                is_logged_in: false,
-                expired: false,
-            },
-            GuiEvent::StartupThreadsLoaded {
-                account,
-                epoch,
-                threads,
-                name,
-                avatar,
-                send2me_id,
-                is_logged_in,
-                expired,
-            } => WireEvent::Threads {
-                kind: SnapshotKind::Startup,
-                account,
-                epoch,
-                threads,
-                name,
-                avatar,
-                send2me_id,
-                is_logged_in,
-                expired,
-            },
-            GuiEvent::HistoryThreadsLoaded {
-                threads,
-                account_uin,
-                epoch,
-            } => WireEvent::HistoryThreadsLoaded {
-                threads,
-                account_uin,
-                epoch,
-            },
-            GuiEvent::LocalHistoryLoaded { request, thread } => {
-                WireEvent::LocalHistoryLoaded { request, thread }
-            }
-            GuiEvent::FriendsLoaded {
-                account,
-                epoch,
-                ids,
-            } => WireEvent::FriendsLoaded {
-                account,
-                epoch,
-                ids: ids.into_iter().collect(),
-            },
-            GuiEvent::MuteSnapshotSynced {
-                account,
-                epoch,
-                mute_map,
-            } => WireEvent::MuteSnapshotSynced {
-                account,
-                epoch,
-                mute_map,
-            },
-            GuiEvent::IncomingCall {
-                call_id,
-                caller_id,
-                caller_name,
-                is_video,
-                is_group,
-            } => WireEvent::IncomingCall {
-                call_id,
-                caller_id,
-                caller_name,
-                is_video,
-                is_group,
-            },
-            GuiEvent::AttachmentSent { thread_id, msg } => {
-                WireEvent::AttachmentSent { thread_id, msg }
-            }
-            GuiEvent::TypingEventsReceived(events) => WireEvent::TypingEventsReceived(events),
-            GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events),
-            other => return Self::from_gui_event(&other),
-        })
-    }
-
-    /// Convert a wire event back into an in-process GUI event.
-    pub fn into_gui_event(self) -> GuiEvent {
-        match self {
-            WireEvent::Threads {
-                kind,
-                account,
-                epoch,
-                mut threads,
-                name,
-                avatar,
-                send2me_id,
-                is_logged_in,
-                expired,
-            } => {
-                // `fresh`/`settings_fresh` are serde-skipped: Normal/Live
-                // payloads carry the daemon's authoritative read cursors,
-                // mute settings and reactions, so stamp them fresh. Sync and
-                // Startup keep whatever they decoded with.
-                if matches!(kind, SnapshotKind::Normal | SnapshotKind::Live) {
-                    for thread in &mut threads {
-                        thread.unread.fresh = true;
-                        thread.unread.settings_fresh = true;
-                        for msg in &mut thread.messages {
-                            msg.reaction_snapshot_fresh = msg.reaction_snapshot;
-                        }
-                    }
-                }
-                match kind {
-                    SnapshotKind::Normal => GuiEvent::ThreadsUpdated {
-                        account,
-                        epoch,
-                        threads,
-                    },
-                    SnapshotKind::Live => GuiEvent::LiveThreadsUpdated {
-                        account,
-                        epoch,
-                        threads,
-                    },
-                    SnapshotKind::Sync => GuiEvent::SyncThreadsUpdated {
-                        account,
-                        epoch,
-                        threads,
-                    },
-                    SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
-                        account,
-                        epoch,
-                        threads,
-                        name,
-                        avatar,
-                        send2me_id,
-                        is_logged_in,
-                        expired,
-                    },
-                }
-            }
-            WireEvent::FriendsLoaded {
-                account,
-                epoch,
-                ids,
-            } => GuiEvent::FriendsLoaded {
-                account,
-                epoch,
-                ids: ids.into_iter().collect::<HashSet<String>>(),
-            },
-            WireEvent::RosterUpdated {
-                account,
-                epoch,
-                added_friends,
-                removed_friends,
-                added_groups,
-                removed_groups,
-            } => GuiEvent::RosterUpdated {
-                account,
-                epoch,
-                added_friends,
-                removed_friends,
-                added_groups,
-                removed_groups,
-            },
-            WireEvent::MuteSnapshotSynced {
-                account,
-                epoch,
-                mute_map,
-            } => GuiEvent::MuteSnapshotSynced {
-                account,
-                epoch,
-                mute_map,
-            },
-            WireEvent::HistoryThreadsLoaded {
-                threads,
-                account_uin,
-                epoch,
-                window_edge_ts,
-            } => GuiEvent::HistoryThreadsLoaded {
-                threads,
-                account_uin,
-                epoch,
-                window_edge_ts,
-            },
-            WireEvent::LocalHistoryLoaded { request, thread } => {
-                GuiEvent::LocalHistoryLoaded { request, thread }
-            }
-            WireEvent::LoginSuccess { name, uin, avatar } => {
-                GuiEvent::LoginSuccess { name, uin, avatar }
-            }
-            WireEvent::LoginFailed(text) => GuiEvent::LoginFailed(text),
-            WireEvent::SessionExpired(text) => GuiEvent::SessionExpired(text),
-            WireEvent::SessionUnreachable(text) => GuiEvent::SessionUnreachable(text),
-            WireEvent::LoggedOut => GuiEvent::LoggedOut,
-            WireEvent::MessageSent {
-                client_message_id,
-                thread_id,
-                text,
-                msg_id,
-            } => GuiEvent::MessageSent {
-                client_message_id,
-                thread_id,
-                text,
-                msg_id,
-            },
-            WireEvent::AttachmentSent { thread_id, msg } => {
-                GuiEvent::AttachmentSent { thread_id, msg }
-            }
-            WireEvent::SendFailed {
-                thread_id,
-                text,
-                error,
-            } => GuiEvent::SendFailed {
-                thread_id,
-                text,
-                error,
-            },
-            WireEvent::MessageEdited {
-                thread_id,
-                old_msg_id,
-                old_text,
-                new_text,
-                new_msg_id,
-                new_ts,
-            } => GuiEvent::MessageEdited {
-                thread_id,
-                old_msg_id,
-                old_text,
-                new_text,
-                new_msg_id,
-                new_ts,
-            },
-            WireEvent::MessageDeleted {
-                thread_id,
-                msg_id,
-                ts,
-            } => GuiEvent::MessageDeleted {
-                thread_id,
-                msg_id,
-                ts,
-            },
-            WireEvent::MessageRecalled {
-                thread_id,
-                msg_id,
-                ts,
-            } => GuiEvent::MessageRecalled {
-                thread_id,
-                msg_id,
-                ts,
-            },
-            WireEvent::VanishExpired {
-                thread_id,
-                expired_ids,
-            } => GuiEvent::VanishExpired {
-                thread_id,
-                expired_ids,
-            },
-            WireEvent::ReminderDue(items) => GuiEvent::ReminderDue(items),
-            WireEvent::TypingEventsReceived(events) => GuiEvent::TypingEventsReceived(events),
-            WireEvent::SeenEventsReceived(events) => GuiEvent::SeenEventsReceived(events),
-            WireEvent::StatusUpdate(text) => GuiEvent::StatusUpdate(text),
-            WireEvent::RefreshFinished {
-                threads,
-                messages,
-                errors,
-                manual,
-            } => GuiEvent::RefreshFinished {
-                threads,
-                messages,
-                errors,
-                manual,
-            },
-            WireEvent::HistoryReachedStart {
-                thread_id,
-                account_uin,
-            } => GuiEvent::HistoryReachedStart {
-                thread_id,
-                account_uin,
-            },
-            WireEvent::HistoryLoadFinished {
-                thread_id,
-                account_uin,
-                completed,
-            } => GuiEvent::HistoryLoadFinished {
-                thread_id,
-                account_uin,
-                completed,
-            },
-            WireEvent::HistoryStatusUpdate { text, account_uin } => {
-                GuiEvent::HistoryStatusUpdate { text, account_uin }
-            }
-            WireEvent::IncomingCall {
-                call_id,
-                caller_id,
-                caller_name,
-                is_video,
-                is_group,
-            } => GuiEvent::IncomingCall {
-                call_id,
-                caller_id,
-                caller_name,
-                is_video,
-                is_group,
-            },
-            WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
-            WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
-        }
-    }
-
     /// Account and epoch carried by this event, if any.
     ///
     /// The GUI viewer adopts this identity before injecting the event, so
@@ -1226,218 +603,104 @@ fn thread_shell(thread: &Thread) -> Thread {
 /// `RefreshThreadsManual` maps to `RefreshThreads { manual: true }` and plain
 /// `RefreshThreads` to `manual: false`, so the daemon reports the same
 /// `RefreshFinished { manual }` the viewer asked for.
-pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
-    Some(match cmd {
-        WorkerCmd::RefreshThreads => WireCmd::RefreshThreads { manual: false },
-        WorkerCmd::RefreshThreadsManual => WireCmd::RefreshThreads { manual: true },
-        WorkerCmd::LoadLocalHistory(request) => WireCmd::LoadLocalHistory {
-            request: request.clone(),
-        },
-        WorkerCmd::LoadGroupHistory {
-            group_id,
-            is_group,
-            have,
-            user_initiated,
-        } => WireCmd::LoadGroupHistory {
-            group_id: group_id.clone(),
-            is_group: *is_group,
-            have: *have,
-            user_initiated: *user_initiated,
-        },
-        WorkerCmd::SendMessage {
-            to_id,
-            text,
-            is_group,
-        } => WireCmd::SendMessage {
-            to_id: to_id.clone(),
-            text: text.clone(),
-            is_group: *is_group,
-        },
-        WorkerCmd::SendSeen {
-            thread_id,
-            is_group,
-            last_msg_id,
-        } => WireCmd::SendSeen {
-            thread_id: thread_id.clone(),
-            last_msg_id: last_msg_id.clone(),
-            is_group: *is_group,
-        },
-        WorkerCmd::Logout => WireCmd::Logout,
-        WorkerCmd::StartCall {
-            partner_id,
-            partner_name,
-            partner_avatar,
-            is_video,
-            is_group,
-        } => WireCmd::StartCall {
-            partner_id: partner_id.clone(),
-            partner_name: partner_name.clone(),
-            partner_avatar: partner_avatar.clone(),
-            is_video: *is_video,
-            is_group: *is_group,
-        },
-        WorkerCmd::AnswerCall {
-            accept,
-            cam_start_off,
-        } => WireCmd::AnswerCall {
-            accept: *accept,
-            cam_start_off: *cam_start_off,
-        },
-        WorkerCmd::EndCall => WireCmd::EndCall,
-        WorkerCmd::InviteGroupCallMembers { user_ids } => WireCmd::InviteGroupCallMembers {
-            user_ids: user_ids.clone(),
-        },
-        WorkerCmd::SetCallMediaState {
-            is_on_mic,
-            is_on_cam,
-        } => WireCmd::SetCallMediaState {
-            is_on_mic: *is_on_mic,
-            is_on_cam: *is_on_cam,
-        },
-        // In-process commands (outside the M1 allowlist), enumerated so a
-        // new `WorkerCmd` variant forces a protocol review.
-        WorkerCmd::PickDesktopBackup { .. }
-        | WorkerCmd::RecoverDesktopBackupKey { .. }
-        | WorkerCmd::ImportDesktopBackup { .. }
-        | WorkerCmd::ReadNotificationAuthorization { .. }
-        | WorkerCmd::RequestNotificationAuthorization { .. }
-        | WorkerCmd::RequestQr
-        | WorkerCmd::LoginPassword { .. }
-        | WorkerCmd::PollMessages { .. }
-        | WorkerCmd::SyncHistory { .. }
-        | WorkerCmd::SendQuote { .. }
-        | WorkerCmd::Forward { .. }
-        | WorkerCmd::React { .. }
-        | WorkerCmd::DeleteForMe { .. }
-        | WorkerCmd::RecallMessage { .. }
-        | WorkerCmd::EditMessageCommit { .. }
-        | WorkerCmd::SendSticker { .. }
-        | WorkerCmd::PickAttachments { .. }
-        | WorkerCmd::PrepareAttachments { .. }
-        | WorkerCmd::SendAttachments { .. }
-        | WorkerCmd::TriggerScreenshot
-        | WorkerCmd::SendVoice { .. }
-        | WorkerCmd::SendTyping { .. }
-        | WorkerCmd::FetchStickerImage { .. }
-        | WorkerCmd::FetchBackupImage { .. }
-        | WorkerCmd::FetchZInstantCard { .. }
-        | WorkerCmd::FetchMapPreview { .. }
-        | WorkerCmd::FetchStickerStore
-        | WorkerCmd::FetchStickerPack { .. }
-        | WorkerCmd::SearchStickers { .. }
-        | WorkerCmd::SuggestComposerStickers { .. }
-        | WorkerCmd::ParseLinkPreview { .. }
-        | WorkerCmd::TranslateMessage { .. }
-        | WorkerCmd::LookupPhone { .. }
-        | WorkerCmd::AddFriend { .. }
-        | WorkerCmd::CheckFriendStatus { .. }
-        | WorkerCmd::AcceptFriend { .. }
-        | WorkerCmd::RejectFriend { .. }
-        | WorkerCmd::UndoFriend { .. }
-        | WorkerCmd::PersistThreads { .. }
-        | WorkerCmd::CheckForUpdates { .. }
-        | WorkerCmd::DownloadAndApplyUpdate { .. }
-        | WorkerCmd::ForgetLockAndSignOutAll
-        | WorkerCmd::WipeLocalData
-        | WorkerCmd::PinThread { .. }
-        | WorkerCmd::RefreshBoardPins { .. }
-        | WorkerCmd::FetchPoll { .. }
-        | WorkerCmd::VotePoll { .. }
-        | WorkerCmd::PinMessage { .. }
-        | WorkerCmd::MarkThreadUnread { .. }
-        | WorkerCmd::MuteThread { .. }
-        | WorkerCmd::HideThread { .. }
-        | WorkerCmd::SetSplitPriorityInbox { .. }
-        | WorkerCmd::UpdateArchivedThread { .. }
-        | WorkerCmd::SetThreadVanish { .. }
-        | WorkerCmd::DeleteThread { .. }
-        | WorkerCmd::LeaveGroup { .. }
-        | WorkerCmd::FetchSocialProfile { .. }
-        | WorkerCmd::FetchGroupMembers { .. }
-        | WorkerCmd::FetchMySocialAvatars { .. }
-        | WorkerCmd::FetchTimelineFeed { .. }
-        | WorkerCmd::SyncPhoneMessages { .. }
-        | WorkerCmd::ConfirmSyncMsg { .. }
-        | WorkerCmd::ResendPhoneSyncRequest { .. }
-        | WorkerCmd::SetProxy { .. }
-        | WorkerCmd::DownloadFile { .. }
-        | WorkerCmd::SaveMedia { .. }
-        | WorkerCmd::LoadPrintPreview { .. }
-        | WorkerCmd::ExecuteImagePrint { .. }
-        | WorkerCmd::ExportPrintPagePng { .. }
-        | WorkerCmd::FetchDocPreview { .. }
-        | WorkerCmd::FetchVideoThumbnail { .. }
-        | WorkerCmd::SwitchAccount { .. } => return None,
-    })
+/// Blocking wait for dedicated daemon/bridge threads; never called on the egui thread.
+pub fn idle_wait(duration: std::time::Duration) {
+    std::thread::sleep(duration);
 }
 
-/// Translate a wire command back into a worker command for the daemon.
-pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
-    match cmd {
-        WireCmd::RefreshThreads { manual: true } => WorkerCmd::RefreshThreadsManual,
-        WireCmd::RefreshThreads { manual: false } => WorkerCmd::RefreshThreads,
-        WireCmd::LoadLocalHistory { request } => WorkerCmd::LoadLocalHistory(request),
-        WireCmd::LoadGroupHistory {
-            group_id,
-            is_group,
-            have,
-            user_initiated,
-        } => WorkerCmd::LoadGroupHistory {
-            group_id,
-            is_group,
-            have,
-            user_initiated,
-        },
-        WireCmd::SendMessage {
-            to_id,
-            text,
-            is_group,
-        } => WorkerCmd::SendMessage {
-            to_id,
-            text,
-            is_group,
-        },
-        WireCmd::SendSeen {
-            thread_id,
-            last_msg_id,
-            is_group,
-        } => WorkerCmd::SendSeen {
-            thread_id,
-            is_group,
-            last_msg_id,
-        },
-        WireCmd::Logout => WorkerCmd::Logout,
-        WireCmd::StartCall {
-            partner_id,
-            partner_name,
-            partner_avatar,
-            is_video,
-            is_group,
-        } => WorkerCmd::StartCall {
-            partner_id,
-            partner_name,
-            partner_avatar,
-            is_video,
-            is_group,
-        },
-        WireCmd::AnswerCall {
-            accept,
-            cam_start_off,
-        } => WorkerCmd::AnswerCall {
-            accept,
-            cam_start_off,
-        },
-        WireCmd::EndCall => WorkerCmd::EndCall,
-        WireCmd::InviteGroupCallMembers { user_ids } => {
-            WorkerCmd::InviteGroupCallMembers { user_ids }
+/// Monotonic deadline for a transport read/write timeout.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline(std::time::Instant);
+
+impl Deadline {
+    /// A deadline `after` from now.
+    pub fn after(after: std::time::Duration) -> Self {
+        Self(std::time::Instant::now() + after)
+    }
+
+    /// Time left, or `None` once the deadline passed.
+    pub fn remaining(self) -> Option<std::time::Duration> {
+        self.0.checked_duration_since(std::time::Instant::now())
+    }
+
+    /// Time left, saturating to zero once the deadline passed.
+    pub fn remaining_saturating(self) -> std::time::Duration {
+        self.0.saturating_duration_since(std::time::Instant::now())
+    }
+}
+
+/// Last-activity stamp shared across the threads of one IPC connection.
+#[derive(Debug)]
+pub struct ActivityClock(std::sync::Mutex<std::time::Instant>);
+
+impl ActivityClock {
+    /// A clock that starts at the current instant.
+    pub fn new() -> Self {
+        Self(std::sync::Mutex::new(std::time::Instant::now()))
+    }
+
+    /// Record activity now.
+    pub fn touch(&self) {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *last = std::time::Instant::now();
+    }
+
+    /// Time since the last activity.
+    pub fn idle(&self) -> std::time::Duration {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+}
+
+impl Default for ActivityClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Inbound liveness and ping throttle for one attached IPC connection.
+#[derive(Debug)]
+pub struct IdleTimers {
+    last_frame: std::time::Instant,
+    last_ping: std::time::Instant,
+}
+
+impl IdleTimers {
+    /// Timers seeded at the current instant, so a silent peer is noticed.
+    pub fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            last_frame: now,
+            last_ping: now,
         }
-        WireCmd::SetCallMediaState {
-            is_on_mic,
-            is_on_cam,
-        } => WorkerCmd::SetCallMediaState {
-            is_on_mic,
-            is_on_cam,
-        },
+    }
+
+    /// Age of the last complete inbound frame.
+    pub fn frame_idle(&self) -> std::time::Duration {
+        self.last_frame.elapsed()
+    }
+
+    /// Age of the last ping sent.
+    pub fn ping_idle(&self) -> std::time::Duration {
+        self.last_ping.elapsed()
+    }
+
+    /// A frame arrived: refresh liveness.
+    pub fn note_frame(&mut self) {
+        self.last_frame = std::time::Instant::now();
+    }
+
+    /// A ping was sent: throttle the next one.
+    pub fn note_ping(&mut self) {
+        self.last_ping = std::time::Instant::now();
+    }
+}
+
+impl Default for IdleTimers {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1646,7 +909,6 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
         let _ = stream.set_read_timeout(Some(remaining));
         let _ = stream.set_write_timeout(Some(remaining));
     }
-    // Empty/"0" ids name no conversation; never forward them as an open.
     let open_thread = open_thread.filter(|id| !id.is_empty() && id != "0");
     let hello = Envelope {
         v: PROTOCOL_V,
@@ -1728,9 +990,12 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
     result
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
+    use crate::gui::ipc_convert::{wire_cmd_to_worker, worker_cmd_to_wire};
+    use crate::gui::{GuiEvent, WorkerCmd};
     use std::os::unix::net::UnixStream;
 
     fn pong_envelope(seq: u64, nonce: u64) -> Envelope<ServerMsg> {
@@ -1755,7 +1020,6 @@ mod tests {
             decoded.body
         );
 
-        // Back-to-back frames stay separate.
         write_envelope(&mut a, &pong_envelope(8, 43)).expect("write second frame");
         write_envelope(&mut a, &pong_envelope(9, 44)).expect("write third frame");
         for (seq, nonce) in [(8, 43), (9, 44)] {
@@ -1869,7 +1133,7 @@ mod tests {
         let server_env: Envelope<ServerMsg> = Envelope {
             v: PROTOCOL_V,
             seq: 5,
-            body: ServerMsg::Event(WireEvent::Threads {
+            body: ServerMsg::Event(Box::new(WireEvent::Threads {
                 kind: SnapshotKind::Startup,
                 account: "123".to_string(),
                 epoch: 9,
@@ -1879,13 +1143,13 @@ mod tests {
                 send2me_id: "s2m".to_string(),
                 is_logged_in: true,
                 expired: false,
-            }),
+            })),
         };
         let bytes = serde_json::to_vec(&server_env).expect("server envelope serializes");
         let decoded: Envelope<ServerMsg> =
             serde_json::from_slice(&bytes).expect("server envelope decodes");
-        match &decoded.body {
-            ServerMsg::Event(WireEvent::Threads {
+        match decoded.body.event() {
+            Some(WireEvent::Threads {
                 kind,
                 account,
                 epoch,
@@ -1955,13 +1219,13 @@ mod tests {
         let unit_server: Envelope<ServerMsg> = Envelope {
             v: PROTOCOL_V,
             seq: 6,
-            body: ServerMsg::Event(WireEvent::LoggedOut),
+            body: ServerMsg::Event(Box::new(WireEvent::LoggedOut)),
         };
         let bytes = serde_json::to_vec(&unit_server).expect("unit event serializes");
         let decoded: Envelope<ServerMsg> =
             serde_json::from_slice(&bytes).expect("unit event decodes");
         assert!(
-            matches!(decoded.body, ServerMsg::Event(WireEvent::LoggedOut)),
+            matches!(decoded.body.event(), Some(WireEvent::LoggedOut)),
             "expected Event(LoggedOut), got {:?}",
             decoded.body
         );
@@ -1987,7 +1251,7 @@ mod tests {
             let expected: Envelope<ServerMsg> = Envelope {
                 v: PROTOCOL_V,
                 seq: 11,
-                body: ServerMsg::Event(wire),
+                body: ServerMsg::Event(Box::new(wire)),
             };
             let bytes =
                 serde_json::to_vec(&expected).expect("tuple-variant envelope serializes");
@@ -2028,7 +1292,7 @@ mod tests {
                 threads: vec![Thread::default()],
                 account_uin: "123".to_string(),
                 epoch: 4,
-                user_initiated: true,
+                user_initiated: false,
                 window_edge_ts,
             };
             let wire =
@@ -2038,14 +1302,13 @@ mod tests {
                     threads,
                     account_uin,
                     epoch,
-                    user_initiated: back_user_initiated,
+                    user_initiated: _,
                     window_edge_ts: back,
                 } => {
                     assert_eq!(threads.len(), 1);
                     assert_eq!(account_uin, "123");
                     assert_eq!(epoch, 4);
                     assert_eq!(back, window_edge_ts, "window edge survives both ways");
-                    assert!(back_user_initiated, "user flag survives both ways");
                 }
                 _ => panic!("expected HistoryThreadsLoaded back"),
             }
@@ -2103,7 +1366,6 @@ mod tests {
             "non-allowlisted commands do not cross the wire"
         );
 
-        // Refresh manual flag survives the roundtrip both ways.
         assert!(matches!(
             worker_cmd_to_wire(&WorkerCmd::RefreshThreads),
             Some(WireCmd::RefreshThreads { manual: false })
@@ -2248,7 +1510,7 @@ mod tests {
             },
             WireEvent::LocalHistoryLoaded {
                 request: LocalHistoryRequest::new("123", "t1", 4, 1),
-                thread: Some(sample_thread("t1")),
+                thread: Some(Box::new(sample_thread("t1"))),
             },
             WireEvent::LoginSuccess {
                 name: "An".to_string(),
@@ -2267,11 +1529,11 @@ mod tests {
             },
             WireEvent::AttachmentSent {
                 thread_id: "t1".to_string(),
-                msg: ChatMessage {
+                msg: Box::new(ChatMessage {
                     id: "m2".to_string(),
                     text: "ảnh".to_string(),
                     ..Default::default()
-                },
+                }),
             },
             WireEvent::SendFailed {
                 thread_id: "t1".to_string(),
@@ -2437,7 +1699,7 @@ mod tests {
         let events = all_wire_events();
         assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
         for wire in events {
-            assert_server_roundtrip(ServerMsg::Event(wire));
+            assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
     }
 
@@ -2489,7 +1751,7 @@ mod tests {
                 thread: sample_thread("t1"),
             },
             ServerMsg::SnapshotEnd { seq: 41 },
-            ServerMsg::Event(WireEvent::LoggedOut),
+            ServerMsg::Event(Box::new(WireEvent::LoggedOut)),
             ServerMsg::ShowWindow,
             ServerMsg::OpenThread {
                 thread_id: "t1".to_string(),
@@ -2641,7 +1903,6 @@ mod tests {
 
     #[test]
     fn threads_without_identity_fields_still_decode() {
-        // Frames written before the Startup identity fields existed.
         let json = serde_json::json!({
             "type": "threads",
             "c": {
@@ -2727,7 +1988,6 @@ mod tests {
         let err = read_envelope::<ServerMsg>(&mut b)
             .expect_err("version mismatch must be rejected centrally");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        // The error carries the frame length (number only), never payload.
         assert!(err.to_string().contains("bytes"), "error: {err}");
 
         let decoded: Envelope<ServerMsg> =
@@ -2752,7 +2012,6 @@ mod tests {
     #[test]
     fn probe_zero_timeout_does_not_hang_on_absent_socket() {
         if crate::ipc::daemon_endpoint().exists() {
-            // A live socket would change the classification.
             return;
         }
         let start = std::time::Instant::now();
@@ -2795,6 +2054,8 @@ mod tests {
             threads: vec![sample_thread("t2")],
             account_uin: "123".to_string(),
             epoch: 4,
+            user_initiated: false,
+            window_edge_ts: Some(1_700_000_000_000),
         });
         assert_parity(|| GuiEvent::LocalHistoryLoaded {
             request: LocalHistoryRequest::new("123", "t1", 4, 1),

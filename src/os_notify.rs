@@ -111,8 +111,6 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
         if armed.as_deref() == Some(unique.as_str()) {
             return;
         }
-        // A reconnected notifier gets a fresh listener; the old thread stays on
-        // the old (kept alive) connection and simply never matches again.
         *armed = Some(unique);
     }
     {
@@ -131,7 +129,6 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
                         .msg_type(zbus::message::Type::Signal)
                         .interface("org.freedesktop.Notifications")
                         .and_then(|builder| builder.member("ActionInvoked"))
-                        // Only the notification server may trigger the action.
                         .and_then(|builder| builder.sender("org.freedesktop.Notifications"))
                         .map(|builder| builder.build())
                     else {
@@ -193,7 +190,6 @@ fn ensure_action_listener(conn: &zbus::blocking::Connection) {
 /// banner can ever see an unresolved id; the search hits the user's own
 /// application directory first.
 pub fn prewarm() {
-    // Best-effort: only the first call resolves; later calls keep the cached id.
     #[cfg(target_os = "linux")]
     let _ = DESKTOP_ENTRY.set(resolve_linux_desktop_entry());
 }
@@ -313,7 +309,6 @@ fn desktop_dirs() -> Vec<std::path::PathBuf> {
             .unwrap_or_else(|| std::path::PathBuf::from(&home).join(".local/share"));
         dirs.push(data_home.join("applications"));
     }
-    // An empty XDG_DATA_DIRS means "unset", not "no system directories".
     let data_dirs =
         std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
     let data_dirs = if data_dirs.is_empty() {
@@ -417,7 +412,6 @@ fn enqueue(banner: Banner) {
         }
     }
     if let Some(notifier) = slot.as_ref() {
-        // Best-effort: the receiver only closes on shutdown or a thread panic.
         let _ = notifier.tx.send(banner);
     }
 }
@@ -440,7 +434,6 @@ fn stop_and_join(timeout: std::time::Duration) {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = handle.join();
-        // Best-effort: the waiter may have timed out already.
         let _ = done_tx.send(());
     });
     let _ = done_rx.recv_timeout(timeout);
@@ -505,7 +498,6 @@ fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
             fallback_notify_send(&banner);
             continue;
         };
-        // Clicks are unicast to this connection, so the listener starts here.
         ensure_action_listener(open);
         if let Err(err) = send_banner(open, &banner) {
             // A `MethodError` is a definitive reply from a live daemon, so the
@@ -563,13 +555,11 @@ fn send_banner(
     Ok(())
 }
 
-#[allow(unused_variables)]
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) {
     dispatch_tagged(title, body, linux_icon, mac_sound, None);
 }
 
 /// [`dispatch`], remembering `tag` (a conversation id) for the click handler.
-#[allow(unused_variables)]
 fn dispatch_tagged(
     title: &str,
     body: &str,
@@ -577,6 +567,7 @@ fn dispatch_tagged(
     mac_sound: Option<&str>,
     tag: Option<String>,
 ) {
+    let _ = (&linux_icon, &mac_sound, &tag);
     let title = compact_text(title, 80);
     let body = compact_text(body, 240);
     if title.is_empty() && body.is_empty() {
@@ -666,6 +657,12 @@ fn dispatch_tagged(
 /// [`play_notification_sound`] so the settings toggle stays authoritative).
 pub fn notify(title: &str, body: &str) {
     dispatch(title, body, "dialog-information", None);
+}
+
+/// Alert from the headless daemon: there is no corner popup without a GUI,
+/// so the OS banner is the only surface on every platform.
+pub fn notify_background(title: &str, body: &str) {
+    notify(title, body);
 }
 
 /// Post the updater banner, preserving its historical `Glass` sound on macOS.
