@@ -16,8 +16,8 @@ use super::daemon::Notifier;
 use super::GuiEvent;
 use crate::chat::Thread;
 use crate::ipc::{
-    self, AccountInfo, ClientMsg, Envelope, ServerMsg, WireEvent, ERR_BUSY, ERR_UNKNOWN_MESSAGE,
-    ERR_UNSUPPORTED_PROTOCOL, PROTOCOL_V,
+    self, AccountInfo, ClientMsg, Envelope, ServerMsg, ThreadSummary, WireEvent, ERR_BUSY,
+    ERR_UNKNOWN_MESSAGE, ERR_UNSUPPORTED_PROTOCOL, PROTOCOL_V,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -242,8 +242,10 @@ impl BridgeShared {
 #[derive(Default)]
 struct SnapshotCache {
     account: Option<AccountInfo>,
-    /// Merged latest threads for `threads_account` at `threads_epoch`.
-    threads: Vec<Thread>,
+    /// Merged latest thread summaries for `threads_account` at
+    /// `threads_epoch`: shells without message bodies, since the viewer
+    /// hydrates history from the local store when it opens a thread.
+    threads: Vec<ThreadSummary>,
     threads_account: String,
     threads_epoch: u64,
     /// Highest account epoch ever accepted. Monotonic for the cache's life
@@ -629,12 +631,13 @@ impl SnapshotCache {
     }
 
     /// Merge incoming threads into the cache the way the GUI merges them
-    /// into its list: same-id threads update in place, new ids append.
+    /// into its list: same-id threads update in place, new ids append. Only
+    /// the summary is retained - the message bodies are never copied.
     fn merge_threads(&mut self, updates: &[Thread]) {
         let mut positions: std::collections::HashMap<String, usize> =
             std::collections::HashMap::with_capacity(self.threads.len());
         for (idx, thread) in self.threads.iter().enumerate() {
-            positions.entry(thread.id.clone()).or_insert(idx);
+            positions.entry(thread.id().to_string()).or_insert(idx);
         }
         for incoming in updates {
             // Empty/"0" ids would poison the cache and every snapshot.
@@ -642,15 +645,11 @@ impl SnapshotCache {
                 continue;
             }
             if let Some(&idx) = positions.get(&incoming.id) {
-                crate::chat::merge_thread_into(
-                    &mut self.threads[idx],
-                    incoming.clone(),
-                    true,
-                );
+                self.threads[idx].merge(incoming);
                 continue;
             }
             positions.insert(incoming.id.clone(), self.threads.len());
-            self.threads.push(incoming.clone());
+            self.threads.push(ThreadSummary::from_thread(incoming));
         }
     }
 
@@ -658,15 +657,15 @@ impl SnapshotCache {
         self.unread_total = self
             .threads
             .iter()
-            .filter(|t| !t.unread.is_muted())
-            .map(|t| t.unread.count())
+            .filter(|t| !t.unread().is_muted())
+            .map(|t| t.unread().count())
             .sum();
     }
 }
 
 /// Republish the worker's poll watch-lists from the cache — the daemon-side
 /// equivalent of the GUI's `publish_known_threads` / `refresh_vanish_watch`.
-/// Both lists are derivable from cached `Thread` fields: `(id, name,
+/// Both lists are derivable from cached `ThreadSummary` fields: `(id, name,
 /// is_group)` for KNOWN, and `vanish.enabled()` ids for VANISH.
 fn publish_watch_lists(cache: &SnapshotCache) {
     if let Ok(mut known) = super::worker::KNOWN_THREADS.lock() {
@@ -676,8 +675,8 @@ fn publish_watch_lists(cache: &SnapshotCache) {
             cache
                 .threads
                 .iter()
-                .filter(|t| valid_thread_id(&t.id))
-                .map(|t| (t.id.clone(), t.name.clone(), t.is_group))
+                .filter(|t| valid_thread_id(t.id()))
+                .map(|t| (t.id().to_string(), t.name().to_string(), t.is_group()))
                 .collect(),
         );
     }
@@ -688,9 +687,9 @@ fn publish_watch_lists(cache: &SnapshotCache) {
             cache
                 .threads
                 .iter()
-                .filter(|t| valid_thread_id(&t.id))
-                .filter(|t| t.vanish.as_ref().is_some_and(|v| v.enabled()))
-                .map(|t| t.id.clone())
+                .filter(|t| valid_thread_id(t.id()))
+                .filter(|t| t.vanish_enabled())
+                .map(|t| t.id().to_string())
                 .collect(),
         );
     }
@@ -720,7 +719,7 @@ fn consumer_loop(
         // Clear then stop: a detach racing this call-end may have resumed the
         // ring between the notifier's stop and the cache clear.
         if matches!(
-            event,
+            &event,
             GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
         ) {
             super::daemon::stop_ringing();
@@ -728,14 +727,16 @@ fn consumer_loop(
         // A viewer may have detached between the notifier call and the cache
         // store above: if the call is now cached with nobody attached, ring.
         // `start_ringing` is generation-based, so a duplicate is harmless.
-        if matches!(event, GuiEvent::IncomingCall { .. }) && shared.ring_enabled && !gui_attached()
+        if matches!(&event, GuiEvent::IncomingCall { .. })
+            && shared.ring_enabled
+            && !gui_attached()
         {
             super::daemon::start_ringing();
             if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
                 super::daemon::stop_ringing();
             }
         }
-        let Some(wire) = WireEvent::from_gui_event(&event) else {
+        let Some(wire) = WireEvent::from_gui_event_owned(event) else {
             continue;
         };
         let Some(slot) = current_client(&shared) else {
@@ -1580,9 +1581,10 @@ fn attach_connection(
 
     let (account, threads, friends, mute, incoming_call) = {
         let cache = lock(&shared.cache);
+        let threads: Vec<Thread> = cache.threads.iter().map(ThreadSummary::to_thread).collect();
         (
             cache.account.clone(),
-            cache.threads.clone(),
+            threads,
             cache.friends.clone(),
             cache.mute.clone(),
             cache.incoming_call.clone(),
@@ -1953,6 +1955,42 @@ mod tests {
             Some(Some("t2".to_string())),
             "a stale compare-and-clear keeps the queued intent"
         );
+    }
+
+    #[test]
+    fn cache_keeps_summaries_without_message_bodies() {
+        let mut cache = SnapshotCache::default();
+        let mut thread = thread_with_preview("t1", 0);
+        thread.messages.push(crate::chat::ChatMessage::default());
+        thread.presentation.pinned = true;
+        thread.presentation.last_message_ts = 42;
+        thread.unread.unread_ids.insert("5".to_string());
+        assert!(cache.apply(&GuiEvent::ThreadsUpdated {
+            account: "123".to_string(),
+            epoch: 1,
+            threads: vec![thread],
+        }));
+        assert_eq!(cache.threads.len(), 1);
+        let shell = cache.threads[0].to_thread();
+        assert!(
+            shell.messages.is_empty(),
+            "the cache must not retain message bodies"
+        );
+        assert!(shell.presentation.pinned, "pinned survives on the shell");
+        assert_eq!(shell.presentation.last_message_ts, 42);
+        assert_eq!(cache.unread_total, 1);
+
+        assert!(cache.apply(&GuiEvent::ThreadsUpdated {
+            account: "123".to_string(),
+            epoch: 1,
+            threads: vec![Thread {
+                id: "t1".to_string(),
+                messages: vec![crate::chat::ChatMessage::default()],
+                ..Default::default()
+            }],
+        }));
+        assert_eq!(cache.threads.len(), 1, "same id updates in place");
+        assert!(cache.threads[0].to_thread().messages.is_empty());
     }
 
     #[test]
