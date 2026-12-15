@@ -14365,18 +14365,31 @@ impl ZaloGuiApp {
                                                 }
                                             });
                                     }
-                                    ContactsSubTab::FriendRequests
-                                    | ContactsSubTab::GroupInvites => {
+                                    ContactsSubTab::FriendRequests => {
                                         ui.vertical_centered(|ui| {
                                             ui.add_space(60.0);
                                             ui.label(
+                                                RichText::new("Chưa thể tải lời mời kết bạn.")
+                                                    .size(14.0)
+                                                    .color(pal.text_primary),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
                                                 RichText::new(
-                                                    "Chưa có lời mời mới nào đang chờ xử lý.",
+                                                    "Giao thức Zalo cho danh sách lời mời chưa được capture nên ứng dụng chưa dám gọi.",
                                                 )
-                                                .size(14.0)
+                                                .size(12.5)
                                                 .color(pal.text_muted),
                                             );
                                             ui.add_space(10.0);
+                                            ui.label(
+                                                RichText::new(
+                                                    "Bạn vẫn có thể tìm bạn qua số điện thoại.",
+                                                )
+                                                .size(12.5)
+                                                .color(pal.text_muted),
+                                            );
+                                            ui.add_space(6.0);
                                             if ui
                                                 .button(
                                                     RichText::new(format!(
@@ -14389,6 +14402,26 @@ impl ZaloGuiApp {
                                             {
                                                 self.phone_modal_open = true;
                                             }
+                                        });
+                                    }
+                                    ContactsSubTab::GroupInvites => {
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space(60.0);
+                                            ui.label(
+                                                RichText::new(
+                                                    "Chưa thể tải lời mời vào nhóm và cộng đồng.",
+                                                )
+                                                .size(14.0)
+                                                .color(pal.text_primary),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(
+                                                    "Giao thức Zalo cho lời mời nhóm/cộng đồng chưa được capture nên ứng dụng chưa dám gọi.",
+                                                )
+                                                .size(12.5)
+                                                .color(pal.text_muted),
+                                            );
                                         });
                                     }
                                 }
