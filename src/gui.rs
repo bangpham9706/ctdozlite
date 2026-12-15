@@ -2533,6 +2533,52 @@ fn incoming_call_status_text(app_locked: bool, resolved_name: &str, is_video: bo
     }
 }
 
+/// Parse the numeric code from a worker error string the existing paths already
+/// surface (`"server error 429: …"` from `SessionError`, or `"server error 429"`
+/// from the forward/recall arms).
+fn server_error_code(raw: &str) -> Option<i64> {
+    let rest = raw.trim().strip_prefix("server error ")?;
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
+/// Explain a recall failure already surfaced by the worker, in Vietnamese.
+///
+/// Known codes follow `docs/standards/api-design-and-error-handling.md`
+/// (`600`/`-102` session gone, `429` rate limited). An unknown code keeps the
+/// raw code (the existing path already surfaced it) behind a generic clause;
+/// the server stays the ultimate gate on whether a recall is still allowed.
+fn recall_failure_text(raw: &str) -> String {
+    if raw.contains("chưa đăng nhập") {
+        return "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into();
+    }
+    match server_error_code(raw) {
+        Some(600 | -102) => "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into(),
+        Some(429) => "thao tác quá nhanh, vui lòng thử lại sau ít giây".into(),
+        Some(code) => format!(
+            "máy chủ đã từ chối (mã {code}). Tin nhắn có thể đã quá thời gian cho phép thu hồi"
+        ),
+        None => "không thu hồi được tin nhắn này, vui lòng thử lại sau".into(),
+    }
+}
+
+/// Explain a forward failure already surfaced by the worker, in Vietnamese
+/// (same code meanings as [`recall_failure_text`]).
+fn forward_failure_text(raw: &str) -> String {
+    if raw.contains("chưa đăng nhập") {
+        return "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into();
+    }
+    match server_error_code(raw) {
+        Some(600 | -102) => "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into(),
+        Some(429) => "thao tác quá nhanh, vui lòng thử lại sau ít giây".into(),
+        Some(code) => format!("máy chủ đã từ chối (mã {code}), vui lòng thử lại sau"),
+        None => "không chuyển tiếp được tin nhắn này, vui lòng thử lại sau".into(),
+    }
+}
+
 /// Decide whether the signed-in display name may appear in the custom title bar.
 fn title_bar_shows_user_name(
     compact_title_bar: bool,
@@ -4767,7 +4813,12 @@ impl ZaloGuiApp {
         if self.account_switch_in_flight || !crate::account_manager::is_safe_uin(&self.user_uin) {
             return;
         }
-        let snapshot = self.threads.clone();
+        let mut snapshot = self.threads.clone();
+        for thread in &mut snapshot {
+            thread
+                .messages
+                .retain(|m| !crate::chat::is_unacked_local_send(m));
+        }
         if let Some(wtx) = WORKER_TX.get() {
             let _ = wtx.send(WorkerCmd::PersistThreads {
                 uin: self.user_uin.clone(),
@@ -7092,8 +7143,9 @@ impl ZaloGuiApp {
                         self.status_msg = format!("Đã chuyển tiếp tới {target_name}");
                     }
                     Some(err) => {
-                        self.show_toast(format!("Chuyển tiếp tới {target_name} thất bại: {err}"));
-                        self.status_msg = format!("Chuyển tiếp thất bại: {err}");
+                        let explained = forward_failure_text(&err);
+                        self.show_toast(format!("Chuyển tiếp tới {target_name} thất bại: {explained}"));
+                        self.status_msg = format!("Chuyển tiếp thất bại: {explained}");
                     }
                 },
                 GuiEvent::ScreenshotCaptured {
@@ -7479,13 +7531,14 @@ impl ZaloGuiApp {
                     self.phone_lookup_error = Some(err);
                 }
                 GuiEvent::SendFailed {
-                    thread_id: _,
+                    thread_id,
                     text,
                     error,
                 } => {
                     if self.input_message.is_empty() && !text.is_empty() {
-                        self.input_message = text;
+                        self.input_message = text.clone();
                     }
+                    self.mark_send_failed(&thread_id, &text, &error);
                     self.status_msg = format!("Không gửi được: {error}");
                 }
                 GuiEvent::CallStateChanged(state) => {
@@ -7582,7 +7635,11 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::StatusUpdate(msg) => {
-                    self.status_msg = msg;
+                    self.status_msg = match msg.strip_prefix("Thu hồi thất bại trên máy chủ: ")
+                    {
+                        Some(raw) => format!("Thu hồi thất bại: {}", recall_failure_text(raw)),
+                        None => msg,
+                    };
                 }
                 GuiEvent::ScriptToast { message, .. } => {
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));

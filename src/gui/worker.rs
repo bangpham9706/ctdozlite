@@ -5972,7 +5972,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let client_id = crate::chat::take_send_client_id(
+                                    &to_id,
+                                    &crate::chat::send_reservation_key_text(&text),
+                                )
+                                .unwrap_or_else(crate::chat::next_client_message_id);
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
                                         .await
@@ -6119,7 +6123,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let client_id = crate::chat::take_send_client_id(
+                                    &to_id,
+                                    &crate::chat::send_reservation_key_text(&text),
+                                )
+                                .unwrap_or_else(crate::chat::next_client_message_id);
                                 match crate::chat::send_quote_message_with_client_id(
                                     &s, &to_id, &text, &quoted, is_group, client_id)
                                 .await
@@ -6583,7 +6591,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let client_id = crate::chat::take_send_client_id(
+                                    &to_id,
+                                    &crate::chat::send_reservation_key_sticker(
+                                        sticker_id,
+                                        cate_id,
+                                    ),
+                                )
+                                .unwrap_or_else(crate::chat::next_client_message_id);
                                 let res = crate::chat::send_sticker_with_client_id(
                                     &s,
                                     &to_id,

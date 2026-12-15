@@ -829,6 +829,41 @@ pub fn can_edit_message(msg: &ChatMessage, now_ms: i64) -> bool {
     age_ms >= 0 && age_ms <= EDIT_WINDOW_SECS * 1000
 }
 
+/// Assumed recall window for the UI gate only (24 hours, in seconds).
+///
+/// ASSUMED, not verified protocol fact. In-tree copy disagrees about the
+/// limit: the [`EDIT_WINDOW_SECS`] note above likens recall to a 15-minute
+/// window, the recall menu entry used to accept any outgoing message
+/// regardless of age, and Zalo's own help text is quoted as both 1 hour and
+/// 24 hours. The server stays the ultimate gate: a rejected recall is
+/// explained in Vietnamese, a too-long UI gate only costs one rejected
+/// request, while a too-short one would hide recalls the server accepts.
+pub const RECALL_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// `true` when recalling `msg` for everyone may be offered in the UI.
+///
+/// Mirrors [`can_edit_message`]'s outgoing, not-already-recalled, positive
+/// timestamp and age-window guards, but not its text-only restrictions:
+/// stickers, links, quotes and files are recallable and the existing menu
+/// already offered them.
+pub fn can_recall_message(msg: &ChatMessage, now_ms: i64) -> bool {
+    if !msg.is_outgoing {
+        return false;
+    }
+    let text = msg.text.trim();
+    if text == "[Tin nhắn đã thu hồi]"
+        || text.starts_with("[Đã thu hồi]")
+        || text == VANISH_EXPIRED_TEXT
+    {
+        return false;
+    }
+    if msg.ts <= 0 {
+        return false;
+    }
+    let age_ms = now_ms.saturating_sub(msg.ts);
+    age_ms >= 0 && age_ms <= RECALL_WINDOW_SECS * 1000
+}
+
 
 /// Tin nhắn tự xoá (disappearing messages) — client-side local-only.
 // Tham chiếu hành vi Zalo PC (`MSG_VANISH`, TTL picker, `expireOn` cột TTLItem):
@@ -1709,6 +1744,150 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
     }
 }
 
+/// `true` when an outgoing message is an unacknowledged local send (optimistic
+/// bubble or a failed one).
+///
+/// Such messages live in RAM only and are stripped from every persistence
+/// snapshot: this slice is UX on the existing send flow, not a durable outbox,
+/// so a restart must not resurrect them as saved failed sends.
+pub fn is_unacked_local_send(msg: &ChatMessage) -> bool {
+    msg.is_outgoing
+        && matches!(
+            msg.delivery,
+            crate::message_model::DeliveryState::Pending
+                | crate::message_model::DeliveryState::Failed
+        )
+}
+
+/// Index of the Pending outgoing bubble a failure report belongs to.
+///
+/// Failure events carry no client id, so the oldest Pending bubble with the
+/// same payload wins; empty text means an empty-bodied send (sticker).
+pub fn pending_send_index(thread: &Thread, text: &str) -> Option<usize> {
+    thread.messages.iter().position(|m| {
+        m.is_outgoing
+            && m.delivery == crate::message_model::DeliveryState::Pending
+            && if text.trim().is_empty() {
+                m.sticker_id.is_some()
+            } else {
+                m.text == text
+            }
+    })
+}
+
+/// Give the oldest matching Pending bubble the identity of an incoming
+/// acknowledgement.
+///
+/// A send path that minted its own client id (remote daemon, special sticker
+/// path) still reconciles onto the bubble instead of leaving it Pending
+/// forever and rendering a duplicate. Returns `false` when the ack already has
+/// an identity match in the thread and the normal merge should handle it.
+pub fn adopt_pending_send_ack(thread: &mut Thread, ack: &ChatMessage) -> bool {
+    if !ack.is_outgoing {
+        return false;
+    }
+    if !ack.client_message_id.is_empty()
+        && thread
+            .messages
+            .iter()
+            .any(|m| m.client_message_id == ack.client_message_id)
+    {
+        return false;
+    }
+    if !ack.id.is_empty() && thread.messages.iter().any(|m| m.id == ack.id) {
+        return false;
+    }
+    let same_payload = |m: &ChatMessage| {
+        m.is_outgoing
+            && m.delivery == crate::message_model::DeliveryState::Pending
+            && match ack.sticker_id {
+                Some(sid) => m.sticker_id == Some(sid),
+                None => m.sticker_id.is_none() && m.text == ack.text,
+            }
+    };
+    let Some(bubble) = thread.messages.iter_mut().find(|m| same_payload(m)) else {
+        return false;
+    };
+    bubble.id = ack.id.clone();
+    bubble.client_message_id = ack.client_message_id.clone();
+    bubble.delivery = ack.delivery;
+    true
+}
+
+#[cfg(test)]
+mod send_state_tests {
+    use super::*;
+    use crate::message_model::DeliveryState;
+
+    fn msg(text: &str, delivery: DeliveryState, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: "out_1".into(),
+            text: text.into(),
+            is_outgoing: true,
+            delivery,
+            ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recall_gate_mirrors_edit_window_guards() {
+        let now = 1_000_000_000_000;
+        assert!(can_recall_message(&msg("xin chào", DeliveryState::ServerAccepted, now), now));
+        assert!(can_recall_message(
+            &msg("x", DeliveryState::ServerAccepted, now - RECALL_WINDOW_SECS * 1000),
+            now
+        ));
+        assert!(!can_recall_message(
+            &msg("x", DeliveryState::ServerAccepted, now - RECALL_WINDOW_SECS * 1000 - 1),
+            now
+        ));
+        assert!(!can_recall_message(&msg("x", DeliveryState::ServerAccepted, 0), now));
+        assert!(!can_recall_message(&msg("x", DeliveryState::ServerAccepted, now + 5), now));
+        assert!(!can_recall_message(&msg("[Tin nhắn đã thu hồi]", DeliveryState::ServerAccepted, now), now));
+        assert!(!can_recall_message(&msg("[Đã thu hồi] cũ", DeliveryState::ServerAccepted, now), now));
+        let mut incoming = msg("x", DeliveryState::ServerAccepted, now);
+        incoming.is_outgoing = false;
+        assert!(!can_recall_message(&incoming, now));
+        let mut sticker = msg("", DeliveryState::ServerAccepted, now);
+        sticker.sticker_id = Some(7);
+        assert!(can_recall_message(&sticker, now));
+    }
+
+    #[test]
+    fn reserved_send_id_is_taken_once_by_matching_send() {
+        let id = 987_654_321_000;
+        reserve_send_client_id("thread-a", &send_reservation_key_text("chào"), id);
+        assert_eq!(take_send_client_id("thread-b", &send_reservation_key_text("chào")), None);
+        assert_eq!(take_send_client_id("thread-a", &send_reservation_key_text("khác")), None);
+        assert_eq!(take_send_client_id("thread-a", &send_reservation_key_text("chào")), Some(id));
+        assert_eq!(take_send_client_id("thread-a", &send_reservation_key_text("chào")), None);
+    }
+
+    #[test]
+    fn pending_bubble_matches_failure_and_ack() {
+        let mut thread = Thread::default();
+        thread.messages.push(msg("gửi lỗi", DeliveryState::Pending, 10));
+        thread.messages.push(msg("đã gửi", DeliveryState::ServerAccepted, 20));
+        assert_eq!(pending_send_index(&thread, "gửi lỗi"), Some(0));
+        assert_eq!(pending_send_index(&thread, "đã gửi"), None);
+        assert!(is_unacked_local_send(&thread.messages[0]));
+        assert!(!is_unacked_local_send(&thread.messages[1]));
+        let ack = ChatMessage {
+            id: "srv-9".into(),
+            client_message_id: "42".into(),
+            text: "gửi lỗi".into(),
+            is_outgoing: true,
+            delivery: DeliveryState::ServerAccepted,
+            ..Default::default()
+        };
+        assert!(adopt_pending_send_ack(&mut thread, &ack));
+        assert_eq!(thread.messages[0].id, "srv-9");
+        assert_eq!(thread.messages[0].delivery, DeliveryState::ServerAccepted);
+        assert!(!adopt_pending_send_ack(&mut thread, &ack));
+    }
+}
+
 /// Merge a local send acknowledgement without replacing an existing server clock.
 pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) {
     if message.is_outgoing
@@ -1721,14 +1900,17 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
     {
         message.delivery = crate::message_model::DeliveryState::ServerAccepted;
     }
-    let mut identities = MessageIdentityIndex::default();
-    for (row, existing) in thread.messages.iter().enumerate() {
-        identities.insert(existing, row);
+    let matched = {
+        let mut identities = MessageIdentityIndex::default();
+        for (row, existing) in thread.messages.iter().enumerate() {
+            identities.insert(existing, row);
+        }
+        identities.find(&thread.messages, &message)
+    };
+    if matched.is_none() {
+        adopt_pending_send_ack(thread, &message);
     }
-    if identities
-        .find(&thread.messages, &message)
-        .is_some_and(|row| server_message_id(&thread.messages[row]).is_some())
-    {
+    if matched.is_some_and(|row| server_message_id(&thread.messages[row]).is_some()) {
         // The acknowledgement receipt time is not the server's message timestamp.
         message.ts = 0;
         message.time.clear();
@@ -2523,6 +2705,70 @@ pub(crate) fn next_client_message_id() -> u64 {
         })
         .unwrap_or_else(|last| last);
     now.max(previous.saturating_add(1))
+}
+
+/// A client id the GUI reserved for an optimistic send bubble.
+struct ReservedSendId {
+    thread_id: String,
+    payload_key: String,
+    id: u64,
+    reserved_at: std::time::Instant,
+}
+
+/// How long a reservation may wait for its send command before it is ignored.
+const RESERVED_SEND_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Upper bound on live reservations; the oldest entry is pruned past it.
+const RESERVED_SEND_CAP: usize = 32;
+
+static RESERVED_SEND_IDS: std::sync::Mutex<Vec<ReservedSendId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Reservation key for a text or quote send.
+pub(crate) fn send_reservation_key_text(text: &str) -> String {
+    format!("text:{}", text.trim())
+}
+
+/// Reservation key for a sticker send.
+pub(crate) fn send_reservation_key_sticker(sticker_id: u64, cate_id: u64) -> String {
+    format!("sticker:{cate_id}:{sticker_id}")
+}
+
+/// Reserve `id` for the next matching send, so its wire `cliMsgId` equals the
+/// optimistic bubble's id and a late acknowledgement dedupes onto that bubble.
+///
+/// The existing `WorkerCmd` send variants cannot carry a client id and
+/// `ipc.rs` is frozen, so the worker's send handlers take the reservation by
+/// matching `(thread_id, payload_key)`. Best effort by design: a reservation
+/// expires after [`RESERVED_SEND_TTL`] and an identical payload sent
+/// concurrently can consume it first. In-memory only, never persisted; in
+/// remote mode the daemon is another process and cannot see it.
+pub(crate) fn reserve_send_client_id(thread_id: &str, payload_key: &str, id: u64) {
+    let Ok(mut reserved) = RESERVED_SEND_IDS.lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    reserved.retain(|r| r.reserved_at.elapsed() < RESERVED_SEND_TTL && r.id != id);
+    if reserved.len() >= RESERVED_SEND_CAP {
+        reserved.remove(0);
+    }
+    reserved.push(ReservedSendId {
+        thread_id: thread_id.to_string(),
+        payload_key: payload_key.to_string(),
+        id,
+        reserved_at: now,
+    });
+}
+
+/// Take the oldest live reservation for this send, if the GUI made one.
+pub(crate) fn take_send_client_id(thread_id: &str, payload_key: &str) -> Option<u64> {
+    let mut reserved = RESERVED_SEND_IDS.lock().ok()?;
+    let pos = reserved.iter().position(|r| {
+        r.thread_id == thread_id
+            && r.payload_key == payload_key
+            && r.reserved_at.elapsed() < RESERVED_SEND_TTL
+    })?;
+    Some(reserved.remove(pos).id)
 }
 
 /// Convert inline Markdown (`**bold**`, `__underline__`, `~~strikethrough~~`, `*italic*`) and

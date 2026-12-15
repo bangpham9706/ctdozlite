@@ -8370,6 +8370,185 @@ impl ZaloGuiApp {
                                         });
                                     }
                                 }
+                                BubbleAction::RetrySend {
+                                    client_message_id,
+                                } => {
+                                    use crate::gui::messages::RetrySendKind;
+                                    let client_id = client_message_id
+                                        .trim()
+                                        .parse::<u64>()
+                                        .ok()
+                                        .filter(|v| *v > 0)
+                                        .or_else(|| {
+                                            m.client_message_id
+                                                .trim()
+                                                .parse::<u64>()
+                                                .ok()
+                                                .filter(|v| *v > 0)
+                                        });
+                                    match crate::gui::messages::retry_send_kind(&m) {
+                                        Some(RetrySendKind::Attachment) => {
+                                            self.show_toast(
+                                                "Không gửi lại được tệp đính kèm này vì tệp gốc không còn trong bộ nhớ. Vui lòng đính kèm lại tệp rồi gửi.",
+                                            );
+                                        }
+                                        Some(RetrySendKind::Sticker) => {
+                                            let sid = m.sticker_id.unwrap_or(0);
+                                            let cate = m.sticker_cate_id.unwrap_or(0);
+                                            let sty = m.sticker_type.unwrap_or(7);
+                                            if self.remote {
+                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                            } else if sid == 0 {
+                                                self.show_toast(
+                                                    "Không gửi lại được nhãn dán này vì dữ liệu gốc không còn trong bộ nhớ.",
+                                                );
+                                            } else {
+                                                let id = client_id.unwrap_or_else(|| {
+                                                    let id = crate::chat::next_client_message_id();
+                                                    self.set_bubble_client_id(&thread_id, idx, id);
+                                                    id
+                                                });
+                                                crate::chat::reserve_send_client_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_sticker(sid, cate),
+                                                    id,
+                                                );
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::SendSticker {
+                                                        to_id: thread_id.clone(),
+                                                        sticker_id: sid,
+                                                        cate_id: cate,
+                                                        sticker_type: sty,
+                                                        is_group,
+                                                    });
+                                                }
+                                                self.mark_bubble_pending(&thread_id, idx);
+                                                self.show_toast("Đang gửi lại nhãn dán…");
+                                            }
+                                        }
+                                        Some(RetrySendKind::Quote) => {
+                                            if self.remote {
+                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                            } else if m.text.trim().is_empty() {
+                                                self.show_toast(
+                                                    "Không gửi lại được tin nhắn này vì nội dung gốc không còn trong bộ nhớ.",
+                                                );
+                                            } else {
+                                                let quoted = self
+                                                    .threads
+                                                    .get(self.selected_thread_index)
+                                                    .and_then(|t| {
+                                                        t.messages.iter().find(|q| {
+                                                            Some(q.id.as_str())
+                                                                == m.reply_to_id.as_deref()
+                                                        })
+                                                    })
+                                                    .cloned()
+                                                    .or_else(|| {
+                                                        let has_preview = m
+                                                            .reply_to_text
+                                                            .as_deref()
+                                                            .is_some_and(|t| !t.trim().is_empty())
+                                                            || m.reply_to_thumb
+                                                                .as_deref()
+                                                                .is_some_and(|t| !t.trim().is_empty());
+                                                        has_preview.then(|| {
+                                                            crate::chat::ChatMessage {
+                                                                id: m
+                                                                    .reply_to_id
+                                                                    .clone()
+                                                                    .unwrap_or_default(),
+                                                                sender: m
+                                                                    .reply_to_sender
+                                                                    .clone()
+                                                                    .unwrap_or_default(),
+                                                                text: m
+                                                                    .reply_to_text
+                                                                    .clone()
+                                                                    .unwrap_or_default(),
+                                                                link_thumb: m
+                                                                    .reply_to_thumb
+                                                                    .clone(),
+                                                                ..Default::default()
+                                                            }
+                                                        })
+                                                    });
+                                                match quoted {
+                                                    Some(quoted) => {
+                                                        let id =
+                                                            client_id.unwrap_or_else(|| {
+                                                                let id = crate::chat::next_client_message_id();
+                                                                self.set_bubble_client_id(
+                                                                    &thread_id,
+                                                                    idx,
+                                                                    id,
+                                                                );
+                                                                id
+                                                            });
+                                                        crate::chat::reserve_send_client_id(
+                                                            &thread_id,
+                                                            &crate::chat::send_reservation_key_text(&m.text),
+                                                            id,
+                                                        );
+                                                        if let Some(tx) = WORKER_TX.get() {
+                                                            let _ = tx.send(WorkerCmd::SendQuote {
+                                                                to_id: thread_id.clone(),
+                                                                text: m.text.clone(),
+                                                                quoted,
+                                                                is_group,
+                                                            });
+                                                        }
+                                                        self.mark_bubble_pending(&thread_id, idx);
+                                                        self.show_toast("Đang gửi lại tin nhắn…");
+                                                    }
+                                                    None => {
+                                                        self.show_toast(
+                                                            "Không tìm thấy tin nhắn gốc được trích dẫn trong bộ nhớ để gửi lại.",
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(RetrySendKind::Text) => {
+                                            let has_link = m
+                                                .link_url
+                                                .as_deref()
+                                                .is_some_and(|u| !u.trim().is_empty());
+                                            if m.text.trim().is_empty() && !has_link {
+                                                self.show_toast(
+                                                    "Không gửi lại được tin nhắn này vì nội dung gốc không còn trong bộ nhớ.",
+                                                );
+                                            } else {
+                                                let id = client_id.unwrap_or_else(|| {
+                                                    let id = crate::chat::next_client_message_id();
+                                                    self.set_bubble_client_id(&thread_id, idx, id);
+                                                    id
+                                                });
+                                                if !self.remote {
+                                                    crate::chat::reserve_send_client_id(
+                                                        &thread_id,
+                                                        &crate::chat::send_reservation_key_text(&m.text),
+                                                        id,
+                                                    );
+                                                }
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::SendMessage {
+                                                        to_id: thread_id.clone(),
+                                                        text: m.text.clone(),
+                                                        is_group,
+                                                    });
+                                                }
+                                                self.mark_bubble_pending(&thread_id, idx);
+                                                self.show_toast("Đang gửi lại tin nhắn…");
+                                            }
+                                        }
+                                        None => {
+                                            self.show_toast(
+                                                "Không gửi lại được tin nhắn này vì nội dung gốc không còn trong bộ nhớ.",
+                                            );
+                                        }
+                                    }
+                                }
                                 BubbleAction::OpenImagePopup {
                                     tex_key,
                                     full_url,
@@ -9999,6 +10178,32 @@ impl ZaloGuiApp {
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
                                         if let Some(tx) = WORKER_TX.get() {
+                                            if chosen.cate_id != super::stickers::AMI_FAT_CAT_CATE_ID {
+                                                let id = self.reserve_send_bubble_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_sticker(
+                                                        chosen.sticker_id,
+                                                        chosen.cate_id,
+                                                    ),
+                                                );
+                                                let (ts, time) = Self::local_bubble_time();
+                                                self.queue_pending_send(
+                                                    &thread_id,
+                                                    crate::chat::ChatMessage {
+                                                        id: format!("out_{id}"),
+                                                        client_message_id: id.to_string(),
+                                                        sender: "Tôi".into(),
+                                                        time,
+                                                        is_outgoing: true,
+                                                        ts,
+                                                        sticker_id: Some(chosen.sticker_id),
+                                                        sticker_cate_id: Some(chosen.cate_id),
+                                                        sticker_type: Some(chosen.sticker_type),
+                                                        delivery: crate::message_model::DeliveryState::Pending,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
                                             let _ = tx.send(WorkerCmd::SendSticker {
                                                 to_id: thread_id.clone(),
                                                 sticker_id: chosen.sticker_id,
@@ -10079,6 +10284,25 @@ impl ZaloGuiApp {
                                                     });
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
                                                 } else if !text.is_empty() {
+                                                    let id = self.reserve_send_bubble_id(
+                                                        &thread_id,
+                                                        &crate::chat::send_reservation_key_text(&text),
+                                                    );
+                                                    let (ts, time) = Self::local_bubble_time();
+                                                    self.queue_pending_send(
+                                                        &thread_id,
+                                                        crate::chat::ChatMessage {
+                                                            id: format!("out_{id}"),
+                                                            client_message_id: id.to_string(),
+                                                            sender: "Tôi".into(),
+                                                            text: text.clone(),
+                                                            time,
+                                                            is_outgoing: true,
+                                                            ts,
+                                                            delivery: crate::message_model::DeliveryState::Pending,
+                                                            ..Default::default()
+                                                        },
+                                                    );
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,
@@ -10086,6 +10310,40 @@ impl ZaloGuiApp {
                                                     });
                                                 }
                                             } else if let Some(quoted) = quoted {
+                                                let id = self.reserve_send_bubble_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_text(&text),
+                                                );
+                                                let (ts, time) = Self::local_bubble_time();
+                                                let quoted_preview = {
+                                                    let preview = crate::chat::quote_preview_text(&quoted);
+                                                    if preview.trim().is_empty() {
+                                                        quoted.text.clone()
+                                                    } else {
+                                                        preview
+                                                    }
+                                                };
+                                                self.queue_pending_send(
+                                                    &thread_id,
+                                                    crate::chat::ChatMessage {
+                                                        id: format!("out_{id}"),
+                                                        client_message_id: id.to_string(),
+                                                        sender: "Tôi".into(),
+                                                        text: text.clone(),
+                                                        time,
+                                                        is_outgoing: true,
+                                                        ts,
+                                                        reply_to_id: Some(quoted.id.clone()),
+                                                        reply_to_sender: Some(quoted.sender.clone()),
+                                                        reply_to_text: Some(quoted_preview),
+                                                        reply_to_thumb: quoted
+                                                            .link_thumb
+                                                            .clone()
+                                                            .filter(|u| !u.is_empty()),
+                                                        delivery: crate::message_model::DeliveryState::Pending,
+                                                        ..Default::default()
+                                                    },
+                                                );
                                                 let _ = tx.send(WorkerCmd::SendQuote {
                                                     to_id: thread_id.clone(),
                                                     text,
@@ -10093,6 +10351,25 @@ impl ZaloGuiApp {
                                                     is_group,
                                                 });
                                             } else {
+                                                let id = self.reserve_send_bubble_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_text(&text),
+                                                );
+                                                let (ts, time) = Self::local_bubble_time();
+                                                self.queue_pending_send(
+                                                    &thread_id,
+                                                    crate::chat::ChatMessage {
+                                                        id: format!("out_{id}"),
+                                                        client_message_id: id.to_string(),
+                                                        sender: "Tôi".into(),
+                                                        text: text.clone(),
+                                                        time,
+                                                        is_outgoing: true,
+                                                        ts,
+                                                        delivery: crate::message_model::DeliveryState::Pending,
+                                                        ..Default::default()
+                                                    },
+                                                );
                                                 let _ = tx.send(WorkerCmd::SendMessage {
                                                     to_id: thread_id.clone(),
                                                     text,
@@ -11408,6 +11685,110 @@ impl ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    /// Insert an optimistic Pending outgoing bubble, keeping the thread ordered by ts.
+    ///
+    /// The bubble is RAM-only (stripped from persistence snapshots) and is
+    /// resolved by the send acknowledgement, or marked Failed by `SendFailed`.
+    fn queue_pending_send(&mut self, thread_id: &str, msg: crate::chat::ChatMessage) {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return;
+        };
+        let pos = thread.messages.partition_point(|m| m.ts <= msg.ts);
+        thread.messages.insert(pos, msg);
+    }
+
+    /// Client id to show on an optimistic bubble.
+    ///
+    /// The same id is reserved for the worker's send, so the wire `cliMsgId`
+    /// matches the bubble and a late acknowledgement dedupes onto it instead of
+    /// double-sending. The daemon is another process, so remote mode cannot
+    /// share the reservation and falls back to reconciling by id-or-payload.
+    fn reserve_send_bubble_id(&self, thread_id: &str, payload_key: &str) -> u64 {
+        let id = crate::chat::next_client_message_id();
+        if !self.remote {
+            crate::chat::reserve_send_client_id(thread_id, payload_key, id);
+        }
+        id
+    }
+
+    /// Timestamp and clock label for a local bubble.
+    fn local_bubble_time() -> (i64, String) {
+        (crate::login::unix_now() * 1000, crate::ui::clock())
+    }
+
+    /// Mark the Pending bubble a failed send belongs to as Failed.
+    ///
+    /// Failure events carry no client id, so the bubble is matched by payload.
+    /// A media failure with no bubble (the attachment path keeps no local
+    /// payload) becomes a Failed placeholder, so "Gửi lại" can explain that the
+    /// file is gone instead of silently dropping the failure.
+    pub(super) fn mark_send_failed(&mut self, thread_id: &str, text: &str, error: &str) {
+        let media_failure = error.starts_with("Lỗi gửi '") || error.contains("Lỗi gửi thoại");
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return;
+        };
+        if !media_failure || !text.trim().is_empty() {
+            if let Some(idx) = crate::chat::pending_send_index(thread, text) {
+                thread.messages[idx].delivery = crate::message_model::DeliveryState::Failed;
+                return;
+            }
+        }
+        if !media_failure {
+            return;
+        }
+        let local_id = crate::chat::next_client_message_id();
+        let (ts, time) = Self::local_bubble_time();
+        let kind = if error.contains("thoại") {
+            crate::message_model::MessageKind::Voice
+        } else {
+            crate::message_model::MessageKind::File
+        };
+        let label = if text.trim().is_empty() {
+            "[Tệp đính kèm]"
+        } else {
+            text
+        };
+        let pos = thread.messages.partition_point(|m| m.ts <= ts);
+        thread.messages.insert(
+            pos,
+            crate::chat::ChatMessage {
+                id: format!("out_{local_id}"),
+                sender: "Tôi".into(),
+                text: label.to_string(),
+                time,
+                is_outgoing: true,
+                ts,
+                kind,
+                delivery: crate::message_model::DeliveryState::Failed,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Record the client id chosen for a retry on the bubble itself.
+    fn set_bubble_client_id(&mut self, thread_id: &str, msg_index: usize, id: u64) {
+        if let Some(m) = self
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.messages.get_mut(msg_index))
+        {
+            m.client_message_id = id.to_string();
+        }
+    }
+
+    /// Show a retried bubble as Pending again while its resend is in flight.
+    fn mark_bubble_pending(&mut self, thread_id: &str, msg_index: usize) {
+        if let Some(m) = self
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.messages.get_mut(msg_index))
+        {
+            m.delivery = crate::message_model::DeliveryState::Pending;
+        }
+    }
+
     /// Bắt đầu thu mic (nút 🎤). Lỗi mic/quyền → toast thân thiện, không crash.
     pub(super) fn toggle_voice_recording(&mut self) {
         // Remote: SendVoice is outside the M1 allowlist; never capture a recording that cannot be sent.
