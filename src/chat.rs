@@ -1882,6 +1882,21 @@ mod send_state_tests {
     }
 
     #[test]
+    fn resolve_send_client_id_carried_consumes_matching_reservation() {
+        let id = 987_654_321_333u64;
+        let key = send_reservation_key_text("chào consumed");
+        reserve_send_client_id("thread-consumes", &key, id);
+        assert_eq!(
+            resolve_send_client_id(&id.to_string(), "thread-consumes", &key),
+            id
+        );
+        assert_eq!(take_send_client_id("thread-consumes", &key), None);
+        let fresh = resolve_send_client_id("", "thread-consumes", &key);
+        assert_ne!(fresh, id);
+        assert_ne!(fresh, 0);
+    }
+
+    #[test]
     fn pending_bubble_matches_failure_and_ack() {
         let mut thread = Thread::default();
         thread.messages.push(msg("gửi lỗi", DeliveryState::Pending, 10));
@@ -2787,7 +2802,9 @@ pub(crate) fn reserve_send_client_id(thread_id: &str, payload_key: &str, id: u64
 /// so a retry reuses the bubble's original id unchanged — including across
 /// IPC, where the daemon-side worker cannot see this process's reservations.
 /// An empty or unparseable carried id keeps the standalone behaviour: take
-/// a matching reservation, otherwise mint a fresh id.
+/// a matching reservation, otherwise mint a fresh id. Honouring a carried id
+/// also removes its matching reservation, so a later empty-carried send of
+/// the same payload cannot reuse that id.
 pub(crate) fn resolve_send_client_id(
     carried: &str,
     thread_id: &str,
@@ -2799,6 +2816,7 @@ pub(crate) fn resolve_send_client_id(
         .ok()
         .filter(|id| *id != 0)
     {
+        remove_send_client_id(thread_id, payload_key, id);
         return id;
     }
     take_send_client_id(thread_id, payload_key).unwrap_or_else(next_client_message_id)
@@ -2813,6 +2831,16 @@ pub(crate) fn take_send_client_id(thread_id: &str, payload_key: &str) -> Option<
             && r.reserved_at.elapsed() < RESERVED_SEND_TTL
     })?;
     Some(reserved.remove(pos).id)
+}
+
+/// Remove the reservation exactly matching `(thread_id, payload_key, id)`.
+pub(crate) fn remove_send_client_id(thread_id: &str, payload_key: &str, id: u64) {
+    let Ok(mut reserved) = RESERVED_SEND_IDS.lock() else {
+        return;
+    };
+    reserved.retain(|r| {
+        !(r.thread_id == thread_id && r.payload_key == payload_key && r.id == id)
+    });
 }
 
 /// Convert inline Markdown (`**bold**`, `__underline__`, `~~strikethrough~~`, `*italic*`) and

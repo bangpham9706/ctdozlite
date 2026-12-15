@@ -11060,6 +11060,11 @@ impl ZaloGuiApp {
                                         || !self.pending_attachments.is_empty();
 
                                     if let Some(chosen) = send_selected_sticker {
+                                        if self.remote {
+                                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                            response.request_focus();
+                                            return;
+                                        }
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -11138,6 +11143,14 @@ impl ZaloGuiApp {
                                         let keep_text =
                                             self.remote && !super::ipc_client::is_connected();
                                         if keep_text {
+                                            response.request_focus();
+                                            return;
+                                        }
+                                        if self.remote
+                                            && self.editing_message.is_none()
+                                            && self.replying_to.is_some()
+                                        {
+                                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
                                             response.request_focus();
                                             return;
                                         }
