@@ -3176,6 +3176,9 @@ impl ZaloGuiApp {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
                             }
+                            if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+                                th.unread.marked_unread = unread;
+                            }
                             let total_unread: usize = self.unread_counts.values().sum();
                             let title = if total_unread > 0 {
                                 format!("({total_unread}) ctdozlite")
@@ -3417,33 +3420,7 @@ impl ZaloGuiApp {
                         t.messages
                             .iter()
                             .rev()
-                            .filter_map(|m| {
-                                let is_photo = is_zalo_photo_message(m)
-                                    || m.link_src.as_deref() == Some("Hình ảnh Zalo")
-                                    || m.text.trim() == "[Hình ảnh]"
-                                    || m.text.trim().starts_with("[Hình ảnh] ");
-                                if is_sticker_message(m).is_some() {
-                                    return None;
-                                }
-                                if !is_photo {
-                                    return None;
-                                }
-                                let thumb = photo_primary_url(m)
-                                    .or(m.link_thumb.as_deref())
-                                    .or(m.link_url.as_deref())
-                                    .filter(|u| !u.is_empty())?;
-                                let full = photo_open_target(m, thumb);
-                                let title = m
-                                    .link_title
-                                    .clone()
-                                    .unwrap_or_else(|| "Hình ảnh đã chia sẻ".into());
-                                Some((
-                                    crate::gui::thumb_cache_key(thumb),
-                                    thumb.to_string(),
-                                    full,
-                                    title,
-                                ))
-                            })
+                            .filter_map(media_photo_item)
                             .take(40)
                             .collect()
                     })
@@ -3456,69 +3433,7 @@ impl ZaloGuiApp {
                         t.messages
                             .iter()
                             .rev()
-                            .filter_map(|m| {
-                                if !is_zalo_file_or_video_message(m) {
-                                    return None;
-                                }
-                                let url = attachment_download_target(m).unwrap_or_default().to_string();
-                                let fname = crate::chat::resolve_attachment_file_name(
-                                    m.link_title.as_deref(),
-                                    m.text.trim(),
-                                    m.link_url.as_deref().unwrap_or_default(),
-                                );
-                                let display_name = if fname.trim().is_empty() {
-                                    m.link_title
-                                        .clone()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or_else(|| m.text.trim().to_string())
-                                } else {
-                                    fname
-                                };
-                                let lower = display_name.to_ascii_lowercase();
-                                let (badge, bcol, kind_lbl): (&'static str, Color32, &str) =
-                                    if lower.ends_with(".doc") || lower.ends_with(".docx") {
-                                        ("W", Color32::from_rgb(37, 99, 235), "Word")
-                                    } else if lower.ends_with(".xls")
-                                        || lower.ends_with(".xlsx")
-                                        || lower.ends_with(".csv")
-                                    {
-                                        ("X", Color32::from_rgb(22, 163, 74), "Excel")
-                                    } else if lower.ends_with(".ppt") || lower.ends_with(".pptx") {
-                                        ("P", Color32::from_rgb(234, 88, 12), "PowerPoint")
-                                    } else if lower.ends_with(".pdf") {
-                                        ("PDF", Color32::from_rgb(220, 38, 38), "PDF")
-                                    } else if lower.ends_with(".mp4")
-                                        || lower.ends_with(".mov")
-                                        || lower.ends_with(".mkv")
-                                        || lower.ends_with(".webm")
-                                        || m.link_src.as_deref() == Some("Video Zalo")
-                                        || m.text.trim().starts_with("[Video]")
-                                    {
-                                        ("PLAY", Color32::from_rgb(124, 58, 237), "Video")
-                                    } else if lower.ends_with(".zip")
-                                        || lower.ends_with(".rar")
-                                        || lower.ends_with(".7z")
-                                    {
-                                        ("ZIP", Color32::from_rgb(217, 119, 6), "Nén")
-                                    } else {
-                                        (lucide::FILE_TEXT, Color32::from_rgb(100, 116, 139), "Tập tin")
-                                    };
-                                let sub_lbl = m
-                                    .link_desc
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty() && s.len() < 24)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| kind_lbl.to_string());
-                                Some((
-                                    m.id.clone(),
-                                    display_name,
-                                    url,
-                                    badge,
-                                    bcol,
-                                    sub_lbl,
-                                    m.time.clone(),
-                                ))
-                            })
+                            .filter_map(media_file_item)
                             .take(30)
                             .collect()
                     })
@@ -3531,50 +3446,13 @@ impl ZaloGuiApp {
                         t.messages
                             .iter()
                             .rev()
-                            .filter_map(|m| {
-                                if is_sticker_message(m).is_some()
-                                    || is_zalo_photo_message(m)
-                                    || is_zalo_file_or_video_message(m)
-                                {
-                                    return None;
-                                }
-                                let raw_url = m
-                                    .link_url
-                                    .as_deref()
-                                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                                    .or_else(|| {
-                                        let txt = m.text.trim();
-                                        let pos = txt.find("https://").or_else(|| txt.find("http://"))?;
-                                        let after = &txt[pos..];
-                                        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                                        Some(&after[..end])
-                                    })?;
-                                if crate::chat::is_zalo_photo_cdn_url(raw_url) {
-                                    return None;
-                                }
-                                let domain = raw_url
-                                    .split("://")
-                                    .nth(1)
-                                    .unwrap_or(raw_url)
-                                    .split('/')
-                                    .next()
-                                    .unwrap_or("link")
-                                    .trim_start_matches("www.")
-                                    .to_string();
-                                let title = m
-                                    .link_title
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or(raw_url)
-                                    .to_string();
-                                Some((title, raw_url.to_string(), domain, m.time.clone()))
-                            })
+                            .filter_map(media_link_item)
                             .take(30)
                             .collect()
                     })
                     .unwrap_or_default();
 
-                let pinned_msgs: Vec<(String, String, String, String)> = self
+                let pinned_msgs: Vec<(String, String, String, String, String)> = self
                     .threads
                     .get(self.selected_thread_index)
                     .map(|t| {
@@ -3582,7 +3460,15 @@ impl ZaloGuiApp {
                             .iter()
                             .rev()
                             .filter(|m| m.is_pinned)
-                            .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone(), m.time.clone()))
+                            .map(|m| {
+                                (
+                                    m.id.clone(),
+                                    m.sender.clone(),
+                                    m.text.clone(),
+                                    m.time.clone(),
+                                    m.board_topic_id.clone(),
+                                )
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -3596,7 +3482,7 @@ impl ZaloGuiApp {
                 });
 
                 let mut close_drawer_requested = false;
-                let mut render_drawer_inner = |ui: &mut egui::Ui, close_req: &mut bool| {
+                let render_drawer_inner = |ui: &mut egui::Ui, close_req: &mut bool| {
                         let drawer_rect = ui.max_rect();
                         ui.set_clip_rect(drawer_rect);
                         ui.set_max_width(drawer_w);
@@ -4261,6 +4147,25 @@ impl ZaloGuiApp {
                                 })
                                 .unwrap_or_default();
                             let is_fetching = self.fetching_group_members.contains(d_id);
+                            let server_total = self
+                                .threads
+                                .iter()
+                                .find(|t| t.id == d_id.as_str())
+                                .and_then(|t| t.presentation.member_count);
+                            let loaded_count = group_members.len();
+                            let member_count_text = match server_total {
+                                Some(total) => {
+                                    if loaded_count > 0 && (loaded_count as u64) < total {
+                                        format!("{total} thành viên · đã tải {loaded_count}")
+                                    } else {
+                                        format!("{total} thành viên")
+                                    }
+                                }
+                                None if loaded_count > 0 => {
+                                    format!("Đã tải {loaded_count} thành viên")
+                                }
+                                None => "Chưa rõ số thành viên".to_string(),
+                            };
                             let sec_mem_id = Id::new(("drw_sec_members", d_id.as_str()));
                             let mut sec_mem_open: bool =
                                 ui.ctx().data(|d| d.get_temp(sec_mem_id)).unwrap_or(true);
@@ -4338,12 +4243,9 @@ impl ZaloGuiApp {
                                             );
                                             ui.add_space(6.0);
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} thành viên",
-                                                    group_members.len()
-                                                ))
-                                                .size(12.5)
-                                                .color(pal.text_primary),
+                                                RichText::new(member_count_text.clone())
+                                                    .size(12.5)
+                                                    .color(pal.text_primary),
                                             );
                                         });
                                     ui.add_space(8.0);
@@ -4387,23 +4289,24 @@ impl ZaloGuiApp {
                                         }
 
                                         let q = self.group_member_search.trim().to_lowercase();
+                                        let q_folded = fold_vn_search(&q);
                                         let filtered_members: Vec<&crate::chat::SidebarMember> =
                                             group_members
                                                 .iter()
                                                 .filter(|m| {
                                                     q.is_empty()
-                                                        || m.name.to_lowercase().contains(&q)
+                                                        || matches_vn_query(&m.name, &q, &q_folded)
                                                         || m.id.contains(&q)
                                                 })
                                                 .collect();
 
+                                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt("info_drawer_members_scroll")
                                             .max_height(200.0)
                                             .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
-                                                for m in filtered_members {
+                                            .show_rows(ui, 26.0, filtered_members.len(), |ui, row_range| {
+                                                for m in filtered_members[row_range].iter().copied() {
                                                     ui.horizontal(|ui| {
                                                         let (av_r, _) = ui.allocate_exact_size(
                                                             Vec2::new(26.0, 26.0),
@@ -4540,6 +4443,7 @@ impl ZaloGuiApp {
                             let notes_expand_id = Id::new(("drw_board_notes", d_id.as_str()));
                             let mut notes_expanded: bool =
                                 ui.ctx().data(|d| d.get_temp(notes_expand_id)).unwrap_or(false);
+                            let mut board_unpin: Option<(String, String)> = None;
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -4607,10 +4511,11 @@ impl ZaloGuiApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(if pinned_msgs.is_empty() {
-                                                        "Ghi chú, ghim, bình chọn".to_string()
+                                                        "Ghi chú (chỉ bạn), ghim, bình chọn"
+                                                            .to_string()
                                                     } else {
                                                         format!(
-                                                            "Ghi chú, ghim ({}), bình chọn",
+                                                            "Ghi chú (chỉ bạn), ghim ({}), bình chọn",
                                                             pinned_msgs.len()
                                                         )
                                                     })
@@ -4626,37 +4531,112 @@ impl ZaloGuiApp {
                                                 .data_mut(|d| d.insert_temp(notes_expand_id, notes_expanded));
                                         }
 
-                                        if notes_expanded || !pinned_msgs.is_empty() {
+                                        if !pinned_msgs.is_empty() {
                                             ui.add_space(6.0);
-                                            for (pmid, psender, ptext, ptime) in pinned_msgs.iter().take(4) {
-                                                let pbtn = egui::Button::new(
-                                                    RichText::new(format!(
-                                                        "📌 {} · {}\n{}",
-                                                        truncate_chars(psender, 16),
-                                                        ptime,
-                                                        truncate_chars(ptext, 46)
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(pal.text_secondary),
-                                                )
-                                                .fill(pal.bg_elevated)
-                                                .stroke(Stroke::new(1.0_f32, pal.border))
-                                                .rounding(Rounding::same(6.0))
-                                                .min_size(Vec2::new(ui.available_width(), 0.0))
-                                                .wrap();
-                                                if ui
-                                                    .add(pbtn)
-                                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                                    .on_hover_text("Nhảy tới tin nhắn đã ghim")
-                                                    .clicked()
-                                                {
-                                                    self.group_jump_pending =
-                                                        Some((d_id.clone(), pmid.clone()));
-                                                }
-                                            }
+                                            let row_h = 52.0_f32;
+                                            let board_h = (pinned_msgs.len() as f32 * (row_h + 4.0))
+                                                .clamp(row_h, 240.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(("drw_board_list", d_id.as_str()))
+                                                .max_height(board_h)
+                                                .auto_shrink([false, true])
+                                                .show_rows(ui, row_h, pinned_msgs.len(), |ui, range| {
+                                                    for idx in range {
+                                                        let (pmid, psender, ptext, ptime, ptopic) =
+                                                            &pinned_msgs[idx];
+                                                        ui.horizontal(|ui| {
+                                                            let unpin_w = 24.0;
+                                                            let jump_w = (ui.available_width()
+                                                                - unpin_w
+                                                                - ui.spacing().item_spacing.x)
+                                                                .max(60.0);
+                                                            let flat_text = ptext.replace(['\n', '\r'], " ");
+                                                            let pbtn = egui::Button::new(
+                                                                RichText::new(format!(
+                                                                    "📌 {} · {}\n{}",
+                                                                    truncate_chars(psender, 16),
+                                                                    ptime,
+                                                                    truncate_chars(&flat_text, 38)
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(pal.text_secondary),
+                                                            )
+                                                            .fill(pal.bg_elevated)
+                                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                                            .rounding(Rounding::same(6.0))
+                                                            .min_size(Vec2::new(jump_w, row_h))
+                                                            .wrap();
+                                                            if ui
+                                                                .add(pbtn)
+                                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                                .on_hover_text("Nhảy tới tin nhắn đã ghim")
+                                                                .clicked()
+                                                            {
+                                                                self.group_jump_pending =
+                                                                    Some((d_id.clone(), pmid.clone()));
+                                                            }
+                                                            let ubtn = egui::Button::new(
+                                                                RichText::new(lucide::X)
+                                                                    .size(11.0)
+                                                                    .color(pal.text_muted),
+                                                            )
+                                                            .fill(Color32::TRANSPARENT)
+                                                            .frame(false);
+                                                            if ui
+                                                                .add(ubtn)
+                                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                                .on_hover_text("Bỏ ghim khỏi bảng tin")
+                                                                .clicked()
+                                                            {
+                                                                board_unpin = Some((
+                                                                    pmid.clone(),
+                                                                    ptopic.clone(),
+                                                                ));
+                                                            }
+                                                        });
+                                                    }
+                                                });
                                         }
                                     }
                                 });
+
+                            if let Some((mid, topic)) = board_unpin {
+                                let target = self
+                                    .threads
+                                    .get(self.selected_thread_index)
+                                    .and_then(|t| t.messages.iter().find(|m| m.id == mid))
+                                    .map(|m| {
+                                        let topic_id = if topic.is_empty() {
+                                            m.board_topic_id.clone()
+                                        } else {
+                                            topic
+                                        };
+                                        (m.clone(), topic_id)
+                                    });
+                                if let Some((msg, topic_id)) = target {
+                                    if topic_id.is_empty() {
+                                        self.show_toast(
+                                            "Chưa có mã bảng tin của tin nhắn này — không bỏ ghim được.",
+                                        );
+                                    } else if let Some(tx) = WORKER_TX.get() {
+                                        if let Some(real) = self
+                                            .threads
+                                            .get_mut(self.selected_thread_index)
+                                            .and_then(|t| t.messages.iter_mut().find(|m| m.id == msg.id))
+                                        {
+                                            real.is_pinned = false;
+                                        }
+                                        let _ = tx.send(WorkerCmd::PinMessage {
+                                            thread_id: d_id.clone(),
+                                            is_group: d_is_group,
+                                            msg,
+                                            pin: false,
+                                            topic_id,
+                                        });
+                                        self.persist_threads_async();
+                                    }
+                                }
+                            }
 
                             let (sep_b, _) =
                                 ui.allocate_exact_size(Vec2::new(drawer_w, 6.0), Sense::hover());
@@ -4776,7 +4756,7 @@ impl ZaloGuiApp {
                             } else {
                                 Some(ui.add(
                                     egui::TextEdit::multiline(&mut draft_new)
-                                        .hint_text("Ghi chú riêng cho nhóm này…")
+                                        .hint_text("Ghi chú riêng · chỉ bạn thấy…") // Local-only note (SQLite `group_notes`), never synced to the server board.
                                         .desired_rows(3)
                                         .desired_width(f32::INFINITY)
                                         .margin(Margin::symmetric(6.0, 4.0)),
@@ -5228,6 +5208,18 @@ impl ZaloGuiApp {
                                 }
                             }
 
+                        let media_ram_ids: std::collections::HashSet<String> = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .map(|t| t.messages.iter().map(|m| m.id.clone()).collect())
+                            .unwrap_or_default();
+                        let media_oldest_ts = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .and_then(|t| t.messages.first())
+                            .map(|m| m.ts)
+                            .unwrap_or(0);
+
                         {
                             let sec_media_id = Id::new(("drw_sec_media", d_id.as_str()));
                             let mut sec_media_open: bool =
@@ -5235,6 +5227,13 @@ impl ZaloGuiApp {
                             let all_media_id = Id::new(("drw_all_media", d_id.as_str()));
                             let mut show_all_media: bool =
                                 ui.ctx().data(|d| d.get_temp(all_media_id)).unwrap_or(false);
+                            let media_db_id = Id::new(("drw_media_db", d_id.as_str(), "photo"));
+                            let media_db: Vec<crate::store::StoredMessage> = ui
+                                .ctx()
+                                .data(|d| d.get_temp(media_db_id))
+                                .unwrap_or_default();
+                            let shared_photos =
+                                merge_media_items(shared_photos, &media_ram_ids, &media_db, media_photo_item);
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -5275,7 +5274,7 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_media { 40 } else { 8 };
+                                            let limit = if show_all_media { usize::MAX } else { 8 };
                                             let gap = 6.0_f32;
                                             let grid_w = (ui.available_width() - 4.0).max(160.0);
                                             let cell_sz =
@@ -5409,6 +5408,17 @@ impl ZaloGuiApp {
                                                 });
                                             }
                                         }
+                                        ui.add_space(4.0);
+                                        let _ = media_history_page(
+                                            ui,
+                                            media_db_id,
+                                            &self.user_uin,
+                                            d_id,
+                                            MediaTabKind::Photo,
+                                            media_oldest_ts,
+                                            pal,
+                                            drawer_w,
+                                        );
                                     }
                                 });
 
@@ -5424,6 +5434,17 @@ impl ZaloGuiApp {
                             let all_file_id = Id::new(("drw_all_file", d_id.as_str()));
                             let mut show_all_files: bool =
                                 ui.ctx().data(|d| d.get_temp(all_file_id)).unwrap_or(false);
+                            let media_db_id = Id::new(("drw_media_db", d_id.as_str(), "file"));
+                            let media_db: Vec<crate::store::StoredMessage> = ui
+                                .ctx()
+                                .data(|d| d.get_temp(media_db_id))
+                                .unwrap_or_default();
+                            let shared_files = merge_media_items(
+                                shared_files,
+                                &media_ram_ids,
+                                &media_db,
+                                media_file_item,
+                            );
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -5464,7 +5485,7 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_files { 30 } else { 3 };
+                                            let limit = if show_all_files { usize::MAX } else { 3 };
                                             for (_fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
                                                 shared_files.iter().take(limit)
                                             {
@@ -5598,6 +5619,17 @@ impl ZaloGuiApp {
                                                 });
                                             }
                                         }
+                                        ui.add_space(4.0);
+                                        let _ = media_history_page(
+                                            ui,
+                                            media_db_id,
+                                            &self.user_uin,
+                                            d_id,
+                                            MediaTabKind::File,
+                                            media_oldest_ts,
+                                            pal,
+                                            drawer_w,
+                                        );
                                     }
                                 });
 
@@ -5613,6 +5645,17 @@ impl ZaloGuiApp {
                             let all_link_id = Id::new(("drw_all_link", d_id.as_str()));
                             let mut show_all_links: bool =
                                 ui.ctx().data(|d| d.get_temp(all_link_id)).unwrap_or(false);
+                            let media_db_id = Id::new(("drw_media_db", d_id.as_str(), "link"));
+                            let media_db: Vec<crate::store::StoredMessage> = ui
+                                .ctx()
+                                .data(|d| d.get_temp(media_db_id))
+                                .unwrap_or_default();
+                            let shared_links = merge_media_items(
+                                shared_links,
+                                &media_ram_ids,
+                                &media_db,
+                                media_link_item,
+                            );
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -5653,7 +5696,7 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_links { 30 } else { 3 };
+                                            let limit = if show_all_links { usize::MAX } else { 3 };
                                             for (ltitle, lurl, ldomain, ltime) in
                                                 shared_links.iter().take(limit)
                                             {
@@ -5763,6 +5806,17 @@ impl ZaloGuiApp {
                                                 });
                                             }
                                         }
+                                        ui.add_space(4.0);
+                                        let _ = media_history_page(
+                                            ui,
+                                            media_db_id,
+                                            &self.user_uin,
+                                            d_id,
+                                            MediaTabKind::Link,
+                                            media_oldest_ts,
+                                            pal,
+                                            drawer_w,
+                                        );
                                     }
                                 });
 
@@ -6500,9 +6554,9 @@ impl ZaloGuiApp {
                                                 let who = self.typing_map.get(&thread_id).map(|(w, _)| w.as_str()).unwrap_or("Đang");
                                                 (format!("✍ {who} đang soạn thảo…"), pal.primary)
                                             } else if is_group {
-                                                let m_cnt = self.group_members_map.get(&thread_id)
-                                                    .map(|m| m.len())
-                                                    .or(self.threads.get(self.selected_thread_index).and_then(|t| t.presentation.member_count).map(|c| c as usize))
+                                                let m_cnt = self.threads.iter()
+                                                    .find(|t| t.id == thread_id)
+                                                    .and_then(|t| t.presentation.member_count)
                                                     .unwrap_or(0);
                                                 let txt = if m_cnt > 0 {
                                                     format!("👥 {m_cnt} thành viên")
@@ -11409,6 +11463,291 @@ pub(crate) fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> 
         return None;
     }
     Some((at_idx, after))
+}
+
+/// Which media tab a stored page belongs to; maps to the store's `has:` operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaTabKind {
+    Photo,
+    File,
+    Link,
+}
+
+/// How many stored rows one "Tải thêm" page reads.
+const MEDIA_PAGE_SIZE: usize = 24;
+
+/// Rebuild the media fields of a message from one stored row.
+///
+/// `raw_json` is only the metadata map persisted with the message (link fields, photo
+/// original, ...), so the row columns supply id/text/sender/time.
+fn chat_message_from_stored(sm: crate::store::StoredMessage) -> ChatMessage {
+    let meta: serde_json::Value = serde_json::from_str(&sm.raw_json).unwrap_or_default();
+    let s = |k: &str| meta.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    ChatMessage {
+        id: sm.msg_id,
+        sender: sm.sender_name,
+        text: sm.text,
+        time: if sm.ts > 0 {
+            crate::clock::message_time(sm.ts)
+        } else {
+            String::new()
+        },
+        is_outgoing: sm.is_outgoing,
+        ts: sm.ts,
+        link_url: s("link_url"),
+        link_title: s("link_title"),
+        link_desc: s("link_desc"),
+        link_thumb: s("link_thumb"),
+        photo_original_url: s("photo_original_url"),
+        link_src: s("link_src"),
+        ..Default::default()
+    }
+}
+
+/// Read one page of media-bearing messages for `thread_id` from SQLite.
+///
+/// Reuses the existing advanced-search read path (`in:` + `has:` + `before:` cursor +
+/// LIMIT), so no schema, migration or new query is needed. `before_ms == 0` starts at
+/// the newest row; the caller passes the last loaded timestamp to continue.
+fn load_media_page(
+    uin: &str,
+    thread_id: &str,
+    kind: MediaTabKind,
+    before_ms: i64,
+    limit: usize,
+) -> Vec<crate::store::StoredMessage> {
+    use crate::store::{MessageStore, SearchHas, SearchQuery};
+    let db = crate::store::db_path_for_account(uin);
+    if !std::path::Path::new(&db).exists() {
+        return Vec::new();
+    }
+    let Ok(store) = MessageStore::open_no_migrate(&db) else {
+        return Vec::new();
+    };
+    let has = match kind {
+        MediaTabKind::Photo => SearchHas::Image,
+        MediaTabKind::File => SearchHas::File,
+        MediaTabKind::Link => SearchHas::Link,
+    };
+    let query = SearchQuery {
+        in_thread: Some(thread_id.to_string()),
+        has: vec![has],
+        before_ms: (before_ms > 0).then_some(before_ms),
+        ..Default::default()
+    };
+    store
+        .search_messages_advanced(&query, limit)
+        .unwrap_or_default()
+}
+
+/// One Ảnh/Video grid cell: `(texture key, thumb url, full url, title)`.
+fn media_photo_item(m: &ChatMessage) -> Option<(String, String, String, String)> {
+    let is_photo = is_zalo_photo_message(m)
+        || m.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || m.text.trim() == "[Hình ảnh]"
+        || m.text.trim().starts_with("[Hình ảnh] ");
+    if is_sticker_message(m).is_some() {
+        return None;
+    }
+    if !is_photo {
+        return None;
+    }
+    let thumb = photo_primary_url(m)
+        .or(m.link_thumb.as_deref())
+        .or(m.link_url.as_deref())
+        .filter(|u| !u.is_empty())?;
+    let full = photo_open_target(m, thumb);
+    let title = m
+        .link_title
+        .clone()
+        .unwrap_or_else(|| "Hình ảnh đã chia sẻ".into());
+    Some((
+        crate::gui::thumb_cache_key(thumb),
+        thumb.to_string(),
+        full,
+        title,
+    ))
+}
+
+/// One File row: `(msg id, name, url, badge, badge color, kind label, time)`.
+fn media_file_item(
+    m: &ChatMessage,
+) -> Option<(String, String, String, &'static str, Color32, String, String)> {
+    if !is_zalo_file_or_video_message(m) {
+        return None;
+    }
+    let url = attachment_download_target(m).unwrap_or_default().to_string();
+    let fname = crate::chat::resolve_attachment_file_name(
+        m.link_title.as_deref(),
+        m.text.trim(),
+        m.link_url.as_deref().unwrap_or_default(),
+    );
+    let display_name = if fname.trim().is_empty() {
+        m.link_title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| m.text.trim().to_string())
+    } else {
+        fname
+    };
+    let lower = display_name.to_ascii_lowercase();
+    let (badge, bcol, kind_lbl): (&'static str, Color32, &str) = if lower.ends_with(".doc")
+        || lower.ends_with(".docx")
+    {
+        ("W", Color32::from_rgb(37, 99, 235), "Word")
+    } else if lower.ends_with(".xls") || lower.ends_with(".xlsx") || lower.ends_with(".csv") {
+        ("X", Color32::from_rgb(22, 163, 74), "Excel")
+    } else if lower.ends_with(".ppt") || lower.ends_with(".pptx") {
+        ("P", Color32::from_rgb(234, 88, 12), "PowerPoint")
+    } else if lower.ends_with(".pdf") {
+        ("PDF", Color32::from_rgb(220, 38, 38), "PDF")
+    } else if lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".webm")
+        || m.link_src.as_deref() == Some("Video Zalo")
+        || m.text.trim().starts_with("[Video]")
+    {
+        ("PLAY", Color32::from_rgb(124, 58, 237), "Video")
+    } else if lower.ends_with(".zip") || lower.ends_with(".rar") || lower.ends_with(".7z") {
+        ("ZIP", Color32::from_rgb(217, 119, 6), "Nén")
+    } else {
+        (lucide::FILE_TEXT, Color32::from_rgb(100, 116, 139), "Tập tin")
+    };
+    let sub_lbl = m
+        .link_desc
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && s.len() < 24)
+        .map(str::to_string)
+        .unwrap_or_else(|| kind_lbl.to_string());
+    Some((
+        m.id.clone(),
+        display_name,
+        url,
+        badge,
+        bcol,
+        sub_lbl,
+        m.time.clone(),
+    ))
+}
+
+/// One Link row: `(title, url, domain, time)`.
+fn media_link_item(m: &ChatMessage) -> Option<(String, String, String, String)> {
+    if is_sticker_message(m).is_some()
+        || is_zalo_photo_message(m)
+        || is_zalo_file_or_video_message(m)
+    {
+        return None;
+    }
+    let raw_url = m
+        .link_url
+        .as_deref()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .or_else(|| {
+            let txt = m.text.trim();
+            let pos = txt.find("https://").or_else(|| txt.find("http://"))?;
+            let after = &txt[pos..];
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            Some(&after[..end])
+        })?;
+    if crate::chat::is_zalo_photo_cdn_url(raw_url) {
+        return None;
+    }
+    let domain = raw_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(raw_url)
+        .split('/')
+        .next()
+        .unwrap_or("link")
+        .trim_start_matches("www.")
+        .to_string();
+    let title = m
+        .link_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(raw_url)
+        .to_string();
+    Some((title, raw_url.to_string(), domain, m.time.clone()))
+}
+
+/// Merge stored media messages into a RAM-built list, newest first and deduped by id.
+fn merge_media_items<T>(
+    ram: Vec<T>,
+    ram_ids: &std::collections::HashSet<String>,
+    stored: &[crate::store::StoredMessage],
+    extract: impl Fn(&ChatMessage) -> Option<T>,
+) -> Vec<T> {
+    let mut out = ram;
+    let mut seen = std::collections::HashSet::new();
+    for sm in stored {
+        let msg = chat_message_from_stored(sm.clone());
+        if ram_ids.contains(&msg.id) || !seen.insert(msg.id.clone()) {
+            continue;
+        }
+        if let Some(item) = extract(&msg) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Draw one media tab's "Tải thêm từ lịch sử" control and page SQLite on click.
+///
+/// Returns the stored rows loaded so far for this tab; the caller merges them with the
+/// RAM list. State lives in egui temp data keyed by `state_id`, so no new app field is
+/// needed and the page survives frames until the thread changes.
+#[allow(clippy::too_many_arguments)]
+fn media_history_page(
+    ui: &mut egui::Ui,
+    state_id: Id,
+    uin: &str,
+    thread_id: &str,
+    kind: MediaTabKind,
+    oldest_ram_ts: i64,
+    pal: &ThemePalette,
+    drawer_w: f32,
+) -> Vec<crate::store::StoredMessage> {
+    let (items, has_more): (Vec<crate::store::StoredMessage>, bool) =
+        ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or((Vec::new(), true));
+    let btn = egui::Button::new(
+        RichText::new(if has_more {
+            "Tải thêm từ lịch sử"
+        } else {
+            "Đã hết lịch sử"
+        })
+        .size(12.0)
+        .color(pal.text_primary)
+        .strong(),
+    )
+    .fill(pal.bg_hover)
+    .stroke(Stroke::new(1.0_f32, pal.border))
+    .rounding(Rounding::same(8.0))
+    .min_size(Vec2::new(drawer_w - 32.0, 30.0));
+    let clicked = ui
+        .allocate_ui_with_layout(
+            Vec2::new(drawer_w - 32.0, 30.0),
+            Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| ui.add_enabled(has_more, btn),
+        )
+        .inner
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked();
+    if clicked {
+        let cursor = items
+            .last()
+            .map(|sm| sm.ts)
+            .filter(|ts| *ts > 0)
+            .unwrap_or(oldest_ram_ts);
+        let mut next = load_media_page(uin, thread_id, kind, cursor, MEDIA_PAGE_SIZE);
+        let has_more = next.len() >= MEDIA_PAGE_SIZE;
+        let mut items = items;
+        items.append(&mut next);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(state_id, (items.clone(), has_more)));
+        return items;
+    }
+    items
 }
 
 /// Render the collapsed "Tin nhắn từ người lạ" sidebar row matching Zalo PC/Web.

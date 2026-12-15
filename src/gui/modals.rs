@@ -15372,7 +15372,12 @@ impl ZaloGuiApp {
                                             self.threads
                                                 .iter()
                                                 .filter(|t| {
-                                                    t.is_group == want_group
+                                                    let in_tab = if want_group {
+                                                        t.is_group
+                                                    } else {
+                                                        self.contacts_page_is_friend_thread(t)
+                                                    };
+                                                    in_tab
                                                         && !t.name.contains("Cloud của tôi")
                                                         && matches_vn_query(
                                                             &t.name, &q_low, &q_fold,
@@ -15387,8 +15392,18 @@ impl ZaloGuiApp {
                                                     )
                                                 })
                                                 .collect();
+                                        let sort_desc = ui.ctx().data(|d| {
+                                            d.get_temp::<bool>(Id::new("contacts_sort_desc"))
+                                                .unwrap_or(false)
+                                        });
                                         items.sort_by(|a, b| {
-                                            fold_vn_search(&a.1).cmp(&fold_vn_search(&b.1))
+                                            let ord = fold_vn_search(&a.1)
+                                                .cmp(&fold_vn_search(&b.1));
+                                            if sort_desc {
+                                                ord.reverse()
+                                            } else {
+                                                ord
+                                            }
                                         });
 
                                         ui.label(
@@ -15410,7 +15425,7 @@ impl ZaloGuiApp {
                                             .inner_margin(Margin::symmetric(20.0, 16.0))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
-                                                // Filter Toolbar Row (`🔍 Tìm bạn...` | `Tên (A-Z) ▾` | `Tất cả ▾`)
+                                                // Filter Toolbar Row (`🔍 Tìm bạn...` | `Tên (A-Z) ▾`)
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 10.0;
                                                     let fb_w = 270.0_f32;
@@ -15470,27 +15485,30 @@ impl ZaloGuiApp {
                                                         .desired_width(fb_edit.width()),
                                                     );
 
-                                                    for pill_txt in [
-                                                        format!(
-                                                            "Tên (A-Z)  {}",
+                                                    let sort_btn = egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "Tên ({})  {}",
+                                                            if sort_desc { "Z-A" } else { "A-Z" },
                                                             lucide::CHEVRON_DOWN
-                                                        ),
-                                                        format!(
-                                                            "{}  Tất cả  {}",
-                                                            lucide::SLIDERS,
-                                                            lucide::CHEVRON_DOWN
-                                                        ),
-                                                    ] {
-                                                        let btn = egui::Button::new(
-                                                            RichText::new(pill_txt)
-                                                                .size(12.2)
-                                                                .color(pal.text_primary),
-                                                        )
-                                                        .fill(pal.bg_input)
-                                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                                        .rounding(Rounding::same(8.0))
-                                                        .min_size(Vec2::new(126.0, 34.0));
-                                                        let _ = ui.add(btn);
+                                                        ))
+                                                        .size(12.2)
+                                                        .color(pal.text_primary),
+                                                    )
+                                                    .fill(pal.bg_input)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .rounding(Rounding::same(8.0))
+                                                    .min_size(Vec2::new(126.0, 34.0));
+                                                    if ui
+                                                        .add(sort_btn)
+                                                        .on_hover_text("Sắp xếp theo tên")
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.insert_temp(
+                                                                Id::new("contacts_sort_desc"),
+                                                                !sort_desc,
+                                                            )
+                                                        });
                                                     }
                                                 });
 
@@ -15517,61 +15535,90 @@ impl ZaloGuiApp {
                                                         ui.add_space(4.0);
                                                     }
 
-                                                    let row_w = ui.available_width();
-                                                    let (r, resp) = ui.allocate_exact_size(
-                                                        Vec2::new(row_w, 60.0),
-                                                        Sense::click(),
-                                                    );
-                                                    if resp.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            r,
-                                                            Rounding::same(8.0),
-                                                            pal.bg_hover,
-                                                        );
-                                                    }
-                                                    paint_user_avatar(
-                                                        ui.painter(),
-                                                        Pos2::new(r.left() + 26.0, r.center().y),
-                                                        21.0,
+                                                    self.render_contact_row(
+                                                        ui,
+                                                        pal,
+                                                        &tid,
                                                         &tname,
-                                                        is_grp,
                                                         tava.as_deref(),
-                                                        &self.sticker_textures,
-                                                        &mut self.loading_stickers,
+                                                        is_grp,
+                                                        &mut open_thread_id,
                                                     );
-                                                    ui.painter().text(
-                                                        Pos2::new(r.left() + 60.0, r.center().y),
-                                                        egui::Align2::LEFT_CENTER,
-                                                        &tname,
-                                                        FontId::proportional(14.2),
-                                                        pal.text_primary,
-                                                    );
-                                                    ui.painter().text(
-                                                        Pos2::new(r.right() - 16.0, r.center().y),
-                                                        egui::Align2::RIGHT_CENTER,
-                                                        "•••",
-                                                        FontId::proportional(13.0),
-                                                        pal.text_muted,
-                                                    );
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            Pos2::new(r.left() + 60.0, r.bottom()),
-                                                            Pos2::new(r.right() - 8.0, r.bottom()),
-                                                        ],
-                                                        Stroke::new(
-                                                            1.0_f32,
-                                                            pal.border.linear_multiply(0.45),
-                                                        ),
-                                                    );
-                                                    if resp
-                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .on_hover_text("Bấm để mở cuộc trò chuyện")
-                                                        .clicked()
-                                                    {
-                                                        open_thread_id = Some((tid, is_grp));
-                                                    }
                                                 }
                                             });
+
+                                        if !want_group {
+                                            let mut oa_items: Vec<(
+                                                String,
+                                                String,
+                                                Option<String>,
+                                                bool,
+                                            )> = self
+                                                .threads
+                                                .iter()
+                                                .filter(|t| {
+                                                    !t.is_group
+                                                        && !self.is_thread_hidden(
+                                                            &t.id,
+                                                            t.presentation.hidden,
+                                                        )
+                                                        && !crate::chat::is_cloud_thread(
+                                                            t,
+                                                            &self.send2me_id,
+                                                        )
+                                                        && (t.presentation.is_oa == Some(true)
+                                                            || t.messages
+                                                                .iter()
+                                                                .any(|m| m.oa_card.is_some()))
+                                                        && matches_vn_query(
+                                                            &t.name, &q_low, &q_fold,
+                                                        )
+                                                })
+                                                .map(|t| {
+                                                    (
+                                                        t.id.clone(),
+                                                        t.name.clone(),
+                                                        t.avatar.clone(),
+                                                        false,
+                                                    )
+                                                })
+                                                .collect();
+                                            oa_items.sort_by(|a, b| {
+                                                fold_vn_search(&a.1).cmp(&fold_vn_search(&b.1))
+                                            });
+                                            if !oa_items.is_empty() {
+                                                ui.add_space(16.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Tài khoản chính thức (OA) ({})",
+                                                        oa_items.len()
+                                                    ))
+                                                    .size(13.5)
+                                                    .color(pal.text_primary)
+                                                    .strong(),
+                                                );
+                                                ui.add_space(10.0);
+                                                egui::Frame::none()
+                                                    .fill(pal.bg_sidebar)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .rounding(Rounding::same(10.0))
+                                                    .inner_margin(Margin::symmetric(20.0, 16.0))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        for (tid, tname, tava, _) in oa_items {
+                                                            self.render_contact_row(
+                                                                ui,
+                                                                pal,
+                                                                &tid,
+                                                                &tname,
+                                                                tava.as_deref(),
+                                                                false,
+                                                                &mut open_thread_id,
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        }
                                     }
                                     ContactsSubTab::FriendRequests => {
                                         ui.vertical_centered(|ui| {
@@ -15655,6 +15702,124 @@ impl ZaloGuiApp {
                     }
                 }
             });
+    }
+
+    /// Friend fact for the Contacts page: `friend_ids`/`is_friend` decide membership,
+    /// never `is_group` (groups belong to the Groups tab).
+    fn contacts_page_is_friend_thread(&self, t: &Thread) -> bool {
+        if t.is_group {
+            return false;
+        }
+        if crate::chat::is_cloud_thread(t, &self.send2me_id)
+            || crate::chat::is_oa_or_system_thread(t)
+            || self.is_thread_hidden(&t.id, t.presentation.hidden)
+        {
+            return false;
+        }
+        !crate::chat::is_stranger_thread(t, &self.friend_ids, &self.send2me_id, &self.user_uin)
+    }
+
+    /// One Contacts-page row. The more-actions menu only offers actions that really run
+    /// for this contact kind (open the conversation, copy the id) - no painted dead items.
+    #[allow(clippy::too_many_arguments)]
+    fn render_contact_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        tid: &str,
+        tname: &str,
+        tava: Option<&str>,
+        is_grp: bool,
+        open_thread_id: &mut Option<(String, bool)>,
+    ) {
+        let row_w = ui.available_width();
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 60.0), Sense::click());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, Rounding::same(8.0), pal.bg_hover);
+        }
+        paint_user_avatar(
+            ui.painter(),
+            Pos2::new(r.left() + 26.0, r.center().y),
+            21.0,
+            tname,
+            is_grp,
+            tava,
+            &self.sticker_textures,
+            &mut self.loading_stickers,
+        );
+        ui.painter().text(
+            Pos2::new(r.left() + 60.0, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            tname,
+            FontId::proportional(14.2),
+            pal.text_primary,
+        );
+        ui.painter().text(
+            Pos2::new(r.right() - 16.0, r.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "•••",
+            FontId::proportional(13.0),
+            pal.text_muted,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(r.left() + 60.0, r.bottom()),
+                Pos2::new(r.right() - 8.0, r.bottom()),
+            ],
+            Stroke::new(1.0_f32, pal.border.linear_multiply(0.45)),
+        );
+
+        let dots_rect = Rect::from_center_size(
+            Pos2::new(r.right() - 16.0, r.center().y),
+            Vec2::new(30.0, 30.0),
+        );
+        let dots_resp = ui
+            .interact(
+                dots_rect,
+                Id::new(("contacts_row_more", tid)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Tuỳ chọn");
+        let menu_id = Id::new(("contacts_row_menu", tid));
+        if dots_resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu_id));
+        }
+        egui::popup::popup_below_widget(
+            ui,
+            menu_id,
+            &dots_resp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(190.0);
+                if ui
+                    .button(format!("{}  Mở trò chuyện", lucide::MESSAGE_SQUARE))
+                    .clicked()
+                {
+                    *open_thread_id = Some((tid.to_string(), is_grp));
+                }
+                if ui
+                    .button(format!(
+                        "{}  Sao chép {}",
+                        lucide::COPY,
+                        if is_grp { "ID nhóm" } else { "ID người dùng" }
+                    ))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(tid.to_string());
+                }
+            },
+        );
+
+        if resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Bấm để mở cuộc trò chuyện")
+            .clicked()
+            && !dots_resp.clicked()
+        {
+            *open_thread_id = Some((tid.to_string(), is_grp));
+        }
     }
 
     pub(super) fn trigger_feed_timeline_load(&mut self) {

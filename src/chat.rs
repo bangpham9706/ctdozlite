@@ -978,6 +978,12 @@ pub struct SidebarPresentation {
     pub is_friend: Option<bool>,
 }
 
+/// One row of a group/chat member list.
+///
+/// `name` is the display name resolved by existing parsers (`displayName` ->
+/// `zaloName` -> `name`). No nickname payload key is observed in any existing
+/// parser, so there is no nickname field and the UI falls back to the display
+/// name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SidebarMember {
@@ -986,6 +992,14 @@ pub struct SidebarMember {
     pub avatar: Option<String>,
     #[serde(default)]
     pub role: String,
+}
+
+/// Server-reported group member total (`totalMember`), accepting a number or a
+/// numeric string. This is the only source allowed for member counts; a loaded
+/// member page or `members.len()` is never a substitute.
+fn server_total_members(info: &Value) -> Option<u64> {
+    info.get("totalMember")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1119,10 +1133,7 @@ impl Thread {
 
     /// Parse only group roster metadata observed in the original getmg-v2 consumer.
     pub fn apply_group_sidebar_metadata(&mut self, info: &Value) {
-        if let Some(count) = info
-            .get("totalMember")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        {
+        if let Some(count) = server_total_members(info) {
             self.presentation.member_count = Some(count);
         }
         let mut ids = Vec::new();
@@ -2835,6 +2846,52 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
     resolve_thread_names(s, &mut threads).await;
 
     Ok(threads)
+}
+
+/// Fetch the roster membership ids through the existing roster calls.
+///
+/// `get_friends` already merges the joined-group list into its result, so one
+/// call yields both legs: non-group threads classified as friends and
+/// `is_group` threads as joined groups. Returns `(friends, groups)`.
+pub async fn fetch_roster_ids(
+    s: &Session,
+) -> Result<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
+    let threads = get_friends(s).await?;
+    let mut friends = std::collections::HashSet::new();
+    let mut groups = std::collections::HashSet::new();
+    for t in &threads {
+        if t.id.is_empty() {
+            continue;
+        }
+        if t.is_group {
+            groups.insert(t.id.clone());
+        } else if t.presentation.is_friend == Some(true) {
+            friends.insert(t.id.clone());
+        }
+    }
+    Ok((friends, groups))
+}
+
+/// Membership delta between a cached roster id set and a fetched one: `(added, removed)`.
+///
+/// Only membership ids are compared, never names or avatars - profile freshness
+/// belongs to the profile loop. An empty fetch is indistinguishable from a failed
+/// or partial fetch, so it proposes no removals and can never wipe the cached roster.
+pub fn roster_membership_delta(
+    cached: &std::collections::HashSet<String>,
+    fetched: &std::collections::HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    if fetched.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut added: Vec<String> = fetched.difference(cached).cloned().collect();
+    let mut removed: Vec<String> = cached.difference(fetched).cloned().collect();
+    added.sort();
+    removed.sort();
+    (added, removed)
 }
 
 /// Detect Official Account / System account status from Zalo wire profile (`type >= 1` or object `oaInfo`).
@@ -8056,12 +8113,7 @@ fn extract_group_member_ids(info: &Value) -> (Vec<String>, usize) {
             sorted.push(uid.clone());
         }
     }
-    let total = info
-        .get("totalMember")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or_else(|| sorted.len())
-        .max(sorted.len());
+    let total = server_total_members(info).map(|n| n as usize).unwrap_or(0);
     sorted.truncate(4);
     (sorted, total)
 }
@@ -8190,6 +8242,9 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
                             .map(|login| login.uin.as_str())
                             .unwrap_or("");
                         g.presentation.posting_restricted = group_posting_restricted(info, uid);
+                        if let Some(total) = server_total_members(info) {
+                            g.presentation.member_count = Some(total);
+                        }
                         if let Some(name) = pick_str(info, &["name", "groupName", "displayName"]) {
                             g.name = name;
                         }
@@ -8206,7 +8261,7 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
                             }
                         }
                         if g.preview.is_empty() {
-                            if let Some(n_mem) = info.get("totalMember").and_then(Value::as_u64) {
+                            if let Some(n_mem) = server_total_members(info) {
                                 if n_mem > 0 {
                                     g.preview = format!("Nhóm · {n_mem} thành viên");
                                 }
@@ -8378,8 +8433,11 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
                                 }
                             }
                         }
+                        if let Some(total) = server_total_members(info) {
+                            t.presentation.member_count = Some(total);
+                        }
                         if t.preview.is_empty() {
-                            if let Some(n_mem) = info.get("totalMember").and_then(Value::as_u64) {
+                            if let Some(n_mem) = server_total_members(info) {
                                 if n_mem > 0 {
                                     t.preview = format!("Nhóm · {n_mem} thành viên");
                                 }
