@@ -770,9 +770,12 @@ mod location_unit_tests {
         let res = extract_location_from_text(&hostile);
         let elapsed = started.elapsed();
         assert!(res.is_none());
+        // A blowup detector, not a benchmark: a quadratic scan of this input
+        // takes far longer, while a loaded shared machine can push a linear
+        // one past a tight wall-clock bound.
         assert!(
-            elapsed < Duration::from_millis(500),
-            "expected linear-time scan (<500ms), took {elapsed:?}"
+            elapsed < Duration::from_millis(2000),
+            "expected linear-time scan (<2s), took {elapsed:?}"
         );
     }
 
