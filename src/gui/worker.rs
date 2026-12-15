@@ -2662,12 +2662,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if cur_uin.is_empty() {
                                 continue;
                             }
+                            let cur_epoch = crate::account_manager::account_epoch();
                             let now_sec = crate::login::unix_now() as i64;
                             let due: Vec<crate::store::ReminderItem> =
                                 tokio::task::spawn_blocking(move || {
                                     let mut out = Vec::new();
+                                    if crate::account_manager::active_uin() != cur_uin
+                                        || crate::account_manager::account_epoch() != cur_epoch
+                                    {
+                                        return out;
+                                    }
                                     let db = crate::store::db_path_for_account(&cur_uin);
                                     if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                        if store.ensure_storage_owner(&cur_uin).is_err() {
+                                            return out;
+                                        }
                                         out.extend(store.claim_due_reminders(now_sec));
                                     }
                                     out.sort_by_key(|r| r.due_at);
