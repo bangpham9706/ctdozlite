@@ -215,6 +215,7 @@ fn main() -> Result<()> {
         });
 
     logger::init(dev_mode);
+    chat::startup_trace::init_from_env();
 
     // Before `--logout`, so a second launch cannot delete the running GUI's session.
     let headless_api = api_port.is_some() && args.iter().any(|a| a == "--api-only");
@@ -414,6 +415,7 @@ fn main() -> Result<()> {
     } else {
         false
     };
+    chat::startup_trace::mark(chat::startup_trace::Phase::SessionLoad);
 
     if agent_mode {
         let Some(tid) = thread_arg.clone() else {
@@ -555,14 +557,10 @@ fn main() -> Result<()> {
                     let ctx = cc.egui_ctx.clone();
                     guard.spawn_show_listener(move || single_instance::show_window(&ctx));
                 }
-                Ok(Box::new(gui::ZaloGuiApp::new(
-                    cc,
-                    app_session,
-                    dev_mode,
-                    Vec::new(),
-                    hidden,
-                    remote,
-                )))
+                let app =
+                    gui::ZaloGuiApp::new(cc, app_session, dev_mode, Vec::new(), hidden, remote);
+                chat::startup_trace::mark(chat::startup_trace::Phase::FirstFrame);
+                Ok(Box::new(app))
             }),
         )
         .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));

@@ -2164,6 +2164,120 @@ pub fn with_account_storage_lock<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Opt-in startup phase tracing (`CTDOZLITE_STARTUP_TRACE=1`).
+///
+/// Emits one stable, machine-greppable stderr line per phase:
+/// `[startup-trace] phase=<name> ms=<millis>`, where `ms` is the time since
+/// [`init_from_env`] ran at process start (a milestone timestamp, so the four
+/// lines form a comparable startup timeline). Nothing is emitted when the
+/// flag is off; every phase boundary costs one cached bool check.
+pub mod startup_trace {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// One startup milestone, in emission order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Phase {
+        SessionLoad,
+        Ingest,
+        Hydrate,
+        FirstFrame,
+    }
+
+    impl Phase {
+        /// Every phase the trace knows, in emission order.
+        pub const ALL: [Phase; 4] = [
+            Phase::SessionLoad,
+            Phase::Ingest,
+            Phase::Hydrate,
+            Phase::FirstFrame,
+        ];
+
+        /// Stable machine-readable phase name used in trace lines.
+        pub fn name(self) -> &'static str {
+            match self {
+                Phase::SessionLoad => "session_load",
+                Phase::Ingest => "ingest",
+                Phase::Hydrate => "hydrate",
+                Phase::FirstFrame => "first_frame",
+            }
+        }
+    }
+
+    /// Prefix shared by every startup trace line.
+    pub const PREFIX: &str = "[startup-trace]";
+
+    /// The exact trace line for `phase` reached after `ms` milliseconds.
+    pub fn format_line(phase: Phase, ms: u128) -> String {
+        let name = phase.name();
+        format!("{PREFIX} phase={name} ms={ms}")
+    }
+
+    /// Whether a `CTDOZLITE_STARTUP_TRACE` value enables the trace; only `1` does.
+    pub fn parse_enabled(value: Option<&str>) -> bool {
+        matches!(value, Some("1"))
+    }
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+
+    fn read_flag() -> bool {
+        parse_enabled(std::env::var("CTDOZLITE_STARTUP_TRACE").ok().as_deref())
+    }
+
+    /// Parse the env flag once at startup; later reads reuse the cached value.
+    pub fn init_from_env() -> bool {
+        let _ = STARTED.set(Instant::now());
+        *ENABLED.get_or_init(read_flag)
+    }
+
+    /// The cached flag (`false` unless [`init_from_env`] ran or the env var is set).
+    pub fn enabled() -> bool {
+        *ENABLED.get_or_init(read_flag)
+    }
+
+    /// Record `phase` on the startup timeline; a no-op when the trace is off.
+    pub fn mark(phase: Phase) {
+        if !enabled() {
+            return;
+        }
+        let started = *STARTED.get_or_init(Instant::now);
+        eprintln!("{}", format_line(phase, started.elapsed().as_millis()));
+    }
+}
+
+#[cfg(test)]
+mod startup_trace_tests {
+    use super::startup_trace::{format_line, parse_enabled, Phase};
+
+    #[test]
+    fn startup_trace_lines_are_stable_for_every_phase() {
+        let expected = [
+            (
+                Phase::SessionLoad,
+                "[startup-trace] phase=session_load ms=7",
+            ),
+            (Phase::Ingest, "[startup-trace] phase=ingest ms=7"),
+            (Phase::Hydrate, "[startup-trace] phase=hydrate ms=7"),
+            (Phase::FirstFrame, "[startup-trace] phase=first_frame ms=7"),
+        ];
+        for (phase, line) in expected {
+            assert_eq!(format_line(phase, 7), line);
+        }
+        let names: Vec<&str> = Phase::ALL.iter().map(|phase| phase.name()).collect();
+        assert_eq!(names, ["session_load", "ingest", "hydrate", "first_frame"]);
+    }
+
+    #[test]
+    fn startup_trace_flag_accepts_only_one() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("1")));
+    }
+}
+
 pub(crate) fn has_saved_account_snapshots() -> bool {
     let Ok(entries) = std::fs::read_dir("accounts") else {
         return false;
@@ -2228,26 +2342,126 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
 
         let mut summaries = Vec::new();
         let mut has_pending = false;
+        let mut pending_messages = 0usize;
         for (source, importing) in [(&pending, true), (&snapshot, false)] {
             match std::fs::File::open(source) {
                 Ok(file) => {
-                    summaries.extend(store.ingest_startup_snapshot(file)?);
+                    let (threads, carried_messages) =
+                        store.ingest_startup_snapshot_counted(file)?;
+                    summaries.extend(threads);
                     has_pending |= importing;
+                    if importing {
+                        pending_messages = carried_messages;
+                    }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
             }
         }
+        startup_trace::mark(startup_trace::Phase::Ingest);
 
         store.hydrate_gui_thread_summaries(&mut summaries, cloud_id)?;
+        startup_trace::mark(startup_trace::Phase::Hydrate);
         prune_invalid_placeholder_threads(&mut summaries);
         if has_pending {
-            let compact = serde_json::to_vec(&summaries)?;
-            crate::data_dir::write_private_atomic(&snapshot, &compact)?;
-            std::fs::remove_file(pending)?;
+            commit_startup_snapshot(&snapshot, &pending, &summaries, pending_messages)?;
         }
         Ok(summaries)
     })
+}
+
+/// Finish a pending startup import.
+///
+/// The snapshot is rewritten only when the pending file actually carried
+/// messages; a metadata-only pending import leaves the snapshot bytes and
+/// mtime untouched. The pending marker is cleared either way once the import
+/// committed, since the SQLite store already holds every imported thread.
+fn commit_startup_snapshot(
+    snapshot: &std::path::Path,
+    pending: &std::path::Path,
+    summaries: &[Thread],
+    pending_messages: usize,
+) -> anyhow::Result<()> {
+    if pending_messages > 0 {
+        let compact = serde_json::to_vec(summaries)?;
+        crate::data_dir::write_private_atomic(snapshot, &compact)?;
+    }
+    std::fs::remove_file(pending)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod startup_snapshot_tests {
+    use super::*;
+
+    fn temp_snapshot_dir(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_startup_snapshot_{tag}_{}_{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixed_mtime(path: &std::path::Path, at: std::time::SystemTime) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    fn summary(id: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            name: format!("Thread {id}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn startup_snapshot_rewrite_is_skipped_without_pending_messages() {
+        let dir = temp_snapshot_dir("skip");
+        let snapshot = dir.join("100_threads.json");
+        let pending = dir.join("100_threads.startup-migration");
+        let original = b"[{\"id\":\"old\"}]".to_vec();
+        std::fs::write(&snapshot, &original).unwrap();
+        let untouched =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fixed_mtime(&snapshot, untouched);
+        let summaries = vec![summary("new")];
+
+        for _ in 0..2 {
+            std::fs::write(&pending, b"[]").unwrap();
+            commit_startup_snapshot(&snapshot, &pending, &summaries, 0).unwrap();
+            assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+            assert_eq!(
+                std::fs::metadata(&snapshot).unwrap().modified().unwrap(),
+                untouched
+            );
+            assert!(!pending.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_snapshot_rewrite_commits_pending_messages() {
+        let dir = temp_snapshot_dir("commit");
+        let snapshot = dir.join("100_threads.json");
+        let pending = dir.join("100_threads.startup-migration");
+        std::fs::write(&snapshot, b"[]").unwrap();
+        std::fs::write(&pending, b"[{\"id\":\"old\"}]").unwrap();
+        let summaries = vec![summary("one"), summary("two")];
+
+        commit_startup_snapshot(&snapshot, &pending, &summaries, 3).unwrap();
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            serde_json::to_vec(&summaries).unwrap()
+        );
+        assert!(!pending.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// Notice text for a `group.poll` event, from the localized template Zalo sends in
