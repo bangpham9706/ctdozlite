@@ -1569,6 +1569,9 @@ impl Session {
         .await
     }
 
+    /// Per-request timeout for multipart uploads (`post_multipart`).
+    pub(crate) const MULTIPART_UPLOAD_TIMEOUT_SECS: u64 = 90;
+
     /// Send an RFC 7578 `multipart/form-data` binary upload (`chunkContent` or `fileContent`)
     /// to Zalo's file/photo servers.
     pub async fn post_multipart(
@@ -1597,7 +1600,9 @@ impl Session {
         let mut rb = self
             .http
             .request(Method::POST, url)
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(std::time::Duration::from_secs(
+                Self::MULTIPART_UPLOAD_TIMEOUT_SECS,
+            ))
             .header(
                 "Content-Type",
                 format!("multipart/form-data; boundary={boundary}"),

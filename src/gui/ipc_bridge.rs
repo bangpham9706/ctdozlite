@@ -760,6 +760,7 @@ impl SnapshotCache {
         self.incoming_call = None;
         self.call_state = None;
         self.unread_total = 0;
+        super::attachments::reset_upload_registry();
     }
 
     /// Whether a threads-bearing event may update the cache: first sighting
