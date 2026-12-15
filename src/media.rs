@@ -2,7 +2,7 @@
 //!
 //! v1: captures mic, encodes Opus, sends RTP to `rtp_addr`; receives RTP,
 //! decodes Opus, plays to speaker. Simple blocking loop with 20 ms frames.
-//! No jitter buffer / resampling / echo cancellation yet.
+//! The capture path runs a WebRTC-style APM (AEC3, NS, AGC2, HPF) per slot.
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -13,7 +13,7 @@ use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -56,6 +56,9 @@ static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static CALL_ADAPT_LADDER_ENABLED: AtomicBool = AtomicBool::new(false);
 static CALL_NOISE_SUPPRESSION_ENABLED: AtomicBool = AtomicBool::new(false);
+static CALL_AEC_ENABLED: AtomicBool = AtomicBool::new(true);
+static CALL_AGC_ENABLED: AtomicBool = AtomicBool::new(true);
+static CALL_APM_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 static VIDEO_TARGET_BPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(750_000);
 static VIDEO_TARGET_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(24);
 
@@ -71,12 +74,42 @@ pub fn call_adaptation_enabled() -> bool {
 
 /// Enable or disable RNNoise-style noise suppression on the capture path.
 pub fn set_noise_suppression_enabled(enabled: bool) {
-    CALL_NOISE_SUPPRESSION_ENABLED.store(enabled, Ordering::Relaxed);
+    if CALL_NOISE_SUPPRESSION_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        CALL_APM_CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether noise suppression runs before Opus encode.
 pub fn noise_suppression_enabled() -> bool {
     CALL_NOISE_SUPPRESSION_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable acoustic echo cancellation on the call capture path (default on).
+pub fn set_call_aec_enabled(enabled: bool) {
+    if CALL_AEC_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        CALL_APM_CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether acoustic echo cancellation runs on the call capture path.
+pub fn call_aec_enabled() -> bool {
+    CALL_AEC_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable automatic gain control on the call capture path (default on).
+pub fn set_call_agc_enabled(enabled: bool) {
+    if CALL_AGC_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        CALL_APM_CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether automatic gain control runs on the call capture path.
+pub fn call_agc_enabled() -> bool {
+    CALL_AGC_ENABLED.load(Ordering::Relaxed)
+}
+
+fn apm_config_generation() -> u64 {
+    CALL_APM_CONFIG_GENERATION.load(Ordering::Relaxed)
 }
 
 /// Current outbound video bitrate target in bits/s (set by the adaptation ladder).
@@ -1692,6 +1725,7 @@ fn push_peer_bridge_audio(from_slot: u16, pcm: &[f32]) {
     }
 }
 
+#[cfg(test)]
 fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
     let _ = peer_bridge_with_slot(for_slot as usize, |q_mtx| {
         if let Ok(mut q) = q_mtx.lock() {
@@ -1704,6 +1738,22 @@ fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
             }
         }
     });
+}
+
+/// Pop one bridge frame from sibling slots into `out`; false when not enough is queued.
+fn take_peer_bridge_audio(for_slot: u16, out: &mut [f32]) -> bool {
+    peer_bridge_with_slot(for_slot as usize, |q_mtx| {
+        if let Ok(mut q) = q_mtx.lock() {
+            if q.len() >= out.len() {
+                for slot in out.iter_mut() {
+                    *slot = q.pop_front().unwrap_or(0.0);
+                }
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
 }
 
 /// Drop a slot's queued bridge PCM so a restarted call never mixes a finished call's audio.
@@ -1869,6 +1919,202 @@ impl NoiseSuppressor {
         }
         for s in samples.iter_mut() {
             *s = self.output_queue.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
+/// Samples per 10 ms audio-processing frame at [`SAMPLE_RATE`].
+const APM_FRAME_SAMPLES: usize = SAMPLE_RATE as usize / 100;
+/// Render-reference backlog kept for the echo canceller (8 x 10 ms).
+const APM_RENDER_CAP_FRAMES: usize = 8;
+
+/// Which APM stages a [`CallApm`] instance runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ApmOptions {
+    aec: bool,
+    ns: bool,
+    agc: bool,
+}
+
+impl ApmOptions {
+    fn from_toggles() -> Self {
+        Self {
+            aec: call_aec_enabled(),
+            ns: noise_suppression_enabled(),
+            agc: call_agc_enabled(),
+        }
+    }
+
+    fn config(self) -> sonora::Config {
+        sonora::Config {
+            echo_canceller: self.aec.then(sonora::config::EchoCanceller::default),
+            noise_suppression: self
+                .ns
+                .then(sonora::config::NoiseSuppression::default),
+            high_pass_filter: Some(sonora::config::HighPassFilter::default()),
+            gain_controller2: self.agc.then(|| sonora::config::GainController2 {
+                adaptive_digital: Some(sonora::config::AdaptiveDigital::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+/// Bounded far-end render reference feeding the APM echo canceller.
+#[derive(Debug)]
+struct ApmRenderQueue {
+    samples: VecDeque<f32>,
+    cap_samples: usize,
+}
+
+impl ApmRenderQueue {
+    fn new(cap_frames: usize) -> Self {
+        let cap_samples = cap_frames.max(1) * APM_FRAME_SAMPLES;
+        Self {
+            samples: VecDeque::with_capacity(cap_samples),
+            cap_samples,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Append PCM, keeping at most the newest `cap_samples` samples.
+    fn push_samples(&mut self, pcm: &[f32]) {
+        let keep = pcm.len().min(self.cap_samples);
+        self.samples
+            .extend(pcm[pcm.len() - keep..].iter().copied());
+        let overflow = self.samples.len().saturating_sub(self.cap_samples);
+        self.samples.drain(..overflow);
+    }
+
+    /// Drop the oldest `samples` samples.
+    fn trim(&mut self, samples: usize) {
+        let drop_n = samples.min(self.samples.len());
+        self.samples.drain(..drop_n);
+    }
+
+    /// Fill `out` with queued samples, zero-padding an underrun.
+    fn pop_into(&mut self, out: &mut [f32]) {
+        for slot in out.iter_mut() {
+            *slot = self.samples.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
+/// WebRTC-style audio processing (AEC3, NS, AGC2, HPF) for one call media slot.
+pub struct CallApm {
+    apm: sonora::AudioProcessing,
+    render: ApmRenderQueue,
+    fixed: Option<ApmOptions>,
+    applied_generation: u64,
+    applied_configs: u64,
+}
+
+impl Default for CallApm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallApm {
+    /// Build an APM driven by the live call-setting toggles.
+    pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    #[cfg(test)]
+    fn with_options(options: ApmOptions) -> Self {
+        Self::build(Some(options))
+    }
+
+    fn build(fixed: Option<ApmOptions>) -> Self {
+        let options = fixed.unwrap_or_else(ApmOptions::from_toggles);
+        let apm = sonora::AudioProcessing::builder()
+            .config(options.config())
+            .capture_config(sonora::StreamConfig::new(SAMPLE_RATE, 1))
+            .render_config(sonora::StreamConfig::new(SAMPLE_RATE, 1))
+            .build();
+        Self {
+            apm,
+            render: ApmRenderQueue::new(APM_RENDER_CAP_FRAMES),
+            fixed,
+            applied_generation: apm_config_generation(),
+            applied_configs: 1,
+        }
+    }
+
+    /// Hint the echo canceller about the render-to-capture delay.
+    fn set_stream_delay_ms(&mut self, delay_ms: i32) {
+        if let Err(e) = self.apm.set_stream_delay_ms(delay_ms.clamp(0, 500)) {
+            crate::voip_log::line("CALL", format!("APM stream delay rejected: {e}"));
+        }
+    }
+
+    /// Queue decoded far-end PCM as the echo-canceller render reference.
+    pub fn push_render(&mut self, pcm: &[f32]) {
+        self.render.push_samples(pcm);
+    }
+
+    /// Keep the render reference aligned when playback backlog is trimmed.
+    fn trim_render(&mut self, samples: usize) {
+        self.render.trim(samples);
+    }
+
+    /// Process one capture frame in place, as consecutive 10 ms APM frames.
+    pub fn process_frame(&mut self, frame: &mut [f32]) {
+        self.apply_pending_config();
+        for chunk in frame.chunks_mut(APM_FRAME_SAMPLES) {
+            self.process_chunk(chunk);
+        }
+    }
+
+    fn process_chunk(&mut self, chunk: &mut [f32]) {
+        let mut render = [0.0f32; APM_FRAME_SAMPLES];
+        self.render.pop_into(&mut render);
+        let mut render_out = [0.0f32; APM_FRAME_SAMPLES];
+        {
+            let src: &[&[f32]] = &[&render];
+            let dst: &mut [&mut [f32]] = &mut [&mut render_out];
+            if let Err(e) = self.apm.process_render_f32(src, dst) {
+                crate::voip_log::line("CALL", format!("APM render error: {e}"));
+            }
+        }
+        let n = chunk.len().min(APM_FRAME_SAMPLES);
+        let mut capture = [0.0f32; APM_FRAME_SAMPLES];
+        capture[..n].copy_from_slice(&chunk[..n]);
+        let mut processed = [0.0f32; APM_FRAME_SAMPLES];
+        {
+            let src: &[&[f32]] = &[&capture];
+            let dst: &mut [&mut [f32]] = &mut [&mut processed];
+            match self.apm.process_capture_f32(src, dst) {
+                Ok(()) => chunk.copy_from_slice(&processed[..n]),
+                Err(e) => {
+                    crate::voip_log::line("CALL", format!("APM capture error: {e}"));
+                }
+            }
+        }
+    }
+
+    fn apply_pending_config(&mut self) {
+        if self.fixed.is_some() {
+            return;
+        }
+        let generation = apm_config_generation();
+        if generation != self.applied_generation {
+            self.apm.apply_config(ApmOptions::from_toggles().config());
+            self.applied_generation = generation;
+            self.applied_configs = self.applied_configs.saturating_add(1);
+            crate::voip_log::line(
+                "CALL",
+                format!(
+                    "APM config applied gen={generation} total={}",
+                    self.applied_configs
+                ),
+            );
         }
     }
 }
@@ -4418,6 +4664,15 @@ fn resolved_slot(slot_cell: Option<&Arc<AtomicU16>>, fallback: u16) -> u16 {
     }
 }
 
+/// Initial echo-canceller delay hint: playback backlog plus device buffering.
+fn apm_stream_delay_estimate(output_buf: &Arc<Mutex<BoundedAudioBuffer>>) -> i32 {
+    let queued_ms = output_buf
+        .lock()
+        .map(|b| b.buffered_ms())
+        .unwrap_or(0) as i32;
+    (queued_ms + 20).clamp(0, 500)
+}
+
 /// Run one media slot's audio/video loop.
 ///
 /// `slot_cell`, when given, is the leg's live slot: a promotion or removal renumbers it,
@@ -4657,7 +4912,8 @@ fn run_media_loop(
     let mut adaptation = SenderAdaptation::new();
     let mut applied_profile = adaptation.profile();
     reset_video_targets_to_level0();
-    let mut noise_suppressor = NoiseSuppressor::new();
+    let mut call_apm = CallApm::new();
+    call_apm.set_stream_delay_ms(apm_stream_delay_estimate(&output_buf));
     let mut last_adapt_sample = std::time::Instant::now();
     let mut adapt_have_rr = false;
     let mut adapt_rr_loss_max: f32 = 0.0;
@@ -4707,6 +4963,7 @@ fn run_media_loop(
                 }
             }
         }
+        let mut apm_device_changed = false;
         if let Some((gen, req)) = take_call_device_request(applied_device_gen) {
             applied_device_gen = gen;
             if req.mic != current_mic {
@@ -4722,6 +4979,7 @@ fn run_media_loop(
                         Ok((stream, rate, channels)) => {
                             input_stream = stream;
                             current_mic = req.mic.clone();
+                            apm_device_changed = true;
                             crate::voip_log::line(
                                 "CALL",
                                 format!("mic switched dev={} rate={rate} ch={channels}", req.mic),
@@ -4759,6 +5017,7 @@ fn run_media_loop(
                         Ok((stream, rate, channels)) => {
                             output_stream = stream;
                             current_speaker = req.speaker.clone();
+                            apm_device_changed = true;
                             crate::voip_log::line(
                                 "CALL",
                                 format!(
@@ -4787,6 +5046,10 @@ fn run_media_loop(
                 }
             }
         }
+        if apm_device_changed {
+            call_apm = CallApm::new();
+            call_apm.set_stream_delay_ms(apm_stream_delay_estimate(&output_buf));
+        }
         let mut frame: Vec<f32> = input_buf
             .lock()
             .ok()
@@ -4797,9 +5060,12 @@ fn run_media_loop(
         }
         if frame.len() == FRAME_SAMPLES {
             last_rtp_tx = std::time::Instant::now();
-            if noise_suppression_enabled() {
-                noise_suppressor.process(&mut frame);
+            let mut bridge_frame = [0.0f32; FRAME_SAMPLES];
+            let has_bridge = take_peer_bridge_audio(slot_idx, &mut bridge_frame);
+            if has_bridge {
+                call_apm.push_render(&bridge_frame);
             }
+            call_apm.process_frame(&mut frame);
             let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut peak = 0.0_f32;
             if mic_muted.load(Ordering::Relaxed) || gain <= 0.001 {
@@ -4811,7 +5077,11 @@ fn run_media_loop(
                 }
             }
             MIC_LEVEL_PERMILLE.store((peak * 1000.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
-            mix_peer_bridge_audio(slot_idx, &mut frame);
+            if has_bridge {
+                for (s, b) in frame.iter_mut().zip(bridge_frame.iter()) {
+                    *s = (*s + *b).clamp(-1.0, 1.0);
+                }
+            }
             let mut out = vec![0u8; 4000];
             match encoder.encode_float(&frame, &mut out) {
                 Ok(n) => {
@@ -5530,8 +5800,12 @@ fn run_media_loop(
                                 note_participant_audio(h.ssrc, r_peak);
                             }
                             push_peer_bridge_audio(slot_idx, &pcm);
+                            call_apm.push_render(&pcm);
                             if let Ok(mut b) = output_buf.lock() {
-                                b.push_samples(&pcm);
+                                let dropped = b.push_samples(&pcm);
+                                if dropped > 0 {
+                                    call_apm.trim_render(dropped);
+                                }
                             }
                         }
                     }
@@ -6189,8 +6463,15 @@ mod capture_enhancement_tests {
         assert!(low.iter().any(|a| a.contains("keyint=24")));
     }
 
+    static APM_TOGGLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_apm_toggles() -> std::sync::MutexGuard<'static, ()> {
+        APM_TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn adaptation_and_noise_toggles_default_off() {
+        let _guard = lock_apm_toggles();
         assert!(!call_adaptation_enabled());
         assert!(!noise_suppression_enabled());
         set_call_adaptation_enabled(true);
@@ -6199,6 +6480,247 @@ mod capture_enhancement_tests {
         assert!(noise_suppression_enabled());
         set_call_adaptation_enabled(false);
         set_noise_suppression_enabled(false);
+    }
+
+    #[test]
+    fn call_apm_toggles_default_on() {
+        let _guard = lock_apm_toggles();
+        assert!(call_aec_enabled());
+        assert!(call_agc_enabled());
+        assert!(!noise_suppression_enabled());
+    }
+
+    #[test]
+    fn apm_toggle_apply_config() {
+        let _guard = lock_apm_toggles();
+        set_noise_suppression_enabled(false);
+        set_call_aec_enabled(true);
+        set_call_agc_enabled(true);
+        let mut apm = CallApm::new();
+        let mut frame = vec![0.1f32; FRAME_SAMPLES];
+        apm.process_frame(&mut frame);
+        let applied_before = apm.applied_configs;
+        set_call_aec_enabled(false);
+        set_call_agc_enabled(false);
+        set_noise_suppression_enabled(true);
+        for _ in 0..3 {
+            apm.push_render(&[0.0; APM_FRAME_SAMPLES]);
+            let mut frame = vec![0.05f32; FRAME_SAMPLES];
+            apm.process_frame(&mut frame);
+            assert!(frame.iter().all(|s| s.is_finite()));
+        }
+        assert_eq!(
+            apm.applied_configs,
+            applied_before + 1,
+            "one apply per config generation"
+        );
+        assert_eq!(apm.applied_generation, apm_config_generation());
+        set_noise_suppression_enabled(false);
+        set_call_aec_enabled(true);
+        set_call_agc_enabled(true);
+    }
+
+    fn test_apm(aec: bool, ns: bool, agc: bool) -> CallApm {
+        CallApm::with_options(ApmOptions { aec, ns, agc })
+    }
+
+    fn energy(samples: &[f32]) -> f32 {
+        samples.iter().map(|s| s * s).sum()
+    }
+
+    #[test]
+    fn apm_cancels_delayed_attenuated_echo() {
+        let mut apm = test_apm(true, false, false);
+        apm.set_stream_delay_ms(60);
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut history: Vec<Vec<f32>> = Vec::new();
+        let mut echo_in = Vec::new();
+        let mut echo_out = Vec::new();
+        for i in 0..400 {
+            let render: Vec<f32> = (0..APM_FRAME_SAMPLES)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let unit = ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                    unit * 0.2
+                })
+                .collect();
+            history.push(render.clone());
+            let delayed = if i >= 6 {
+                history[i - 6].clone()
+            } else {
+                vec![0.0; APM_FRAME_SAMPLES]
+            };
+            let capture: Vec<f32> = delayed.iter().map(|s| s * 0.4).collect();
+            apm.push_render(&render);
+            let mut frame = capture.clone();
+            apm.process_frame(&mut frame);
+            if i >= 300 {
+                echo_in.extend_from_slice(&capture);
+                echo_out.extend_from_slice(&frame);
+            }
+        }
+        let erle_db = 10.0 * (energy(&echo_in) / energy(&echo_out).max(1e-12)).log10();
+        assert!(erle_db >= 15.0, "ERLE {erle_db:.1} dB below 15 dB");
+    }
+
+    #[test]
+    fn apm_keeps_near_end_during_double_talk() {
+        let mut apm = test_apm(true, false, false);
+        apm.set_stream_delay_ms(60);
+        let mut state = 0x0BAD_F00D_DEAD_BEEFu64;
+        let mut history: Vec<Vec<f32>> = Vec::new();
+        let mut near_in = Vec::new();
+        let mut near_out = Vec::new();
+        let mut tone_idx = 0usize;
+        for i in 0..400 {
+            let render: Vec<f32> = (0..APM_FRAME_SAMPLES)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let unit = ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                    unit * 0.2
+                })
+                .collect();
+            history.push(render.clone());
+            let delayed = if i >= 6 {
+                history[i - 6].clone()
+            } else {
+                vec![0.0; APM_FRAME_SAMPLES]
+            };
+            let near: Vec<f32> = (0..APM_FRAME_SAMPLES)
+                .map(|n| {
+                    let t = (tone_idx + n) as f32 / SAMPLE_RATE as f32;
+                    0.3 * (std::f32::consts::TAU * 440.0 * t).sin()
+                })
+                .collect();
+            let mut capture: Vec<f32> = delayed.iter().map(|s| s * 0.4).collect();
+            for (c, n) in capture.iter_mut().zip(near.iter()) {
+                *c += *n;
+            }
+            tone_idx += APM_FRAME_SAMPLES;
+            apm.push_render(&render);
+            let mut frame = capture;
+            apm.process_frame(&mut frame);
+            if i >= 300 {
+                near_in.extend_from_slice(&near);
+                near_out.extend_from_slice(&frame);
+            }
+        }
+        let retention = energy(&near_out) / energy(&near_in).max(1e-12);
+        assert!(
+            retention >= 0.4,
+            "near-end retention {retention:.3} below 0.4"
+        );
+    }
+
+    #[test]
+    fn apm_render_reference_is_bounded() {
+        let mut queue = ApmRenderQueue::new(8);
+        for i in 0..100 {
+            let frame = [i as f32; APM_FRAME_SAMPLES];
+            queue.push_samples(&frame);
+            assert!(queue.len() <= 8 * APM_FRAME_SAMPLES);
+        }
+        let mut out = [0.0f32; APM_FRAME_SAMPLES];
+        queue.pop_into(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 92.0),
+            "queue must keep the newest 8 frames"
+        );
+    }
+
+    #[test]
+    fn apm_render_trim_keeps_alignment() {
+        let mut queue = ApmRenderQueue::new(8);
+        queue.push_samples(&[1.0, 2.0, 3.0, 4.0]);
+        queue.trim(2);
+        let mut out = [0.0f32; APM_FRAME_SAMPLES];
+        queue.pop_into(&mut out);
+        assert_eq!(&out[..4], &[3.0, 4.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn agc_lifts_quiet_input() {
+        let mut apm = test_apm(false, false, true);
+        let mut input_all = Vec::new();
+        let mut output_all = Vec::new();
+        for i in 0..200 {
+            let t0 = i * APM_FRAME_SAMPLES;
+            let input: Vec<f32> = (0..APM_FRAME_SAMPLES)
+                .map(|n| {
+                    0.01 * (std::f32::consts::TAU * 1000.0 * (t0 + n) as f32 / SAMPLE_RATE as f32)
+                        .sin()
+                })
+                .collect();
+            apm.push_render(&[0.0; APM_FRAME_SAMPLES]);
+            let mut frame = input.clone();
+            apm.process_frame(&mut frame);
+            input_all.extend_from_slice(&input);
+            output_all.extend_from_slice(&frame);
+        }
+        let lift_db = 20.0 * (rms(&output_all) / rms(&input_all)).log10();
+        assert!(lift_db >= 6.0, "AGC lifted only {lift_db:.2} dB");
+        assert!(output_all.iter().all(|s| s.abs() < 1.0));
+    }
+
+    #[test]
+    fn agc_limiter_prevents_clipping() {
+        let mut apm = test_apm(false, false, true);
+        let mut peak = 0.0f32;
+        for i in 0..200 {
+            let t0 = i * APM_FRAME_SAMPLES;
+            let input: Vec<f32> = (0..APM_FRAME_SAMPLES)
+                .map(|n| {
+                    (std::f32::consts::TAU * 1000.0 * (t0 + n) as f32 / SAMPLE_RATE as f32).sin()
+                })
+                .collect();
+            apm.push_render(&[0.0; APM_FRAME_SAMPLES]);
+            let mut frame = input;
+            apm.process_frame(&mut frame);
+            if i >= 100 {
+                peak = frame.iter().fold(peak, |m, s| m.max(s.abs()));
+            }
+        }
+        assert!(peak < 0.99, "AGC limiter let peak {peak:.4} through");
+    }
+
+    #[test]
+    fn hpf_removes_dc_offset() {
+        let mut apm = test_apm(false, false, false);
+        let mut abs_sum = 0.0f64;
+        let mut count = 0usize;
+        for i in 0..100 {
+            let mut frame = [0.3f32; APM_FRAME_SAMPLES];
+            apm.push_render(&[0.0; APM_FRAME_SAMPLES]);
+            apm.process_frame(&mut frame);
+            if i >= 50 {
+                abs_sum += frame.iter().map(|s| s.abs() as f64).sum::<f64>();
+                count += frame.len();
+            }
+        }
+        let mean_abs = abs_sum / count as f64;
+        assert!(mean_abs < 0.02, "HPF left DC {mean_abs:.4}");
+    }
+
+    #[test]
+    fn apm_frame_contract() {
+        let mut apm = test_apm(true, false, true);
+        apm.push_render(&[0.5; APM_FRAME_SAMPLES]);
+        let mut frame: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.2)
+            .collect();
+        apm.process_frame(&mut frame);
+        assert_eq!(frame.len(), FRAME_SAMPLES);
+        assert!(frame.iter().all(|s| s.is_finite()));
+        assert_eq!(apm.render.len(), 0, "320 samples consume two render chunks");
+
+        let mut short = vec![0.1f32; APM_FRAME_SAMPLES / 2];
+        apm.process_frame(&mut short);
+        assert_eq!(short.len(), APM_FRAME_SAMPLES / 2);
+        assert!(short.iter().all(|s| s.is_finite()));
     }
     #[test]
     fn ladder_steps_opus_down_under_sustained_loss_and_back_up_with_hysteresis() {

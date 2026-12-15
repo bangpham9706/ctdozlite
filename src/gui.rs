@@ -3122,6 +3122,12 @@ pub(crate) struct AppSettings {
     /// Call adaptation-ladder toggle persisted GUI-side and pushed to the daemon worker (default off).
     #[serde(default)]
     pub(crate) call_adaptation_enabled: bool,
+    /// Call acoustic echo cancellation toggle persisted GUI-side and pushed to the daemon worker (default on).
+    #[serde(default = "settings_default_true")]
+    pub(crate) call_aec_enabled: bool,
+    /// Call automatic gain control toggle persisted GUI-side and pushed to the daemon worker (default on).
+    #[serde(default = "settings_default_true")]
+    pub(crate) call_agc_enabled: bool,
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
@@ -3244,6 +3250,8 @@ impl Default for AppSettings {
             mic_gain_percent: 100,
             call_noise_suppression_enabled: false,
             call_adaptation_enabled: false,
+            call_aec_enabled: true,
+            call_agc_enabled: true,
             pinned_threads: Vec::new(),
             muted_threads: HashMap::new(),
             hidden_threads: HashSet::new(),
@@ -16296,12 +16304,14 @@ mod call_video_tests {
         );
     }
 
-    /// Legacy settings without the call toggles keep both off.
+    /// Legacy settings without the call toggles keep both off; APM stages default on.
     #[test]
     fn call_toggles_default_off_in_legacy_settings() {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.call_noise_suppression_enabled);
         assert!(!legacy.call_adaptation_enabled);
+        assert!(legacy.call_aec_enabled);
+        assert!(legacy.call_agc_enabled);
     }
 }
 

@@ -1,8 +1,36 @@
 use zalo_rust::media::{
-    is_stale_media_datagram, BoundedAudioBuffer, CaptureResampler, PlaybackResampler,
+    is_stale_media_datagram, BoundedAudioBuffer, CallApm, CaptureResampler, PlaybackResampler,
     CAPTURE_MAX_SAMPLES, CAPTURE_TARGET_SAMPLES, FRAME_SAMPLES, PLAYBACK_MAX_SAMPLES,
     PLAYBACK_TARGET_SAMPLES, SAMPLE_RATE,
 };
+
+#[test]
+fn apm_does_not_buffer_frames() {
+    let mut apm = CallApm::new();
+    let total_frames = 50usize;
+    let mut outputs: Vec<f32> = Vec::new();
+    for i in 0..total_frames {
+        apm.push_render(&[0.0; FRAME_SAMPLES]);
+        let mut frame: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|n| {
+                let t = (i * FRAME_SAMPLES + n) as f32 / SAMPLE_RATE as f32;
+                0.2 * (std::f32::consts::TAU * 440.0 * t).sin()
+            })
+            .collect();
+        apm.process_frame(&mut frame);
+        assert_eq!(frame.len(), FRAME_SAMPLES);
+        assert!(frame.iter().all(|s| s.is_finite()));
+        outputs.extend_from_slice(&frame);
+    }
+    assert_eq!(outputs.len(), total_frames * FRAME_SAMPLES);
+    let tail = &outputs[(total_frames - 1) * FRAME_SAMPLES..];
+    let tail_rms =
+        (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+    assert!(
+        tail_rms > 0.01,
+        "the last frame must not be stuck in an internal queue (rms={tail_rms})"
+    );
+}
 
 #[test]
 fn playback_buffer_caps_massive_startup_burst_to_target_window() {

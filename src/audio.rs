@@ -3,7 +3,8 @@
 //! Phase 1 (this file): device enumeration + mic->speaker pass-through on a
 //! dedicated thread (Send-safe handle).
 //! Phase 2 (planned): Opus encode/decode + RTP packetization over the call's UDP socket.
-//! Phase 3 (planned): jitter buffer, echo cancellation, mixing, device selection.
+//! Phase 3 (planned): jitter buffer, mixing. Echo cancellation runs in
+//! `crate::media` through the per-slot WebRTC-style APM.
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
