@@ -809,6 +809,7 @@ impl ZaloGuiApp {
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
             self.render_image_print_modal(ctx, pal);
+            self.render_annotate_modal(ctx, pal);
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
@@ -829,6 +830,7 @@ impl ZaloGuiApp {
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
             self.render_image_print_modal(ctx, pal);
+            self.render_annotate_modal(ctx, pal);
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
@@ -7862,7 +7864,8 @@ impl ZaloGuiApp {
                                                 || self.map_viewer.is_some()
                                                 || self.video_player.is_some()
                                                 || self.doc_viewer.is_some()
-                                                || self.edit_history_open.is_some();
+                                                || self.edit_history_open.is_some()
+                                                || super::modals::annotate_modal_open();
                                             ctx.data_mut(|d| {
                                                 d.insert_temp(
                                                     Id::new("pref_double_click_to_reply"),
@@ -10189,6 +10192,7 @@ impl ZaloGuiApp {
         self.render_call_overlay(ctx, pal);
         self.render_image_viewer_modal(ctx, pal);
         self.render_image_print_modal(ctx, pal);
+        self.render_annotate_modal(ctx, pal);
         self.render_map_viewer_modal(ctx, pal);
         self.render_video_player_modal(ctx, pal);
         self.render_doc_viewer_modal(ctx, pal);

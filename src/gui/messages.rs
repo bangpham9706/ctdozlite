@@ -736,6 +736,221 @@ pub(super) fn finalize_clipboard_rgba_image(
     Some((path, width, height, col_img))
 }
 
+/// One-shot handoff from the screenshot capture worker to the UI thread. Single slot: a newer
+/// item replaces an older one, which bounds memory to one captured image.
+pub(super) enum ScreenshotInbox {
+    /// User-facing notice to toast (missing tool, watch timeout or cancel).
+    Notice(String),
+    /// Captured image that must be reviewed in the annotate modal before queueing.
+    Snip(image::RgbaImage),
+}
+
+static SCREENSHOT_INBOX: std::sync::Mutex<Option<ScreenshotInbox>> = std::sync::Mutex::new(None);
+
+pub(super) fn push_screenshot_inbox(item: ScreenshotInbox) {
+    if let Ok(mut slot) = SCREENSHOT_INBOX.lock() {
+        *slot = Some(item);
+    }
+}
+
+pub(super) fn take_screenshot_inbox() -> Option<ScreenshotInbox> {
+    SCREENSHOT_INBOX
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+/// One annotation operation in image-pixel coordinates, composited into the exported PNG.
+#[derive(Clone, Debug)]
+pub(crate) enum AnnotateOp {
+    Stroke {
+        points: Vec<[f32; 2]>,
+        color: [u8; 4],
+        width: f32,
+    },
+    Rect {
+        from: [f32; 2],
+        to: [f32; 2],
+        color: [u8; 4],
+        width: f32,
+    },
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        color: [u8; 4],
+        width: f32,
+        arrow: bool,
+    },
+    Blur {
+        from: [f32; 2],
+        to: [f32; 2],
+    },
+}
+
+fn blend_annotate_pixel(
+    img: &mut image::RgbaImage,
+    x: i32,
+    y: i32,
+    color: [u8; 4],
+    coverage: f32,
+) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x >= img.width() || y >= img.height() {
+        return;
+    }
+    let alpha = (color[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let dst = img.get_pixel_mut(x, y);
+    for i in 0..3 {
+        dst[i] = (color[i] as f32 * alpha + dst[i] as f32 * (1.0 - alpha)).round() as u8;
+    }
+    dst[3] = 255;
+}
+
+fn stamp_annotate_disc(img: &mut image::RgbaImage, center: [f32; 2], radius: f32, color: [u8; 4]) {
+    let r = radius.max(0.5);
+    let x0 = (center[0] - r - 1.0).floor() as i32;
+    let x1 = (center[0] + r + 1.0).ceil() as i32;
+    let y0 = (center[1] - r - 1.0).floor() as i32;
+    let y1 = (center[1] + r + 1.0).ceil() as i32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - center[0];
+            let dy = y as f32 + 0.5 - center[1];
+            let coverage = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                blend_annotate_pixel(img, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+fn stamp_annotate_line(
+    img: &mut image::RgbaImage,
+    from: [f32; 2],
+    to: [f32; 2],
+    color: [u8; 4],
+    width: f32,
+) {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let steps = ((dx * dx + dy * dy).sqrt() * 2.0).ceil().max(1.0) as usize;
+    let radius = (width * 0.5).max(0.5);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        stamp_annotate_disc(img, [from[0] + dx * t, from[1] + dy * t], radius, color);
+    }
+}
+
+fn blur_annotate_region(img: &mut image::RgbaImage, from: [f32; 2], to: [f32; 2]) {
+    let x0 = from[0].min(to[0]).floor().clamp(0.0, img.width() as f32) as u32;
+    let y0 = from[1].min(to[1]).floor().clamp(0.0, img.height() as f32) as u32;
+    let x1 = from[0].max(to[0]).ceil().clamp(0.0, img.width() as f32) as u32;
+    let y1 = from[1].max(to[1]).ceil().clamp(0.0, img.height() as f32) as u32;
+    let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if w < 2 || h < 2 {
+        return;
+    }
+    let region = image::imageops::crop_imm(img, x0, y0, w, h).to_image();
+    let small_w = (w / 10).max(1);
+    let small_h = (h / 10).max(1);
+    let small = image::imageops::resize(
+        &region,
+        small_w,
+        small_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let blurred = image::imageops::resize(&small, w, h, image::imageops::FilterType::Triangle);
+    image::imageops::replace(img, &blurred, x0 as i64, y0 as i64);
+}
+
+/// Composite the annotations onto the captured image. Runs off the UI thread.
+pub(super) fn compose_annotations(
+    base: &image::RgbaImage,
+    ops: &[AnnotateOp],
+) -> image::RgbaImage {
+    let mut out = base.clone();
+    for op in ops {
+        match op {
+            AnnotateOp::Stroke {
+                points,
+                color,
+                width,
+            } => {
+                if points.len() == 1 {
+                    stamp_annotate_disc(&mut out, points[0], width * 0.5, *color);
+                }
+                for pair in points.windows(2) {
+                    stamp_annotate_line(&mut out, pair[0], pair[1], *color, *width);
+                }
+            }
+            AnnotateOp::Rect {
+                from,
+                to,
+                color,
+                width,
+            } => {
+                let corners = [
+                    [from[0], from[1]],
+                    [to[0], from[1]],
+                    [to[0], to[1]],
+                    [from[0], to[1]],
+                ];
+                for i in 0..4 {
+                    stamp_annotate_line(&mut out, corners[i], corners[(i + 1) % 4], *color, *width);
+                }
+            }
+            AnnotateOp::Line {
+                from,
+                to,
+                color,
+                width,
+                arrow,
+            } => {
+                stamp_annotate_line(&mut out, *from, *to, *color, *width);
+                if *arrow {
+                    let dx = to[0] - from[0];
+                    let dy = to[1] - from[1];
+                    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                    let unit = (dx / len, dy / len);
+                    let head = (width * 4.0).max(14.0);
+                    for sign in [-1.0_f32, 1.0] {
+                        let (sin, cos) = (0.5 * sign).sin_cos();
+                        let dir = (unit.0 * cos - unit.1 * sin, unit.0 * sin + unit.1 * cos);
+                        stamp_annotate_line(
+                            &mut out,
+                            *to,
+                            [to[0] - dir.0 * head, to[1] - dir.1 * head],
+                            *color,
+                            *width,
+                        );
+                    }
+                }
+            }
+            AnnotateOp::Blur { from, to } => blur_annotate_region(&mut out, *from, *to),
+        }
+    }
+    out
+}
+
+/// Composite and save the annotated PNG on a background thread, then queue it in the composer.
+pub(super) fn export_annotated_screenshot(base: image::RgbaImage, ops: Vec<AnnotateOp>) {
+    std::thread::spawn(move || {
+        let composed = compose_annotations(&base, &ops);
+        let Some((path, _, _, _)) = finalize_clipboard_rgba_image(composed) else {
+            return;
+        };
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::PrepareAttachments { paths: vec![path] });
+        }
+    });
+}
+
 /// Read an image from the Windows Clipboard supporting:
 /// 1. Registered `"PNG"` / `"image/png"` streams (Snipping Tool, ShareX, Chrome/Edge, Discord)
 /// 2. `CF_DIB` (`8`) / `CF_DIBV5` (`17`) 24-bit & 32-bit bitmaps (`BI_RGB` & `BI_BITFIELDS`)
@@ -8658,5 +8873,80 @@ mod preview_tests {
             !texts.iter().any(|t| t.contains("4 MB)")),
             "must not leak truncated size as extension, got {texts:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod annotate_tests {
+    use super::*;
+
+    fn white(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]))
+    }
+
+    #[test]
+    fn compose_draws_pen_stroke_and_leaves_far_pixels_untouched() {
+        let base = white(24, 24);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Stroke {
+                points: vec![[2.0, 12.0], [22.0, 12.0]],
+                color: [255, 0, 0, 255],
+                width: 4.0,
+            }],
+        );
+        assert_eq!(out.get_pixel(12, 12), &image::Rgba([255, 0, 0, 255]));
+        assert_eq!(out.get_pixel(12, 22), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn compose_draws_rect_outline_only() {
+        let base = white(40, 40);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Rect {
+                from: [5.0, 5.0],
+                to: [35.0, 35.0],
+                color: [0, 128, 0, 255],
+                width: 3.0,
+            }],
+        );
+        assert_eq!(out.get_pixel(20, 5)[1], 128);
+        assert_eq!(out.get_pixel(20, 20), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn compose_blur_smooths_a_hard_edge_inside_the_rect() {
+        let mut base = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
+        for y in 0..40 {
+            for x in 0..20 {
+                base.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Blur {
+                from: [0.0, 0.0],
+                to: [40.0, 40.0],
+            }],
+        );
+        let edge = out.get_pixel(19, 20)[0];
+        assert!(edge > 0 && edge < 255, "expected a smoothed edge, got {edge}");
+    }
+
+    #[test]
+    fn compose_clamps_ops_outside_the_image() {
+        let base = white(16, 16);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Line {
+                from: [-50.0, -50.0],
+                to: [80.0, 80.0],
+                color: [0, 0, 0, 255],
+                width: 3.0,
+                arrow: true,
+            }],
+        );
+        assert_eq!(out.dimensions(), (16, 16));
     }
 }

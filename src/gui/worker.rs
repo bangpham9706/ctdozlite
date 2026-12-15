@@ -7393,11 +7393,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::TriggerScreenshot => {
-                            let gui_tx_clone = gui_tx.clone();
-                            let ctx_clone = egui_ctx.clone();
-                            tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone);
-                            });
+                            if cancel_screenshot_watch() {
+                                egui_ctx.request_repaint();
+                            } else {
+                                let gui_tx_clone = gui_tx.clone();
+                                let ctx_clone = egui_ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    capture_screen_interactive(gui_tx_clone, ctx_clone);
+                                });
+                            }
                         }
                         WorkerCmd::SendVoice {
                             to_id,
@@ -9421,85 +9425,259 @@ fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>
 }
 
 
+#[cfg(unix)]
+fn is_executable_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Whether `program` resolves to an executable file on `PATH`. Checked before launching a
+/// capture tool so a missing tool fails fast with an actionable notice instead of a silent no-op.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn executable_in_path(program: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let is_executable = |path: &std::path::Path| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        meta.is_file() && is_executable_file(&meta)
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        if is_executable(&dir.join(program)) {
+            return true;
+        }
+        cfg!(windows) && is_executable(&dir.join(format!("{program}.exe")))
+    })
+}
+
+fn push_capture_inbox(ctx: &egui::Context, item: crate::gui::messages::ScreenshotInbox) {
+    crate::gui::messages::push_screenshot_inbox(item);
+    ctx.request_repaint();
+}
+
+fn push_capture_notice(ctx: &egui::Context, msg: impl Into<String>) {
+    push_capture_inbox(ctx, crate::gui::messages::ScreenshotInbox::Notice(msg.into()));
+}
+
+fn push_capture_snip(ctx: &egui::Context, rgba: image::RgbaImage) {
+    push_capture_inbox(ctx, crate::gui::messages::ScreenshotInbox::Snip(rgba));
+}
+
+/// Cancel an in-flight Windows clipboard watch. Always false on other platforms.
+fn cancel_screenshot_watch() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        if SCREENSHOT_WATCH_ACTIVE.load(Ordering::SeqCst) {
+            SCREENSHOT_WATCH_CANCEL.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::Context) {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
-        let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
-            "Đã mở công cụ chụp ảnh màn hình — sau khi chụp hãy nhấn Ctrl+V để dán".into(),
-        ));
-        ctx.request_repaint();
+        capture_screen_windows(&gui_tx, &ctx);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let now = crate::login::unix_now();
-        let temp_path = std::env::temp_dir().join(format!("ctdozlite_screenshot_{now}.png"));
+        capture_screen_macos(&gui_tx, &ctx);
+    }
 
-        #[cfg(target_os = "macos")]
-        let status = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-i", "-x", temp_path.to_str().unwrap_or("")])
-            .status();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        capture_screen_linux(&gui_tx, &ctx);
+    }
+}
 
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let status = {
-            let temp_str = temp_path.to_str().unwrap_or("");
-            std::process::Command::new("flameshot")
-                .args(["gui", "-r", "-p", temp_str])
-                .status()
-                .or_else(|_| {
-                    std::process::Command::new("gnome-screenshot")
-                        .args(["-a", "-f", temp_str])
-                        .status()
-                })
-                .or_else(|_| {
-                    std::process::Command::new("spectacle")
-                        .args(["-b", "-r", "-o", temp_str])
-                        .status()
-                })
-                .or_else(|_| {
-                    std::process::Command::new("scrot")
-                        .args(["-s", temp_str])
-                        .status()
-                })
-        };
+#[cfg(not(target_os = "windows"))]
+fn screenshot_temp_path() -> std::path::PathBuf {
+    let now = crate::login::unix_now();
+    std::env::temp_dir().join(format!("ctdozlite_screenshot_{now}.png"))
+}
 
-        if let Ok(st) = status {
-            if st.success() && temp_path.exists() {
-                if let Ok(meta) = std::fs::metadata(&temp_path) {
-                    if meta.len() > 0 {
-                        if let Ok(bytes) = std::fs::read(&temp_path) {
-                            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                                if let Some((final_path, w, h, col_img)) =
-                                    crate::gui::messages::finalize_clipboard_rgba_image(
-                                        dyn_img.to_rgba8(),
-                                    )
-                                {
-                                    let _ = std::fs::remove_file(&temp_path);
-                                    let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
-                                        path: final_path,
-                                        width: w,
-                                        height: h,
-                                        image: col_img,
-                                    });
-                                    ctx.request_repaint();
-                                    return;
-                                }
-                            }
-                        }
-                    }
+/// Read the capture tool's temp file, hand a decoded snip to the annotate modal, and clean up.
+#[cfg(not(target_os = "windows"))]
+fn finish_capture(
+    gui_tx: &crate::gui::GuiTx,
+    ctx: &egui::Context,
+    tool: &str,
+    temp_path: &std::path::Path,
+    status: std::io::Result<std::process::ExitStatus>,
+) {
+    let captured = match status {
+        Ok(st) if st.success() => std::fs::read(temp_path)
+            .ok()
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| img.to_rgba8()),
+        Err(err) => {
+            let _ = std::fs::remove_file(temp_path);
+            push_capture_notice(
+                ctx,
+                format!(
+                    "Không mở được công cụ chụp màn hình {tool}: {err}. Hãy kiểm tra lại cài đặt của {tool}."
+                ),
+            );
+            return;
+        }
+        _ => None,
+    };
+    let _ = std::fs::remove_file(temp_path);
+    match captured {
+        Some(rgba) => push_capture_snip(ctx, rgba),
+        None => {
+            let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
+                "Đã huỷ chụp màn hình".into(),
+            ));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LINUX_SCREENSHOT_TOOLS: &[(&str, &[&str])] = &[
+    ("flameshot", &["gui", "-r", "-p"]),
+    ("gnome-screenshot", &["-a", "-f"]),
+    ("spectacle", &["-b", "-r", "-o"]),
+    ("scrot", &["-s"]),
+];
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn capture_screen_linux(gui_tx: &crate::gui::GuiTx, ctx: &egui::Context) {
+    let Some(&(tool, args)) = LINUX_SCREENSHOT_TOOLS
+        .iter()
+        .find(|(tool, _)| executable_in_path(tool))
+    else {
+        push_capture_notice(
+            ctx,
+            "Không tìm thấy công cụ chụp màn hình (flameshot, gnome-screenshot, spectacle, scrot). Hãy cài một trong số đó, ví dụ: sudo apt install flameshot",
+        );
+        return;
+    };
+    let temp_path = screenshot_temp_path();
+    let status = std::process::Command::new(tool)
+        .args(args)
+        .arg(temp_path.to_str().unwrap_or_default())
+        .status();
+    finish_capture(gui_tx, ctx, tool, &temp_path, status);
+}
+
+#[cfg(target_os = "macos")]
+fn capture_screen_macos(gui_tx: &crate::gui::GuiTx, ctx: &egui::Context) {
+    let tool = "/usr/sbin/screencapture";
+    if !std::path::Path::new(tool).exists() {
+        push_capture_notice(
+            ctx,
+            "Không tìm thấy công cụ chụp màn hình macOS (screencapture). Hãy dùng Cmd+Shift+4 rồi dán ảnh bằng Ctrl+V.",
+        );
+        return;
+    }
+    let temp_path = screenshot_temp_path();
+    let status = std::process::Command::new(tool)
+        .args(["-i", "-x", temp_path.to_str().unwrap_or_default()])
+        .status();
+    finish_capture(gui_tx, ctx, "screencapture", &temp_path, status);
+}
+
+#[cfg(target_os = "windows")]
+const CLIPBOARD_WATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(target_os = "windows")]
+const CLIPBOARD_WATCH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(target_os = "windows")]
+static SCREENSHOT_WATCH_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static SCREENSHOT_WATCH_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn clipboard_sequence_number() -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_screen_windows(gui_tx: &crate::gui::GuiTx, ctx: &egui::Context) {
+    use std::os::windows::process::CommandExt;
+    if !executable_in_path("powershell") {
+        push_capture_notice(
+            ctx,
+            "Không tìm thấy PowerShell để mở công cụ chụp màn hình Windows. Hãy mở Snipping Tool từ Start Menu hoặc cài từ Microsoft Store.",
+        );
+        return;
+    }
+    let before = clipboard_sequence_number();
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
+        .creation_flags(0x0800_0000)
+        .status();
+    match status {
+        Ok(st) if st.success() => {
+            let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
+                "Đã mở công cụ chụp ảnh màn hình — ảnh chụp sẽ tự động được nhập".into(),
+            ));
+            watch_clipboard_snip(ctx, before);
+        }
+        _ => push_capture_notice(
+            ctx,
+            "Không mở được công cụ chụp màn hình Windows (ms-screenclip). Hãy thử mở Snipping Tool từ Start Menu hoặc cài lại từ Microsoft Store.",
+        ),
+    }
+}
+
+/// Bounded clipboard watch after a Windows snip: stops on import, timeout or cancel.
+#[cfg(target_os = "windows")]
+fn watch_clipboard_snip(ctx: &egui::Context, before: u32) {
+    use std::sync::atomic::Ordering;
+    SCREENSHOT_WATCH_CANCEL.store(false, Ordering::SeqCst);
+    SCREENSHOT_WATCH_ACTIVE.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + CLIPBOARD_WATCH_TIMEOUT;
+    let mut last_seq = before;
+    let mut imported = false;
+    while std::time::Instant::now() < deadline {
+        if SCREENSHOT_WATCH_CANCEL.load(Ordering::SeqCst) {
+            break;
+        }
+        let seq = clipboard_sequence_number();
+        if seq != last_seq {
+            last_seq = seq;
+            if let Some((path, _, _, _)) = crate::gui::messages::read_clipboard_image_to_png() {
+                let rgba = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                    .map(|img| img.to_rgba8());
+                let _ = std::fs::remove_file(&path);
+                if let Some(rgba) = rgba {
+                    push_capture_snip(ctx, rgba);
+                    imported = true;
+                    break;
                 }
             }
         }
-        let _ = std::fs::remove_file(&temp_path);
-        let _ = gui_tx.send(crate::gui::GuiEvent::StatusUpdate(
-            "Đã huỷ chụp màn hình".into(),
-        ));
-        ctx.request_repaint();
+        std::thread::sleep(CLIPBOARD_WATCH_POLL);
+    }
+    SCREENSHOT_WATCH_ACTIVE.store(false, Ordering::SeqCst);
+    if !imported {
+        if SCREENSHOT_WATCH_CANCEL.load(Ordering::SeqCst) {
+            push_capture_notice(ctx, "Đã huỷ chờ ảnh chụp màn hình");
+        } else {
+            push_capture_notice(ctx, "Hết thời gian chờ ảnh chụp màn hình (30 giây)");
+        }
     }
 }
 
