@@ -1003,6 +1003,16 @@ pub enum WorkerCmd {
         key: String,
         url: String,
     },
+    /// Page one drawer media list of a thread from SQLite. The result is
+    /// published in [`thread_media_result_id`] so the UI thread never waits
+    /// on the database.
+    LoadThreadMediaPage {
+        thread_id: String,
+        category: crate::store::ThreadMediaCategory,
+        cursor: Option<String>,
+        limit: usize,
+        request_seq: u64,
+    },
     SendSeen {
         thread_id: String,
         is_group: bool,
@@ -1015,6 +1025,23 @@ pub enum WorkerCmd {
 
 static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Result of one [`WorkerCmd::LoadThreadMediaPage`] request.
+#[derive(Clone)]
+pub(super) struct ThreadMediaPageResult {
+    pub request_seq: u64,
+    pub thread_id: String,
+    pub category: crate::store::ThreadMediaCategory,
+    pub page: Result<crate::store::ThreadMediaPage, String>,
+}
+
+/// Egui temp-data slot where the worker publishes a media page result.
+pub(super) fn thread_media_result_id(
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+) -> egui::Id {
+    egui::Id::new(("thread_media_page_result", thread_id, category))
+}
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
@@ -8817,6 +8844,46 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     image: color_img,
                                 });
                                 ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::LoadThreadMediaPage {
+                            thread_id,
+                            category,
+                            cursor,
+                            limit,
+                            request_seq,
+                        } => {
+                            let media_ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let page = crate::chat::with_account_storage_lock(|| {
+                                    let uin = crate::account_manager::active_uin();
+                                    if !crate::account_manager::is_safe_uin(&uin) {
+                                        return Err("Thiếu mã tài khoản hiện tại".to_string());
+                                    }
+                                    let db = crate::store::db_path_for_account(&uin);
+                                    let store = crate::store::MessageStore::open(&db)
+                                        .map_err(|e| e.to_string())?;
+                                    store
+                                        .load_thread_media_page(
+                                            &thread_id,
+                                            category,
+                                            cursor.as_deref(),
+                                            limit,
+                                        )
+                                        .map_err(|e| e.to_string())
+                                });
+                                media_ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        thread_media_result_id(&thread_id, category),
+                                        ThreadMediaPageResult {
+                                            request_seq,
+                                            thread_id: thread_id.clone(),
+                                            category,
+                                            page,
+                                        },
+                                    );
+                                });
+                                media_ctx.request_repaint();
                             });
                         }
                         WorkerCmd::SendTyping {

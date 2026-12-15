@@ -1,5 +1,377 @@
 use super::*;
 
+/// Page window of one thread-info drawer media section.
+///
+/// Kept in egui temp data so the drawer can page SQLite without adding fields
+/// to [`ZaloGuiApp`]; the worker publishes its answer under
+/// [`crate::gui::worker::thread_media_result_id`].
+#[derive(Clone, Default)]
+struct DrawerMediaState {
+    thread_id: String,
+    category: crate::store::ThreadMediaCategory,
+    rows: Vec<crate::store::ThreadMediaRow>,
+    next_cursor: Option<String>,
+    has_more: bool,
+    loading: bool,
+    error: Option<String>,
+    request_seq: u64,
+    /// egui time (seconds) when the in-flight request was sent, for a bounded wait.
+    requested_at: f64,
+}
+
+/// One frame's view of a [`DrawerMediaState`].
+struct DrawerMediaView {
+    rows: Vec<crate::store::ThreadMediaRow>,
+    has_more: bool,
+    loading: bool,
+    error: Option<String>,
+}
+
+/// One tile of the drawer's Ảnh/Video grid, resolved from a page row.
+struct GalleryCell {
+    msg_id: String,
+    kind: crate::store::ThreadMediaKind,
+    thumb_key: String,
+    thumb_url: String,
+    full_url: String,
+    title: String,
+    time: String,
+    sender: String,
+}
+
+impl GalleryCell {
+    fn from_row(row: &crate::store::ThreadMediaRow) -> Self {
+        let (thumb_key, thumb_url) = match row.kind {
+            crate::store::ThreadMediaKind::Video => {
+                (video_thumb_key(&row.url), row.thumb_url.clone())
+            }
+            _ => (crate::gui::thumb_cache_key(&row.thumb_url), row.thumb_url.clone()),
+        };
+        Self {
+            msg_id: row.msg_id.clone(),
+            kind: row.kind,
+            thumb_key,
+            thumb_url,
+            full_url: row.url.clone(),
+            title: row.name.clone(),
+            time: row.time_label.clone(),
+            sender: row.sender.clone(),
+        }
+    }
+}
+
+/// Rows requested per page in a drawer media section.
+const DRAWER_MEDIA_PAGE_LIMIT: usize = 30;
+
+/// Monotonic token matching a media page request to its worker answer.
+static NEXT_MEDIA_REQUEST_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_media_request_seq() -> u64 {
+    NEXT_MEDIA_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn drawer_media_state_id(
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+) -> Id {
+    Id::new(("drw_media_page_state", thread_id, category))
+}
+
+/// Ask the worker for one page; false when no worker is running.
+fn send_drawer_media_request(
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+    cursor: Option<String>,
+    request_seq: u64,
+) -> bool {
+    match WORKER_TX.get() {
+        Some(tx) => tx
+            .send(WorkerCmd::LoadThreadMediaPage {
+                thread_id: thread_id.to_string(),
+                category,
+                cursor,
+                limit: DRAWER_MEDIA_PAGE_LIMIT,
+                request_seq,
+            })
+            .is_ok(),
+        None => false,
+    }
+}
+
+/// Start (or restart) one section's page window and drain the worker answer.
+fn drawer_media_sync(
+    ui: &mut egui::Ui,
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+) -> DrawerMediaView {
+    let state_id = drawer_media_state_id(thread_id, category);
+    let mut state: DrawerMediaState = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
+    let now = ui.input(|i| i.time);
+    if state.thread_id != thread_id || state.category != category {
+        let request_seq = next_media_request_seq();
+        state = DrawerMediaState {
+            thread_id: thread_id.to_string(),
+            category,
+            loading: true,
+            request_seq,
+            requested_at: now,
+            ..DrawerMediaState::default()
+        };
+        if !send_drawer_media_request(thread_id, category, None, request_seq) {
+            state.loading = false;
+            state.error = Some("Không kết nối được tác vụ nền".to_string());
+        }
+    } else if state.loading && now - state.requested_at > 12.0 {
+        state.loading = false;
+        state.error = Some("Không nhận được phản hồi từ tác vụ nền".to_string());
+    }
+    let result_id = crate::gui::worker::thread_media_result_id(thread_id, category);
+    let result = ui.ctx().data_mut(|d| {
+        let result = d.get_temp::<crate::gui::worker::ThreadMediaPageResult>(result_id);
+        if result.is_some() {
+            d.remove::<crate::gui::worker::ThreadMediaPageResult>(result_id);
+        }
+        result
+    });
+    if let Some(result) = result {
+        if result.request_seq == state.request_seq
+            && result.thread_id == state.thread_id
+            && result.category == category
+        {
+            state.loading = false;
+            match result.page {
+                Ok(page) => {
+                    state.rows.extend(page.rows);
+                    state.next_cursor = page.next_cursor;
+                    state.has_more = page.has_more;
+                    state.error = None;
+                }
+                Err(err) => state.error = Some(err),
+            }
+        }
+    }
+    let view = DrawerMediaView {
+        rows: state.rows.clone(),
+        has_more: state.has_more,
+        loading: state.loading,
+        error: state.error.clone(),
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+    view
+}
+
+/// Fetch the next page of an already started section.
+fn drawer_media_load_more(
+    ui: &mut egui::Ui,
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+) {
+    let state_id = drawer_media_state_id(thread_id, category);
+    let mut state: DrawerMediaState = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
+    if state.thread_id != thread_id || state.loading || !state.has_more {
+        return;
+    }
+    let request_seq = next_media_request_seq();
+    state.request_seq = request_seq;
+    state.loading = true;
+    state.error = None;
+    state.requested_at = ui.input(|i| i.time);
+    if !send_drawer_media_request(thread_id, category, state.next_cursor.clone(), request_seq) {
+        state.loading = false;
+        state.error = Some("Không kết nối được tác vụ nền".to_string());
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+}
+
+/// Loading spinner, error line or empty hint of a drawer media section.
+fn drawer_media_status(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    view: &DrawerMediaView,
+    empty_text: &str,
+) {
+    if let Some(err) = &view.error {
+        ui.label(
+            RichText::new(format!("⚠️ {err}"))
+                .size(11.0)
+                .color(pal.text_muted),
+        );
+    }
+    if view.rows.is_empty() {
+        if view.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Đang tải…")
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+            });
+        } else if view.error.is_none() {
+            ui.label(
+                RichText::new(empty_text)
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+        }
+    }
+}
+
+/// Retry button after a failed empty load: clears the page window so the next
+/// frame re-requests its first page.
+fn drawer_media_retry_button(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+    view: &DrawerMediaView,
+) {
+    if !view.rows.is_empty() || view.error.is_none() || view.loading {
+        return;
+    }
+    let button = egui::Button::new(
+        RichText::new("Thử lại")
+            .size(11.5)
+            .color(pal.text_primary),
+    )
+    .fill(pal.bg_hover)
+    .stroke(Stroke::new(1.0_f32, pal.border))
+    .rounding(Rounding::same(8.0));
+    if ui.add(button).clicked() {
+        ui.ctx()
+            .data_mut(|d| d.remove::<DrawerMediaState>(drawer_media_state_id(thread_id, category)));
+    }
+}
+
+/// Badge, colour and kind label of one drawer file row.
+fn drawer_file_badge(
+    name: &str,
+    kind: crate::store::ThreadMediaKind,
+) -> (&'static str, Color32, &'static str) {
+    let lower = name.to_ascii_lowercase();
+    if kind == crate::store::ThreadMediaKind::Voice {
+        ("♪", Color32::from_rgb(14, 165, 233), "Thoại")
+    } else if kind == crate::store::ThreadMediaKind::Video
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".webm")
+    {
+        ("PLAY", Color32::from_rgb(124, 58, 237), "Video")
+    } else if lower.ends_with(".doc") || lower.ends_with(".docx") {
+        ("W", Color32::from_rgb(37, 99, 235), "Word")
+    } else if lower.ends_with(".xls") || lower.ends_with(".xlsx") || lower.ends_with(".csv") {
+        ("X", Color32::from_rgb(22, 163, 74), "Excel")
+    } else if lower.ends_with(".ppt") || lower.ends_with(".pptx") {
+        ("P", Color32::from_rgb(234, 88, 12), "PowerPoint")
+    } else if lower.ends_with(".pdf") {
+        ("PDF", Color32::from_rgb(220, 38, 38), "PDF")
+    } else if lower.ends_with(".zip") || lower.ends_with(".rar") || lower.ends_with(".7z") {
+        ("ZIP", Color32::from_rgb(217, 119, 6), "Nén")
+    } else {
+        (lucide::FILE_TEXT, Color32::from_rgb(100, 116, 139), "Tập tin")
+    }
+}
+
+/// Domain label under a link row title.
+fn drawer_link_domain(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("link")
+        .trim_start_matches("www.")
+        .to_string()
+}
+
+/// Expand / load-more / collapse button of one drawer media section.
+fn drawer_media_expand_button(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    thread_id: &str,
+    category: crate::store::ThreadMediaCategory,
+    view: &DrawerMediaView,
+    expanded: &mut bool,
+    expanded_id: Id,
+) {
+    let label = if !*expanded {
+        "Xem tất cả"
+    } else if view.has_more {
+        "Tải thêm"
+    } else {
+        "Thu gọn"
+    };
+    let button = egui::Button::new(
+        RichText::new(label)
+            .size(12.0)
+            .color(pal.text_primary)
+            .strong(),
+    )
+    .fill(pal.bg_hover)
+    .stroke(Stroke::new(1.0_f32, pal.border))
+    .rounding(Rounding::same(8.0));
+    let width = ui.available_width().max(120.0);
+    if ui
+        .add_sized(Vec2::new(width, 30.0), button)
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        if !*expanded {
+            *expanded = true;
+        } else if view.has_more {
+            drawer_media_load_more(ui, thread_id, category);
+        } else {
+            *expanded = false;
+        }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(expanded_id, *expanded));
+    }
+}
+
+/// MEDIA-STUB: save-all of one drawer category. PR #280 adds
+/// `ZaloGuiApp::save_album`, `WorkerCmd::SaveAlbum` and `GuiEvent::AlbumSaved`
+/// (src/gui.rs and src/gui/worker.rs); the integrator replaces this hook with
+/// a `self.save_album(..)` call once that PR is merged.
+fn save_all_thread_media_hook(
+    app: &mut ZaloGuiApp,
+    category: crate::store::ThreadMediaCategory,
+    rows: &[crate::store::ThreadMediaRow],
+) {
+    let _ = (category, rows);
+    app.show_toast("Lưu tất cả đang chờ tích hợp (PR #280)");
+}
+
+/// Save-all button of one drawer media section.
+fn drawer_media_save_all_button(
+    ui: &mut egui::Ui,
+    app: &mut ZaloGuiApp,
+    pal: &ThemePalette,
+    category: crate::store::ThreadMediaCategory,
+    view: &DrawerMediaView,
+) {
+    if view.rows.is_empty() {
+        return;
+    }
+    let button = egui::Button::new(
+        RichText::new("Lưu tất cả")
+            .size(11.5)
+            .color(pal.text_secondary),
+    )
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::new(1.0_f32, pal.border))
+    .rounding(Rounding::same(8.0));
+    let width = ui.available_width().max(120.0);
+    if ui
+        .add_sized(Vec2::new(width, 26.0), button)
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        save_all_thread_media_hook(app, category, &view.rows);
+    }
+}
+
 /// Computes the vertical height reserved for the central chat message ScrollArea
 /// so the composer toolbar and optional sticker picker remain visible on compact windows (e.g. 480x360).
 pub(crate) fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -> f32 {
@@ -302,6 +674,128 @@ impl ZaloGuiApp {
         let hk = super::hd_cache_key(full_url);
         self.request_sticker_image(hk.clone(), full_url.to_string());
         Some(hk)
+    }
+
+    /// Open the in-app video player for a gallery row, downloading in the background.
+    fn open_video_player_for(
+        &mut self,
+        url: String,
+        title: String,
+        sender: String,
+        time: String,
+        thumb_key: Option<String>,
+    ) {
+        let hash = crate::crypto::md5_hex(&url);
+        let temp_path = crate::storage_manager::ensure_media_category_dir(
+            &self.user_uin,
+            crate::storage_manager::MediaCategory::Videos,
+        )
+        .join(format!("zlite_video_{hash}.mp4"));
+        let is_cached = temp_path.exists()
+            && std::fs::metadata(&temp_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let cached_path = if is_cached {
+            Some(temp_path.clone())
+        } else {
+            None
+        };
+        self.video_player = Some(VideoPlayerModal {
+            url: url.clone(),
+            title,
+            sender,
+            time,
+            thumb_key,
+            is_downloaded: is_cached,
+            is_downloading: !is_cached,
+            play_on_download: !is_cached,
+            cached_path,
+        });
+        if is_cached {
+            let _ = open_external_url(temp_path.to_str().unwrap_or(&url));
+            self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
+        } else if !url.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+            self.show_toast("⏳ Đang tải video để phát…");
+            let url_clone = url.clone();
+            let target_path = temp_path;
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                if let Ok(rt) = rt {
+                    rt.block_on(async {
+                        let client = reqwest::Client::builder()
+                            .timeout(std::time::Duration::from_secs(60))
+                            .build();
+                        if let Ok(client) = client {
+                            if let Ok(resp) = client.get(&url_clone).send().await {
+                                if resp.status().is_success() {
+                                    if let Ok(bytes) = resp.bytes().await {
+                                        if !bytes.is_empty() {
+                                            let _ = std::fs::write(&target_path, &bytes);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Jump the chat view to the message a drawer media row came from, reusing
+    /// [`QuoteJump`] exactly like reminder and group-jump navigation.
+    fn jump_to_media_origin(&mut self, thread_id: &str, msg_id: &str) {
+        let index = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|thread| {
+                crate::message_navigation::unique_reference_index(&thread.messages, msg_id)
+            });
+        if index.is_some() {
+            self.filter_starred_only = false;
+            self.in_chat_search_open = false;
+            self.in_chat_search_query.clear();
+            self.quote_jump = Some(QuoteJump {
+                thread_id: thread_id.to_string(),
+                reference: msg_id.to_string(),
+                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                scroll_pending: true,
+            });
+        } else {
+            self.show_toast("Chưa tải tin nhắn gốc — hãy tải thêm lịch sử rồi thử lại.");
+        }
+    }
+
+    /// Download one drawer media row through the existing file or media path.
+    fn download_thread_media_row(
+        &mut self,
+        kind: crate::store::ThreadMediaKind,
+        url: String,
+        name: String,
+    ) {
+        if url.is_empty() {
+            self.show_toast("Tập tin này chưa có liên kết tải về.");
+            return;
+        }
+        match kind {
+            crate::store::ThreadMediaKind::Photo | crate::store::ThreadMediaKind::Video => {
+                self.save_media(url, name);
+            }
+            _ => {
+                self.show_toast(format!("⏳ Đang tải tập tin \"{name}\"…"));
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::DownloadFile {
+                        url,
+                        file_name: name,
+                        download_dir: self.settings.download_dir.clone(),
+                        backup_scope: backup_media_scope(),
+                    });
+                }
+            }
+        }
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -3332,170 +3826,6 @@ impl ZaloGuiApp {
 
         if show_info_drawer {
             if let Some((ref d_id, ref d_name, ref d_ava, d_is_group, d_msg_count, ref d_vanish)) = thread_meta {
-                let shared_photos: Vec<(String, String, String, String)> = self
-                    .threads
-                    .get(self.selected_thread_index)
-                    .map(|t| {
-                        t.messages
-                            .iter()
-                            .rev()
-                            .filter_map(|m| {
-                                let is_photo = is_zalo_photo_message(m)
-                                    || m.link_src.as_deref() == Some("Hình ảnh Zalo")
-                                    || m.text.trim() == "[Hình ảnh]"
-                                    || m.text.trim().starts_with("[Hình ảnh] ");
-                                if is_sticker_message(m).is_some() {
-                                    return None;
-                                }
-                                if !is_photo {
-                                    return None;
-                                }
-                                let thumb = photo_primary_url(m)
-                                    .or(m.link_thumb.as_deref())
-                                    .or(m.link_url.as_deref())
-                                    .filter(|u| !u.is_empty())?;
-                                let full = photo_open_target(m, thumb);
-                                let title = m
-                                    .link_title
-                                    .clone()
-                                    .unwrap_or_else(|| "Hình ảnh đã chia sẻ".into());
-                                Some((
-                                    crate::gui::thumb_cache_key(thumb),
-                                    thumb.to_string(),
-                                    full,
-                                    title,
-                                ))
-                            })
-                            .take(40)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let shared_files: Vec<(String, String, String, &'static str, Color32, String, String)> = self
-                    .threads
-                    .get(self.selected_thread_index)
-                    .map(|t| {
-                        t.messages
-                            .iter()
-                            .rev()
-                            .filter_map(|m| {
-                                if !is_zalo_file_or_video_message(m) {
-                                    return None;
-                                }
-                                let url = attachment_download_target(m).unwrap_or_default().to_string();
-                                let fname = crate::chat::resolve_attachment_file_name(
-                                    m.link_title.as_deref(),
-                                    m.text.trim(),
-                                    m.link_url.as_deref().unwrap_or_default(),
-                                );
-                                let display_name = if fname.trim().is_empty() {
-                                    m.link_title
-                                        .clone()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or_else(|| m.text.trim().to_string())
-                                } else {
-                                    fname
-                                };
-                                let lower = display_name.to_ascii_lowercase();
-                                let (badge, bcol, kind_lbl): (&'static str, Color32, &str) =
-                                    if lower.ends_with(".doc") || lower.ends_with(".docx") {
-                                        ("W", Color32::from_rgb(37, 99, 235), "Word")
-                                    } else if lower.ends_with(".xls")
-                                        || lower.ends_with(".xlsx")
-                                        || lower.ends_with(".csv")
-                                    {
-                                        ("X", Color32::from_rgb(22, 163, 74), "Excel")
-                                    } else if lower.ends_with(".ppt") || lower.ends_with(".pptx") {
-                                        ("P", Color32::from_rgb(234, 88, 12), "PowerPoint")
-                                    } else if lower.ends_with(".pdf") {
-                                        ("PDF", Color32::from_rgb(220, 38, 38), "PDF")
-                                    } else if lower.ends_with(".mp4")
-                                        || lower.ends_with(".mov")
-                                        || lower.ends_with(".mkv")
-                                        || lower.ends_with(".webm")
-                                        || m.link_src.as_deref() == Some("Video Zalo")
-                                        || m.text.trim().starts_with("[Video]")
-                                    {
-                                        ("PLAY", Color32::from_rgb(124, 58, 237), "Video")
-                                    } else if lower.ends_with(".zip")
-                                        || lower.ends_with(".rar")
-                                        || lower.ends_with(".7z")
-                                    {
-                                        ("ZIP", Color32::from_rgb(217, 119, 6), "Nén")
-                                    } else {
-                                        (lucide::FILE_TEXT, Color32::from_rgb(100, 116, 139), "Tập tin")
-                                    };
-                                let sub_lbl = m
-                                    .link_desc
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty() && s.len() < 24)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| kind_lbl.to_string());
-                                Some((
-                                    m.id.clone(),
-                                    display_name,
-                                    url,
-                                    badge,
-                                    bcol,
-                                    sub_lbl,
-                                    m.time.clone(),
-                                ))
-                            })
-                            .take(30)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let shared_links: Vec<(String, String, String, String)> = self
-                    .threads
-                    .get(self.selected_thread_index)
-                    .map(|t| {
-                        t.messages
-                            .iter()
-                            .rev()
-                            .filter_map(|m| {
-                                if is_sticker_message(m).is_some()
-                                    || is_zalo_photo_message(m)
-                                    || is_zalo_file_or_video_message(m)
-                                {
-                                    return None;
-                                }
-                                let raw_url = m
-                                    .link_url
-                                    .as_deref()
-                                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                                    .or_else(|| {
-                                        let txt = m.text.trim();
-                                        let pos = txt.find("https://").or_else(|| txt.find("http://"))?;
-                                        let after = &txt[pos..];
-                                        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                                        Some(&after[..end])
-                                    })?;
-                                if crate::chat::is_zalo_photo_cdn_url(raw_url) {
-                                    return None;
-                                }
-                                let domain = raw_url
-                                    .split("://")
-                                    .nth(1)
-                                    .unwrap_or(raw_url)
-                                    .split('/')
-                                    .next()
-                                    .unwrap_or("link")
-                                    .trim_start_matches("www.")
-                                    .to_string();
-                                let title = m
-                                    .link_title
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or(raw_url)
-                                    .to_string();
-                                Some((title, raw_url.to_string(), domain, m.time.clone()))
-                            })
-                            .take(30)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
                 let pinned_msgs: Vec<(String, String, String, String)> = self
                     .threads
                     .get(self.selected_thread_index)
@@ -5172,23 +5502,54 @@ impl ZaloGuiApp {
                                     if hdr_resp.clicked() {
                                         sec_media_open = !sec_media_open;
                                         ui.ctx().data_mut(|d| d.insert_temp(sec_media_id, sec_media_open));
+                                        if sec_media_open {
+                                            ui.ctx().data_mut(|d| {
+                                                d.remove::<DrawerMediaState>(drawer_media_state_id(
+                                                    d_id,
+                                                    crate::store::ThreadMediaCategory::PhotosVideos,
+                                                ))
+                                            });
+                                        }
                                     }
 
                                     if sec_media_open {
                                         ui.add_space(8.0);
-                                        if shared_photos.is_empty() {
-                                            ui.label(
-                                                RichText::new("Chưa có Ảnh/Video được chia sẻ trong hội thoại này")
-                                                    .size(11.5)
-                                                    .color(pal.text_muted),
-                                            );
-                                        } else {
-                                            let limit = if show_all_media { 40 } else { 8 };
+                                        let media_view = drawer_media_sync(
+                                            ui,
+                                            d_id,
+                                            crate::store::ThreadMediaCategory::PhotosVideos,
+                                        );
+                                        drawer_media_status(
+                                            ui,
+                                            pal,
+                                            &media_view,
+                                            "Chưa có Ảnh/Video được chia sẻ trong hội thoại này",
+                                        );
+                                        drawer_media_retry_button(
+                                            ui,
+                                            pal,
+                                            d_id,
+                                            crate::store::ThreadMediaCategory::PhotosVideos,
+                                            &media_view,
+                                        );
+                                        let cells: Vec<GalleryCell> = media_view
+                                            .rows
+                                            .iter()
+                                            .map(GalleryCell::from_row)
+                                            .collect();
+                                        if !cells.is_empty() {
+                                            let limit = if show_all_media { cells.len() } else { 8 };
                                             let gap = 6.0_f32;
                                             let grid_w = (ui.available_width() - 4.0).max(160.0);
                                             let cell_sz =
                                                 ((grid_w - gap * 3.0) / 4.0).floor().max(44.0);
-                                            for chunk in shared_photos
+                                            let mut jump_request: Option<String> = None;
+                                            let mut download_request: Option<(
+                                                crate::store::ThreadMediaKind,
+                                                String,
+                                                String,
+                                            )> = None;
+                                            for chunk in cells
                                                 .iter()
                                                 .take(limit)
                                                 .collect::<Vec<_>>()
@@ -5196,14 +5557,43 @@ impl ZaloGuiApp {
                                             {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = gap;
-                                                    for (tkey, thumb_u, full_u, ptitle) in chunk {
-                                                        queue_sticker_fetch(
-                                                            &self.sticker_textures,
-                                                            &mut self.loading_stickers,
-                                                            &self.failed_stickers,
-                                                            tkey.clone(),
-                                                            thumb_u.clone(),
-                                                        );
+                                                    for cell in chunk {
+                                                        if cell.kind
+                                                            == crate::store::ThreadMediaKind::Video
+                                                        {
+                                                            if cell.full_url.starts_with("http")
+                                                                && !self
+                                                                    .sticker_textures
+                                                                    .contains_key(&cell.thumb_key)
+                                                                && !self
+                                                                    .failed_stickers
+                                                                    .contains_key(&cell.thumb_key)
+                                                                && self.loading_stickers.insert(
+                                                                    cell.thumb_key.clone(),
+                                                                )
+                                                            {
+                                                                if let Some(tx) = WORKER_TX.get() {
+                                                                    let _ = tx.send(
+                                                                        WorkerCmd::FetchVideoThumbnail {
+                                                                            key: cell
+                                                                                .thumb_key
+                                                                                .clone(),
+                                                                            url: cell
+                                                                                .full_url
+                                                                                .clone(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                        } else {
+                                                            queue_sticker_fetch(
+                                                                &self.sticker_textures,
+                                                                &mut self.loading_stickers,
+                                                                &self.failed_stickers,
+                                                                cell.thumb_key.clone(),
+                                                                cell.thumb_url.clone(),
+                                                            );
+                                                        }
                                                         let (cell_r, cell_resp) = ui
                                                             .allocate_exact_size(
                                                                 Vec2::splat(cell_sz),
@@ -5214,13 +5604,18 @@ impl ZaloGuiApp {
                                                             Rounding::same(8.0),
                                                             pal.bg_elevated,
                                                         );
-                                                        if let Some(tex) =
-                                                            self.sticker_textures.get(tkey)
+                                                        if let Some(tex) = self
+                                                            .sticker_textures
+                                                            .get(&cell.thumb_key)
                                                         {
-                                                            crate::gui::mark_texture_used(tkey);
-                                                            // Aspect-preserving center crop so portrait/landscape photos never stretch
+                                                            crate::gui::mark_texture_used(
+                                                                &cell.thumb_key,
+                                                            );
                                                             let [tw, th] = tex.size();
-                                                            let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
+                                                            let (tw, th) = (
+                                                                tw.max(1) as f32,
+                                                                th.max(1) as f32,
+                                                            );
                                                             let uv = if tw > th {
                                                                 let frac = th / tw;
                                                                 let inset = (1.0 - frac) * 0.5;
@@ -5248,6 +5643,21 @@ impl ZaloGuiApp {
                                                                 pal.text_muted,
                                                             );
                                                         }
+                                                        if cell.kind
+                                                            == crate::store::ThreadMediaKind::Video
+                                                        {
+                                                            ui.painter().circle_filled(
+                                                                cell_r.center(),
+                                                                11.0,
+                                                                Color32::from_black_alpha(150),
+                                                            );
+                                                            draw_icon_play(
+                                                                ui.painter(),
+                                                                cell_r.center(),
+                                                                9.0,
+                                                                Color32::WHITE,
+                                                            );
+                                                        }
                                                         ui.painter().rect_stroke(
                                                             cell_r,
                                                             Rounding::same(8.0),
@@ -5260,61 +5670,157 @@ impl ZaloGuiApp {
                                                                 },
                                                             ),
                                                         );
-                                                        if cell_resp
-                                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                                            .on_hover_text("Xem ảnh phóng to")
+                                                        let resp = cell_resp
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(
+                                                                if cell.kind
+                                                                    == crate::store::ThreadMediaKind::Video
+                                                                {
+                                                                    "Xem video"
+                                                                } else {
+                                                                    "Xem ảnh phóng to"
+                                                                },
+                                                            );
+                                                        let msg_id = cell.msg_id.clone();
+                                                        let kind = cell.kind;
+                                                        let url = cell.full_url.clone();
+                                                        let title = cell.title.clone();
+                                                        resp.context_menu(|ui| {
+                                                            style_context_menu(ui, pal, 176.0);
+                                                            if context_menu_item(
+                                                                ui,
+                                                                Some(lucide::DOWNLOAD),
+                                                                "Tải về",
+                                                                pal,
+                                                                false,
+                                                            )
                                                             .clicked()
-                                                        {
-                                                            self.image_viewer =
-                                                                Some(ImageViewerModal {
-                                                                    tex_key: tkey.clone(),
-                                                                    hd_tex_key: self
-                                                                        .request_hd_texture(full_u),
-                                                                    full_url: full_u.clone(),
-                                                                    title: ptitle.clone(),
-                                                                    sender: d_name.clone(),
-                                                                    time: String::new(),
-                                                                    zoom: 1.0,
-                                                                    pan: Vec2::ZERO,
-                                                                    gallery: Vec::new(),
-                                                                    gallery_index: 0,
-                                                                });
+                                                            {
+                                                                download_request = Some((
+                                                                    kind,
+                                                                    url.clone(),
+                                                                    title.clone(),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if context_menu_item(
+                                                                ui,
+                                                                Some(lucide::QUOTE),
+                                                                "Nhảy tới tin gốc",
+                                                                pal,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                jump_request = Some(msg_id.clone());
+                                                                ui.close_menu();
+                                                            }
+                                                        });
+                                                        if resp.clicked() {
+                                                            if cell.kind
+                                                                == crate::store::ThreadMediaKind::Video
+                                                            {
+                                                                self.open_video_player_for(
+                                                                    cell.full_url.clone(),
+                                                                    cell.title.clone(),
+                                                                    cell.sender.clone(),
+                                                                    cell.time.clone(),
+                                                                    Some(cell.thumb_key.clone()),
+                                                                );
+                                                            } else {
+                                                                let photo_cells: Vec<&GalleryCell> =
+                                                                    cells
+                                                                        .iter()
+                                                                        .filter(|c| {
+                                                                            c.kind
+                                                                                == crate::store::ThreadMediaKind::Photo
+                                                                        })
+                                                                        .collect();
+                                                                let gallery: Vec<GalleryPhoto> =
+                                                                    photo_cells
+                                                                        .iter()
+                                                                        .map(|c| GalleryPhoto {
+                                                                            tex_key: c
+                                                                                .thumb_key
+                                                                                .clone(),
+                                                                            thumb_url: c
+                                                                                .thumb_url
+                                                                                .clone(),
+                                                                            full_url: c
+                                                                                .full_url
+                                                                                .clone(),
+                                                                            title: c.title.clone(),
+                                                                            sender: c
+                                                                                .sender
+                                                                                .clone(),
+                                                                            time: c.time.clone(),
+                                                                        })
+                                                                        .collect();
+                                                                let gallery_index =
+                                                                    photo_cells
+                                                                        .iter()
+                                                                        .position(|c| {
+                                                                            c.msg_id
+                                                                                == cell.msg_id
+                                                                        })
+                                                                        .unwrap_or(0);
+                                                                self.image_viewer =
+                                                                    Some(ImageViewerModal {
+                                                                        tex_key: cell
+                                                                            .thumb_key
+                                                                            .clone(),
+                                                                        hd_tex_key: self
+                                                                            .request_hd_texture(
+                                                                                &cell.full_url,
+                                                                            ),
+                                                                        full_url: cell
+                                                                            .full_url
+                                                                            .clone(),
+                                                                        title: cell
+                                                                            .title
+                                                                            .clone(),
+                                                                        sender: cell
+                                                                            .sender
+                                                                            .clone(),
+                                                                        time: cell
+                                                                            .time
+                                                                            .clone(),
+                                                                        zoom: 1.0,
+                                                                        pan: Vec2::ZERO,
+                                                                        gallery,
+                                                                        gallery_index,
+                                                                    });
+                                                            }
                                                         }
                                                     }
                                                 });
                                                 ui.add_space(gap);
                                             }
-
-                                            ui.add_space(4.0);
-                                            let view_all_btn = egui::Button::new(
-                                                RichText::new(if show_all_media {
-                                                    "Thu gọn"
-                                                } else {
-                                                    "Xem tất cả"
-                                                })
-                                                .size(12.0)
-                                                .color(pal.text_primary)
-                                                .strong(),
-                                            )
-                                            .fill(pal.bg_hover)
-                                            .stroke(Stroke::new(1.0_f32, pal.border))
-                                            .rounding(Rounding::same(8.0))
-                                            .min_size(Vec2::new(drawer_w - 32.0, 30.0));
-                                            if ui
-                                                .allocate_ui_with_layout(
-                                                    Vec2::new(drawer_w - 32.0, 30.0),
-                                                    Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                                    |ui| ui.add(view_all_btn),
-                                                )
-                                                .inner
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                show_all_media = !show_all_media;
-                                                ui.ctx().data_mut(|d| {
-                                                    d.insert_temp(all_media_id, show_all_media)
-                                                });
+                                            if let Some(msg_id) = jump_request {
+                                                self.jump_to_media_origin(d_id, &msg_id);
                                             }
+                                            if let Some((kind, url, name)) = download_request {
+                                                self.download_thread_media_row(kind, url, name);
+                                            }
+                                            ui.add_space(4.0);
+                                            drawer_media_expand_button(
+                                                ui,
+                                                pal,
+                                                d_id,
+                                                crate::store::ThreadMediaCategory::PhotosVideos,
+                                                &media_view,
+                                                &mut show_all_media,
+                                                all_media_id,
+                                            );
+                                            drawer_media_save_all_button(
+                                                ui,
+                                                self,
+                                                pal,
+                                                crate::store::ThreadMediaCategory::PhotosVideos,
+                                                &media_view,
+                                            );
                                         }
                                     }
                                 });
@@ -5360,21 +5866,61 @@ impl ZaloGuiApp {
                                     if hdr_resp.clicked() {
                                         sec_file_open = !sec_file_open;
                                         ui.ctx().data_mut(|d| d.insert_temp(sec_file_id, sec_file_open));
+                                        if sec_file_open {
+                                            ui.ctx().data_mut(|d| {
+                                                d.remove::<DrawerMediaState>(drawer_media_state_id(
+                                                    d_id,
+                                                    crate::store::ThreadMediaCategory::Files,
+                                                ))
+                                            });
+                                        }
                                     }
 
                                     if sec_file_open {
                                         ui.add_space(8.0);
-                                        if shared_files.is_empty() {
-                                            ui.label(
-                                                RichText::new("Chưa có File được chia sẻ trong hội thoại này")
-                                                    .size(11.5)
-                                                    .color(pal.text_muted),
-                                            );
-                                        } else {
-                                            let limit = if show_all_files { 30 } else { 3 };
-                                            for (_fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
-                                                shared_files.iter().take(limit)
-                                            {
+                                        let file_view = drawer_media_sync(
+                                            ui,
+                                            d_id,
+                                            crate::store::ThreadMediaCategory::Files,
+                                        );
+                                        drawer_media_status(
+                                            ui,
+                                            pal,
+                                            &file_view,
+                                            "Chưa có File được chia sẻ trong hội thoại này",
+                                        );
+                                        drawer_media_retry_button(
+                                            ui,
+                                            pal,
+                                            d_id,
+                                            crate::store::ThreadMediaCategory::Files,
+                                            &file_view,
+                                        );
+                                        if !file_view.rows.is_empty() {
+                                            let limit = if show_all_files {
+                                                file_view.rows.len()
+                                            } else {
+                                                3
+                                            };
+                                            let mut jump_request: Option<String> = None;
+                                            let mut download_request: Option<(
+                                                crate::store::ThreadMediaKind,
+                                                String,
+                                                String,
+                                            )> = None;
+                                            let mut preview_request: Option<(
+                                                String,
+                                                String,
+                                                String,
+                                            )> = None;
+                                            for row in file_view.rows.iter().take(limit) {
+                                                let (badge, bcol, kind_lbl) =
+                                                    drawer_file_badge(&row.name, row.kind);
+                                                let sub_lbl = if row.size_label.is_empty() {
+                                                    kind_lbl.to_string()
+                                                } else {
+                                                    format!("{kind_lbl} · {}", row.size_label)
+                                                };
                                                 let row_resp = clickable_full_row(ui, pal, |ui| {
                                                         let (icon_r, _) = ui.allocate_exact_size(
                                                             Vec2::new(36.0, 36.0),
@@ -5383,9 +5929,9 @@ impl ZaloGuiApp {
                                                         ui.painter().rect_filled(
                                                             icon_r,
                                                             Rounding::same(8.0),
-                                                            *bcol,
+                                                            bcol,
                                                         );
-                                                        if *badge == "PLAY" {
+                                                        if badge == "PLAY" {
                                                             draw_icon_play(
                                                                 ui.painter(),
                                                                 icon_r.center(),
@@ -5396,7 +5942,7 @@ impl ZaloGuiApp {
                                                             ui.painter().text(
                                                                 icon_r.center(),
                                                                 egui::Align2::CENTER_CENTER,
-                                                                *badge,
+                                                                badge,
                                                                 FontId::proportional(12.5),
                                                                 Color32::WHITE,
                                                             );
@@ -5412,7 +5958,7 @@ impl ZaloGuiApp {
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         RichText::new(truncate_chars(
-                                                                            fname, 28,
+                                                                            &row.name, 28,
                                                                         ))
                                                                         .size(12.2)
                                                                         .color(pal.text_primary)
@@ -5422,7 +5968,7 @@ impl ZaloGuiApp {
                                                                 );
                                                                 ui.horizontal(|ui| {
                                                                     ui.label(
-                                                                        RichText::new(sub_lbl)
+                                                                        RichText::new(&sub_lbl)
                                                                             .size(10.8)
                                                                             .color(pal.text_muted),
                                                                     );
@@ -5442,7 +5988,7 @@ impl ZaloGuiApp {
                                                                         ),
                                                                         |ui| {
                                                                             ui.label(
-                                                                                RichText::new(ftime)
+                                                                                RichText::new(&row.time_label)
                                                                                     .size(10.8)
                                                                                     .color(
                                                                                         pal.text_muted,
@@ -5454,56 +6000,123 @@ impl ZaloGuiApp {
                                                             },
                                                         );
                                                 })
-                                                .on_hover_text(format!("Tải tập tin: {fname}"));
-                                                if row_resp.clicked() && !furl.is_empty() {
+                                                .on_hover_text(format!("Tải tập tin: {}", row.name));
+                                                if row_resp.clicked() {
+                                                    download_request = Some((
+                                                        row.kind,
+                                                        row.url.clone(),
+                                                        row.name.clone(),
+                                                    ));
+                                                }
+                                                let msg_id = row.msg_id.clone();
+                                                let url = row.url.clone();
+                                                let name = row.name.clone();
+                                                let can_preview = previewable_ext(&name);
+                                                row_resp.context_menu(|ui| {
+                                                    style_context_menu(ui, pal, 176.0);
+                                                    if context_menu_item(
+                                                        ui,
+                                                        Some(lucide::DOWNLOAD),
+                                                        "Tải về",
+                                                        pal,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        download_request = Some((
+                                                            crate::store::ThreadMediaKind::File,
+                                                            url.clone(),
+                                                            name.clone(),
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                    if can_preview
+                                                        && context_menu_item(
+                                                            ui,
+                                                            Some(lucide::FILE_TEXT),
+                                                            "Xem trước",
+                                                            pal,
+                                                            false,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        preview_request = Some((
+                                                            msg_id.clone(),
+                                                            url.clone(),
+                                                            name.clone(),
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                    if context_menu_item(
+                                                        ui,
+                                                        Some(lucide::QUOTE),
+                                                        "Nhảy tới tin gốc",
+                                                        pal,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        jump_request = Some(msg_id.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                            }
+                                            if let Some(msg_id) = jump_request {
+                                                self.jump_to_media_origin(d_id, &msg_id);
+                                            }
+                                            if let Some((kind, url, name)) = download_request {
+                                                self.download_thread_media_row(kind, url, name);
+                                            }
+                                            if let Some((msg_id, url, name)) = preview_request {
+                                                let text = self
+                                                    .doc_previews
+                                                    .get_text(&msg_id)
+                                                    .unwrap_or_default();
+                                                if !text.is_empty()
+                                                    || self.doc_preview_blobs.contains_key(&msg_id)
+                                                {
+                                                    self.doc_viewer =
+                                                        Some((msg_id, name, text));
+                                                } else if self
+                                                    .doc_preview_loading
+                                                    .insert(msg_id.clone())
+                                                {
+                                                    self.doc_preview_errors.remove(&msg_id);
                                                     self.show_toast(format!(
-                                                        "⏳ Đang tải tập tin \"{fname}\"…"
+                                                        "⏳ Đang trích nội dung \"{name}\"…"
                                                     ));
                                                     if let Some(tx) = WORKER_TX.get() {
-                                                        let _ = tx.send(WorkerCmd::DownloadFile {
-                                                            url: furl.clone(),
-                                                            file_name: fname.clone(),
-                                                            download_dir: self
-                                                                .settings
-                                                                .download_dir
-                                                                .clone(),
-                                                            backup_scope: backup_media_scope(),
-                                                        });
+                                                        let _ =
+                                                            tx.send(WorkerCmd::FetchDocPreview {
+                                                                msg_id: msg_id.clone(),
+                                                                url,
+                                                                file_name: name,
+                                                            });
+                                                    } else {
+                                                        self.doc_preview_loading
+                                                            .remove(&msg_id);
                                                     }
                                                 }
-                                                ui.add_space(6.0);
                                             }
 
                                             ui.add_space(2.0);
-                                            let view_all_btn = egui::Button::new(
-                                                RichText::new(if show_all_files {
-                                                    "Thu gọn"
-                                                } else {
-                                                    "Xem tất cả"
-                                                })
-                                                .size(12.0)
-                                                .color(pal.text_primary)
-                                                .strong(),
-                                            )
-                                            .fill(pal.bg_hover)
-                                            .stroke(Stroke::new(1.0_f32, pal.border))
-                                            .rounding(Rounding::same(8.0))
-                                            .min_size(Vec2::new(drawer_w - 32.0, 30.0));
-                                            if ui
-                                                .allocate_ui_with_layout(
-                                                    Vec2::new(drawer_w - 32.0, 30.0),
-                                                    Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                                    |ui| ui.add(view_all_btn),
-                                                )
-                                                .inner
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                show_all_files = !show_all_files;
-                                                ui.ctx().data_mut(|d| {
-                                                    d.insert_temp(all_file_id, show_all_files)
-                                                });
-                                            }
+                                            drawer_media_expand_button(
+                                                ui,
+                                                pal,
+                                                d_id,
+                                                crate::store::ThreadMediaCategory::Files,
+                                                &file_view,
+                                                &mut show_all_files,
+                                                all_file_id,
+                                            );
+                                            drawer_media_save_all_button(
+                                                ui,
+                                                self,
+                                                pal,
+                                                crate::store::ThreadMediaCategory::Files,
+                                                &file_view,
+                                            );
                                         }
                                     }
                                 });
@@ -5549,21 +6162,45 @@ impl ZaloGuiApp {
                                     if hdr_resp.clicked() {
                                         sec_link_open = !sec_link_open;
                                         ui.ctx().data_mut(|d| d.insert_temp(sec_link_id, sec_link_open));
+                                        if sec_link_open {
+                                            ui.ctx().data_mut(|d| {
+                                                d.remove::<DrawerMediaState>(drawer_media_state_id(
+                                                    d_id,
+                                                    crate::store::ThreadMediaCategory::Links,
+                                                ))
+                                            });
+                                        }
                                     }
 
                                     if sec_link_open {
                                         ui.add_space(8.0);
-                                        if shared_links.is_empty() {
-                                            ui.label(
-                                                RichText::new("Chưa có Link được chia sẻ trong hội thoại này")
-                                                    .size(11.5)
-                                                    .color(pal.text_muted),
-                                            );
-                                        } else {
-                                            let limit = if show_all_links { 30 } else { 3 };
-                                            for (ltitle, lurl, ldomain, ltime) in
-                                                shared_links.iter().take(limit)
-                                            {
+                                        let link_view = drawer_media_sync(
+                                            ui,
+                                            d_id,
+                                            crate::store::ThreadMediaCategory::Links,
+                                        );
+                                        drawer_media_status(
+                                            ui,
+                                            pal,
+                                            &link_view,
+                                            "Chưa có Link được chia sẻ trong hội thoại này",
+                                        );
+                                        drawer_media_retry_button(
+                                            ui,
+                                            pal,
+                                            d_id,
+                                            crate::store::ThreadMediaCategory::Links,
+                                            &link_view,
+                                        );
+                                        if !link_view.rows.is_empty() {
+                                            let limit = if show_all_links {
+                                                link_view.rows.len()
+                                            } else {
+                                                3
+                                            };
+                                            let mut jump_request: Option<String> = None;
+                                            for row in link_view.rows.iter().take(limit) {
+                                                let domain = drawer_link_domain(&row.url);
                                                 let row_resp = clickable_full_row(ui, pal, |ui| {
                                                         let (icon_r, _) = ui.allocate_exact_size(
                                                             Vec2::new(36.0, 36.0),
@@ -5597,7 +6234,7 @@ impl ZaloGuiApp {
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         RichText::new(truncate_chars(
-                                                                            ltitle, 28,
+                                                                            &row.name, 28,
                                                                         ))
                                                                         .size(12.2)
                                                                         .color(pal.text_primary)
@@ -5608,7 +6245,7 @@ impl ZaloGuiApp {
                                                                 ui.horizontal(|ui| {
                                                                     ui.label(
                                                                         RichText::new(truncate_chars(
-                                                                            ldomain, 20,
+                                                                            &domain, 20,
                                                                         ))
                                                                         .size(11.0)
                                                                         .color(pal.primary_hover),
@@ -5619,7 +6256,7 @@ impl ZaloGuiApp {
                                                                         ),
                                                                         |ui| {
                                                                             ui.label(
-                                                                                RichText::new(ltime)
+                                                                                RichText::new(&row.time_label)
                                                                                     .size(10.8)
                                                                                     .color(
                                                                                         pal.text_muted,
@@ -5631,44 +6268,59 @@ impl ZaloGuiApp {
                                                             },
                                                         );
                                                 })
-                                                .on_hover_text(lurl);
+                                                .on_hover_text(&row.url);
                                                 if row_resp.clicked() {
-                                                    ui.ctx()
-                                                        .open_url(egui::OpenUrl::new_tab(lurl));
+                                                    ui.ctx().open_url(
+                                                        egui::OpenUrl::new_tab(&row.url),
+                                                    );
                                                 }
+                                                let msg_id = row.msg_id.clone();
+                                                let url = row.url.clone();
+                                                row_resp.context_menu(|ui| {
+                                                    style_context_menu(ui, pal, 176.0);
+                                                    if context_menu_item(
+                                                        ui,
+                                                        Some(lucide::EXTERNAL_LINK),
+                                                        "Mở liên kết",
+                                                        pal,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        ui.ctx().open_url(
+                                                            egui::OpenUrl::new_tab(&url),
+                                                        );
+                                                        ui.close_menu();
+                                                    }
+                                                    if context_menu_item(
+                                                        ui,
+                                                        Some(lucide::QUOTE),
+                                                        "Nhảy tới tin gốc",
+                                                        pal,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        jump_request = Some(msg_id.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                });
                                                 ui.add_space(6.0);
+                                            }
+                                            if let Some(msg_id) = jump_request {
+                                                self.jump_to_media_origin(d_id, &msg_id);
                                             }
 
                                             ui.add_space(2.0);
-                                            let view_all_btn = egui::Button::new(
-                                                RichText::new(if show_all_links {
-                                                    "Thu gọn"
-                                                } else {
-                                                    "Xem tất cả"
-                                                })
-                                                .size(12.0)
-                                                .color(pal.text_primary)
-                                                .strong(),
-                                            )
-                                            .fill(pal.bg_hover)
-                                            .stroke(Stroke::new(1.0_f32, pal.border))
-                                            .rounding(Rounding::same(8.0))
-                                            .min_size(Vec2::new(drawer_w - 32.0, 30.0));
-                                            if ui
-                                                .allocate_ui_with_layout(
-                                                    Vec2::new(drawer_w - 32.0, 30.0),
-                                                    Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                                    |ui| ui.add(view_all_btn),
-                                                )
-                                                .inner
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                show_all_links = !show_all_links;
-                                                ui.ctx().data_mut(|d| {
-                                                    d.insert_temp(all_link_id, show_all_links)
-                                                });
-                                            }
+                                            drawer_media_expand_button(
+                                                ui,
+                                                pal,
+                                                d_id,
+                                                crate::store::ThreadMediaCategory::Links,
+                                                &link_view,
+                                                &mut show_all_links,
+                                                all_link_id,
+                                            );
                                         }
                                     }
                                 });
@@ -8419,61 +9071,7 @@ impl ZaloGuiApp {
                                     time,
                                     thumb_key,
                                 } => {
-                                    let hash = crate::crypto::md5_hex(&url);
-                                    let temp_path = crate::storage_manager::ensure_media_category_dir(
-                                        &self.user_uin,
-                                        crate::storage_manager::MediaCategory::Videos,
-                                    )
-                                    .join(format!("zlite_video_{hash}.mp4"));
-                                    let is_cached = temp_path.exists()
-                                        && std::fs::metadata(&temp_path).map(|m| m.len() > 0).unwrap_or(false);
-                                    let cached_path = if is_cached { Some(temp_path.clone()) } else { None };
-
-                                    self.video_player = Some(VideoPlayerModal {
-                                        url: url.clone(),
-                                        title,
-                                        sender,
-                                        time,
-                                        thumb_key,
-                                        is_downloaded: is_cached,
-                                        is_downloading: !is_cached,
-                                        play_on_download: !is_cached,
-                                        cached_path,
-                                    });
-
-                                    if is_cached {
-                                        let _ = open_external_url(temp_path.to_str().unwrap_or(&url));
-                                        self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
-                                    } else if !url.is_empty()
-                                        && (url.starts_with("http://") || url.starts_with("https://"))
-                                    {
-                                        self.show_toast("⏳ Đang tải video để phát…");
-                                        let url_clone = url.clone();
-                                        let target_path = temp_path;
-                                        std::thread::spawn(move || {
-                                            let rt = tokio::runtime::Builder::new_current_thread()
-                                                .enable_all()
-                                                .build();
-                                            if let Ok(rt) = rt {
-                                                rt.block_on(async {
-                                                    let client = reqwest::Client::builder()
-                                                        .timeout(std::time::Duration::from_secs(60))
-                                                        .build();
-                                                    if let Ok(client) = client {
-                                                        if let Ok(resp) = client.get(&url_clone).send().await {
-                                                            if resp.status().is_success() {
-                                                                if let Ok(bytes) = resp.bytes().await {
-                                                                    if !bytes.is_empty() {
-                                                                        let _ = std::fs::write(&target_path, &bytes);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    }
+                                    self.open_video_player_for(url, title, sender, time, thumb_key);
                                 }
                                 BubbleAction::DownloadFile { url, file_name } => {
                                     self.show_toast(format!(
