@@ -4982,8 +4982,8 @@ fn render_video_fallback_card(
     None
 }
 
-/// Voice bubble: play button + duration. Playback downloads bytes on the worker
-/// then opens them in the OS default player (no new audio dep).
+/// Voice bubble: playback controls (play/pause, seek, speed) plus time labels.
+/// Playback itself runs on the audio thread; this only renders shared state.
 fn render_voice_card(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -4994,7 +4994,9 @@ fn render_voice_card(
     max_text_width: f32,
 ) -> Option<BubbleAction> {
     let (icon, kind_label) = attachment_kind_label(kind);
-    let duration = voice_duration_secs(msg);
+    let fallback_duration = voice_duration_secs(msg);
+    let view = crate::gui::workspace::voice_bubble_view(&msg.id);
+    crate::gui::workspace::voice_mark_visible(&msg.id);
     let mut action = None;
     ui.horizontal(|ui| {
         let play_resp = ui
@@ -5005,13 +5007,21 @@ fn render_voice_card(
                     .fill(pal.primary),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Bấm để nghe tin nhắn thoại");
-        draw_icon_play(
-            ui.painter(),
-            play_resp.rect.center() + Vec2::new(1.5, 0.0),
-            15.0,
-            pal.primary_fg,
-        );
+            .on_hover_text(match view {
+                Some(v) if v.playing => "Tạm dừng",
+                Some(_) => "Tiếp tục phát",
+                None => "Bấm để nghe tin nhắn thoại",
+            });
+        if view.is_some_and(|v| v.playing) {
+            draw_icon_pause(ui.painter(), play_resp.rect.center(), 13.0, pal.primary_fg);
+        } else {
+            draw_icon_play(
+                ui.painter(),
+                play_resp.rect.center() + Vec2::new(1.5, 0.0),
+                15.0,
+                pal.primary_fg,
+            );
+        }
         if play_resp.clicked() {
             if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
                 action = Some(BubbleAction::PlayVoice {
@@ -5022,20 +5032,42 @@ fn render_voice_card(
             }
         }
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new(format!("{icon}  {kind_label}"))
-                    .size(12.8)
-                    .color(text_col)
-                    .strong(),
-            );
-            // Vector waveform bars deterministically seeded by message id
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{icon}  {kind_label}"))
+                        .size(12.8)
+                        .color(text_col)
+                        .strong(),
+                );
+                if let Some(v) = view.filter(|v| v.duration_secs > 0.0) {
+                    if ui
+                        .small_button(crate::gui::workspace::voice_speed_label(v.speed_x100))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Tốc độ phát")
+                        .clicked()
+                    {
+                        crate::gui::workspace::voice_cycle_speed(&msg.id);
+                    }
+                }
+            });
             let wave_w = (max_text_width - 52.0).clamp(56.0, 148.0);
             let bar_count = ((wave_w / 5.0) as usize).clamp(8, 24);
-            let (wave_rect, _) = ui.allocate_exact_size(Vec2::new(wave_w, 16.0), Sense::hover());
+            let (wave_rect, wave_resp) =
+                ui.allocate_exact_size(Vec2::new(wave_w, 16.0), Sense::click_and_drag());
+            let progress = view
+                .map(|v| {
+                    if v.duration_secs > 0.0 {
+                        (v.position_secs / v.duration_secs).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
             let mut seed = msg
                 .id
                 .bytes()
                 .fold(0x9E37_79B9_7F4A_7C15_u64, |acc, b| acc.rotate_left(5) ^ (b as u64));
+            let idle_col = pal.primary.linear_multiply(0.35);
             for i in 0..bar_count {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 let amp = 0.25 + ((seed >> 48) as f32 / 65535.0) * 0.72;
@@ -5046,17 +5078,58 @@ fn render_voice_card(
                         Pos2::new(bx, wave_rect.center().y),
                         Vec2::new(2.5, bh),
                     );
-                    ui.painter().rect_filled(bar_r, Rounding::same(1.2), pal.primary);
+                    let frac = (i as f32 + 0.5) / bar_count as f32;
+                    ui.painter().rect_filled(
+                        bar_r,
+                        Rounding::same(1.2),
+                        if frac <= progress {
+                            pal.primary
+                        } else {
+                            idle_col
+                        },
+                    );
                 }
             }
+            if view.is_some_and(|v| v.duration_secs > 0.0)
+                && (wave_resp.clicked() || wave_resp.dragged())
+            {
+                if let Some(pos) = wave_resp.interact_pointer_pos() {
+                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    crate::gui::workspace::voice_seek(&msg.id, frac);
+                }
+            }
+            let time_label = match view {
+                Some(v) if v.loading => "Đang tải…".to_string(),
+                Some(v) if v.duration_secs > 0.0 => format!(
+                    "{} / {}",
+                    format_duration_mmss(Some(v.position_secs.min(v.duration_secs) as u64)),
+                    format_duration_mmss(Some(v.duration_secs as u64))
+                ),
+                _ => format_duration_mmss(fallback_duration),
+            };
             ui.label(
-                RichText::new(format_duration_mmss(duration))
+                RichText::new(time_label)
                     .size(11.5)
                     .color(text_col.linear_multiply(0.75)),
             );
         });
     });
+    if view.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     action
+}
+
+/// Draw a crisp pause icon (two rounded bars) for the voice play button.
+fn draw_icon_pause(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.85;
+    let w = (size * 0.28).max(2.0);
+    for dx in [-w * 0.75, w * 0.75] {
+        let rect = Rect::from_center_size(Pos2::new(center.x + dx, center.y), Vec2::new(w, h));
+        painter.rect_filled(rect, Rounding::same(1.0), color);
+    }
 }
 
 /// Extensions supported by the in-app universal previewer (`doc_preview::is_previewable_ext`).

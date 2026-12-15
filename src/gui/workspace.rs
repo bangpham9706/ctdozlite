@@ -6154,6 +6154,8 @@ impl ZaloGuiApp {
                 if let Some((thread_id, thread_name, thread_avatar, is_group, _msg_count, thread_vanish)) =
                     thread_meta
                 {
+                    voice_on_thread(&thread_id);
+                    self.poll_voice_ui();
                     if selected_is_hidden_locked {
                         ui.vertical_centered(|ui| {
                             ui.add_space(110.0);
@@ -7535,7 +7537,13 @@ impl ZaloGuiApp {
                         sticker_picker_h
                             + (if self.replying_to.is_some() { 52.0 } else { 0.0 })
                             + (if self.editing_message.is_some() { 52.0 } else { 0.0 })
-                            + (if self.voice_recorder.is_some() { 46.0 } else { 0.0 })
+                            + (if self.voice_recorder.is_some()
+                                || voice_preview_view(&thread_id).is_some()
+                            {
+                                46.0
+                            } else {
+                                0.0
+                            })
                             + (if has_typing_banner { 36.0 } else { 0.0 })
                             + (if self.pending_attachments.is_empty() {
                                 0.0
@@ -8041,6 +8049,7 @@ impl ZaloGuiApp {
                                                     jump_scrolled |= jump_scroll_pending;
                                                 }
                                             }
+                                            voice_prune_unseen();
                                             let _ = ui.allocate_exact_size(Vec2::new(1.0, 1.0), Sense::hover());
                                         }
                                     }
@@ -8544,13 +8553,7 @@ impl ZaloGuiApp {
                                     }
                                 }
                                 BubbleAction::PlayVoice { url, file_name, msg_id } => {
-                                    self.show_toast(format!(
-                                        "⏳ Đang tải thoại \"{file_name}\"…"
-                                    ));
-                                    let download_dir = self.settings.download_dir.clone();
-                                    std::thread::spawn(move || {
-                                        play_voice_attachment(&url, &file_name, &msg_id, &download_dir);
-                                    });
+                                    self.on_voice_bubble_play(&url, &file_name, &msg_id);
                                 }
                                 BubbleAction::Translate => {
                                     // Đã dịch rồi → ẩn bản dịch.
@@ -8812,80 +8815,176 @@ impl ZaloGuiApp {
                         }
                     }
                     if self.voice_recorder.is_some() {
-                        let mut voice_cancel = false;
-                        let mut voice_send = false;
                         let elapsed_s = self
                             .voice_recorder
                             .as_ref()
                             .map(|r| r.elapsed().as_secs())
                             .unwrap_or(0);
-                        let level = crate::media::mic_level_permille();
-                        egui::Frame::none()
-                            .fill(pal.danger.linear_multiply(0.1))
-                            .inner_margin(Margin::symmetric(14.0, 6.0))
-                            .rounding(Rounding::same(8.0))
-                            .stroke(Stroke::new(1.0_f32, pal.danger.linear_multiply(0.4)))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("🔴")
-                                            .size(14.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Đang thu {:02}:{:02}",
-                                            elapsed_s / 60,
-                                            elapsed_s % 60
-                                        ))
-                                        .size(12.5)
-                                        .color(pal.text_primary)
-                                        .strong(),
-                                    );
-                                    // Meter đơn giản theo mic level (0..1000 permille).
-                                    let bars = (level / 125).min(8) as usize;
-                                    let meter: String = (0..8)
-                                        .map(|i| if i < bars { '▮' } else { '▯' })
-                                        .collect();
-                                    ui.label(
-                                        RichText::new(meter)
-                                            .size(12.0)
-                                            .color(pal.danger),
-                                    );
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .button("Gửi thoại")
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                voice_send = true;
-                                            }
-                                            if ui
-                                                .small_button(lucide::X)
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Hủy ghi âm")
-                                                .clicked()
-                                            {
-                                                voice_cancel = true;
-                                            }
-                                        },
-                                    );
+                        if elapsed_s >= crate::audio::VOICE_MAX_RECORD_SECS {
+                            self.finish_voice_recording(&thread_id);
+                        } else {
+                            let mut voice_cancel = false;
+                            let mut voice_stop = false;
+                            let level = crate::media::mic_level_permille();
+                            let near_cap =
+                                elapsed_s + 10 >= crate::audio::VOICE_MAX_RECORD_SECS;
+                            egui::Frame::none()
+                                .fill(pal.danger.linear_multiply(0.1))
+                                .inner_margin(Margin::symmetric(14.0, 6.0))
+                                .rounding(Rounding::same(8.0))
+                                .stroke(Stroke::new(1.0_f32, pal.danger.linear_multiply(0.4)))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("🔴").size(14.0));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Đang thu {:02}:{:02}",
+                                                elapsed_s / 60,
+                                                elapsed_s % 60
+                                            ))
+                                            .size(12.5)
+                                            .color(pal.text_primary)
+                                            .strong(),
+                                        );
+                                        if near_cap {
+                                            ui.label(
+                                                RichText::new("Sắp đạt giới hạn 5 phút")
+                                                    .size(11.5)
+                                                    .color(pal.danger),
+                                            );
+                                        }
+                                        let bars = (level / 125).min(8) as usize;
+                                        let meter: String = (0..8)
+                                            .map(|i| if i < bars { '▮' } else { '▯' })
+                                            .collect();
+                                        ui.label(
+                                            RichText::new(meter).size(12.0).color(pal.danger),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .button("Dừng")
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Dừng thu và nghe lại")
+                                                    .clicked()
+                                                {
+                                                    voice_stop = true;
+                                                }
+                                                if ui
+                                                    .small_button(lucide::X)
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Hủy ghi âm")
+                                                    .clicked()
+                                                {
+                                                    voice_cancel = true;
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
-                            });
-                        if voice_cancel {
-                            if let Some(rec) = self.voice_recorder.take() {
-                                rec.cancel();
+                            if voice_cancel {
+                                if let Some(rec) = self.voice_recorder.take() {
+                                    rec.cancel();
+                                }
+                                self.show_toast("Đã hủy ghi âm");
                             }
-                            self.show_toast("Đã hủy ghi âm");
+                            if voice_stop {
+                                self.finish_voice_recording(&thread_id);
+                            }
+                            ui.ctx().request_repaint_after(
+                                std::time::Duration::from_millis(200),
+                            );
                         }
-                        if voice_send {
-                            self.finish_voice_recording(&thread_id, is_group);
-                        }
-                        // Repaint liên tục để timer/meter chạy mượt khi đang thu.
-                        ui.ctx().request_repaint_after(
-                            std::time::Duration::from_millis(200),
-                        );
+                    }
+                    let preview_view = if self.voice_recorder.is_some() {
+                        None
+                    } else {
+                        voice_preview_view(&thread_id)
+                    };
+                    if let Some(pv) = preview_view {
+                            let mut pv_play = false;
+                            let mut pv_delete = false;
+                            let mut pv_send = false;
+                            egui::Frame::none()
+                                .fill(pal.bg_elevated)
+                                .inner_margin(Margin::symmetric(14.0, 6.0))
+                                .rounding(Rounding::same(8.0))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let play_label = if pv.playing {
+                                            "⏸ Tạm dừng"
+                                        } else if pv.loading {
+                                            "⏳ Đang tải"
+                                        } else {
+                                            "▶ Nghe lại"
+                                        };
+                                        if ui
+                                            .button(play_label)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            pv_play = true;
+                                        }
+                                        let time_label = if pv.total_secs > 0.0 {
+                                            format!(
+                                                "{} / {}",
+                                                format_secs_short(pv.position_secs),
+                                                format_secs_short(pv.total_secs)
+                                            )
+                                        } else {
+                                            format!("{}s", pv.duration_secs)
+                                        };
+                                        ui.label(
+                                            RichText::new(time_label)
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                        );
+                                        if pv.total_secs > 0.0 {
+                                            let frac = (pv.position_secs / pv.total_secs)
+                                                .clamp(0.0, 1.0)
+                                                as f32;
+                                            ui.add(
+                                                egui::ProgressBar::new(frac)
+                                                    .desired_height(4.0)
+                                                    .desired_width(90.0),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .button("Gửi thoại")
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    pv_send = true;
+                                                }
+                                                if ui
+                                                    .small_button(lucide::TRASH_2)
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Xoá bản ghi")
+                                                    .clicked()
+                                                {
+                                                    pv_delete = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            if pv_play {
+                                self.toggle_voice_preview_play();
+                            }
+                            if pv_delete {
+                                self.discard_voice_preview();
+                            }
+                            if pv_send {
+                                self.send_voice_preview(&thread_id, is_group);
+                            }
+                            ui.ctx().request_repaint_after(
+                                std::time::Duration::from_millis(200),
+                            );
                     }
                     // 3b-2. Live Typing Indicator Banner
                     if self.settings.show_typing_indicator {
@@ -9585,14 +9684,14 @@ impl ZaloGuiApp {
                                 if mic_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(if mic_active {
-                                        "Đang thu — bấm để dừng và gửi"
+                                        "Đang thu — bấm để dừng"
                                     } else {
                                         "Ghi âm tin nhắn thoại"
                                     })
                                     .clicked()
                                 {
                                     if mic_active {
-                                        self.finish_voice_recording(&thread_id, is_group);
+                                        self.finish_voice_recording(&thread_id);
                                     } else {
                                         self.toggle_voice_recording();
                                     }
@@ -11122,94 +11221,6 @@ fn render_quote_target(ui: &egui::Ui, rect: egui::Rect, scroll_pending: bool, co
         .request_repaint_after(std::time::Duration::from_millis(100));
 }
 
-/// Download a voice/audio attachment to the OS temp dir and open it with the default
-/// player. Runs on a plain thread (called from the `PlayVoice` dispatch): never blocks
-/// the UI, never panics on network/OS errors — worst case the file is cached for "Lưu về máy".
-fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir: &str) {
-    let clean = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
-    let bytes = std::thread::scope(|s| {
-        s.spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|rt| {
-                    rt.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .timeout(std::time::Duration::from_secs(25))
-                            .build()
-                            .ok()?;
-                        let resp = client.get(url).send().await.ok()?;
-                        if !resp.status().is_success() {
-                            return None;
-                        }
-                        resp.bytes().await.ok().map(|b| b.to_vec())
-                    })
-                })
-        })
-        .join()
-        .ok()
-        .flatten()
-    });
-    let Some(bytes) = bytes else { return };
-    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
-        return;
-    }
-    let _ = download_dir;
-    let uin = crate::account_manager::active_uin();
-    let mut path = crate::storage_manager::ensure_media_category_dir(
-        &uin,
-        crate::storage_manager::MediaCategory::Voices,
-    );
-    let safe_name = if clean.is_empty() {
-        format!("voice_{msg_id}.m4a")
-    } else {
-        format!("voice_{msg_id}_{clean}")
-    };
-    path.push(safe_name);
-    if std::fs::write(&path, &bytes).is_err() {
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Không dùng `cmd /C start`: cmd diễn giải `&` trong tên file thành toán tử shell
-        // (`a&calc&b.mp3` → chạy `calc`). ShellExecuteW coi path là target, không parse shell.
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut std::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let path_s = path.display().to_string();
-        let mut file: Vec<u16> = path_s.encode_utf16().collect();
-        file.push(0);
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5, // SW_SHOW
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&path).spawn();
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-    }
-}
-
 
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {
@@ -11421,7 +11432,7 @@ impl ZaloGuiApp {
         match crate::audio::VoiceRecorder::start() {
             Ok(rec) => {
                 self.voice_recorder = Some(rec);
-                self.show_toast("🔴 Đang thu — bấm Gửi thoại để gửi, X để hủy");
+                self.show_toast("🔴 Đang thu — bấm Dừng để nghe lại, X để hủy");
             }
             Err(e) => {
                 self.show_toast(format!("Không thu được: {e}"));
@@ -11429,8 +11440,8 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Dừng thu, encode MP3 rồi gửi qua worker (nút Gửi thoại / bấm mic lần nữa).
-    pub(super) fn finish_voice_recording(&mut self, thread_id: &str, is_group: bool) {
+    /// Stop recording, encode it and open the preview bar (Play / Delete / Send).
+    pub(super) fn finish_voice_recording(&mut self, thread_id: &str) {
         // Remote: SendVoice is outside the M1 allowlist; drop the recording instead of encoding it into a drop.
         if self.remote {
             if let Some(rec) = self.voice_recorder.take() {
@@ -11444,36 +11455,21 @@ impl ZaloGuiApp {
         };
         match rec.stop_and_encode() {
             Ok(record) => {
-                self.show_toast(format!(
-                    "⏳ Đang gửi thoại ({}s)…",
-                    record.duration_secs
-                ));
-                match WORKER_TX.get() {
-                    Some(tx) => {
-                        // Gửi thất bại (kênh đóng) → dọn ngay, không để file mồ côi.
-                        if tx
-                            .send(WorkerCmd::SendVoice {
-                                to_id: thread_id.to_string(),
-                                is_group,
-                                voice_path: record.path.clone(),
-                                voice_dir: record.dir.clone(),
-                                mime: record.mime.clone(),
-                                duration_secs: record.duration_secs,
-                            })
-                            .is_err()
-                        {
-                            record.cleanup();
-                            self.show_toast("Không gửi được thoại: kênh worker đã đóng");
-                        }
-                    }
-                    None => {
-                        record.cleanup();
-                        self.show_toast("Không gửi được thoại: worker chưa sẵn sàng");
-                    }
+                let replaced = {
+                    let mut ui = voice_ui();
+                    ui.active = None;
+                    ui.preview.replace(PreviewVoice {
+                        record,
+                        thread_id: thread_id.to_string(),
+                    })
+                };
+                if let Some(old) = replaced {
+                    old.record.cleanup();
                 }
+                self.show_toast("Đã ghi xong — nghe lại, xoá hoặc gửi");
             }
             Err(e) => {
-                self.show_toast(format!("Không gửi được thoại: {e}"));
+                self.show_toast(format!("Không ghi được thoại: {e}"));
             }
         }
     }
@@ -12245,5 +12241,570 @@ impl ZaloGuiApp {
                 self.reminder_modal_open = false;
             }
         }
+    }
+}
+
+/// Which surface a voice clip belongs to: one chat bubble or the record preview.
+#[derive(Clone, PartialEq, Eq)]
+enum VoiceTarget {
+    Bubble(String),
+    Preview,
+}
+
+impl VoiceTarget {
+    fn is_bubble(&self, msg_id: &str) -> bool {
+        matches!(self, VoiceTarget::Bubble(id) if id.as_str() == msg_id)
+    }
+}
+
+/// Result of one background voice load (download + decode, or preview decode).
+enum VoiceLoad {
+    Ready(Vec<f32>),
+    Failed {
+        message: String,
+        cached: Option<std::path::PathBuf>,
+    },
+}
+
+/// A voice clip being downloaded/decoded off the UI thread.
+struct PendingVoice {
+    target: VoiceTarget,
+    rx: std::sync::mpsc::Receiver<VoiceLoad>,
+    fallback: Option<VoiceFallback>,
+}
+
+/// What the OS-player fallback needs when in-app decoding fails.
+struct VoiceFallback {
+    url: String,
+    file_name: String,
+    msg_id: String,
+}
+
+/// The one clip allowed to play at a time.
+struct ActiveVoice {
+    target: VoiceTarget,
+    output: crate::audio::VoiceOutput,
+}
+
+/// A finished recording waiting in the preview bar (Play / Delete / Send).
+struct PreviewVoice {
+    record: crate::audio::VoiceRecord,
+    thread_id: String,
+}
+
+#[derive(Default)]
+struct VoiceUi {
+    thread_id: Option<String>,
+    active: Option<ActiveVoice>,
+    pending: Option<PendingVoice>,
+    preview: Option<PreviewVoice>,
+    seen: HashSet<String>,
+}
+
+/// Process-wide voice playback/preview state.
+///
+/// UI state normally lives on `ZaloGuiApp`, but that struct is defined in
+/// `src/gui.rs`, outside this slice's exclusive files. The GUI is
+/// single-instance, so one static is equivalent to one app field.
+static VOICE_UI: std::sync::OnceLock<std::sync::Mutex<VoiceUi>> = std::sync::OnceLock::new();
+
+fn voice_ui() -> std::sync::MutexGuard<'static, VoiceUi> {
+    VOICE_UI
+        .get_or_init(|| std::sync::Mutex::new(VoiceUi::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Snapshot of one voice bubble's playback state, read by the bubble renderer.
+#[derive(Clone, Copy)]
+pub(crate) struct VoiceBubbleView {
+    pub playing: bool,
+    pub loading: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub speed_x100: u32,
+}
+
+/// Playback snapshot for `msg_id`; `None` while it is neither loading nor active.
+pub(crate) fn voice_bubble_view(msg_id: &str) -> Option<VoiceBubbleView> {
+    let ui = voice_ui();
+    if ui
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.target.is_bubble(msg_id))
+    {
+        return Some(VoiceBubbleView {
+            playing: false,
+            loading: true,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            speed_x100: 100,
+        });
+    }
+    let active = ui
+        .active
+        .as_ref()
+        .filter(|a| a.target.is_bubble(msg_id))?;
+    let pb = active.output.playback();
+    Some(VoiceBubbleView {
+        playing: pb.is_playing(),
+        loading: false,
+        position_secs: pb.position_secs(),
+        duration_secs: pb.duration_secs(),
+        speed_x100: pb.speed_x100(),
+    })
+}
+
+/// Mark a voice bubble as rendered this frame; playback stops once it leaves the window.
+pub(crate) fn voice_mark_visible(msg_id: &str) {
+    voice_ui().seen.insert(msg_id.to_string());
+}
+
+/// Stop playback for bubbles that were not rendered since the last prune.
+pub(crate) fn voice_prune_unseen() {
+    let mut ui = voice_ui();
+    let active_kept = match ui.active.as_ref().map(|a| &a.target) {
+        Some(VoiceTarget::Bubble(id)) => ui.seen.contains(id),
+        _ => true,
+    };
+    if !active_kept {
+        ui.active = None;
+    }
+    let pending_kept = match ui.pending.as_ref().map(|p| &p.target) {
+        Some(VoiceTarget::Bubble(id)) => ui.seen.contains(id),
+        _ => true,
+    };
+    if !pending_kept {
+        ui.pending = None;
+    }
+    ui.seen.clear();
+}
+
+/// Stop playback and drop pending loads when the open thread changes.
+pub(crate) fn voice_on_thread(thread_id: &str) {
+    let mut ui = voice_ui();
+    if ui.thread_id.as_deref() == Some(thread_id) {
+        return;
+    }
+    ui.thread_id = Some(thread_id.to_string());
+    ui.active = None;
+    ui.pending = None;
+    ui.seen.clear();
+}
+
+/// Seek the active playback of `msg_id` to `frac` of the clip (0..=1).
+pub(crate) fn voice_seek(msg_id: &str, frac: f32) {
+    let ui = voice_ui();
+    if let Some(a) = ui.active.as_ref().filter(|a| a.target.is_bubble(msg_id)) {
+        let pb = a.output.playback();
+        pb.seek_secs(pb.duration_secs() * frac.clamp(0.0, 1.0) as f64);
+    }
+}
+
+/// Cycle the playback speed of `msg_id` (1x -> 1.5x -> 2x) and return the new percent.
+pub(crate) fn voice_cycle_speed(msg_id: &str) -> u32 {
+    let ui = voice_ui();
+    ui.active
+        .as_ref()
+        .filter(|a| a.target.is_bubble(msg_id))
+        .map(|a| a.output.playback().cycle_speed())
+        .unwrap_or(100)
+}
+
+/// Vietnamese label for a speed percent.
+pub(crate) fn voice_speed_label(speed_x100: u32) -> &'static str {
+    match speed_x100 {
+        150 => "1.5x",
+        200 => "2x",
+        _ => "1x",
+    }
+}
+
+/// Snapshot of the record preview bar for the open thread.
+pub(crate) struct VoicePreviewView {
+    pub duration_secs: u64,
+    pub playing: bool,
+    pub loading: bool,
+    pub position_secs: f64,
+    pub total_secs: f64,
+}
+
+/// Preview snapshot when a recording of `thread_id` is waiting to be sent.
+pub(crate) fn voice_preview_view(thread_id: &str) -> Option<VoicePreviewView> {
+    let ui = voice_ui();
+    let preview = ui.preview.as_ref().filter(|p| p.thread_id == thread_id)?;
+    let pending = ui
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.target == VoiceTarget::Preview);
+    let (playing, position_secs, total_secs) = match ui
+        .active
+        .as_ref()
+        .filter(|a| a.target == VoiceTarget::Preview)
+    {
+        Some(a) => {
+            let pb = a.output.playback();
+            (pb.is_playing(), pb.position_secs(), pb.duration_secs())
+        }
+        None => (false, 0.0, 0.0),
+    };
+    Some(VoicePreviewView {
+        duration_secs: preview.record.duration_secs,
+        playing,
+        loading: pending,
+        position_secs,
+        total_secs,
+    })
+}
+
+/// `mm:ss` label for a fractional seconds value.
+fn format_secs_short(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+impl ZaloGuiApp {
+    /// Poll background voice loads once per frame: start playback when ready,
+    /// fall back to the OS player when the codec cannot be decoded in-app.
+    pub(super) fn poll_voice_ui(&mut self) {
+        let outcome = {
+            let mut ui = voice_ui();
+            let received = ui.pending.as_ref().map(|p| p.rx.try_recv());
+            match received {
+                Some(Ok(load)) => ui.pending.take().map(|p| (p, load)),
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    ui.pending = None;
+                    None
+                }
+                _ => None,
+            }
+        };
+        let Some((pending, load)) = outcome else {
+            self.poll_voice_error();
+            return;
+        };
+        match load {
+            VoiceLoad::Ready(samples) => {
+                let output = crate::audio::VoiceOutput::start(crate::audio::VoiceClip { samples });
+                voice_ui().active = Some(ActiveVoice {
+                    target: pending.target,
+                    output,
+                });
+            }
+            VoiceLoad::Failed { message, cached } => {
+                self.show_toast(format!("Không phát được thoại trong app: {message}"));
+                match cached {
+                    Some(path) => {
+                        std::thread::spawn(move || {
+                            let _ = crate::gui::messages::open_external_url(
+                                &path.to_string_lossy(),
+                            );
+                        });
+                    }
+                    None => {
+                        if let Some(fb) = pending.fallback {
+                            std::thread::spawn(move || {
+                                play_voice_attachment(&fb.url, &fb.file_name, &fb.msg_id)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.poll_voice_error();
+    }
+
+    /// Surface an output-device error from the active clip and stop it.
+    fn poll_voice_error(&mut self) {
+        let error = {
+            let mut ui = voice_ui();
+            let error = ui
+                .active
+                .as_ref()
+                .and_then(|a| a.output.playback().take_error());
+            if error.is_some() {
+                ui.active = None;
+            }
+            error
+        };
+        if let Some(e) = error {
+            self.show_toast(e);
+        }
+    }
+
+    /// Handle a click on a voice bubble's play control: pause/resume the active
+    /// clip or start loading that bubble. This is the only playback entry point.
+    pub(super) fn on_voice_bubble_play(&mut self, url: &str, file_name: &str, msg_id: &str) {
+        let target = VoiceTarget::Bubble(msg_id.to_string());
+        let start_load = {
+            let mut ui = voice_ui();
+            if ui.pending.as_ref().is_some_and(|p| p.target == target) {
+                false
+            } else if ui.active.as_ref().is_some_and(|a| a.target == target) {
+                if let Some(active) = ui.active.as_ref() {
+                    active.output.playback().toggle();
+                }
+                false
+            } else {
+                ui.active = None;
+                true
+            }
+        };
+        if !start_load {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url_owned = url.to_string();
+        let file_name_owned = file_name.to_string();
+        let msg_id_owned = msg_id.to_string();
+        std::thread::spawn(move || {
+            let load = match load_voice_samples(&url_owned, &file_name_owned, &msg_id_owned) {
+                Ok(samples) => VoiceLoad::Ready(samples),
+                Err((message, cached)) => VoiceLoad::Failed { message, cached },
+            };
+            let _ = tx.send(load);
+        });
+        voice_ui().pending = Some(PendingVoice {
+            target,
+            rx,
+            fallback: Some(VoiceFallback {
+                url: url.to_string(),
+                file_name: file_name.to_string(),
+                msg_id: msg_id.to_string(),
+            }),
+        });
+        self.show_toast(format!("⏳ Đang tải thoại \"{file_name}\"…"));
+    }
+
+    /// Toggle in-app playback of the pending record preview.
+    pub(super) fn toggle_voice_preview_play(&mut self) {
+        let target = VoiceTarget::Preview;
+        let path = {
+            let mut ui = voice_ui();
+            if ui.pending.as_ref().is_some_and(|p| p.target == target) {
+                None
+            } else if ui.active.as_ref().is_some_and(|a| a.target == target) {
+                if let Some(active) = ui.active.as_ref() {
+                    active.output.playback().toggle();
+                }
+                None
+            } else {
+                ui.active = None;
+                ui.preview.as_ref().map(|p| p.record.path.clone())
+            }
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let load = match std::fs::read(&path) {
+                Ok(bytes) => match crate::audio::decode_voice_bytes(&bytes, "bản ghi") {
+                    Ok(clip) => VoiceLoad::Ready(clip.samples),
+                    Err(e) => VoiceLoad::Failed {
+                        message: e.to_string(),
+                        cached: None,
+                    },
+                },
+                Err(e) => VoiceLoad::Failed {
+                    message: format!("không đọc được file ({e})"),
+                    cached: None,
+                },
+            };
+            let _ = tx.send(load);
+        });
+        voice_ui().pending = Some(PendingVoice {
+            target,
+            rx,
+            fallback: None,
+        });
+    }
+
+    /// Delete the pending record preview and its temporary file.
+    pub(super) fn discard_voice_preview(&mut self) {
+        let preview = {
+            let mut ui = voice_ui();
+            if ui
+                .active
+                .as_ref()
+                .is_some_and(|a| a.target == VoiceTarget::Preview)
+            {
+                ui.active = None;
+            }
+            if ui
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.target == VoiceTarget::Preview)
+            {
+                ui.pending = None;
+            }
+            ui.preview.take()
+        };
+        if let Some(p) = preview {
+            p.record.cleanup();
+            self.show_toast("Đã xoá bản ghi âm");
+        }
+    }
+
+    /// Send the pending record preview through the existing `SendVoice` worker path.
+    pub(super) fn send_voice_preview(&mut self, thread_id: &str, is_group: bool) {
+        let preview = {
+            let mut ui = voice_ui();
+            if ui
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.thread_id != thread_id)
+            {
+                return;
+            }
+            if ui
+                .active
+                .as_ref()
+                .is_some_and(|a| a.target == VoiceTarget::Preview)
+            {
+                ui.active = None;
+            }
+            if ui
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.target == VoiceTarget::Preview)
+            {
+                ui.pending = None;
+            }
+            ui.preview.take()
+        };
+        let Some(preview) = preview else {
+            return;
+        };
+        let record = preview.record;
+        self.show_toast(format!(
+            "⏳ Đang gửi thoại ({}s)…",
+            record.duration_secs
+        ));
+        match WORKER_TX.get() {
+            Some(tx) => {
+                if tx
+                    .send(WorkerCmd::SendVoice {
+                        to_id: thread_id.to_string(),
+                        is_group,
+                        voice_path: record.path.clone(),
+                        voice_dir: record.dir.clone(),
+                        mime: record.mime.clone(),
+                        duration_secs: record.duration_secs,
+                    })
+                    .is_err()
+                {
+                    record.cleanup();
+                    self.show_toast("Không gửi được thoại: kênh worker đã đóng");
+                }
+            }
+            None => {
+                record.cleanup();
+                self.show_toast("Không gửi được thoại: worker chưa sẵn sàng");
+            }
+        }
+    }
+}
+
+/// Download (or reuse the cached copy of) a voice attachment and decode it to 16 kHz PCM.
+/// Runs on a background thread; on decode failure the cached path is returned so the
+/// caller can still open the file in the OS player.
+fn load_voice_samples(
+    url: &str,
+    file_name: &str,
+    msg_id: &str,
+) -> Result<Vec<f32>, (String, Option<std::path::PathBuf>)> {
+    let cache_path = voice_cache_path(file_name, msg_id, url);
+    let cached_bytes = std::fs::read(&cache_path).ok().filter(|b| !b.is_empty());
+    let bytes = match cached_bytes {
+        Some(b) => b,
+        None => {
+            let Some(b) = fetch_voice_bytes(url) else {
+                return Err(("không tải được tin nhắn thoại".to_string(), None));
+            };
+            if b.len() > 16 * 1024 * 1024 {
+                return Err(("file thoại quá lớn".to_string(), None));
+            }
+            let _ = std::fs::write(&cache_path, &b);
+            b
+        }
+    };
+    crate::audio::decode_voice_bytes(&bytes, file_name)
+        .map(|clip| clip.samples)
+        .map_err(|e| {
+            let cached = cache_path.exists().then_some(cache_path);
+            (e.to_string(), cached)
+        })
+}
+
+/// Fetch an attachment URL into memory on the calling (background) thread.
+fn fetch_voice_bytes(url: &str) -> Option<Vec<u8>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(25))
+            .build()
+            .ok()?;
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.bytes().await.ok().map(|b| b.to_vec())
+    })
+}
+
+/// Cache path for a downloaded voice attachment, under the per-account Voices folder.
+fn voice_cache_path(file_name: &str, msg_id: &str, url: &str) -> std::path::PathBuf {
+    let clean = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
+    let uin = crate::account_manager::active_uin();
+    let mut path = crate::storage_manager::ensure_media_category_dir(
+        &uin,
+        crate::storage_manager::MediaCategory::Voices,
+    );
+    let safe_name = if clean.is_empty() {
+        format!("voice_{msg_id}.m4a")
+    } else {
+        format!("voice_{msg_id}_{clean}")
+    };
+    path.push(safe_name);
+    path
+}
+
+/// Download a voice/audio attachment to the Voices folder and open it with the
+/// default player (fallback when in-app decoding is unavailable).
+fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str) {
+    let Some(bytes) = fetch_voice_bytes(url) else {
+        return;
+    };
+    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        return;
+    }
+    let path = voice_cache_path(file_name, msg_id, url);
+    if std::fs::write(&path, &bytes).is_err() {
+        return;
+    }
+    let _ = crate::gui::messages::open_external_url(&path.to_string_lossy());
+}
+
+#[cfg(test)]
+mod voice_ui_tests {
+    use super::*;
+
+    #[test]
+    fn speed_labels_cover_the_cycle() {
+        assert_eq!(voice_speed_label(100), "1x");
+        assert_eq!(voice_speed_label(150), "1.5x");
+        assert_eq!(voice_speed_label(200), "2x");
+        assert_eq!(voice_speed_label(175), "1x");
+    }
+
+    #[test]
+    fn idle_bubble_has_no_playback_view() {
+        assert!(voice_bubble_view("voice-test-idle").is_none());
+        voice_seek("voice-test-idle", 0.5);
+        assert_eq!(voice_cycle_speed("voice-test-idle"), 100);
     }
 }

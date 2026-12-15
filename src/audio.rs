@@ -8,7 +8,7 @@
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -647,4 +647,405 @@ pub fn run_loopback(seconds: u64) -> Result<()> {
     std::thread::sleep(std::time::Duration::from_secs(seconds));
     drop(session);
     Ok(())
+}
+
+/// Hard cap for one voice message (5 minutes): the GUI auto-finishes the
+/// recording into its preview bar at this point.
+pub const VOICE_MAX_RECORD_SECS: u64 = 300;
+
+/// Decoded voice clip: mono PCM at [`VOICE_TARGET_RATE`], f32 in `[-1, 1]`.
+pub struct VoiceClip {
+    /// Mono 16 kHz samples, capped at [`VOICE_MAX_SAMPLES`].
+    pub samples: Vec<f32>,
+}
+
+impl VoiceClip {
+    /// Clip length in seconds.
+    pub fn duration_secs(&self) -> f64 {
+        self.samples.len() as f64 / VOICE_TARGET_RATE as f64
+    }
+}
+
+/// Decode compressed voice bytes (AAC/M4A/MP3/OGG…) into a [`VoiceClip`].
+///
+/// ffmpeg (already the AAC encoder's runtime dependency) decodes when it is
+/// installed; MP3 falls back to the pure-Rust `rusty_mp3` decoder. Callers on
+/// the GUI side must run this on a background thread.
+///
+/// # Errors
+/// Empty input, or neither decoder produced any samples.
+pub fn decode_voice_bytes(bytes: &[u8], file_name: &str) -> Result<VoiceClip> {
+    if bytes.is_empty() {
+        anyhow::bail!("File thoại rỗng");
+    }
+    let ffmpeg_samples = decode_ffmpeg(bytes).unwrap_or_default();
+    if !ffmpeg_samples.is_empty() {
+        return Ok(VoiceClip {
+            samples: ffmpeg_samples,
+        });
+    }
+    let samples = decode_mp3_pure(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "Không giải mã được \"{file_name}\" trong app (định dạng này cần ffmpeg)"
+        )
+    })?;
+    Ok(VoiceClip { samples })
+}
+
+/// Decode compressed audio with the ffmpeg CLI (stdin -> f32le 16 kHz mono stdout).
+///
+/// The payload is written from a second thread so ffmpeg can never deadlock on
+/// a full stdin pipe while its stdout pipe is full, and `-t` bounds the output
+/// to [`VOICE_MAX_SAMPLES`] even for a hostile file.
+fn decode_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>> {
+    use std::io::{Read, Write};
+    let max_secs = ((VOICE_MAX_SAMPLES / VOICE_TARGET_RATE as usize) as u32).to_string();
+    let mut child = std::process::Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-t",
+            max_secs.as_str(),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("ffmpeg: {e}"))?;
+    let payload = bytes.to_vec();
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        })
+    });
+    let mut raw = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut raw);
+    }
+    let status = child.wait();
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        anyhow::bail!("ffmpeg không giải mã được");
+    }
+    Ok(pcm_bytes_to_samples(&raw))
+}
+
+/// Convert little-endian f32le bytes to samples, capped at [`VOICE_MAX_SAMPLES`].
+fn pcm_bytes_to_samples(raw: &[u8]) -> Vec<f32> {
+    let mut out: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    out.truncate(VOICE_MAX_SAMPLES);
+    out
+}
+
+/// Decode MP3 bytes with the pure-Rust decoder, downmixing and resampling to 16 kHz mono.
+fn decode_mp3_pure(bytes: &[u8]) -> Result<Vec<f32>> {
+    let mut decoder = rusty_mp3::Mp3Decoder::new();
+    decoder.push(bytes);
+    decoder.flush();
+    let mut resamp: Option<RecResampler> = None;
+    let mut out = Vec::new();
+    while let Ok(frame) = decoder.next_frame() {
+        let rs = resamp.get_or_insert_with(|| RecResampler::new(frame.sample_rate));
+        let ch = frame.channels.max(1) as usize;
+        let mono: Vec<f32> = frame
+            .samples
+            .chunks(ch)
+            .map(|f| f.iter().sum::<f32>() / ch as f32)
+            .collect();
+        out.extend(rs.push_frames(&mono));
+        if out.len() >= VOICE_MAX_SAMPLES {
+            break;
+        }
+    }
+    if let Some(mut rs) = resamp {
+        out.extend(rs.flush());
+    }
+    out.truncate(VOICE_MAX_SAMPLES);
+    if out.is_empty() {
+        anyhow::bail!("MP3 không có mẫu âm thanh");
+    }
+    Ok(out)
+}
+
+/// Shared state of one playing voice clip: written by the cpal output callback,
+/// read by the GUI. Every field is atomic because the two run on different threads.
+pub struct VoicePlayback {
+    samples: Arc<Vec<f32>>,
+    /// Playback position in source samples, stored as f64 bits (atomics have no f64).
+    position: AtomicU64,
+    playing: AtomicBool,
+    /// Playback speed in percent (100 = 1x, 150 = 1.5x, 200 = 2x).
+    speed_x100: AtomicU32,
+    error: Mutex<Option<String>>,
+}
+
+impl VoicePlayback {
+    fn new(samples: Vec<f32>) -> Self {
+        Self {
+            samples: Arc::new(samples),
+            position: AtomicU64::new(0.0f64.to_bits()),
+            playing: AtomicBool::new(true),
+            speed_x100: AtomicU32::new(100),
+            error: Mutex::new(None),
+        }
+    }
+
+    /// Total clip length in seconds.
+    pub fn duration_secs(&self) -> f64 {
+        self.samples.len() as f64 / VOICE_TARGET_RATE as f64
+    }
+
+    /// Current media position in seconds.
+    pub fn position_secs(&self) -> f64 {
+        f64::from_bits(self.position.load(Ordering::Relaxed)) / VOICE_TARGET_RATE as f64
+    }
+
+    /// Whether the output callback is currently consuming samples.
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Pause/resume; pressing play after the end restarts from the beginning.
+    pub fn set_playing(&self, playing: bool) {
+        if playing && self.position_secs() >= self.duration_secs() - 0.01 {
+            self.position.store(0.0f64.to_bits(), Ordering::Relaxed);
+        }
+        self.playing.store(playing, Ordering::Relaxed);
+    }
+
+    /// Flip pause/play and return the new playing flag.
+    pub fn toggle(&self) -> bool {
+        let next = !self.is_playing();
+        self.set_playing(next);
+        next
+    }
+
+    /// Jump to `secs`, clamped into the clip.
+    pub fn seek_secs(&self, secs: f64) {
+        let clamped = secs.clamp(0.0, self.duration_secs());
+        self.position.store(
+            (clamped * VOICE_TARGET_RATE as f64).to_bits(),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Current speed in percent (100/150/200).
+    pub fn speed_x100(&self) -> u32 {
+        self.speed_x100.load(Ordering::Relaxed)
+    }
+
+    /// Cycle 1x -> 1.5x -> 2x -> 1x and return the new percent.
+    pub fn cycle_speed(&self) -> u32 {
+        let next = match self.speed_x100() {
+            150 => 200,
+            200 => 100,
+            _ => 150,
+        };
+        self.speed_x100.store(next, Ordering::Relaxed);
+        next
+    }
+
+    /// Take a pending device error, if any.
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+/// Handle to the thread that owns the cpal output stream of one clip.
+/// Dropping it stops playback and joins that thread.
+pub struct VoiceOutput {
+    playback: Arc<VoicePlayback>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl VoiceOutput {
+    /// Play `clip` on the default output device.
+    ///
+    /// The cpal stream is created and owned by a dedicated thread because
+    /// `cpal::Stream` is `!Send`; the GUI only shares atomics with it.
+    pub fn start(clip: VoiceClip) -> Self {
+        let playback = Arc::new(VoicePlayback::new(clip.samples));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pb = playback.clone();
+        let st = stop.clone();
+        let thread = thread::spawn(move || {
+            if let Err(e) = run_voice_output(pb.clone(), st) {
+                if let Ok(mut g) = pb.error.lock() {
+                    *g = Some(e.to_string());
+                }
+            }
+        });
+        Self {
+            playback,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Shared playback state (position, pause, speed) for the GUI.
+    pub fn playback(&self) -> &Arc<VoicePlayback> {
+        &self.playback
+    }
+}
+
+impl Drop for VoiceOutput {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Open the default output device and keep the cpal stream alive until `stop`.
+fn run_voice_output(playback: Arc<VoicePlayback>, stop: Arc<AtomicBool>) -> Result<()> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy loa trên máy"))?;
+    let cfg = device.default_output_config()?;
+    let sample_format = cfg.sample_format();
+    let config: cpal::StreamConfig = cfg.into();
+    let channels = config.channels as usize;
+    let out_rate = config.sample_rate.0;
+    let mk_err = |pb: Arc<VoicePlayback>| {
+        move |e: cpal::StreamError| {
+            if let Ok(mut g) = pb.error.lock() {
+                *g = Some(format!("Lỗi loa: {e}"));
+            }
+        }
+    };
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => {
+            let pb = playback.clone();
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| fill_output(data, channels, out_rate, &pb),
+                mk_err(playback.clone()),
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            let pb = playback.clone();
+            device.build_output_stream(
+                &config,
+                move |data: &mut [i16], _| fill_output(data, channels, out_rate, &pb),
+                mk_err(playback.clone()),
+                None,
+            )?
+        }
+        cpal::SampleFormat::U16 => {
+            let pb = playback.clone();
+            device.build_output_stream(
+                &config,
+                move |data: &mut [u16], _| fill_output(data, channels, out_rate, &pb),
+                mk_err(playback.clone()),
+                None,
+            )?
+        }
+        fmt => anyhow::bail!("Định dạng âm thanh loa không hỗ trợ ({fmt:?})"),
+    };
+    stream.play()?;
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(stream);
+    Ok(())
+}
+
+/// Resample the mono clip into the interleaved device buffer at the current
+/// position and speed; silence while paused. Only this callback advances the
+/// shared position, so the GUI never touches the audio data.
+fn fill_output<S>(data: &mut [S], channels: usize, out_rate: u32, playback: &VoicePlayback)
+where
+    S: cpal::Sample + cpal::FromSample<f32>,
+{
+    let ch = channels.max(1);
+    let speed = playback.speed_x100.load(Ordering::Relaxed) as f64 / 100.0;
+    let step = (VOICE_TARGET_RATE as f64 / out_rate.max(1) as f64) * speed;
+    let samples = &playback.samples;
+    let len = samples.len();
+    if len == 0 || !playback.playing.load(Ordering::Relaxed) {
+        for s in data.iter_mut() {
+            *s = S::from_sample(0.0f32);
+        }
+        return;
+    }
+    let mut pos = f64::from_bits(playback.position.load(Ordering::Relaxed));
+    for frame in data.chunks_mut(ch) {
+        let v = if pos >= len as f64 {
+            0.0
+        } else {
+            let i = pos as usize;
+            if i + 1 < len {
+                let frac = (pos - i as f64) as f32;
+                samples[i] + (samples[i + 1] - samples[i]) * frac
+            } else {
+                samples[i]
+            }
+        };
+        let v = v.clamp(-1.0, 1.0);
+        for s in frame.iter_mut() {
+            *s = S::from_sample(v);
+        }
+        pos += step;
+    }
+    if pos >= len as f64 {
+        playback.playing.store(false, Ordering::Relaxed);
+        pos = len as f64;
+    }
+    playback.position.store(pos.to_bits(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+
+    #[test]
+    fn pure_mp3_decode_round_trips_encoded_voice() {
+        let pcm: Vec<f32> = (0..16_000)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.3)
+            .collect();
+        let mp3 = encode_mono_mp3_16k(&pcm).expect("encode MP3");
+        let decoded = decode_mp3_pure(&mp3).expect("decode MP3");
+        assert!(
+            decoded.len() >= 12_000,
+            "decoded too few samples: {}",
+            decoded.len()
+        );
+    }
+
+    #[test]
+    fn playback_position_seek_and_speed_are_clamped() {
+        let pb = VoicePlayback::new(vec![0.0; 16_000]);
+        assert!((pb.duration_secs() - 1.0).abs() < 1e-6);
+        assert_eq!(pb.speed_x100(), 100);
+        assert_eq!(pb.cycle_speed(), 150);
+        assert_eq!(pb.cycle_speed(), 200);
+        assert_eq!(pb.cycle_speed(), 100);
+        pb.seek_secs(99.0);
+        assert!((pb.position_secs() - 1.0).abs() < 1e-6);
+        pb.seek_secs(-3.0);
+        assert_eq!(pb.position_secs(), 0.0);
+    }
+
+    #[test]
+    fn decode_rejects_empty_payload() {
+        assert!(decode_voice_bytes(&[], "x.mp3").is_err());
+    }
 }
