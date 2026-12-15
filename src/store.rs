@@ -178,7 +178,144 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
+
+/// What a durable outbox row represents: an outgoing text, an attachment batch, or a seen receipt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingSendKind {
+    #[default]
+    Text,
+    Media,
+    Seen,
+}
+
+impl PendingSendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Media => "media",
+            Self::Seen => "seen",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "media" => Self::Media,
+            "seen" => Self::Seen,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// Lifecycle of a durable outbox row. Success is terminal and deletes the row, so it has no state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingSendState {
+    /// Queued, not yet handed to the network.
+    #[default]
+    Pending,
+    /// Handed to the network; a crash here recovers as `Failed`, never silently dropped.
+    Sending,
+    /// The attempt failed; the row keeps its error and waits for a retry.
+    Failed,
+}
+
+impl PendingSendState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sending => "sending",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "sending" => Self::Sending,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// One durable send/seen outbox row: written before the attempt, kept until a terminal outcome.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingSend {
+    pub id: i64,
+    pub thread_id: String,
+    pub kind: PendingSendKind,
+    /// Message text, or the caption of an attachment batch.
+    pub text: String,
+    /// Existing media reference (local file path), never raw bytes.
+    pub attachment_ref: String,
+    pub cli_msg_id: String,
+    /// Server id of the sent message once known.
+    pub msg_id: String,
+    /// Coalesced last-seen message id for `Seen` rows.
+    pub last_msg_id: String,
+    pub state: PendingSendState,
+    pub error: String,
+    pub is_group: bool,
+}
+
+/// Coalesce two seen marks for one thread, keeping the greatest message id.
+///
+/// Zalo message ids are decimal strings and compare numerically. When either side is not
+/// numeric the newer mark wins: an opaque id cannot be ordered, and keeping the older one
+/// could acknowledge less than the user has already read.
+pub(crate) fn coalesce_seen_mark(current: Option<&str>, incoming: &str) -> String {
+    let current = current.unwrap_or("");
+    if incoming.is_empty() {
+        return current.to_string();
+    }
+    if current.is_empty() {
+        return incoming.to_string();
+    }
+    match (current.parse::<u128>(), incoming.parse::<u128>()) {
+        (Ok(seen), Ok(next)) => {
+            if next >= seen {
+                incoming.to_string()
+            } else {
+                current.to_string()
+            }
+        }
+        _ => incoming.to_string(),
+    }
+}
+
+/// True when a stored seen mark is already covered by an acknowledgement of `acked`.
+pub(crate) fn seen_mark_at_most(stored: &str, acked: &str) -> bool {
+    if stored.is_empty() || stored == acked {
+        return true;
+    }
+    match (stored.parse::<u128>(), acked.parse::<u128>()) {
+        (Ok(seen), Ok(next)) => seen <= next,
+        _ => false,
+    }
+}
+
+/// Seen receipts may enter the outbox only while the privacy blocker allows them.
+pub(crate) fn seen_queue_allowed(block_seen: bool) -> bool {
+    !block_seen
+}
+
+fn pending_send_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingSend> {
+    Ok(PendingSend {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        kind: PendingSendKind::parse(&row.get::<_, String>(2)?),
+        text: row.get(3)?,
+        attachment_ref: row.get(4)?,
+        cli_msg_id: row.get(5)?,
+        msg_id: row.get(6)?,
+        last_msg_id: row.get(7)?,
+        state: PendingSendState::parse(&row.get::<_, String>(8)?),
+        error: row.get(9)?,
+        is_group: row.get::<_, i64>(10)? != 0,
+    })
+}
+
+const PENDING_SEND_COLUMNS: &str =
+    "id, thread_id, kind, text, attachment_ref, cli_msg_id, msg_id, last_msg_id, state, error, is_group";
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -743,6 +880,7 @@ impl MessageStore {
         Self::ensure_draft_reminder_schema(conn)?;
         Self::ensure_edit_history_schema(conn)?;
         Self::ensure_script_schema(conn)?;
+        Self::ensure_pending_send_schema(conn)?;
         if user_ver < SCHEMA_VERSION {
             Self::migrate_backup_schema(conn)?;
         }
@@ -830,6 +968,12 @@ impl MessageStore {
                     "CREATE INDEX IF NOT EXISTS idx_messages_thread_cli ON messages(thread_id, cli_msg_id) WHERE cli_msg_id != '';",
                 )?;
                 Self::heal_v8_duplicates_and_senders(conn)?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            if version < 9 {
+                Self::ensure_pending_send_schema(conn)?;
+            }
+            if version < SCHEMA_VERSION {
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             Ok(())
@@ -1466,6 +1610,260 @@ impl MessageStore {
         Ok(())
     }
 
+
+    /// Tạo bảng outbox gửi/đã-xem bền vững (user_version 9). Chạy an toàn nhiều lần:
+    /// chỉ `CREATE TABLE/INDEX IF NOT EXISTS`; row chỉ mất khi có kết quả cuối cùng.
+    fn ensure_pending_send_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_sends (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'text',
+                text TEXT NOT NULL DEFAULT '',
+                attachment_ref TEXT NOT NULL DEFAULT '',
+                cli_msg_id TEXT NOT NULL DEFAULT '',
+                msg_id TEXT NOT NULL DEFAULT '',
+                last_msg_id TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending',
+                error TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                created_ts INTEGER NOT NULL DEFAULT 0,
+                updated_ts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_cli
+                ON pending_sends(cli_msg_id) WHERE cli_msg_id <> '';
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_seen
+                ON pending_sends(thread_id) WHERE kind = 'seen';",
+        )?;
+        Ok(())
+    }
+
+    /// Ghi (hoặc hồi sinh) 1 row outbox trước khi thử gửi. Cùng `cli_msg_id` → giữ id cũ,
+    /// đưa state về Pending và xoá lỗi cũ (retry dùng lại đúng id, không sinh id mới).
+    pub(crate) fn queue_pending_send(&mut self, row: &PendingSend) -> Result<i64> {
+        use rusqlite::OptionalExtension;
+        let now = crate::login::unix_now();
+        if !row.cli_msg_id.is_empty() {
+            let existing: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM pending_sends WHERE cli_msg_id = ?1",
+                    [&row.cli_msg_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                self.conn.execute(
+                    "UPDATE pending_sends SET thread_id = ?2, kind = ?3, text = ?4,
+                        attachment_ref = ?5, msg_id = '', last_msg_id = '', state = ?6,
+                        error = '', is_group = ?7, updated_ts = ?8 WHERE id = ?1",
+                    params![
+                        id,
+                        row.thread_id,
+                        row.kind.as_str(),
+                        row.text,
+                        row.attachment_ref,
+                        PendingSendState::Pending.as_str(),
+                        i64::from(row.is_group),
+                        now
+                    ],
+                )?;
+                return Ok(id);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref, cli_msg_id,
+                msg_id, last_msg_id, state, error, is_group, created_ts, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', '', ?6, '', ?7, ?8, ?8)",
+            params![
+                row.thread_id,
+                row.kind.as_str(),
+                row.text,
+                row.attachment_ref,
+                row.cli_msg_id,
+                PendingSendState::Pending.as_str(),
+                i64::from(row.is_group),
+                now
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Đánh dấu row đã chuyển sang gửi thật (in-flight).
+    pub(crate) fn mark_pending_send_sending(&mut self, cli_msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
+             WHERE cli_msg_id = ?1",
+            params![
+                cli_msg_id,
+                PendingSendState::Sending.as_str(),
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Ghi lỗi và giữ row lại cho retry (Failed không bao giờ tự mất).
+    pub(crate) fn mark_pending_send_failed(&mut self, cli_msg_id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET state = ?2, error = ?3, updated_ts = ?4
+             WHERE cli_msg_id = ?1",
+            params![
+                cli_msg_id,
+                PendingSendState::Failed.as_str(),
+                error,
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Kết quả cuối cùng (đã gửi/đã xem xong): xoá row.
+    pub(crate) fn clear_pending_send(&mut self, cli_msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_sends WHERE cli_msg_id = ?1",
+            [cli_msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Tin nhắn Failed cũ nhất cùng thread + text: đích retry để giữ nguyên cli_msg_id.
+    pub(crate) fn find_failed_pending_send(
+        &self,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<Option<PendingSend>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
+                     WHERE thread_id = ?1 AND text = ?2 AND kind = 'text' AND state = 'failed'
+                     ORDER BY id ASC LIMIT 1"
+                ),
+                params![thread_id, text],
+                pending_send_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Sau crash: row kẹt ở Sending được đưa về Failed để người dùng thấy và retry,
+    /// không bao giờ bị gửi lại ngầm. Trả số row đã đổi.
+    pub(crate) fn recover_pending_sends(&mut self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE pending_sends SET state = ?1, error = ?2, updated_ts = ?3
+             WHERE state = 'sending'",
+            params![
+                PendingSendState::Failed.as_str(),
+                "Ứng dụng đã đóng khi đang gửi",
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    /// Gom 1 seen mark vào outbox: mỗi thread chỉ giữ last_msg_id lớn nhất. Trả giá trị đã gom.
+    pub(crate) fn queue_seen_mark(
+        &mut self,
+        thread_id: &str,
+        is_group: bool,
+        last_msg_id: &str,
+    ) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        let tx = self.conn.transaction()?;
+        let now = crate::login::unix_now();
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, last_msg_id FROM pending_sends WHERE kind = 'seen' AND thread_id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let coalesced = match existing {
+            Some((id, current)) => {
+                let coalesced = coalesce_seen_mark(Some(&current), last_msg_id);
+                tx.execute(
+                    "UPDATE pending_sends SET last_msg_id = ?2, state = ?3, error = '',
+                        is_group = ?4, updated_ts = ?5 WHERE id = ?1",
+                    params![
+                        id,
+                        coalesced,
+                        PendingSendState::Pending.as_str(),
+                        i64::from(is_group),
+                        now
+                    ],
+                )?;
+                coalesced
+            }
+            None => {
+                let coalesced = coalesce_seen_mark(None, last_msg_id);
+                tx.execute(
+                    "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref,
+                        cli_msg_id, msg_id, last_msg_id, state, error, is_group,
+                        created_ts, updated_ts)
+                     VALUES (?1, 'seen', '', '', '', '', ?2, ?3, '', ?4, ?5, ?5)",
+                    params![
+                        thread_id,
+                        coalesced,
+                        PendingSendState::Pending.as_str(),
+                        i64::from(is_group),
+                        now
+                    ],
+                )?;
+                coalesced
+            }
+        };
+        tx.commit()?;
+        Ok(coalesced)
+    }
+
+    /// Các seen mark đang chờ gửi (1 row/thread, đã gom).
+    pub(crate) fn pending_seen_marks(&self) -> Result<Vec<PendingSend>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends WHERE kind = 'seen' ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map([], pending_send_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Ack 1 seen mark: chỉ xoá khi row đã gom không vượt quá mốc vừa gửi thành công
+    /// (mark mới hơn đến trong lúc gửi phải còn lại). Trả true khi đã xoá.
+    pub(crate) fn ack_seen_mark(&mut self, thread_id: &str, acked_msg_id: &str) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let tx = self.conn.transaction()?;
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, last_msg_id FROM pending_sends WHERE kind = 'seen' AND thread_id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let cleared = match existing {
+            Some((id, stored)) if seen_mark_at_most(&stored, acked_msg_id) => {
+                tx.execute("DELETE FROM pending_sends WHERE id = ?1", [id])?;
+                true
+            }
+            _ => false,
+        };
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    /// Ghi lỗi cho seen mark nhưng giữ nguyên last_msg_id để lần gom sau lấy max mới.
+    pub(crate) fn mark_seen_failed(&mut self, thread_id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET state = ?2, error = ?3, updated_ts = ?4
+             WHERE kind = 'seen' AND thread_id = ?1",
+            params![
+                thread_id,
+                PendingSendState::Failed.as_str(),
+                error,
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
 
     /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms.
     pub fn save_message_edit(
@@ -5655,5 +6053,204 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    fn temp_db_path(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("ctdozlite-pending-sends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{tag}.db")).to_string_lossy().to_string()
+    }
+
+    fn remove_db(path: &str) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    fn pending_row(store: &MessageStore, cli: &str) -> Option<PendingSend> {
+        use rusqlite::OptionalExtension;
+        store
+            .conn
+            .query_row(
+                &format!("SELECT {PENDING_SEND_COLUMNS} FROM pending_sends WHERE cli_msg_id = ?1"),
+                [cli],
+                pending_send_from_row,
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn pending_send_roundtrip_survives_reopen() {
+        let path = temp_db_path("roundtrip");
+        remove_db(&path);
+        {
+            let mut store = MessageStore::open(&path).unwrap();
+            let row = PendingSend {
+                thread_id: "u1".into(),
+                kind: PendingSendKind::Text,
+                text: "xin chào".into(),
+                cli_msg_id: "777".into(),
+                ..Default::default()
+            };
+            let id = store.queue_pending_send(&row).unwrap();
+            assert!(id > 0);
+            store.mark_pending_send_sending("777").unwrap();
+        }
+        {
+            let store = MessageStore::open(&path).unwrap();
+            let row = pending_row(&store, "777").expect("row survives reopen");
+            assert_eq!(row.thread_id, "u1");
+            assert_eq!(row.kind, PendingSendKind::Text);
+            assert_eq!(row.text, "xin chào");
+            assert_eq!(row.state, PendingSendState::Sending);
+            assert_eq!(row.error, "");
+        }
+        remove_db(&path);
+    }
+
+    #[test]
+    fn pending_send_state_transitions_persist_error_and_clear() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "g1".into(),
+            kind: PendingSendKind::Text,
+            text: "a".into(),
+            cli_msg_id: "42".into(),
+            is_group: true,
+            ..Default::default()
+        };
+        store.queue_pending_send(&row).unwrap();
+        assert_eq!(
+            pending_row(&store, "42").unwrap().state,
+            PendingSendState::Pending
+        );
+        store.mark_pending_send_sending("42").unwrap();
+        store.mark_pending_send_failed("42", "mất mạng").unwrap();
+        let failed = pending_row(&store, "42").unwrap();
+        assert_eq!(failed.state, PendingSendState::Failed);
+        assert_eq!(failed.error, "mất mạng");
+        assert!(failed.is_group);
+        let revived = store.queue_pending_send(&row).unwrap();
+        assert_eq!(revived, failed.id, "retry revives the same row/id");
+        let revived_row = pending_row(&store, "42").unwrap();
+        assert_eq!(revived_row.state, PendingSendState::Pending);
+        assert_eq!(revived_row.error, "");
+        store.clear_pending_send("42").unwrap();
+        assert!(pending_row(&store, "42").is_none());
+    }
+
+    #[test]
+    fn failed_pending_send_is_found_for_retry_and_recovered_after_crash() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "u2".into(),
+            kind: PendingSendKind::Text,
+            text: "trùng nội dung".into(),
+            cli_msg_id: "900".into(),
+            ..Default::default()
+        };
+        store.queue_pending_send(&row).unwrap();
+        store.mark_pending_send_sending("900").unwrap();
+        assert_eq!(store.recover_pending_sends().unwrap(), 1);
+        let recovered = pending_row(&store, "900").unwrap();
+        assert_eq!(recovered.state, PendingSendState::Failed);
+        assert!(!recovered.error.is_empty());
+        let target = store
+            .find_failed_pending_send("u2", "trùng nội dung")
+            .unwrap()
+            .expect("failed row is the retry target");
+        assert_eq!(target.cli_msg_id, "900");
+        assert!(store
+            .find_failed_pending_send("u2", "khác")
+            .unwrap()
+            .is_none());
+        assert_eq!(store.recover_pending_sends().unwrap(), 0);
+    }
+
+    #[test]
+    fn pending_sends_schema_migrates_from_user_version_8() {
+        let path = temp_db_path("migrate8");
+        remove_db(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 8).unwrap();
+        }
+        let store = MessageStore::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let table: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_sends')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(table);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn seen_coalescing_keeps_max_per_thread_and_threads_stay_independent() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        assert_eq!(store.queue_seen_mark("u1", false, "100").unwrap(), "100");
+        assert_eq!(store.queue_seen_mark("u1", false, "300").unwrap(), "300");
+        assert_eq!(store.queue_seen_mark("u1", false, "200").unwrap(), "300");
+        assert_eq!(store.queue_seen_mark("g1", true, "50").unwrap(), "50");
+        let marks = store.pending_seen_marks().unwrap();
+        assert_eq!(marks.len(), 2);
+        let u1 = marks.iter().find(|m| m.thread_id == "u1").unwrap();
+        assert_eq!(u1.last_msg_id, "300");
+        assert_eq!(u1.kind, PendingSendKind::Seen);
+        let g1 = marks.iter().find(|m| m.thread_id == "g1").unwrap();
+        assert_eq!(g1.last_msg_id, "50");
+        assert!(g1.is_group);
+    }
+
+    #[test]
+    fn seen_ack_clears_only_the_acked_thread_and_max() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store.queue_seen_mark("u1", false, "100").unwrap();
+        store.queue_seen_mark("g1", true, "50").unwrap();
+        assert!(!store.ack_seen_mark("u1", "90").unwrap());
+        assert_eq!(store.pending_seen_marks().unwrap().len(), 2);
+        store.queue_seen_mark("u1", false, "400").unwrap();
+        assert!(!store.ack_seen_mark("u1", "100").unwrap());
+        assert!(store.ack_seen_mark("u1", "400").unwrap());
+        let marks = store.pending_seen_marks().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].thread_id, "g1");
+        assert!(store.ack_seen_mark("g1", "50").unwrap());
+        assert!(store.pending_seen_marks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn seen_coalescing_is_pure_and_orders_numeric_ids() {
+        assert_eq!(coalesce_seen_mark(None, "5"), "5");
+        assert_eq!(coalesce_seen_mark(Some("5"), "9"), "9");
+        assert_eq!(coalesce_seen_mark(Some("9"), "5"), "9");
+        assert_eq!(coalesce_seen_mark(Some("9"), ""), "9");
+        assert_eq!(coalesce_seen_mark(Some("zzz"), "aaa"), "aaa");
+        assert_eq!(coalesce_seen_mark(None, ""), "");
+        assert!(seen_mark_at_most("5", "5"));
+        assert!(seen_mark_at_most("5", "9"));
+        assert!(!seen_mark_at_most("9", "5"));
+        assert!(seen_mark_at_most("", "9"));
+        assert!(!seen_mark_at_most("zzz", "aaa"));
+    }
+
+    #[test]
+    fn blocked_seen_queues_nothing() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let blocked = true;
+        if seen_queue_allowed(blocked) {
+            store.queue_seen_mark("u1", false, "100").unwrap();
+        }
+        assert!(store.pending_seen_marks().unwrap().is_empty());
+        assert!(seen_queue_allowed(false));
     }
 }
