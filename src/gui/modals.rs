@@ -1,4 +1,5 @@
 use super::*;
+use super::messages::AnnotateOp;
 
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     if pal.is_dark {
@@ -13502,6 +13503,16 @@ impl ZaloGuiApp {
         }
     }
 
+    pub(super) fn render_annotate_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        while let Some(item) = super::messages::take_screenshot_inbox() {
+            match item {
+                super::messages::ScreenshotInbox::Notice(msg) => self.show_toast(msg),
+                super::messages::ScreenshotInbox::Snip(rgba) => open_annotate_state(ctx, rgba),
+            }
+        }
+        render_annotate_card(ctx, pal);
+    }
+
     pub(super) fn render_map_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let Some(mut viewer) = self.map_viewer.clone() else {
             return;
@@ -16219,6 +16230,351 @@ impl ZaloGuiApp {
                     self.show_toast("Đã sao chép gói tin Command 50001 vào clipboard");
                 }
             });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnnotateTool {
+    Pen,
+    Rect,
+    Line,
+    Arrow,
+    Blur,
+}
+
+struct AnnotateState {
+    base: image::RgbaImage,
+    texture: egui::TextureHandle,
+    tool: AnnotateTool,
+    color: Color32,
+    width: f32,
+    ops: Vec<AnnotateOp>,
+    draft: Option<AnnotateOp>,
+}
+
+thread_local! {
+    static ANNOTATE_STATE: std::cell::RefCell<Option<AnnotateState>> =
+        std::cell::RefCell::new(None);
+}
+
+/// True while the screenshot annotate modal is open (used to block chat interactions).
+pub(super) fn annotate_modal_open() -> bool {
+    ANNOTATE_STATE.with(|slot| slot.borrow().is_some())
+}
+
+fn open_annotate_state(ctx: &egui::Context, rgba: image::RgbaImage) {
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let texture = ctx.load_texture("screenshot_annotate", color, egui::TextureOptions::LINEAR);
+    ANNOTATE_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(AnnotateState {
+            base: rgba,
+            texture,
+            tool: AnnotateTool::Pen,
+            color: Color32::from_rgb(239, 68, 68),
+            width: 4.0,
+            ops: Vec::new(),
+            draft: None,
+        });
+    });
+}
+
+fn annotate_color(rgba: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+fn paint_annotate_op(painter: &egui::Painter, rect: Rect, scale: f32, op: &AnnotateOp) {
+    let map = |p: [f32; 2]| Pos2::new(rect.min.x + p[0] * scale, rect.min.y + p[1] * scale);
+    match op {
+        AnnotateOp::Stroke {
+            points,
+            color,
+            width,
+        } => {
+            let stroke = Stroke::new((width * scale).max(1.0), annotate_color(*color));
+            for pair in points.windows(2) {
+                painter.line_segment([map(pair[0]), map(pair[1])], stroke);
+            }
+            if points.len() == 1 {
+                painter.circle_filled(map(points[0]), stroke.width * 0.5, stroke.color);
+            }
+        }
+        AnnotateOp::Rect {
+            from,
+            to,
+            color,
+            width,
+        } => {
+            painter.rect_stroke(
+                Rect::from_two_pos(map(*from), map(*to)),
+                Rounding::ZERO,
+                Stroke::new((width * scale).max(1.0), annotate_color(*color)),
+            );
+        }
+        AnnotateOp::Line {
+            from,
+            to,
+            color,
+            width,
+            arrow,
+        } => {
+            let stroke = Stroke::new((width * scale).max(1.0), annotate_color(*color));
+            painter.line_segment([map(*from), map(*to)], stroke);
+            if *arrow {
+                let a = map(*from);
+                let b = map(*to);
+                let dir = b - a;
+                let unit = dir / dir.length().max(1.0);
+                let head = (width * scale * 4.0).max(14.0);
+                for sign in [-1.0_f32, 1.0] {
+                    let (sin, cos) = (0.5 * sign).sin_cos();
+                    let h = Vec2::new(unit.x * cos - unit.y * sin, unit.x * sin + unit.y * cos);
+                    painter.line_segment([b, b - h * head], stroke);
+                }
+            }
+        }
+        AnnotateOp::Blur { from, to } => {
+            let r = Rect::from_two_pos(map(*from), map(*to));
+            painter.rect_filled(r, Rounding::ZERO, Color32::from_rgba_unmultiplied(90, 90, 90, 150));
+            painter.rect_stroke(r, Rounding::ZERO, Stroke::new(1.0_f32, Color32::WHITE));
+        }
+    }
+}
+
+fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
+    let Some(mut state) = ANNOTATE_STATE.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    let mut decision: Option<bool> = None;
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        decision = Some(false);
+    }
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("annotate_screenshot_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_dark { 165 } else { 105 }),
+            );
+        });
+
+    let card_w = (screen.width() - 64.0).clamp(420.0, 1080.0);
+    egui::Area::new(Id::new("annotate_screenshot_card"))
+        .order(egui::Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(pal.bg_elevated)
+                .rounding(Rounding::same(14.0))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .shadow(egui::epaint::Shadow {
+                    offset: Vec2::new(0.0, 8.0),
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if pal.is_dark { 120 } else { 40 }),
+                })
+                .inner_margin(Margin::symmetric(18.0, 14.0))
+                .show(ui, |ui| {
+                    let inner_w = card_w - 36.0;
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Chú thích ảnh chụp màn hình")
+                                .size(15.5)
+                                .color(pal.text_primary)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button("✕")
+                                .on_hover_text("Huỷ (Esc)")
+                                .clicked()
+                            {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (tool, label, hint) in [
+                            (AnnotateTool::Pen, "✏ Bút", "Vẽ nét tự do"),
+                            (AnnotateTool::Rect, "▭ Khung", "Khoanh vùng"),
+                            (AnnotateTool::Line, "╱ Đường", "Kẻ đường thẳng"),
+                            (AnnotateTool::Arrow, "➤ Mũi tên", "Chỉ mũi tên"),
+                            (AnnotateTool::Blur, "▦ Làm mờ", "Che thông tin nhạy cảm"),
+                        ] {
+                            if ui
+                                .selectable_label(state.tool == tool, label)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                state.tool = tool;
+                            }
+                        }
+                        ui.separator();
+                        for rgb in [
+                            (239u8, 68u8, 68u8),
+                            (250, 204, 21),
+                            (34, 197, 94),
+                            (59, 130, 246),
+                            (255, 255, 255),
+                            (17, 24, 39),
+                        ] {
+                            let color = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            ui.painter().circle_filled(rect.center(), 7.0, color);
+                            if state.color == color {
+                                ui.painter().circle_stroke(
+                                    rect.center(),
+                                    9.0,
+                                    Stroke::new(1.5_f32, pal.text_primary),
+                                );
+                            }
+                            if resp.clicked() {
+                                state.color = color;
+                            }
+                        }
+                        ui.separator();
+                        ui.add(
+                            egui::DragValue::new(&mut state.width)
+                                .range(1.0..=16.0)
+                                .speed(0.2)
+                                .prefix("Độ dày "),
+                        );
+                        if ui.button("↶ Hoàn tác").clicked() {
+                            state.ops.pop();
+                        }
+                        if ui.button("Xoá hết").clicked() {
+                            state.ops.clear();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let iw = state.base.width().max(1) as f32;
+                    let ih = state.base.height().max(1) as f32;
+                    let avail_h = (screen.height() - 330.0).max(160.0);
+                    let scale = (inner_w / iw).min(avail_h / ih).min(1.0);
+                    let disp = Vec2::new(iw * scale, ih * scale);
+                    ui.horizontal(|ui| {
+                        ui.add_space(((inner_w - disp.x) * 0.5).max(0.0));
+                        let (rect, resp) = ui.allocate_exact_size(disp, Sense::drag());
+                        let resp = resp.on_hover_cursor(CursorIcon::Crosshair);
+                        let painter = ui.painter_at(rect);
+                        painter.image(
+                            state.texture.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        for op in state.ops.iter().chain(state.draft.iter()) {
+                            paint_annotate_op(&painter, rect, scale, op);
+                        }
+                        let to_image = |p: Pos2| {
+                            [
+                                ((p.x - rect.min.x) / scale).clamp(0.0, iw),
+                                ((p.y - rect.min.y) / scale).clamp(0.0, ih),
+                            ]
+                        };
+                        if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let p = to_image(pos);
+                                let color = state.color.to_srgba_unmultiplied();
+                                let width = state.width / scale;
+                                state.draft = Some(match state.tool {
+                                    AnnotateTool::Pen => AnnotateOp::Stroke {
+                                        points: vec![p],
+                                        color,
+                                        width,
+                                    },
+                                    AnnotateTool::Rect => AnnotateOp::Rect {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                    },
+                                    AnnotateTool::Line => AnnotateOp::Line {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                        arrow: false,
+                                    },
+                                    AnnotateTool::Arrow => AnnotateOp::Line {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                        arrow: true,
+                                    },
+                                    AnnotateTool::Blur => AnnotateOp::Blur { from: p, to: p },
+                                });
+                            }
+                        }
+                        if resp.dragged() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let p = to_image(pos);
+                                if let Some(draft) = state.draft.as_mut() {
+                                    match draft {
+                                        AnnotateOp::Stroke { points, .. } => {
+                                            let last = points.last().copied().unwrap_or(p);
+                                            let (dx, dy) = (last[0] - p[0], last[1] - p[1]);
+                                            if dx * dx + dy * dy >= 1.0 {
+                                                points.push(p);
+                                            }
+                                        }
+                                        AnnotateOp::Rect { to, .. }
+                                        | AnnotateOp::Blur { to, .. }
+                                        | AnnotateOp::Line { to, .. } => *to = p,
+                                    }
+                                }
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            if let Some(draft) = state.draft.take() {
+                                state.ops.push(draft);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Kéo chuột trên ảnh để chú thích. Bấm Xác nhận để đính kèm ảnh đã chỉnh sửa, Huỷ để bỏ.",
+                        )
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Xác nhận").color(Color32::WHITE),
+                                    )
+                                    .fill(pal.primary),
+                                )
+                                .clicked()
+                            {
+                                decision = Some(true);
+                            }
+                            if ui.button("Huỷ").clicked() {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+                });
+        });
+
+    match decision {
+        Some(true) => super::messages::export_annotated_screenshot(state.base, state.ops),
+        Some(false) => {}
+        None => ANNOTATE_STATE.with(|slot| *slot.borrow_mut() = Some(state)),
     }
 }
 
