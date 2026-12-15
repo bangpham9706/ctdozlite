@@ -830,7 +830,7 @@ fn remember_call_overlay(ctx: &egui::Context, call: &ActiveCallOverlay) {
         connected: call.state_label == CALL_CONNECTED_LABEL,
         cam_enabled: call.cam_enabled,
     };
-    let _ = ctx.data_mut(|d| d.insert_temp(Id::new(("call_overlay_seen", call.call_id)), seen));
+    ctx.data_mut(|d| d.insert_temp(Id::new(("call_overlay_seen", call.call_id)), seen));
 }
 
 /// Reconcile a repeated invite for the call already on screen (voice → video

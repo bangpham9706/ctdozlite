@@ -511,6 +511,7 @@ pub use crate::media::{UploadBatchProgress, UploadFileProgress, UploadFileState}
 /// - the final `post_form` is bounded by the 35 s HTTP timeout in `session.rs`,
 /// - a video thumbnail calls `post_multipart`, bounded by
 ///   [`crate::session::Session::MULTIPART_UPLOAD_TIMEOUT_SECS`] (90 s).
+///
 /// Probe/thumbnail shell-outs have no own timeout, so add a 60 s margin:
 /// 90 + 35 + 90 + 60 = 275 s before treating an active batch as abandoned.
 const UPLOAD_PROGRESS_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(
@@ -1434,7 +1435,7 @@ mod tests {
     fn upload_gate_clears_stale_active_batch() {
         let _guard = UPLOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_file("reg_stale.bin", 10);
-        let batch = begin_upload_batch(&[path.clone()]);
+        let batch = begin_upload_batch(std::slice::from_ref(&path));
         let old_generation = batch.generation;
         assert!(is_upload_active());
         {
@@ -1448,7 +1449,7 @@ mod tests {
         assert!(upload_progress().is_none(), "stale active batch cleared");
 
         let next_path = temp_file("reg_stale_next.bin", 10);
-        let next_batch = begin_upload_batch(&[next_path.clone()]);
+        let next_batch = begin_upload_batch(std::slice::from_ref(&next_path));
         assert_ne!(old_generation, next_batch.generation);
         report_upload_chunk(old_generation, 0, progress(1, 2));
         finish_upload_file(old_generation, 0, UploadFileState::Sent);
@@ -1467,8 +1468,8 @@ mod tests {
         let _guard = UPLOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let first = temp_file("reg_old_gen.bin", 10);
         let second = temp_file("reg_new_gen.bin", 10);
-        let old_batch = begin_upload_batch(&[first.clone()]);
-        let new_batch = begin_upload_batch(&[second.clone()]);
+        let old_batch = begin_upload_batch(std::slice::from_ref(&first));
+        let new_batch = begin_upload_batch(std::slice::from_ref(&second));
         assert_ne!(old_batch.generation, new_batch.generation);
         report_upload_chunk(old_batch.generation, 0, progress(1, 2));
         finish_upload_file(old_batch.generation, 0, UploadFileState::Failed);

@@ -3986,7 +3986,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .get("data")
                                                 .unwrap_or(&ev.payload);
                                             let voip_now_ms =
-                                                (crate::login::unix_now() * 1000) as i64;
+                                                crate::login::unix_now() * 1000;
                                             for voip_ev in
                                                 crate::call::extract_voip_controls(data_node)
                                             {

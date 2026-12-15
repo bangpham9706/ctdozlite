@@ -1214,7 +1214,7 @@ impl MediaHandle {
 impl Drop for MediaHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let threads: Vec<JoinHandle<()>> = self.threads.drain(..).collect();
+        let threads = std::mem::take(&mut self.threads);
         if threads.is_empty() {
             return;
         }
@@ -2641,11 +2641,10 @@ fn build_video_rtcp_report(
     packets: u32,
     octets: u32,
     block: Option<[u8; 24]>,
-    remb_target: u32,
-    remb_bps: u32,
+    remb: Option<(u32, u32)>,
 ) -> Vec<u8> {
     let mut pkt = build_audio_rtcp_sr_sdes(vid_ssrc, ntp, rtp_ts, packets, octets, block);
-    if remb_target != 0 {
+    if let Some((remb_target, remb_bps)) = remb {
         pkt.extend_from_slice(&build_remb(vid_ssrc, remb_target, remb_bps));
     }
     pkt
@@ -4888,8 +4887,8 @@ fn run_media_loop(
                         vid_pkts_tx,
                         vid_octets_tx,
                         block,
-                        video_report_ssrc,
-                        VIDEO_REMB_BITRATE_BPS,
+                        (video_report_ssrc != 0)
+                            .then_some((video_report_ssrc, VIDEO_REMB_BITRATE_BPS)),
                     );
                     vsr_sent = vsr_sent.wrapping_add(1);
                     if block.is_some() {
@@ -4900,7 +4899,7 @@ fn run_media_loop(
                         }
                     }
                     if vsr_sent == 1
-                        || vsr_sent % VIDEO_SR_LOG_EVERY == 0
+                        || vsr_sent.is_multiple_of(VIDEO_SR_LOG_EVERY)
                         || video_report_ssrc != last_logged_vsr_target
                     {
                         last_logged_vsr_target = video_report_ssrc;
@@ -6336,7 +6335,15 @@ mod ingress_routing_tests {
     #[test]
     fn video_rtcp_keeps_the_audio_builder_and_appends_remb() {
         let block = video_report_block(&mut RxStats::new(90_000), 0x0102_0304, 0, 0);
-        let pkt = build_video_rtcp_report(0xAA, (1, 2), 3, 4, 5, block, 0x0102_0304, 750_000);
+        let pkt = build_video_rtcp_report(
+            0xAA,
+            (1, 2),
+            3,
+            4,
+            5,
+            block,
+            Some((0x0102_0304, 750_000)),
+        );
         assert_eq!(pkt[1], 200, "sender report first");
         assert_eq!(&pkt[4..8], &0xAAu32.to_be_bytes());
         let sdes = 28 + 24;
@@ -6359,6 +6366,6 @@ mod ingress_routing_tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         assert_eq!(rx.try_recv(), Ok(vec![1]));
         assert!(sender.offer(vec![3]), "room reappears once the loop drains");
-        assert!(CAM_AU_QUEUE_DEPTH >= 2);
+        const { assert!(CAM_AU_QUEUE_DEPTH >= 2) };
     }
 }
