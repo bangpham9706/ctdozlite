@@ -10976,12 +10976,14 @@ impl ZaloGuiApp {
         };
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.forward_msg = None;
+            self.forward_batch.clear();
             self.forward_selected_ids.clear();
             self.forward_note.clear();
             self.forward_filter.clear();
             self.forward_category = None;
             return;
         }
+        let batch_len = self.forward_batch.len();
 
         let is_photo_msg = fwd_msg.kind == crate::message_model::MessageKind::Photo
             || fwd_msg.text.trim().starts_with("[Hình ảnh]");
@@ -10994,7 +10996,9 @@ impl ZaloGuiApp {
         } else {
             None
         };
-        let preview_title = if is_photo_msg {
+        let preview_title = if batch_len > 1 {
+            format!("Chuyển tiếp {batch_len} tin nhắn")
+        } else if is_photo_msg {
             "Chia sẻ hình ảnh".to_string()
         } else if is_sticker_msg {
             "Chia sẻ nhãn dán".to_string()
@@ -11003,7 +11007,10 @@ impl ZaloGuiApp {
         } else {
             truncate_chars(fwd_msg.text.trim(), 72).into_owned()
         };
-        let preview_sub = if is_photo_msg {
+        let preview_sub = if batch_len > 1 {
+            let first_text = fwd_msg.text.trim();
+            (!first_text.is_empty()).then(|| truncate_chars(first_text, 64).into_owned())
+        } else if is_photo_msg {
             fwd_msg
                 .text
                 .trim()
@@ -11539,31 +11546,86 @@ impl ZaloGuiApp {
             if let (Some(msg), Some(tx)) = (self.forward_msg.take(), WORKER_TX.get()) {
                 let count = selected_targets.len();
                 let single_name = selected_targets.first().map(|(_, _, n)| n.clone());
-                for (target_id, target_is_group, target_name) in selected_targets {
-                    let _ = tx.send(WorkerCmd::Forward {
-                        target_id: target_id.clone(),
-                        target_is_group,
-                        msg: msg.clone(),
-                        target_name,
-                    });
-                    if !note_text.is_empty() {
-                        let _ = tx.send(WorkerCmd::SendMessage {
-                            to_id: target_id,
-                            text: note_text.clone(),
-                            is_group: target_is_group,
+                let batch = std::mem::take(&mut self.forward_batch);
+                if batch.is_empty() {
+                    for (target_id, target_is_group, target_name) in selected_targets {
+                        let _ = tx.send(WorkerCmd::Forward {
+                            target_id: target_id.clone(),
+                            target_is_group,
+                            msg: msg.clone(),
+                            target_name,
                         });
+                        if !note_text.is_empty() {
+                            let _ = tx.send(WorkerCmd::SendMessage {
+                                to_id: target_id,
+                                text: note_text.clone(),
+                                is_group: target_is_group,
+                            });
+                        }
                     }
-                }
-                let toast_txt = if count == 1 {
-                    format!(
-                        "Đang chuyển tiếp tới {}…",
-                        single_name.unwrap_or_else(|| "hội thoại".to_string())
-                    )
+                    let toast_txt = if count == 1 {
+                        format!(
+                            "Đang chuyển tiếp tới {}…",
+                            single_name.unwrap_or_else(|| "hội thoại".to_string())
+                        )
+                    } else {
+                        format!("Đang chuyển tiếp tới {count} hội thoại…")
+                    };
+                    self.show_toast(toast_txt.clone());
+                    self.status_msg = toast_txt;
                 } else {
-                    format!("Đang chuyển tiếp tới {count} hội thoại…")
-                };
-                self.show_toast(toast_txt.clone());
-                self.status_msg = toast_txt;
+                    let (sendable, skipped_album, skipped_poll) =
+                        split_multi_forward_batch(batch);
+                    let mut skip_parts: Vec<String> = Vec::new();
+                    if skipped_album > 0 {
+                        skip_parts.push(format!("{skipped_album} tin trong album ảnh"));
+                    }
+                    if skipped_poll > 0 {
+                        skip_parts.push(format!("{skipped_poll} tin bình chọn"));
+                    }
+                    let skip_note = if skip_parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · Bỏ qua {}", skip_parts.join(", "))
+                    };
+                    if sendable.is_empty() {
+                        let toast_txt =
+                            format!("Không có tin nhắn nào chuyển tiếp được{skip_note}");
+                        self.show_toast(toast_txt.clone());
+                        self.status_msg = toast_txt;
+                    } else {
+                        let n = sendable.len();
+                        for (target_id, target_is_group, target_name) in selected_targets {
+                            let _ = tx.send(WorkerCmd::ForwardMany {
+                                target_id: target_id.clone(),
+                                target_is_group,
+                                msgs: sendable.clone(),
+                                target_name,
+                            });
+                            if !note_text.is_empty() {
+                                let _ = tx.send(WorkerCmd::SendMessage {
+                                    to_id: target_id,
+                                    text: note_text.clone(),
+                                    is_group: target_is_group,
+                                });
+                            }
+                        }
+                        let toast_txt = if count == 1 {
+                            format!(
+                                "Đang chuyển tiếp {n} tin tới {}{skip_note}",
+                                single_name.unwrap_or_else(|| "hội thoại".to_string())
+                            )
+                        } else {
+                            format!(
+                                "Đang chuyển tiếp {n} tin tới {count} hội thoại…{skip_note}"
+                            )
+                        };
+                        self.show_toast(toast_txt.clone());
+                        self.status_msg = toast_txt;
+                    }
+                    self.multi_forward_selection.clear();
+                    self.multi_forward_thread_id.clear();
+                }
                 self.forward_selected_ids.clear();
                 self.forward_note.clear();
                 self.forward_filter.clear();
@@ -11572,6 +11634,7 @@ impl ZaloGuiApp {
             }
         } else if close_modal {
             self.forward_msg = None;
+            self.forward_batch.clear();
             self.forward_selected_ids.clear();
             self.forward_note.clear();
             self.forward_filter.clear();
@@ -17260,4 +17323,24 @@ fn render_image_print_settings_pane(
                 }
             });
         });
+}
+
+/// Split a multi-forward batch into what can be sent and what must be skipped.
+///
+/// Album members and poll events are composite messages; forwarding them one by
+/// one would break them apart, so they are skipped and reported to the user.
+fn split_multi_forward_batch(msgs: Vec<ChatMessage>) -> (Vec<ChatMessage>, usize, usize) {
+    let mut sendable = Vec::with_capacity(msgs.len());
+    let mut skipped_album = 0usize;
+    let mut skipped_poll = 0usize;
+    for m in msgs {
+        if crate::poll::poll_ref(&m).is_some() {
+            skipped_poll += 1;
+        } else if m.media_group.as_ref().is_some_and(|g| g.total >= 2) {
+            skipped_album += 1;
+        } else {
+            sendable.push(m);
+        }
+    }
+    (sendable, skipped_album, skipped_poll)
 }

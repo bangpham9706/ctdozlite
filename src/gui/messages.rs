@@ -2486,6 +2486,7 @@ pub(super) struct MessageBodyMedia<'a, 'b> {
     pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
     pub emoji_textures: &'a HashMap<String, TextureHandle>,
     pub album: &'a [(usize, &'a ChatMessage)],
+    pub selected_msgs: &'a [ChatMessage],
 }
 
 pub(super) fn render_message_body(
@@ -2511,6 +2512,7 @@ pub(super) fn render_message_body(
     let failed_stickers = media.failed_stickers;
     let emoji_textures = media.emoji_textures;
     let album = media.album;
+    let selected_msgs = media.selected_msgs;
     let mut body_action = None;
     let (text_col, meta_col) = if outgoing {
         (pal.bubble_out_text, pal.bubble_out_meta)
@@ -2606,6 +2608,7 @@ pub(super) fn render_message_body(
             loading_stickers,
             failed_stickers,
             emoji_textures,
+            selected_msgs,
         );
     }
     if is_zalo_photo {
@@ -5665,6 +5668,7 @@ fn render_photo_album_grid(
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     emoji_textures: &HashMap<String, TextureHandle>,
+    selected_msgs: &[ChatMessage],
 ) -> Option<BubbleAction> {
     let mut action = None;
     let mut members: Vec<(usize, &ChatMessage)> = album.to_vec();
@@ -5681,6 +5685,7 @@ fn render_photo_album_grid(
                 let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {
                     continue;
                 };
+                let tile_selected = selected_msgs.iter().any(|s| s.id == m.id);
                 let key = crate::gui::thumb_cache_key(thumb_url);
                 crate::gui::queue_sticker_fetch(
                     sticker_textures,
@@ -5731,7 +5736,7 @@ fn render_photo_album_grid(
                         resp
                     }
                 };
-                if resp.hovered() {
+                if resp.hovered() || tile_selected {
                     ui.painter().rect_stroke(
                         resp.rect,
                         Rounding::same(6.0),
@@ -5751,6 +5756,7 @@ fn render_photo_album_grid(
                     emoji_textures,
                     true,
                     sender_label,
+                    tile_selected,
                     false,
                 ) {
                     action = Some(BubbleAction::AlbumMember {
@@ -5961,6 +5967,7 @@ pub(super) fn render_chat_bubble(
     prev_same_sender: bool,
     next_same_sender: bool,
     is_latest_outgoing: bool,
+    selected_msgs: &[ChatMessage],
     is_group: bool,
     thread_name: &str,
     sender_avatar: Option<&str>,
@@ -5981,6 +5988,7 @@ pub(super) fn render_chat_bubble(
     preview_error: Option<&str>,
     md: MdOptions,
 ) -> Option<BubbleAction> {
+    let is_selected = selected_msgs.iter().any(|s| s.id == msg.id);
     let avail_w = (ui.available_width() - 8.0).max(140.0);
     let max_bubble_width = (avail_w * 0.72).clamp(140.0, 520.0).min(avail_w);
     let max_text_width = (max_bubble_width - 24.0).max(90.0);
@@ -6423,6 +6431,7 @@ pub(super) fn render_chat_bubble(
                                     failed_stickers,
                                     emoji_textures,
                                     album,
+                                    selected_msgs,
                                 };
                                 card_action = render_message_body(
                                     ui,
@@ -6498,6 +6507,13 @@ pub(super) fn render_chat_bubble(
                             }
                         });
                     });
+                if is_selected {
+                    ui.painter().rect_stroke(
+                        fr.response.rect.expand(2.0),
+                        Rounding::same(14.0),
+                        Stroke::new(1.6_f32, pal.primary),
+                    );
+                }
                 if check_bubble_double_click_reply(
                     ui,
                     fr.response.rect,
@@ -6534,6 +6550,7 @@ pub(super) fn render_chat_bubble(
                             emoji_textures,
                             has_interactive_card,
                             "Bạn",
+                            is_selected,
                             pending_translate,
                         )
                     })
@@ -6660,6 +6677,7 @@ pub(super) fn render_chat_bubble(
                                     failed_stickers,
                                     emoji_textures,
                                     album,
+                                    selected_msgs,
                                 };
                                 card_action = render_message_body(
                                     ui,
@@ -6698,6 +6716,13 @@ pub(super) fn render_chat_bubble(
                             }
                         });
                     });
+                if is_selected {
+                    ui.painter().rect_stroke(
+                        fr.response.rect.expand(2.0),
+                        Rounding::same(14.0),
+                        Stroke::new(1.6_f32, pal.primary),
+                    );
+                }
                 if check_bubble_double_click_reply(
                     ui,
                     fr.response.rect,
@@ -6735,6 +6760,7 @@ pub(super) fn render_chat_bubble(
                             emoji_textures,
                             has_interactive_card,
                             display_sender,
+                            is_selected,
                             pending_translate,
                         )
                     })
@@ -6750,6 +6776,8 @@ pub(super) enum BubbleAction {
     Reply,
     JumpToQuoted(String),
     Forward,
+    /// Add or remove this message from the multi-forward selection.
+    ToggleSelect,
     /// Open the "who reacted" dialog for this message.
     ShowReactions,
     React(&'static str),
@@ -6916,7 +6944,7 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
         rows += 1;
     }
     if !vanished {
-        rows += 3;
+        rows += 4;
     }
     if !vanished && !msg.text.trim().is_empty() {
         rows += 1;
@@ -7110,6 +7138,7 @@ pub(super) fn bubble_context_menu(
     emoji_textures: &HashMap<String, TextureHandle>,
     _has_interactive_card: bool,
     _display_sender: &str,
+    is_selected: bool,
     pending_translate: bool,
 ) -> Option<BubbleAction> {
     let ctx_menu_key = Id::new(BUBBLE_CTX_MENU_KEY);
@@ -7243,6 +7272,23 @@ pub(super) fn bubble_context_menu(
                         && menu_item(ui, lucide::FORWARD, "Chia sẻ", pal.text_primary).clicked()
                     {
                         action = Some(BubbleAction::Forward);
+                        close_menu = true;
+                    }
+
+                    if !vanished
+                        && menu_item(
+                            ui,
+                            lucide::CHECK,
+                            if is_selected {
+                                "Bỏ chọn tin nhắn"
+                            } else {
+                                "Chọn tin nhắn"
+                            },
+                            pal.text_primary,
+                        )
+                        .clicked()
+                    {
+                        action = Some(BubbleAction::ToggleSelect);
                         close_menu = true;
                     }
 

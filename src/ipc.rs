@@ -1026,6 +1026,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::SyncHistory { .. }
         | WorkerCmd::SendQuote { .. }
         | WorkerCmd::Forward { .. }
+        | WorkerCmd::ForwardMany { .. }
         | WorkerCmd::React { .. }
         | WorkerCmd::DeleteForMe { .. }
         | WorkerCmd::RecallMessage { .. }
