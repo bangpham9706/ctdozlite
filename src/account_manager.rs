@@ -120,9 +120,9 @@ pub fn refresh_session_snapshot(uin: &str) -> Result<bool> {
 /// Legacy shared image cache, still used while no account is signed in.
 const SHARED_MEDIA_CACHE_DIR: &str = "stickers_cache";
 
-// The media cache is written by worker tasks and probed by the UI when it paints
-// avatars, so the active account id is a tiny shared-read value rather than a
-/// message; the critical section only clones or replaces one short string.
+/// Active account id for the media cache: written by worker tasks and read by
+/// the UI when it paints avatars, so the critical section only clones or
+/// replaces one short string.
 static ACTIVE_UIN: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 static ACCOUNT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static CREDENTIAL_WIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -157,8 +157,7 @@ pub fn is_safe_uin(uin: &str) -> bool {
 /// from the previous account can be discarded cleanly.
 pub fn set_active_uin(uin: &str) {
     let next = if is_safe_uin(uin) { uin } else { "" };
-    // Recover a poisoned lock (like `lock_credential_wipe`) so the switch
-    // is not silently dropped.
+    // Recover a poisoned lock instead of silently dropping the switch.
     let mut guard = ACTIVE_UIN
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -199,8 +198,7 @@ pub fn set_active_uin(uin: &str) {
 /// are not mistaken for stale local ones.
 pub fn adopt_active_account(uin: &str, epoch: u64) {
     let next = if is_safe_uin(uin) { uin } else { "" };
-    // Recover a poisoned lock (like `lock_credential_wipe`) and store the
-    // pair together under it, rather than silently dropping both halves.
+    // Recover a poisoned lock and store the pair together under it.
     let mut guard = ACTIVE_UIN
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -480,7 +478,7 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
             }
         }
     }
-    out.sort_by(|a, b| b.last_active_ts.cmp(&a.last_active_ts));
+    out.sort_by_key(|t| std::cmp::Reverse(t.last_active_ts));
     out
 }
 
@@ -548,8 +546,7 @@ fn save_current_account_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<
         }
     }
 
-    // One-time migration when upgrading from legacy single-account (`zalo_history.db` in root)
-    // before any `accounts/*_history.db` exists at all.
+    // One-time migration from the legacy single-account history database.
     let acc_db = dir.join(format!("{uin}_history.db"));
     if !acc_db.exists() && !any_account_history_db_exists(&dir) {
         let legacy_db = data_dir.join("zalo_history.db");

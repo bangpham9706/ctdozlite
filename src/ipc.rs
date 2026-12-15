@@ -53,6 +53,9 @@ pub enum ClientMsg {
         wants_snapshot: bool,
         /// Probe intent: show the attached window (opening `open_thread`).
         /// Silent launches (hidden/logout/standalone) pass `false`.
+        /// Defaulted so a pre-`want_show` GUI's Hello still decodes
+        /// (`PROTOCOL_V` stays 1; absent means no show intent).
+        #[serde(default)]
         want_show: bool,
         open_thread: Option<String>,
     },
@@ -64,10 +67,11 @@ pub enum ClientMsg {
 }
 
 /// Messages sent from the daemon to the GUI viewer.
+///
+/// ADR 0005 freezes `Event(WireEvent)` unboxed; the large variants carry heap
+/// payloads on a socket, so boxing them would only churn call sites.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
-// ADR 0005 freezes `Event(WireEvent)` unboxed; the large variants carry
-// heap payloads on a socket, so boxing them would only churn call sites.
 #[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     HelloAck {
@@ -271,12 +275,12 @@ pub enum WireEvent {
         account: String,
         epoch: u64,
         threads: Vec<Thread>,
-        // Startup identity fields (fix wave): only meaningful when
-        // `kind == SnapshotKind::Startup`, where they carry the full
-        // `GuiEvent::StartupThreadsLoaded` identity that the snapshot
-        // path supplies via `AccountInfo`. Serde-defaulted so frames
-        // written before they existed still decode (same-binary lockstep
-        // keeps protocol v1 viable).
+        /// Startup identity fields (fix wave): only meaningful when
+        /// `kind == SnapshotKind::Startup`, where they carry the full
+        /// `GuiEvent::StartupThreadsLoaded` identity that the snapshot
+        /// path supplies via `AccountInfo`. Serde-defaulted so frames
+        /// written before they existed still decode (same-binary lockstep
+        /// keeps protocol v1 viable).
         #[serde(default)]
         name: String,
         #[serde(default)]
@@ -607,9 +611,8 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
-            // Everything below stays in-process (outside the M1 subset).
-            // Enumerated explicitly so adding a `GuiEvent` variant forces
-            // a protocol review instead of being silently swallowed.
+            // In-process events (outside the M1 subset), enumerated so a
+            // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
             | GuiEvent::BackupFileSelected { .. }
             | GuiEvent::BackupKeyRecovered { .. }
@@ -712,21 +715,14 @@ impl WireEvent {
                 is_logged_in,
                 expired,
             } => {
-                // `fresh`/`settings_fresh` are serde-skipped, so they never
-                // cross the wire. Normal/Live payloads carry the daemon's
-                // authoritative read cursors and mute settings; stamp them
-                // fresh so the GUI merge applies them. Sync payloads are
-                // deliberately excluded from the blanket stamp (their
-                // threads keep whatever flags they decoded with), and
-                // Startup snapshot threads keep their defaults. History
-                // kinds are never stamped.
+                // `fresh`/`settings_fresh` are serde-skipped: Normal/Live
+                // payloads carry the daemon's authoritative read cursors,
+                // mute settings and reactions, so stamp them fresh. Sync and
+                // Startup keep whatever they decoded with.
                 if matches!(kind, SnapshotKind::Normal | SnapshotKind::Live) {
                     for thread in &mut threads {
                         thread.unread.fresh = true;
                         thread.unread.settings_fresh = true;
-                        // The daemon's snapshot is authoritative for
-                        // reactions: a message carrying a reaction
-                        // snapshot counts as freshly snapshotted here.
                         for msg in &mut thread.messages {
                             msg.reaction_snapshot_fresh = msg.reaction_snapshot;
                         }
@@ -748,10 +744,7 @@ impl WireEvent {
                         epoch,
                         threads,
                     },
-                    // Relayed Startup events carry the full identity the
-                    // daemon worker attached (fix wave); the snapshot path
-                    // in the IPC client injects the same fields from
-                    // `AccountInfo` instead.
+                    // Relayed Startup events carry the full worker identity.
                     SnapshotKind::Startup => GuiEvent::StartupThreadsLoaded {
                         account,
                         epoch,
@@ -920,8 +913,7 @@ impl WireEvent {
             WireEvent::HistoryThreadsLoaded {
                 account_uin, epoch, ..
             } => Some((account_uin.clone(), *epoch)),
-            // Explicitly epoch-less (enumerated so a new variant forces a
-            // protocol review of whether it should carry an account epoch).
+            // Epoch-less by design (a new variant must review this list).
             WireEvent::LocalHistoryLoaded { .. }
             | WireEvent::LoginSuccess { .. }
             | WireEvent::LoginFailed(_)
@@ -1022,9 +1014,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
-        // Everything below stays in-process (outside the M1 allowlist).
-        // Enumerated explicitly so adding a `WorkerCmd` variant forces a
-        // protocol review instead of being silently swallowed.
+        // In-process commands (outside the M1 allowlist), enumerated so a
+        // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
         | WorkerCmd::RecoverDesktopBackupKey { .. }
         | WorkerCmd::ImportDesktopBackup { .. }
@@ -1223,25 +1214,34 @@ pub fn write_envelope<T: Serialize>(
 /// Read one frame and deserialize it as an envelope.
 ///
 /// Error kinds are the caller's recovery signal: an oversize length prefix
-/// is fatal (`InvalidInput`, close the connection), while a decode failure
-/// (malformed JSON, unknown message tags, or an envelope whose `v` is not
-/// [`PROTOCOL_V`]) is recoverable (`InvalidData`): the frame bytes have
-/// still been consumed exactly, so the next frame reads correctly and the
-/// caller may reply and continue. The version check lives here so every
-/// reader (probe, bridge handshake/attach/probe, GUI client) rejects a
-/// mismatched `Envelope.v` the same way; error messages carry only the
-/// frame length (a number), never payload bytes.
+/// is fatal (`InvalidInput`, close the connection); a decode failure
+/// (malformed JSON or an unknown message tag) is recoverable (`InvalidData`):
+/// the frame bytes have still been consumed exactly, so the next frame reads
+/// correctly and the caller may reply and continue; an envelope whose `v` is
+/// not [`PROTOCOL_V`] is `Unsupported` (fatal: a peer speaking another
+/// protocol will not switch mid-connection). The version check lives here so
+/// every reader (probe, bridge handshake/attach/probe, GUI client) rejects a
+/// mismatched `Envelope.v` the same way; error messages carry only the frame
+/// length and JSON error classification/position, never payload bytes.
 pub fn read_envelope<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Envelope<T>> {
     let payload = read_frame(reader)?;
     let envelope: Envelope<T> = serde_json::from_slice(&payload).map_err(|e| {
+        // The serde message can quote payload values (D12): classification
+        // and position only.
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid frame of {} bytes: {e}", payload.len()),
+            format!(
+                "invalid frame of {} bytes: {:?} error at line {} column {}",
+                payload.len(),
+                e.classify(),
+                e.line(),
+                e.column()
+            ),
         )
     })?;
     if envelope.v != PROTOCOL_V {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::Unsupported,
             format!(
                 "frame of {} bytes has unsupported protocol version {}",
                 payload.len(),
@@ -1280,8 +1280,7 @@ pub fn bind_listener() -> io::Result<IpcListener> {
         use std::os::unix::fs::PermissionsExt;
         let path = daemon_endpoint();
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        // A socket that cannot be locked down to 0600 stays unbound (the
-        // returned error drops the listener): D4's trust boundary is the mode.
+        // D4's trust boundary is the mode: an unlocked-down socket stays unbound.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         Ok(listener)
     }
@@ -1332,8 +1331,8 @@ pub enum ProbeResult {
 /// [`ProbeResult::Busy`] depending on `client_attached`; a `Busy` error maps
 /// to [`ProbeResult::Busy`] and an `UnsupportedProtocol` error (or any other
 /// undecodable reply, including an envelope whose `v` is not
-/// [`PROTOCOL_V`] — rejected centrally by [`read_envelope`] as
-/// `InvalidData`) to [`ProbeResult::Incompatible`]. A socket that exists
+/// [`PROTOCOL_V`] — rejected centrally by [`read_envelope`]) to
+/// [`ProbeResult::Incompatible`]. A socket that exists
 /// but refuses access (`PermissionDenied`: wrong owner/mode) also maps to
 /// [`ProbeResult::Incompatible`] — something is listening, so falling back
 /// to a second in-process owner would double-poll. Connection failures,
@@ -1383,9 +1382,7 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
     if write_envelope(&mut stream, &hello).is_err() {
         return ProbeResult::Absent;
     }
-    // Refresh both timeouts from the same absolute deadline so the read
-    // cannot outlive it; an `Interrupted` read retries only while time
-    // remains.
+    // Refresh both timeouts from the absolute deadline before each read.
     let reply: Envelope<ServerMsg> = loop {
         #[cfg(unix)]
         {
@@ -1401,12 +1398,11 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
         }
         match read_envelope(&mut stream) {
             Ok(reply) => break reply,
-            // Something answered but spoke gibberish (undecodable, a
-            // version-mismatched envelope, or a fatal oversize frame):
-            // never fall back (ADR 0005 D2).
+            // Something answered but spoke gibberish: never fall back (D2).
             Err(e)
                 if e.kind() == io::ErrorKind::InvalidData
-                    || e.kind() == io::ErrorKind::InvalidInput =>
+                    || e.kind() == io::ErrorKind::InvalidInput
+                    || e.kind() == io::ErrorKind::Unsupported =>
             {
                 return ProbeResult::Incompatible
             }
@@ -1431,7 +1427,6 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
         ServerMsg::Error { code, .. } if code == ERR_BUSY => ProbeResult::Busy,
         _ => ProbeResult::Incompatible,
     };
-    // Best-effort `Bye`, still inside the probe deadline.
     #[cfg(unix)]
     if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         let _ = stream.set_write_timeout(Some(remaining));
@@ -1500,10 +1495,8 @@ mod tests {
             .expect("write oversize header");
 
         let err = read_frame(&mut b).expect_err("oversize frame must be rejected");
-        // Fatal on the read path: framing is lost, callers must close.
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        // Writing an oversize payload is rejected before anything is sent.
         let big = vec![0u8; MAX_FRAME_BYTES as usize + 1];
         let err = write_frame(&mut a, &big).expect_err("oversize write must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -1551,7 +1544,6 @@ mod tests {
             .expect_err("unknown tag must decode to Err, not panic");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // The bogus frame was consumed exactly; the next frame decodes cleanly.
         let decoded: Envelope<ServerMsg> =
             read_envelope(&mut b).expect("frame after bogus one should decode");
         assert_eq!(decoded.seq, 2);
@@ -1563,9 +1555,34 @@ mod tests {
     }
 
     #[test]
+    fn decode_error_never_quotes_payload_values() {
+        let (mut a, mut b) = UnixStream::pair().expect("socket pair");
+        let secret = "super-secret-payload";
+        let bogus = serde_json::json!({
+            "v": PROTOCOL_V,
+            "seq": 1,
+            "body": { "t": "pong", "nonce": secret }
+        });
+        write_frame(
+            &mut a,
+            &serde_json::to_vec(&bogus).expect("bogus JSON serializes"),
+        )
+        .expect("write bogus frame");
+
+        let err = read_envelope::<ServerMsg>(&mut b).expect_err("wrong nonce type must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !err.to_string().contains(secret),
+            "serde message must not leak payload text: {err}"
+        );
+        assert!(
+            err.to_string().contains("line"),
+            "error position is kept: {err}"
+        );
+    }
+
+    #[test]
     fn nested_envelope_and_event_roundtrip() {
-        // Exercises the nested internally-tagged ClientMsg/ServerMsg plus
-        // WireEvent/WireCmd layers over serde_json.
         let thread = Thread {
             id: "t1".to_string(),
             ..Default::default()
@@ -1639,7 +1656,6 @@ mod tests {
             other => panic!("expected Cmd(SendMessage), got {other:?}"),
         }
 
-        // Nested struct variants must roundtrip too.
         let unit_client: Envelope<ClientMsg> = Envelope {
             v: PROTOCOL_V,
             seq: 2,
@@ -1674,10 +1690,7 @@ mod tests {
 
     #[test]
     fn nested_tuple_variants_roundtrip() {
-        // Tuple variants nested inside the internally-tagged `ServerMsg`:
-        // `StatusUpdate` is the common toast path and the typing/seen
-        // variants carry a `Vec`. The struct/unit cases above do not
-        // cover this shape, so roundtrip each one explicitly.
+        // Tuple variants nested inside the internally-tagged `ServerMsg`.
         for wire in [
             WireEvent::StatusUpdate("xin chào".to_string()),
             WireEvent::LoginFailed("sai mật khẩu".to_string()),
@@ -2174,8 +2187,6 @@ mod tests {
 
     #[test]
     fn startup_identity_survives_gui_conversion() {
-        // First-adoption path: a relayed Startup event must reconstruct
-        // the full identity instead of empty defaults.
         let gui_event = GuiEvent::StartupThreadsLoaded {
             account: "123".to_string(),
             epoch: 7,
@@ -2305,7 +2316,7 @@ mod tests {
     }
 
     #[test]
-    fn envelope_version_mismatch_is_invalid_data_and_framing_survives() {
+    fn envelope_version_mismatch_is_unsupported_and_framing_survives() {
         let (mut a, mut b) = UnixStream::pair().expect("socket pair");
         let bad: Envelope<ServerMsg> = Envelope {
             v: PROTOCOL_V + 1,
@@ -2317,7 +2328,7 @@ mod tests {
 
         let err = read_envelope::<ServerMsg>(&mut b)
             .expect_err("version mismatch must be rejected centrally");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         // The error carries the frame length (number only), never payload.
         assert!(err.to_string().contains("bytes"), "error: {err}");
 
@@ -2343,8 +2354,7 @@ mod tests {
     #[test]
     fn probe_zero_timeout_does_not_hang_on_absent_socket() {
         if crate::ipc::daemon_endpoint().exists() {
-            // A live socket in the test cwd would change the classification;
-            // the hang check is what matters here.
+            // A live socket would change the classification.
             return;
         }
         let start = std::time::Instant::now();

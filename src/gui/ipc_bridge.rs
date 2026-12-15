@@ -30,6 +30,12 @@ const MAX_QUEUED_FRAMES: usize = 256;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 /// The first frame on a connection must arrive within this window.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Inbound-idle watchdog: a viewer silent in both directions for this long
+/// is considered gone (three missed 20 s client pings) and its connection is
+/// shut down, freeing the single-client slot.
+const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the watchdog samples the activity timestamp.
+const WATCHDOG_TICK: Duration = Duration::from_secs(5);
 /// Soft per-frame budget when a thread-list event is chunked at enqueue:
 /// a single `Threads`/`HistoryThreadsLoaded` frame must never approach the
 /// 32 MiB wire cap, so lists split into same-kind frames under this size.
@@ -58,6 +64,38 @@ fn valid_thread_id(id: &str) -> bool {
 /// (the same policy the rest of the GUI uses for its statics).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Liveness timestamp shared by one attached connection's reader, writer and
+/// idle watchdog.
+struct ClientActivity {
+    last: Mutex<Instant>,
+    stop: AtomicBool,
+}
+
+impl ClientActivity {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(Instant::now()),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn touch(&self) {
+        *lock(&self.last) = Instant::now();
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn stale(&self) -> bool {
+        lock(&self.last).elapsed() >= INBOUND_IDLE_TIMEOUT
+    }
 }
 
 /// Daemon handle kept by `daemon::run`: thread-safe queries plus show routing.
@@ -128,8 +166,7 @@ pub(crate) fn start(
     initial_account: Option<AccountInfo>,
 ) -> BridgeHandle {
     let epoch_floor = initial_account.as_ref().map_or(0, |a| a.epoch);
-    // Snapshot the ringtone gate before `notifier` moves to the consumer:
-    // detach needs it to resume a daemon ring mid-call (see `detach_client`).
+    // Snapshotted before `notifier` moves: detach resumes the ring.
     let ring_enabled = notifier.ring_enabled();
     let shared = Arc::new(BridgeShared {
         cache: Mutex::new(SnapshotCache {
@@ -194,11 +231,6 @@ struct BridgeShared {
 }
 
 impl BridgeShared {
-    /// The sequence the next assigned frame will carry.
-    fn peek_next_seq(&self) -> u64 {
-        self.next_seq.load(Ordering::SeqCst) + 1
-    }
-
     /// Consume and return the next sequence value (direct writes only;
     /// queued frames take theirs from the same counter inside the queue).
     fn take_seq(&self) -> u64 {
@@ -240,9 +272,8 @@ impl SnapshotCache {
                 uin,
                 avatar,
             } => {
-                // The epoch below is the *live* one, so a delayed
-                // LoginSuccess for a previous account would otherwise be
-                // applied as that account at the new account's epoch.
+                // Live epoch: a delayed LoginSuccess for an old account is
+                // rejected here.
                 if crate::account_manager::active_uin() != *uin {
                     return false;
                 }
@@ -289,9 +320,8 @@ impl SnapshotCache {
                 if !self.accept_threads(account, *epoch) {
                     return false;
                 }
-                // The Startup event carries the daemon worker's full
-                // identity; populate the cache account from it so the
-                // attach snapshot announces name/avatar/send2me too.
+                // Startup carries the worker's full identity: populate it
+                // so the attach snapshot announces name/avatar/send2me.
                 self.ensure_account_with_identity(
                     account,
                     *epoch,
@@ -333,8 +363,7 @@ impl SnapshotCache {
                 account_uin,
                 epoch,
             } => {
-                // Hydrated pages merge into the cached set; they never
-                // replace it, and a stale epoch must not roll the cache back.
+                // Hydrated pages merge; a stale epoch must not roll back.
                 if self.logged_out {
                     return false;
                 }
@@ -405,10 +434,8 @@ impl SnapshotCache {
                 false
             }
             GuiEvent::LoggedOut => {
-                // The worker bumps the live epoch (`set_active_uin("")`)
-                // before sending this: raise the floor to it so events from
-                // the signed-out generation are stale from here on, and
-                // tombstone the cache until the next login/switch.
+                // The worker already bumped the live epoch: raise the floor
+                // and tombstone until the next login/switch.
                 self.epoch_floor =
                     self.epoch_floor.max(crate::account_manager::account_epoch());
                 self.reset_threads();
@@ -446,8 +473,7 @@ impl SnapshotCache {
                 true
             }
             GuiEvent::SessionExpired(_) => {
-                // Mark the cached account expired so a later attach replays
-                // it (a fresh login clears it in the LoginSuccess arm).
+                // Replayed on a later attach; LoginSuccess clears it.
                 if let Some(account) = &mut self.account {
                     account.expired = true;
                 }
@@ -474,7 +500,14 @@ impl SnapshotCache {
     /// and account switches always may; same-account events need an epoch
     /// that is not older than the cached one.
     fn accept_threads(&mut self, account: &str, epoch: u64) -> bool {
-        if self.logged_out || epoch < self.epoch_floor {
+        if self.logged_out {
+            // Strictly newer epoch proves a new generation.
+            if epoch <= self.epoch_floor {
+                return false;
+            }
+            self.logged_out = false;
+        }
+        if epoch < self.epoch_floor {
             return false;
         }
         if self.threads_account.is_empty() {
@@ -549,11 +582,22 @@ impl SnapshotCache {
                 account.epoch = account.epoch.max(epoch);
                 match identity {
                     Some((name, avatar, send2me_id, is_logged_in, expired)) => {
-                        account.name = name.to_string();
-                        account.avatar = avatar.map(str::to_string);
-                        account.send2me_id = send2me_id.to_string();
-                        account.is_logged_in = is_logged_in;
-                        account.expired = expired;
+                        // Same-account update: only present fields overwrite
+                        // (mirrors the GUI handler); a relayed event without
+                        // identity never wipes the cached profile.
+                        if !name.is_empty() {
+                            account.name = name.to_string();
+                        }
+                        if let Some(avatar) = avatar {
+                            account.avatar = Some(avatar.to_string());
+                        }
+                        if !send2me_id.is_empty() {
+                            account.send2me_id = send2me_id.to_string();
+                        }
+                        account.is_logged_in = (account.is_logged_in || is_logged_in) && !expired;
+                        if expired {
+                            account.expired = true;
+                        }
                     }
                     None => {
                         account.is_logged_in = true;
@@ -589,8 +633,7 @@ impl SnapshotCache {
     /// into its list: same-id threads update in place, new ids append.
     fn merge_threads(&mut self, updates: &[Thread]) {
         for incoming in updates {
-            // Empty/"0" ids name no conversation; admitting them would
-            // poison the cache, the watch-lists and every snapshot.
+            // Empty/"0" ids would poison the cache and every snapshot.
             if !valid_thread_id(&incoming.id) {
                 continue;
             }
@@ -651,6 +694,13 @@ fn consumer_loop(
     shared: Arc<BridgeShared>,
 ) {
     for event in rx.iter() {
+        // A delayed LoginSuccess for a previous account must not reach the
+        // viewer (or its notifications) either: the cache guard applies here.
+        if let GuiEvent::LoginSuccess { uin, .. } = &event {
+            if crate::account_manager::active_uin() != *uin {
+                continue;
+            }
+        }
         notifier.handle(&event);
         {
             let mut cache = lock(&shared.cache);
@@ -658,15 +708,23 @@ fn consumer_loop(
                 publish_watch_lists(&cache);
             }
         }
-        // Stop the ring again after the cache clear above: a viewer detach
-        // racing this call-end may have resumed the daemon ring between the
-        // notifier's stop and the clear. This ordering (clear, then stop)
-        // plus detach's recheck leaves no window for a stuck ring.
+        // Clear then stop: a detach racing this call-end may have resumed the
+        // ring between the notifier's stop and the cache clear.
         if matches!(
             event,
             GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
         ) {
             super::daemon::stop_ringing();
+        }
+        // A viewer may have detached between the notifier call and the cache
+        // store above: if the call is now cached with nobody attached, ring.
+        // `start_ringing` is generation-based, so a duplicate is harmless.
+        if matches!(event, GuiEvent::IncomingCall { .. }) && shared.ring_enabled && !gui_attached()
+        {
+            super::daemon::start_ringing();
+            if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
+                super::daemon::stop_ringing();
+            }
         }
         let Some(wire) = WireEvent::from_gui_event(&event) else {
             continue;
@@ -674,11 +732,8 @@ fn consumer_loop(
         let Some(slot) = current_client(&shared) else {
             continue;
         };
-        // Chunk oversize thread lists into multiple same-kind frames at
-        // enqueue (the attach snapshot is already per-thread), so no
-        // single frame can exceed the wire cap and force a detach loop.
-        // Chunks stream through the queue one at a time and the writer
-        // drains between them.
+        // Chunk oversize thread lists at enqueue so no single frame nears
+        // the wire cap; the writer drains between chunks.
         let msgs: Vec<ServerMsg> = chunk_wire_event(wire)
             .into_iter()
             .map(ServerMsg::Event)
@@ -707,8 +762,7 @@ fn detach_client(shared: &BridgeShared, id: u64) {
         match slot.as_ref() {
             Some(current) if current.id == id => {
                 let taken = slot.take();
-                // Stored under the slot lock: a racing attach/detach pair
-                // can never leave the flag describing the wrong generation.
+                // Under the slot lock: the flag always names the real owner.
                 GUI_ATTACHED.store(false, Ordering::Release);
                 taken
             }
@@ -718,14 +772,13 @@ fn detach_client(shared: &BridgeShared, id: u64) {
     if let Some(slot) = detached {
         slot.queue.close();
         let _ = slot.stream.shutdown(std::net::Shutdown::Both);
-        // The viewer rung in-app and attach stopped the daemon ring: if a
-        // call is still incoming, resume ringing here (this branch runs only
-        // on an actual slot take, never for a stale id). The recheck covers
-        // a call that ended between the check and the resume; the consumer's
-        // post-clear stop (see `consumer_loop`) covers the other ordering.
+        // The viewer rung in-app and attach stopped the ring: resume it if a
+        // call is still incoming. The recheck after starting also stops when
+        // the call ended or a new viewer attached in between (it rings
+        // in-app from then on), so no double ring survives the race.
         if shared.ring_enabled && lock(&shared.cache).incoming_call.is_some() {
             super::daemon::start_ringing();
-            if lock(&shared.cache).incoming_call.is_none() {
+            if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
                 super::daemon::stop_ringing();
             }
         }
@@ -780,7 +833,7 @@ fn forward_show(shared: &BridgeShared, open_thread: Option<String>) -> bool {
         _ => ServerMsg::ShowWindow,
     };
     match slot.enqueue(msg) {
-        QueueOutcome::Queued(_) => true,
+        QueueOutcome::Queued(_) | QueueOutcome::Dropped => true,
         QueueOutcome::Closed | QueueOutcome::Overflow => {
             detach_client(shared, slot.id);
             false
@@ -896,11 +949,20 @@ impl ClientHandle {
     fn enqueue_snapshot(&self, msg: ServerMsg) -> QueueOutcome {
         self.queue.push(msg, false)
     }
+
+    /// Enqueue a snapshot frame carrying a caller-reserved sequence (the
+    /// hello ack body reports the sequence that follows it).
+    fn enqueue_snapshot_seq(&self, seq: u64, msg: ServerMsg) -> QueueOutcome {
+        self.queue.push_seq(seq, msg, false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueOutcome {
     Queued(u64),
+    /// A stale `Threads` frame superseded by a queued same-account one:
+    /// accepted but deliberately not queued.
+    Dropped,
     Closed,
     Overflow,
 }
@@ -913,10 +975,18 @@ struct WriterQueue {
 }
 
 struct QueueState {
-    frames: VecDeque<(Envelope<ServerMsg>, usize)>,
+    frames: VecDeque<QueuedFrame>,
     bytes: usize,
     last_seq: u64,
     closed: bool,
+}
+
+/// One queued frame: its envelope, serialized size for the byte bound, and
+/// whether it is one chunk of a split logical event (never coalesced).
+struct QueuedFrame {
+    envelope: Envelope<ServerMsg>,
+    bytes: usize,
+    chunk: bool,
 }
 
 impl WriterQueue {
@@ -937,12 +1007,18 @@ impl WriterQueue {
     /// frame. A new `Threads` event supersedes queued ones (coalescing):
     /// thread entries carried only by a superseded frame are union-merged
     /// into the new payload, so coalescing never silently drops a thread
-    /// (the newest copy of each id wins). Entries from another account's
-    /// frames are a stale generation and are not merged across. A frame
-    /// older than a queued same-account frame never coalesces (see
-    /// `stale_epoch` in `push_inner`).
+    /// (the newest copy of each id wins). Frames of another account or kind,
+    /// and chunk frames, are a different generation or logical event and are
+    /// never drained. A frame older than a queued same-account frame is
+    /// dropped instead of queued (see `push_inner`).
     fn push(&self, body: ServerMsg, bounded: bool) -> QueueOutcome {
-        self.push_inner(body, bounded, true)
+        self.push_inner(body, bounded, true, false, None)
+    }
+
+    /// Enqueue a frame with a caller-reserved sequence (the hello ack must
+    /// report the sequence that follows it).
+    fn push_seq(&self, seq: u64, body: ServerMsg, bounded: bool) -> QueueOutcome {
+        self.push_inner(body, bounded, false, false, Some(seq))
     }
 
     /// Enqueue every frame of one logical (chunked) event in order,
@@ -953,14 +1029,15 @@ impl WriterQueue {
     fn push_many(&self, bodies: Vec<ServerMsg>, bounded: bool) -> QueueOutcome {
         if bodies.len() <= 1 {
             return match bodies.into_iter().next() {
-                Some(body) => self.push_inner(body, bounded, true),
+                Some(body) => self.push_inner(body, bounded, true, false, None),
                 None => QueueOutcome::Closed,
             };
         }
         let mut last = QueueOutcome::Closed;
         for body in bodies {
-            last = self.push_inner(body, bounded, false);
-            if !matches!(last, QueueOutcome::Queued(_)) {
+            // Tagged as chunks so coalescing never re-merges them.
+            last = self.push_inner(body, bounded, false, true, None);
+            if matches!(last, QueueOutcome::Closed | QueueOutcome::Overflow) {
                 return last;
             }
         }
@@ -972,41 +1049,66 @@ impl WriterQueue {
         mut body: ServerMsg,
         bounded: bool,
         allow_coalesce: bool,
+        chunk: bool,
+        reserved_seq: Option<u64>,
     ) -> QueueOutcome {
-        let coalesce =
-            allow_coalesce && matches!(&body, ServerMsg::Event(WireEvent::Threads { .. }));
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut state = lock(&self.state);
         if state.closed {
             return QueueOutcome::Closed;
         }
-        // Stale-epoch guard: coalescing merges queued same-account frames
-        // into the incoming one and discards them, so an incoming frame
-        // older than a queued same-account frame would stamp the newer
-        // threads with the old epoch. Skip coalescing then and queue the
-        // stale frame normally; the client drops it by epoch.
-        let stale_epoch = if let ServerMsg::Event(WireEvent::Threads {
-            account, epoch, ..
-        }) = &body
-        {
-            state.frames.iter().any(|(queued, _)| {
+        let incoming = match &body {
+            ServerMsg::Event(WireEvent::Threads {
+                kind,
+                account,
+                epoch,
+                ..
+            }) => Some((*kind, account.clone(), *epoch)),
+            _ => None,
+        };
+        if let Some((_, account, epoch)) = &incoming {
+            // Stale-epoch drop: a queued same-account frame is newer, so
+            // queueing this one could only overflow-disconnect the viewer.
+            let stale = state.frames.iter().any(|queued| {
                 matches!(
-                    &queued.body,
+                    &queued.envelope.body,
                     ServerMsg::Event(WireEvent::Threads {
                         account: queued_account,
                         epoch: queued_epoch,
                         ..
                     }) if queued_account == account && queued_epoch > epoch
                 )
-            })
-        } else {
-            false
+            });
+            if stale {
+                return QueueOutcome::Dropped;
+            }
+        }
+        let seq = match reserved_seq {
+            Some(seq) => seq,
+            None => self.next_seq.fetch_add(1, Ordering::SeqCst) + 1,
         };
-        if coalesce && !stale_epoch {
-            let new_account = match &body {
-                ServerMsg::Event(WireEvent::Threads { account, .. }) => account.clone(),
-                _ => String::new(),
-            };
+        if let (Some((kind, account, _)), true) = (incoming, allow_coalesce) {
+            let mut kept = VecDeque::with_capacity(state.frames.len());
+            let mut drained: Vec<QueuedFrame> = Vec::new();
+            let mut drained_bytes = 0usize;
+            for frame in std::mem::take(&mut state.frames) {
+                let superseded = !frame.chunk
+                    && matches!(
+                        &frame.envelope.body,
+                        ServerMsg::Event(WireEvent::Threads {
+                            kind: queued_kind,
+                            account: queued_account,
+                            ..
+                        }) if *queued_kind == kind && *queued_account == account
+                    );
+                if superseded {
+                    drained_bytes += frame.bytes;
+                    drained.push(frame);
+                } else {
+                    kept.push_back(frame);
+                }
+            }
+            state.frames = kept;
+            state.bytes = state.bytes.saturating_sub(drained_bytes);
             let incoming_ids: HashSet<String> = match &body {
                 ServerMsg::Event(WireEvent::Threads { threads, .. }) => threads
                     .iter()
@@ -1015,19 +1117,11 @@ impl WriterQueue {
                     .collect(),
                 _ => HashSet::new(),
             };
-            let drained: Vec<(Envelope<ServerMsg>, usize)> = state.frames.drain(..).collect();
-            // Newest superseded copy per id, walking newest-first so a later
-            // frame's entry shadows earlier ones.
+            // Newest superseded copy per id (walking newest-first).
             let mut seen: HashSet<String> = HashSet::new();
             let mut carried_rev: Vec<Thread> = Vec::new();
-            for (envelope, _bytes) in drained.iter().rev() {
-                if let ServerMsg::Event(WireEvent::Threads {
-                    account, threads, ..
-                }) = &envelope.body
-                {
-                    if *account != new_account {
-                        continue;
-                    }
+            for frame in drained.iter().rev() {
+                if let ServerMsg::Event(WireEvent::Threads { threads, .. }) = &frame.envelope.body {
                     for thread in threads.iter().rev() {
                         if !valid_thread_id(&thread.id)
                             || incoming_ids.contains(&thread.id)
@@ -1045,16 +1139,6 @@ impl WriterQueue {
                 merged.extend(threads.drain(..).filter(|t| valid_thread_id(&t.id)));
                 *threads = merged;
             }
-            let mut kept = VecDeque::with_capacity(drained.len());
-            let mut kept_bytes = 0;
-            for frame in drained {
-                if !matches!(&frame.0.body, ServerMsg::Event(WireEvent::Threads { .. })) {
-                    kept_bytes += frame.1;
-                    kept.push_back(frame);
-                }
-            }
-            state.frames = kept;
-            state.bytes = kept_bytes;
         }
         let envelope = Envelope {
             v: PROTOCOL_V,
@@ -1069,19 +1153,23 @@ impl WriterQueue {
             return QueueOutcome::Overflow;
         }
         state.bytes += bytes;
-        state.frames.push_back((envelope, bytes));
         state.last_seq = seq;
+        state.frames.push_back(QueuedFrame {
+            envelope,
+            bytes,
+            chunk,
+        });
         self.ready.notify_one();
         QueueOutcome::Queued(seq)
     }
 
     /// Pop the next frame, blocking until one arrives or the queue closes
     /// and drains.
-    fn pop_blocking(&self) -> Option<(Envelope<ServerMsg>, usize)> {
+    fn pop_blocking(&self) -> Option<QueuedFrame> {
         let mut state = lock(&self.state);
         loop {
             if let Some(frame) = state.frames.pop_front() {
-                state.bytes = state.bytes.saturating_sub(frame.1);
+                state.bytes = state.bytes.saturating_sub(frame.bytes);
                 return Some(frame);
             }
             if state.closed {
@@ -1111,13 +1199,39 @@ fn writer_loop(
     id: u64,
     queue: Arc<WriterQueue>,
     mut stream: ipc::IpcStream,
+    activity: Arc<ClientActivity>,
 ) {
-    while let Some((envelope, _bytes)) = queue.pop_blocking() {
-        if ipc::write_envelope(&mut stream, &envelope).is_err() {
+    while let Some(frame) = queue.pop_blocking() {
+        if ipc::write_envelope(&mut stream, &frame.envelope).is_err() {
             break;
         }
+        activity.touch();
     }
     detach_client(&shared, id);
+}
+
+/// Drop a connection whose viewer went silent in both directions: a frozen
+/// viewer process would otherwise pin the single-client slot forever. Any
+/// inbound frame or successful outbound write counts as activity; the GUI
+/// pings every 20 s while it receives nothing, so 60 s of total silence is
+/// three missed pings. A dedicated thread (not a read timeout) keeps
+/// `read_exact` framing intact: a `SO_RCVTIMEO` expiry mid-frame would
+/// discard partial bytes.
+fn watchdog_loop(activity: Arc<ClientActivity>, stream: ipc::IpcStream) {
+    while !activity.stopped() {
+        std::thread::sleep(WATCHDOG_TICK);
+        if activity.stopped() {
+            return;
+        }
+        if activity.stale() {
+            crate::logger::log_error(
+                "gui::ipc_bridge::watchdog",
+                "ứng dụng khách không phản hồi; ngắt kết nối",
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+    }
 }
 
 /// Bind the IPC listener (stale socket unlinked first; we hold the instance
@@ -1135,14 +1249,23 @@ fn spawn_accept(shared: Arc<BridgeShared>) -> bool {
     let spawned = std::thread::Builder::new()
         .name("ipc-bridge-accept".into())
         .spawn(move || {
+            let mut accept_errors: u32 = 0;
             for stream in listener.incoming() {
                 let stream = match stream {
-                    Ok(stream) => stream,
+                    Ok(stream) => {
+                        accept_errors = 0;
+                        stream
+                    }
                     Err(err) => {
+                        // Persistent errors (e.g. EMFILE) must not spin.
+                        accept_errors = accept_errors.saturating_add(1);
+                        let backoff = Duration::from_millis(100 * u64::from(accept_errors.min(10)))
+                            .min(Duration::from_secs(1));
                         crate::logger::log_error(
                             "gui::ipc_bridge::accept",
-                            &err.to_string(),
+                            &format!("{err}; thử lại sau {backoff:?}"),
                         );
+                        std::thread::sleep(backoff);
                         continue;
                     }
                 };
@@ -1177,13 +1300,10 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
     let _ = reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
     // Absolute handshake deadline + frame cap: a peer drip-feeding garbage
-    // frames resets nothing — every read/write below gets only the time
-    // remaining, and at most 3 frames (good or bad) are tolerated.
+    // resets nothing, and at most 3 frames (good or bad) are tolerated.
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut handshake_frames = 0usize;
-    // A decode failure is recoverable (`InvalidData`): reply and keep
-    // reading for the Hello. A fatal oversize frame (`InvalidInput`) or
-    // EOF/timeout closes the connection.
+    // A decode failure is recoverable: reply and keep reading for the Hello.
     let first = loop {
         handshake_frames += 1;
         if handshake_frames > 3 {
@@ -1197,17 +1317,31 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         match ipc::read_envelope::<ClientMsg>(&mut reader) {
             Ok(envelope) => break envelope.body,
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                let _ = ipc::write_envelope(
+                if !handshake_reply(
                     &mut writer,
-                    &direct_envelope(
-                        &shared,
-                        ServerMsg::Error {
-                            code: ERR_UNKNOWN_MESSAGE.to_string(),
-                            message: "Tin nhắn không xác định từ ứng dụng khách.".to_string(),
-                        },
-                    ),
-                );
+                    &shared,
+                    deadline,
+                    ServerMsg::Error {
+                        code: ERR_UNKNOWN_MESSAGE.to_string(),
+                        message: "Tin nhắn không xác định từ ứng dụng khách.".to_string(),
+                    },
+                ) {
+                    return;
+                }
                 continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                let _ = handshake_reply(
+                    &mut writer,
+                    &shared,
+                    deadline,
+                    ServerMsg::Error {
+                        code: ERR_UNSUPPORTED_PROTOCOL.to_string(),
+                        message: "Phiên bản giao thức không tương thích. Hãy khởi động lại ứng dụng."
+                            .to_string(),
+                    },
+                );
+                return;
             }
             Err(_) => return,
         }
@@ -1223,16 +1357,15 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         return;
     };
     if protocol != PROTOCOL_V {
-        let _ = ipc::write_envelope(
+        let _ = handshake_reply(
             &mut writer,
-            &direct_envelope(
-                &shared,
-                ServerMsg::Error {
-                    code: ERR_UNSUPPORTED_PROTOCOL.to_string(),
-                    message: "Phiên bản giao thức không tương thích. Hãy khởi động lại ứng dụng."
-                        .to_string(),
-                },
-            ),
+            &shared,
+            deadline,
+            ServerMsg::Error {
+                code: ERR_UNSUPPORTED_PROTOCOL.to_string(),
+                message: "Phiên bản giao thức không tương thích. Hãy khởi động lại ứng dụng."
+                    .to_string(),
+            },
         );
         return;
     }
@@ -1241,22 +1374,20 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         return;
     }
     if current_client(&shared).is_some() {
-        // Second viewer: raise the first window (when it asked to be
-        // shown, or named a conversation), refuse the snapshot.
+        // Second viewer: raise the first window, refuse the snapshot.
         if want_show
             || open_thread.as_deref().is_some_and(valid_thread_id)
         {
             forward_show(&shared, open_thread);
         }
-        let _ = ipc::write_envelope(
+        let _ = handshake_reply(
             &mut writer,
-            &direct_envelope(
-                &shared,
-                ServerMsg::Error {
-                    code: ERR_BUSY.to_string(),
-                    message: "Một cửa sổ ctdozlite khác đang mở.".to_string(),
-                },
-            ),
+            &shared,
+            deadline,
+            ServerMsg::Error {
+                code: ERR_BUSY.to_string(),
+                message: "Một cửa sổ ctdozlite khác đang mở.".to_string(),
+            },
         );
         return;
     }
@@ -1274,6 +1405,23 @@ fn direct_envelope(shared: &BridgeShared, body: ServerMsg) -> Envelope<ServerMsg
     }
 }
 
+/// Write one handshake reply bounded by the absolute deadline: the timeout is
+/// recomputed here, right before the write, because the preceding read may
+/// have consumed most of the window.
+#[cfg(unix)]
+fn handshake_reply(
+    writer: &mut ipc::IpcStream,
+    shared: &BridgeShared,
+    deadline: Instant,
+    body: ServerMsg,
+) -> bool {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    let _ = writer.set_write_timeout(Some(remaining));
+    ipc::write_envelope(writer, &direct_envelope(shared, body)).is_ok()
+}
+
 /// Probe connection (`wants_snapshot: false`): never attaches. Acknowledge
 /// with the attached flag, record the show intent for the daemon loop, then
 /// expect `Bye`/EOF; `Cmd` frames are dropped.
@@ -1286,28 +1434,28 @@ fn probe_connection(
     want_show: bool,
 ) {
     let attached = current_client(shared).is_some();
-    let ack = direct_envelope(
-        shared,
-        ServerMsg::HelloAck {
+    // Reserve the ack's sequence first: `next_seq` names the one after it.
+    let seq = shared.take_seq();
+    let ack = Envelope {
+        v: PROTOCOL_V,
+        seq,
+        body: ServerMsg::HelloAck {
             protocol: PROTOCOL_V,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_session: shared.daemon_session,
-            next_seq: shared.peek_next_seq(),
+            next_seq: seq + 1,
             client_attached: attached,
         },
-    );
+    };
     if ipc::write_envelope(&mut writer, &ack).is_err() {
         return;
     }
-    // Show intent is explicit (`want_show`): silent probes (`--hidden`,
-    // `--daemon --hidden`, `--logout`, `--standalone`) pass `false` and
-    // stay no-ops. The show itself is NOT forwarded from here: it is
-    // recorded as pending and the daemon loop routes it through
-    // `request_show` (with its spawn fallback), so probe handling never
-    // detaches a healthy attached client directly. The decision uses the
-    // same Ack-time `attached` snapshot: a detach in between still queues
-    // the intent (the daemon loop's spawn fallback then covers it), while
-    // a late attach is covered by that new viewer itself.
+    // Show intent is explicit: silent probes pass `false`. The show is
+    // recorded as pending (the daemon loop routes it via `request_show`
+    // with its spawn fallback) instead of being forwarded from here, so
+    // probe handling never detaches a healthy client. The Ack-time
+    // `attached` snapshot decides; races are covered by the spawn
+    // fallback or by the new viewer itself.
     if want_show && attached {
         enqueue_pending_show(shared, open_thread);
     }
@@ -1321,12 +1469,11 @@ fn probe_connection(
                         break;
                     }
                 }
-                // Dropped by design: probes never attach or send commands.
+                // Probes never attach or send commands.
                 ClientMsg::Cmd(_) | ClientMsg::Hello { .. } => {}
             },
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                // Recoverable decode failure: frame bytes were consumed
-                // exactly, so reply and keep reading.
+                // Recoverable: frame bytes were consumed exactly.
                 let reply = direct_envelope(
                     shared,
                     ServerMsg::Error {
@@ -1357,8 +1504,7 @@ fn attach_connection(
     open_thread: Option<String>,
     want_show: bool,
 ) {
-    // Consumer guard: never attach to a bridge whose event consumer died;
-    // the daemon loop is about to exit, so just close this connection.
+    // Dead consumer: the daemon loop is about to exit, just close.
     if !shared.consumer_alive.load(Ordering::Acquire) {
         return;
     }
@@ -1370,18 +1516,15 @@ fn attach_connection(
         gate: Mutex::new(()),
         stream: shutdown_stream,
     });
-    // Snapshot gate first (lock order: gate -> client/cache/queue; no other
-    // path takes the gate while holding the client or cache lock — live
-    // enqueue clones the handle, drops those locks, then takes the gate).
-    // Holding it across the slot claim, writer spawn, cache clone and
-    // snapshot enqueue means a live event can neither slip in ahead of the
-    // snapshot it postdates nor interleave with it.
+    // Snapshot gate first (lock order: gate -> client/cache/queue; live
+    // enqueue clones the handle and drops those locks before taking it).
+    // Held across claim/spawn/cache/snapshot so no live event can slip in
+    // ahead of the snapshot it postdates.
     let gate_guard = lock(&handle.gate);
     {
         let mut slot = lock(&shared.client);
         if slot.is_some() {
-            // Lost a claim race: behave like the busy path above — forward
-            // the show (when asked) before refusing the snapshot.
+            // Lost a claim race: like the busy path, forward the show first.
             drop(slot);
             drop(gate_guard);
             if want_show
@@ -1410,12 +1553,14 @@ fn attach_connection(
     // The viewer rings in-app now; a ring started before it attached ends.
     super::daemon::stop_ringing();
 
+    let activity = Arc::new(ClientActivity::new());
     let writer_shared = shared.clone();
+    let writer_activity = activity.clone();
     // The writer thread must never wedge forever on a dead socket.
     let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
     let spawned = std::thread::Builder::new()
         .name("ipc-bridge-writer".into())
-        .spawn(move || writer_loop(writer_shared, id, queue, writer));
+        .spawn(move || writer_loop(writer_shared, id, queue, writer, writer_activity));
     if let Err(err) = spawned {
         crate::logger::log_error("gui::ipc_bridge::writer", &err.to_string());
         detach_client(&shared, id);
@@ -1438,16 +1583,19 @@ fn attach_connection(
     };
     let total_threads = threads.len();
     let snapshot_ok = {
-        // `gate_guard` (taken before the slot claim) is still held, so no
-        // live event interleaves into the snapshot.
+        // `gate_guard` is still held: no live event interleaves here.
+        let hello_seq = shared.take_seq();
         let mut ok = matches!(
-            handle.enqueue_snapshot(ServerMsg::HelloAck {
-                protocol: PROTOCOL_V,
-                server_version: env!("CARGO_PKG_VERSION").to_string(),
-                daemon_session: shared.daemon_session,
-                next_seq: shared.peek_next_seq(),
-                client_attached: false,
-            }),
+            handle.enqueue_snapshot_seq(
+                hello_seq,
+                ServerMsg::HelloAck {
+                    protocol: PROTOCOL_V,
+                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                    daemon_session: shared.daemon_session,
+                    next_seq: hello_seq + 1,
+                    client_attached: false,
+                }
+            ),
             QueueOutcome::Queued(_)
         );
         if ok {
@@ -1490,39 +1638,63 @@ fn attach_connection(
         }
         ok
     };
-    // Snapshot is queued contiguously; live events may enqueue from here on.
     drop(gate_guard);
     if !snapshot_ok {
         detach_client(&shared, id);
         return;
     }
 
+    // Inbound-idle watchdog (see `watchdog_loop`).
+    if let Ok(watchdog_stream) = handle.stream.try_clone() {
+        let watchdog_activity = activity.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("ipc-bridge-watchdog".into())
+            .spawn(move || watchdog_loop(watchdog_activity, watchdog_stream))
+        {
+            crate::logger::log_error("gui::ipc_bridge::watchdog", &err.to_string());
+        }
+    }
     let _ = reader.set_read_timeout(None);
     loop {
         match ipc::read_envelope::<ClientMsg>(&mut reader) {
-            Ok(envelope) => match envelope.body {
-                ClientMsg::Cmd(wire) => {
-                    let cmd = ipc::wire_cmd_to_worker(wire);
-                    if let Some(tx) = super::worker::WORKER_TX.get() {
-                        let _ = tx.send(cmd);
+            Ok(envelope) => {
+                activity.touch();
+                match envelope.body {
+                    ClientMsg::Cmd(wire) => {
+                        let cmd = ipc::wire_cmd_to_worker(wire);
+                        match super::worker::WORKER_TX.get() {
+                            Some(tx) => {
+                                let _ = tx.send(cmd);
+                            }
+                            None => {
+                                // Worker not installed (shutdown race): tell
+                                // the viewer instead of dropping silently.
+                                if handle.enqueue(ServerMsg::Error {
+                                    code: ERR_UNKNOWN_MESSAGE.to_string(),
+                                    message: "Tiến trình nền chưa sẵn sàng nhận lệnh.".to_string(),
+                                }) == QueueOutcome::Overflow
+                                {
+                                    break;
+                                }
+                            }
+                        }
                     }
-                }
-                ClientMsg::Ping { nonce } => {
-                    if handle.enqueue(ServerMsg::Pong { nonce }) == QueueOutcome::Overflow {
-                        break;
+                    ClientMsg::Ping { nonce } => {
+                        if handle.enqueue(ServerMsg::Pong { nonce }) == QueueOutcome::Overflow {
+                            break;
+                        }
                     }
+                    ClientMsg::Bye => break,
+                    ClientMsg::Hello { .. } => {}
                 }
-                ClientMsg::Bye => break,
-                ClientMsg::Hello { .. } => {}
-            },
+            }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                // Recoverable decode failure: reply (queued, so the writer
-                // thread stays the only socket writer) and keep serving.
+                // Recoverable: reply through the queue (one socket writer).
                 match handle.enqueue(ServerMsg::Error {
                     code: ERR_UNKNOWN_MESSAGE.to_string(),
                     message: "Tin nhắn không xác định từ ứng dụng khách.".to_string(),
                 }) {
-                    QueueOutcome::Queued(_) => continue,
+                    QueueOutcome::Queued(_) | QueueOutcome::Dropped => continue,
                     QueueOutcome::Closed | QueueOutcome::Overflow => break,
                 }
             }
@@ -1531,6 +1703,7 @@ fn attach_connection(
             Err(_) => break,
         }
     }
+    activity.request_stop();
     detach_client(&shared, id);
 }
 
@@ -1608,6 +1781,171 @@ mod tests {
         };
         let chunks = chunk_wire_event_with_budget(hist, 2048);
         assert!(chunks.len() > 1);
+    }
+
+    fn threads_msg(kind: SnapshotKind, account: &str, epoch: u64, ids: &[&str]) -> ServerMsg {
+        ServerMsg::Event(WireEvent::Threads {
+            kind,
+            account: account.to_string(),
+            epoch,
+            threads: ids
+                .iter()
+                .map(|id| Thread {
+                    id: (*id).to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            name: String::new(),
+            avatar: None,
+            send2me_id: String::new(),
+            is_logged_in: false,
+            expired: false,
+        })
+    }
+
+    fn test_shared() -> BridgeShared {
+        BridgeShared {
+            cache: Mutex::new(SnapshotCache::default()),
+            pending_show: Mutex::new(VecDeque::new()),
+            ring_enabled: false,
+            client: Mutex::new(None),
+            next_seq: Arc::new(AtomicU64::new(0)),
+            daemon_session: 1,
+            consumer_alive: AtomicBool::new(true),
+        }
+    }
+
+    #[test]
+    fn tombstone_clears_only_on_strictly_newer_threads_epoch() {
+        let mut cache = SnapshotCache {
+            epoch_floor: 5,
+            logged_out: true,
+            ..SnapshotCache::default()
+        };
+        assert!(!cache.accept_threads("123", 5));
+        assert!(cache.logged_out, "floor epoch must stay tombstoned");
+        assert!(cache.accept_threads("123", 6));
+        assert!(!cache.logged_out, "newer epoch proves a new generation");
+    }
+
+    #[test]
+    fn identity_update_preserves_absent_fields() {
+        let mut cache = SnapshotCache::default();
+        cache.ensure_account_with_identity("123", 3, "An", Some("a.png"), "s2m", true, false);
+        cache.ensure_account_with_identity("123", 3, "", None, "", false, false);
+        let account = cache.account.expect("account kept");
+        assert_eq!(account.name, "An");
+        assert_eq!(account.avatar.as_deref(), Some("a.png"));
+        assert_eq!(account.send2me_id, "s2m");
+        assert!(account.is_logged_in, "logged-in state is monotone");
+    }
+
+    #[test]
+    fn queue_coalesces_only_same_account_and_kind() {
+        let queue = WriterQueue::new(Arc::new(AtomicU64::new(0)));
+        assert!(matches!(
+            queue.push(threads_msg(SnapshotKind::Normal, "a", 5, &["t1"]), true),
+            QueueOutcome::Queued(_)
+        ));
+        assert!(matches!(
+            queue.push(threads_msg(SnapshotKind::Normal, "a", 5, &["t2"]), true),
+            QueueOutcome::Queued(_)
+        ));
+        assert!(matches!(
+            queue.push(threads_msg(SnapshotKind::Normal, "b", 5, &["x"]), true),
+            QueueOutcome::Queued(_)
+        ));
+        assert!(matches!(
+            queue.push(threads_msg(SnapshotKind::Live, "a", 5, &["t3"]), true),
+            QueueOutcome::Queued(_)
+        ));
+        let state = lock(&queue.state);
+        let bodies: Vec<_> = state.frames.iter().map(|f| &f.envelope.body).collect();
+        assert_eq!(bodies.len(), 3, "only the two Normal/a frames merged");
+        let merged: Vec<&str> = match bodies[0] {
+            ServerMsg::Event(WireEvent::Threads { threads, .. }) => {
+                threads.iter().map(|t| t.id.as_str()).collect()
+            }
+            other => panic!("expected Threads, got {other:?}"),
+        };
+        assert_eq!(merged, ["t1", "t2"]);
+        assert!(matches!(
+            bodies[1],
+            ServerMsg::Event(WireEvent::Threads { account, .. }) if account == "b"
+        ));
+        assert!(matches!(
+            bodies[2],
+            ServerMsg::Event(WireEvent::Threads {
+                kind: SnapshotKind::Live,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn queue_never_coalesces_chunk_frames() {
+        let queue = WriterQueue::new(Arc::new(AtomicU64::new(0)));
+        let chunks = vec![
+            threads_msg(SnapshotKind::Normal, "a", 5, &["t1"]),
+            threads_msg(SnapshotKind::Normal, "a", 5, &["t2"]),
+        ];
+        assert!(matches!(
+            queue.push_many(chunks, true),
+            QueueOutcome::Queued(_)
+        ));
+        assert!(matches!(
+            queue.push(threads_msg(SnapshotKind::Normal, "a", 5, &["t3"]), true),
+            QueueOutcome::Queued(_)
+        ));
+        let state = lock(&queue.state);
+        let ids: Vec<String> = state
+            .frames
+            .iter()
+            .flat_map(|frame| match &frame.envelope.body {
+                ServerMsg::Event(WireEvent::Threads { threads, .. }) => {
+                    threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(ids, ["t1", "t2", "t3"], "chunk frames stay separate");
+        assert!(state.frames.iter().take(2).all(|f| f.chunk));
+        assert!(!state.frames[2].chunk);
+    }
+
+    #[test]
+    fn queue_drops_stale_threads_frame() {
+        let queue = WriterQueue::new(Arc::new(AtomicU64::new(0)));
+        assert!(matches!(
+            queue.push(threads_msg(SnapshotKind::Normal, "a", 9, &["t1"]), true),
+            QueueOutcome::Queued(_)
+        ));
+        assert_eq!(
+            queue.push(threads_msg(SnapshotKind::Normal, "a", 8, &["t2"]), true),
+            QueueOutcome::Dropped
+        );
+        assert_eq!(lock(&queue.state).frames.len(), 1);
+    }
+
+    #[test]
+    fn pending_show_keeps_threaded_intents_in_order() {
+        let handle = BridgeHandle {
+            shared: Arc::new(test_shared()),
+            listener_bound: true,
+        };
+        enqueue_pending_show(&handle.shared, Some("t1".to_string()));
+        enqueue_pending_show(&handle.shared, None);
+        enqueue_pending_show(&handle.shared, Some("t2".to_string()));
+        assert_eq!(handle.pending_show(), Some(Some("t1".to_string())));
+        let expected = handle.pending_show();
+        handle.clear_pending_show(&expected);
+        assert_eq!(handle.pending_show(), Some(Some("t2".to_string())));
+        handle.clear_pending_show(&Some(None));
+        assert_eq!(
+            handle.pending_show(),
+            Some(Some("t2".to_string())),
+            "a stale compare-and-clear keeps the queued intent"
+        );
     }
 
     #[test]

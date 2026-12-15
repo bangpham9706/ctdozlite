@@ -7,7 +7,7 @@
 //! `ServerMsg` frames back into `GuiEvent`s. This module never spawns a
 //! daemon and never falls back to an in-process worker (M1).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,12 @@ const UNSUPPORTED_MSG: &str = "Không hỗ trợ lệnh này trong chế độ t
 /// a connection can still die between this read and the forward.
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 
+/// Per-connection token, bumped when a connection starts and when it ends.
+/// A reader still unwinding after a liveness shutdown may hold one buffered
+/// frame; the token makes it drop that frame instead of injecting it into the
+/// next connection's GUI state.
+static CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a daemon connection is currently live (see `CONNECTED`).
 pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Acquire)
@@ -85,6 +91,26 @@ enum Activity {
     /// after it): the daemon proved itself live, so the reconnect
     /// backoff ladder resets.
     Ready,
+}
+
+/// GUI-side effects of one connection, gated on its generation: a reader
+/// that outlives shutdown must not inject a buffered frame into the next
+/// connection's state.
+struct ReaderGui {
+    generation: u64,
+    gui_tx: GuiTx,
+}
+
+impl ReaderGui {
+    fn live(&self) -> bool {
+        CONNECTION_GENERATION.load(Ordering::SeqCst) == self.generation
+    }
+
+    fn send(&self, event: GuiEvent) {
+        if self.live() {
+            let _ = self.gui_tx.send(event);
+        }
+    }
 }
 
 /// Commands dropped silently everywhere (D5 silent list, extended in the
@@ -158,6 +184,21 @@ fn drop_cmd(gui_tx: &GuiTx, cmd: &WorkerCmd) {
     drop_cmd_msg(gui_tx, cmd, DROPPED_MSG);
 }
 
+/// Adopt an event's `(uin, epoch)` only when it moves the generation forward.
+///
+/// A cache-rejected stale event is still forwarded, so blind adoption would
+/// rewind the epoch. A different account needs a strictly newer epoch (a real
+/// switch bumps it); the same account accepts an equal epoch (a no-op).
+/// `SnapshotBegin` keeps exact adoption instead: a fresh daemon session may
+/// restart its epoch space.
+fn adopt_event_account(uin: &str, epoch: u64) {
+    let active = account_manager::active_uin();
+    let current = account_manager::account_epoch();
+    if epoch > current || (epoch == current && active == uin) {
+        account_manager::adopt_active_account(uin, epoch);
+    }
+}
+
 /// Install the remote `WORKER_TX` and start the IPC manager thread.
 ///
 /// Called from `ZaloGuiApp::new` instead of `spawn_session_worker` in remote
@@ -172,8 +213,7 @@ pub fn install(gui_tx: GuiTx, ctx: egui::Context) {
         return;
     }
 
-    // Pump the tokio channel onto a blocking std channel so the manager can
-    // use `recv_timeout` (idle pings, backoff drains) without a runtime.
+    // Pump onto a blocking std channel for `recv_timeout` polling.
     let (pump_tx, pump_rx) = std::sync::mpsc::channel::<WorkerCmd>();
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-ipc-pump".into())
@@ -226,17 +266,14 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
     let mut nonce: u64 = 1;
     // Terminal only for a protocol rejection; Busy retries with backoff.
     let mut stopped = false;
-    // First attach asks the daemon to show its window; after a Busy
-    // rejection, retries pass `false` so the winning viewer is not popped
-    // on every retry. A completed snapshot (`Ready`) restores `true`.
+    // `want_show` is suppressed on Busy retries and restored after `Ready`.
     let mut hello_want_show = true;
 
     'outer: loop {
         CONNECTED.store(false, Ordering::Release);
+        let generation = CONNECTION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         if stopped {
-            // Unsupported-protocol stop: keep draining the local channel
-            // dropping sends; never reconnect-hammer a daemon that
-            // rejected our protocol version.
+            // Terminal stop: drain and drop, never reconnect-hammer.
             match rx.recv() {
                 Ok(cmd) => drop_cmd(&gui_tx, &cmd),
                 Err(_) => return,
@@ -266,8 +303,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                 continue 'outer;
             }
         };
-        // Bound every write below (Hello, Cmd, Ping): a wedged peer must
-        // surface as a write error (→ reconnect), never a forever-block.
+        // Bound every write: a wedged peer must surface as a write error.
         let _ = write_half.set_write_timeout(Some(WRITE_TIMEOUT));
 
         let hello = Envelope {
@@ -277,8 +313,8 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                 protocol: ipc::PROTOCOL_V,
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
                 wants_snapshot: true,
-                // Snapshot attach asks the daemon to show its window
-                // (suppressed on Busy retries; see `hello_want_show`).
+                // Snapshot attach asks the daemon to show (suppressed on
+                // Busy retries; see `hello_want_show`).
                 want_show: hello_want_show,
                 open_thread: None,
             },
@@ -291,41 +327,36 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
             continue 'outer;
         }
         // No read timeout on the live connection (see NO_FRAME_TIMEOUT):
-        // the reader blocks in `read_exact`, and the manager enforces
-        // liveness by shutting down its clone after 45 s without a
-        // complete frame. Backoff resets only on `Activity::Ready`
-        // (snapshot completion), not on a successful Hello write or a
-        // bare HelloAck — a peer that accepts Hello then goes silent
-        // must keep escalating instead of restarting the ladder.
+        // the reader blocks in `read_exact` and the manager enforces
+        // liveness by shutting its clone down.
 
         let (disc_tx, disc_rx) = std::sync::mpsc::channel::<Disc>();
         let (activity_tx, activity_rx) = std::sync::mpsc::channel::<Activity>();
-        let reader_tx = gui_tx.clone();
+        let reader_gui = ReaderGui {
+            generation,
+            gui_tx: gui_tx.clone(),
+        };
         let reader_ctx = ctx.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("zalo-ipc-reader".into())
             .spawn(move || {
-                reader_loop(stream, reader_tx, reader_ctx, disc_tx, activity_tx)
+                reader_loop(stream, reader_gui, reader_ctx, disc_tx, activity_tx)
             })
         {
             crate::logger::log_error("gui::ipc_client", &err.to_string());
             let _ = write_half.shutdown(std::net::Shutdown::Both);
             drain_for(&rx, &gui_tx, backoffs[backoff_idx]);
-            // Fix wave: advance the backoff ladder on spawn failure too.
             backoff_idx = (backoff_idx + 1).min(backoffs.len() - 1);
             continue 'outer;
         }
 
-        let mut idle = Duration::ZERO;
-        // When the last *complete* frame arrived on this connection;
-        // seeded at spawn so a peer that never answers Hello is noticed.
+        // Last complete frame; seeded so a silent peer is noticed.
         let mut last_frame_at = Instant::now();
-        // Hello is written and the reader is live: commands forwarded from
-        // here on reach the write half (see `is_connected`).
+        // Ping on inbound silence (not command activity), throttled by this.
+        let mut last_ping_at = Instant::now();
         CONNECTED.store(true, Ordering::Release);
         'conn: loop {
-            // Any complete frame refreshes liveness; only `Ready` (the
-            // snapshot completed) resets the backoff ladder.
+            // Any frame refreshes liveness; only `Ready` resets the backoff.
             while let Ok(activity) = activity_rx.try_recv() {
                 last_frame_at = Instant::now();
                 if matches!(activity, Activity::Ready) {
@@ -335,9 +366,8 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
             }
             match disc_rx.try_recv() {
                 Ok(Disc::Busy) => {
-                    // Retryable: another viewer won for now. Back off and
-                    // re-attach with `want_show: false` (the reader already
-                    // surfaced the daemon's Busy message as a toast).
+                    // Retryable Busy: re-attach later without popping the
+                    // winner (the reader already toasted the daemon message).
                     hello_want_show = false;
                     let _ = write_half.shutdown(std::net::Shutdown::Both);
                     break 'conn;
@@ -359,10 +389,9 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                     break 'conn;
                 }
             }
-            // Liveness: no complete frame for 45 s means the peer is
-            // wedged (the idle Ping/Pong cadence above should have kept
-            // a healthy peer alive). Shutting down our clone wakes the
-            // reader out of `read_exact`; then reconnect with backoff.
+            // No frame for 45 s: the peer is wedged (the Ping cadence
+            // should have kept a healthy one alive). Shutting down our
+            // clone wakes the reader; then reconnect with backoff.
             if last_frame_at.elapsed() >= NO_FRAME_TIMEOUT {
                 crate::logger::log_error(
                     "gui::ipc_client",
@@ -372,13 +401,30 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                 let _ = write_half.shutdown(std::net::Shutdown::Both);
                 break 'conn;
             }
+            // One Ping per inbound-silence window, however chatty commands
+            // get: the daemon must hear from us even during outbound bursts.
+            if last_frame_at.elapsed() >= PING_AFTER_IDLE
+                && last_ping_at.elapsed() >= PING_AFTER_IDLE
+            {
+                last_ping_at = Instant::now();
+                let frame = Envelope {
+                    v: ipc::PROTOCOL_V,
+                    seq,
+                    body: ClientMsg::Ping { nonce },
+                };
+                nonce += 1;
+                seq += 1;
+                if ipc::write_envelope(&mut write_half, &frame).is_err() {
+                    let _ = gui_tx.send(GuiEvent::StatusUpdate(DISCONNECTED_MSG.to_string()));
+                    let _ = write_half.shutdown(std::net::Shutdown::Both);
+                    break 'conn;
+                }
+            }
 
             match rx.recv_timeout(POLL_SLICE) {
                 Ok(cmd) => {
-                    idle = Duration::ZERO;
-                    // Remote-mode choke point (M1): Logout is never
-                    // forwarded — the daemon owns the account. The wire
-                    // mapping stays in `ipc.rs` for a future milestone.
+                    // M1 choke point: Logout is never forwarded, the daemon
+                    // owns the account.
                     if matches!(cmd, WorkerCmd::Logout) {
                         let _ = gui_tx
                             .send(GuiEvent::StatusUpdate(REMOTE_ACCOUNT_GATE_MSG.to_string()));
@@ -394,8 +440,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                                 ipc::write_envelope(&mut write_half, &frame).is_err()
                             }
                             None => {
-                                // Connected but unmapped: the daemon does
-                                // not support this command in remote mode.
+                                // Unmapped in remote mode: toast, don't send.
                                 drop_cmd_msg(&gui_tx, &cmd, UNSUPPORTED_MSG);
                                 false
                             }
@@ -408,25 +453,7 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                         }
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    idle += POLL_SLICE;
-                    if idle >= PING_AFTER_IDLE {
-                        idle = Duration::ZERO;
-                        let frame = Envelope {
-                            v: ipc::PROTOCOL_V,
-                            seq,
-                            body: ClientMsg::Ping { nonce },
-                        };
-                        nonce += 1;
-                        seq += 1;
-                        if ipc::write_envelope(&mut write_half, &frame).is_err() {
-                            let _ =
-                                gui_tx.send(GuiEvent::StatusUpdate(DISCONNECTED_MSG.to_string()));
-                            let _ = write_half.shutdown(std::net::Shutdown::Both);
-                            break 'conn;
-                        }
-                    }
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     // Pump thread ended (app shutting down): end quietly.
                     CONNECTED.store(false, Ordering::Release);
@@ -436,8 +463,8 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
             }
         }
 
-        // Connection ended: disconnected from here through the backoff
-        // drain (and forever in the terminal stopped state).
+        // Invalidate this connection's reader before the backoff drain.
+        CONNECTION_GENERATION.fetch_add(1, Ordering::SeqCst);
         CONNECTED.store(false, Ordering::Release);
         if stopped {
             continue 'outer;
@@ -455,31 +482,27 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
 /// in-process worker sends at boot.
 fn reader_loop(
     mut stream: ipc::IpcStream,
-    gui_tx: GuiTx,
+    gui: ReaderGui,
     ctx: egui::Context,
     disc_tx: Sender<Disc>,
     activity_tx: Sender<Activity>,
 ) {
     let mut pending_account: Option<ipc::AccountInfo> = None;
     let mut pending_threads: Vec<crate::chat::Thread> = Vec::new();
-    // Fix wave: snapshot accumulation is explicit — threads only accumulate
-    // between SnapshotBegin/SnapshotEnd, capped at MAX_SNAPSHOT_THREADS,
-    // and pending state is cleared at SnapshotEnd.
+    // Threads accumulate only between SnapshotBegin/SnapshotEnd, capped.
     let mut in_snapshot = false;
     let mut pending_total_threads: Option<usize> = None;
     let mut pending_received: usize = 0;
     let mut logged_overflow = false;
     let mut pending_last_snapshot_seq: Option<u64> = None;
-    // `Ready` (backoff reset) fires once per connection, at SnapshotEnd
-    // or at the first event after it.
+    // `Ready` (backoff reset) fires once per connection.
     let mut snapshot_done = false;
     let mut ready_sent = false;
 
     loop {
         match ipc::read_envelope::<ServerMsg>(&mut stream) {
             Ok(frame) => {
-                // Any *complete* frame refreshes manager liveness;
-                // `Ready` is sent separately below.
+                // Any complete frame refreshes liveness; `Ready` is separate.
                 let _ = activity_tx.send(Activity::Frame);
                 let frame_seq = frame.seq;
                 match frame.body {
@@ -489,7 +512,7 @@ fn reader_loop(
                                 "gui::ipc_client::reader",
                                 "HelloAck với phiên bản giao thức không tương thích; dừng kết nối lại",
                             );
-                            let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                            gui.send(GuiEvent::StatusUpdate(
                                 "Phiên bản giao thức IPC không tương thích. Hãy khởi động lại ứng dụng."
                                     .to_string(),
                             ));
@@ -508,7 +531,10 @@ fn reader_loop(
                         logged_overflow = false;
                         pending_last_snapshot_seq = Some(frame_seq);
                         if let Some(acc) = &account {
-                            account_manager::adopt_active_account(&acc.uin, acc.epoch);
+                            // Epoch 0 means no active account yet: skip.
+                            if gui.live() && !acc.uin.is_empty() && acc.epoch != 0 {
+                                account_manager::adopt_active_account(&acc.uin, acc.epoch);
+                            }
                         }
                         pending_account = account;
                     }
@@ -537,9 +563,7 @@ fn reader_loop(
                     ServerMsg::SnapshotEnd { seq } => {
                         in_snapshot = false;
                         snapshot_done = true;
-                        // Snapshot accounting: the received count and the
-                        // bridge's last-snapshot seq must match what
-                        // Begin announced; log (never act on) mismatches.
+                        // Log (never act on) snapshot count/seq mismatches.
                         if let Some(total) = pending_total_threads.take() {
                             if pending_received != total {
                                 crate::logger::log_error(
@@ -569,44 +593,40 @@ fn reader_loop(
                         pending_received = 0;
                         match account_info {
                             Some(acc) => {
-                                // Fix wave: snapshot threads are authoritative
-                                // server metadata copies; stamp UnreadState
-                                // fresh + settings_fresh so merge semantics
-                                // treat them as such.
+                                // Snapshot threads are authoritative: stamp
+                                // unread + reaction state fresh.
                                 for t in &mut threads {
                                     t.unread.fresh = true;
                                     t.unread.settings_fresh = true;
+                                    for msg in &mut t.messages {
+                                        msg.reaction_snapshot_fresh = msg.reaction_snapshot;
+                                    }
                                 }
-                                let _ =
-                                    gui_tx.send(GuiEvent::StartupThreadsLoaded {
-                                        account: acc.uin.clone(),
-                                        epoch: acc.epoch,
-                                        threads,
-                                        name: acc.name.clone(),
-                                        avatar: acc.avatar.clone(),
-                                        send2me_id: acc.send2me_id.clone(),
-                                        is_logged_in: acc.is_logged_in,
-                                        expired: acc.expired,
-                                    });
+                                gui.send(GuiEvent::StartupThreadsLoaded {
+                                    account: acc.uin.clone(),
+                                    epoch: acc.epoch,
+                                    threads,
+                                    name: acc.name.clone(),
+                                    avatar: acc.avatar.clone(),
+                                    send2me_id: acc.send2me_id.clone(),
+                                    is_logged_in: acc.is_logged_in,
+                                    expired: acc.expired,
+                                });
                             }
                             None => {
-                                // Signed-out snapshot: emit an empty,
-                                // logged-out Startup load so the GUI clears
-                                // its identity instead of keeping a stale
-                                // signed-in state, then toast.
-                                let _ =
-                                    gui_tx.send(GuiEvent::StartupThreadsLoaded {
-                                        account: String::new(),
-                                        epoch: 0,
-                                        threads: Vec::new(),
-                                        name: String::new(),
-                                        avatar: None,
-                                        send2me_id: String::new(),
-                                        is_logged_in: false,
-                                        expired: false,
-                                    });
-                                let _ = gui_tx
-                                    .send(GuiEvent::StatusUpdate(SIGNED_OUT_MSG.to_string()));
+                                // Signed-out snapshot: clear the GUI
+                                // identity with an empty Startup load, toast.
+                                gui.send(GuiEvent::StartupThreadsLoaded {
+                                    account: String::new(),
+                                    epoch: 0,
+                                    threads: Vec::new(),
+                                    name: String::new(),
+                                    avatar: None,
+                                    send2me_id: String::new(),
+                                    is_logged_in: false,
+                                    expired: false,
+                                });
+                                gui.send(GuiEvent::StatusUpdate(SIGNED_OUT_MSG.to_string()));
                             }
                         }
                     }
@@ -616,20 +636,26 @@ fn reader_loop(
                             let _ = activity_tx.send(Activity::Ready);
                         }
                         if let Some((uin, epoch)) = wire.account_epoch() {
-                            if !uin.is_empty() {
-                                account_manager::adopt_active_account(&uin, epoch);
+                            if gui.live() && !uin.is_empty() {
+                                adopt_event_account(&uin, epoch);
                             }
                         }
-                        let _ = gui_tx.send(wire.into_gui_event());
+                        gui.send(wire.into_gui_event());
                     }
-                    ServerMsg::ShowWindow => leave_background_mode(&ctx),
+                    ServerMsg::ShowWindow => {
+                        if gui.live() {
+                            leave_background_mode(&ctx);
+                        }
+                    }
                     ServerMsg::OpenThread { thread_id } => {
-                        request_open_thread(thread_id);
-                        leave_background_mode(&ctx);
+                        if gui.live() {
+                            request_open_thread(thread_id);
+                            leave_background_mode(&ctx);
+                        }
                     }
                     ServerMsg::Pong { .. } => {}
                     ServerMsg::Error { code, message } => {
-                        let _ = gui_tx.send(GuiEvent::StatusUpdate(message));
+                        gui.send(GuiEvent::StatusUpdate(message));
                         if code == ipc::ERR_BUSY {
                             let _ = disc_tx.send(Disc::Busy);
                             return;
@@ -641,22 +667,31 @@ fn reader_loop(
                     }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                // Version mismatch is terminal: the peer will not switch.
+                crate::logger::log_error(
+                    "gui::ipc_client::reader",
+                    "envelope IPC sai phiên bản giao thức; dừng kết nối lại",
+                );
+                gui.send(GuiEvent::StatusUpdate(
+                    "Phiên bản giao thức IPC không tương thích. Hãy khởi động lại ứng dụng."
+                        .to_string(),
+                ));
+                let _ = disc_tx.send(Disc::UnsupportedProtocol);
+                return;
+            }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                // Decode failure: the frame bytes were consumed exactly, so
-                // framing stays in sync — skip and continue. Deliberately
-                // NOT counted as liveness activity: garbage frames must not
-                // keep a wedged connection (or reset backoff) alive. Never
-                // log payloads (D12); kind is enough.
+                // Decode failure: framing stayed in sync, skip. Not liveness
+                // activity: garbage must not keep a wedged peer alive.
                 crate::logger::log_error(
                     "gui::ipc_client::reader",
                     "frame IPC lỗi giải mã; bỏ qua frame",
                 );
             }
             Err(err) => {
-                // InvalidInput (fix wave) and every other transport error are
-                // fatal for this connection. Clean EOF at a frame boundary
-                // surfaces as UnexpectedEof from `read_exact`; that is a
-                // normal detach, not an error. Never log payloads (D12).
+                // Transport errors are fatal for this connection; a clean
+                // EOF at a frame boundary is a normal detach. Never log
+                // payloads (D12).
                 if err.kind() != std::io::ErrorKind::UnexpectedEof {
                     crate::logger::log_error(
                         "gui::ipc_client::reader",
