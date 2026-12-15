@@ -2212,6 +2212,9 @@ impl AppSettings {
         next_uin: &str,
         now_unix: i64,
     ) {
+        if prev_uin != Some(next_uin) {
+            logger::clear_error_ring();
+        }
         if let Some(prev) = prev_uin.filter(|u| crate::account_manager::is_safe_uin(u) && *u != next_uin) {
             self.save_account_preferences(prev);
         }
@@ -5881,6 +5884,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::StartupThreadsLoaded { .. } | GuiEvent::SyncThreadsUpdated { .. } => {}
                 GuiEvent::LocalHistoryLoaded { request, thread } => {
+                    let focused = self.effective_window_focused(ctx);
+                    let block_seen = self.settings.block_seen;
+                    let local_uin = self.user_uin.clone();
                     let Some(selected) = self.threads.get_mut(self.selected_thread_index) else {
                         continue;
                     };
@@ -5895,6 +5901,34 @@ impl ZaloGuiApp {
                     if let Some(page) = thread {
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
                         crate::chat::merge_thread_into(selected, page, true);
+                        if focused {
+                            let thread_id = selected.id.clone();
+                            let is_group = selected.is_group;
+                            if let Some(mid) = advance_thread_read_point(selected) {
+                                let thread_id = thread_id.clone();
+                                let uin = local_uin;
+                                std::thread::spawn(move || {
+                                    let db = crate::store::db_path_for_account(&uin);
+                                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                        let _ = store.set_thread_read(&thread_id, &mid);
+                                    }
+                                });
+                            }
+                            let last_msg_id = selected
+                                .messages
+                                .last()
+                                .map(|m| m.id.clone())
+                                .unwrap_or_default();
+                            if !block_seen && !last_msg_id.is_empty() {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::SendSeen {
+                                        thread_id,
+                                        is_group,
+                                        last_msg_id,
+                                    });
+                                }
+                            }
+                        }
                     } else {
                         self.local_history_failed = true;
                         self.show_toast(
