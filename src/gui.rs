@@ -838,6 +838,23 @@ pub(crate) const REMOTE_ACCOUNT_GATE_MSG: &str =
 pub(crate) const REMOTE_UNSUPPORTED_MSG: &str =
     "⚠️ Không hỗ trợ thao tác này khi đang xem qua tiến trình nền.";
 
+/// One encoded call-video access unit travelling from the media producer to
+/// the call-video decoder. The payload stays encoded until a background
+/// decoder turns it into the existing call texture.
+#[derive(Clone)]
+pub struct CallVideoAu {
+    /// Stable stream/texture key (`call_local_video`, `call_remote_video[_N]`).
+    pub stream_key: String,
+    /// Encoded Annex-B H.264 access unit.
+    pub au: Vec<u8>,
+    /// True when the unit carries an IDR the decoder can start from.
+    pub keyframe: bool,
+    /// Monotonic per-stream unit counter; a gap means units were dropped.
+    pub seq: u32,
+    /// RTP timestamp shared by the unit's packets.
+    pub ts: u32,
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -1095,6 +1112,8 @@ pub enum GuiEvent {
         code: i64,
         reason: String,
     },
+    /// Encoded call-video unit: decoded off the UI thread in remote mode.
+    CallVideoAu(CallVideoAu),
     StatusUpdate(String),
     RefreshFinished {
         threads: usize,
@@ -2981,6 +3000,8 @@ pub struct ZaloGuiApp {
     hidden_start_frames: u8,
     event_rx: Receiver<GuiEvent>,
     event_tx: Sender<GuiEvent>,
+    /// Bounded handoff to the background call-video decoder (remote viewer).
+    call_video_tx: std::sync::mpsc::SyncSender<CallVideoAu>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
     local_history_request: Option<LocalHistoryRequest>,
@@ -3226,6 +3247,12 @@ impl ZaloGuiApp {
         );
 
         let (tx, rx) = channel();
+        let (call_video_tx, call_video_rx) =
+            std::sync::mpsc::sync_channel::<CallVideoAu>(CALL_VIDEO_DECODE_QUEUE);
+        if remote {
+            let call_video_events = tx.clone();
+            std::thread::spawn(move || run_call_video_decoder(call_video_rx, call_video_events));
+        }
 
         // A session the server already refused jumps straight to the login prompt (#21).
         let is_logged_in = session.login.is_some() && !session.is_expired_marked();
@@ -3573,6 +3600,7 @@ impl ZaloGuiApp {
             hidden_start_frames,
             event_rx: rx,
             event_tx: tx.clone(),
+            call_video_tx,
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             local_history_request: None,
             local_history_sequence: 0,
@@ -3814,6 +3842,89 @@ pub(crate) const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 12;
 /// Returns `true` when `key` belongs to live call video/audio-overlay frames uploaded immediately.
 pub(crate) fn is_call_texture_key(key: &str) -> bool {
     key.starts_with("call_")
+}
+
+/// Bounded handoff size for encoded call video headed to the decoder.
+const CALL_VIDEO_DECODE_QUEUE: usize = 8;
+
+/// Maximum live decoders kept by the call-video worker (one per participant stream).
+const CALL_VIDEO_MAX_DECODERS: usize = 8;
+
+/// Decodes encoded call-video units off the UI thread and feeds the existing
+/// `StickerImageReady` call-texture path.
+///
+/// Units are only decoded once a stream is synchronized: the first unit and
+/// any unit after a sequence gap must be a keyframe, so a dropped backlog
+/// never feeds the decoder dangling references.
+fn run_call_video_decoder(
+    rx: std::sync::mpsc::Receiver<CallVideoAu>,
+    event_tx: Sender<GuiEvent>,
+) {
+    let mut decoders: HashMap<String, ctdozlite_native_video_codec::VideoDecoder> = HashMap::new();
+    let mut synced: HashMap<String, bool> = HashMap::new();
+    let mut last_seq: HashMap<String, u32> = HashMap::new();
+    while let Ok(job) = rx.recv() {
+        let CallVideoAu {
+            stream_key,
+            au,
+            keyframe,
+            seq,
+            ..
+        } = job;
+        if au.is_empty() {
+            continue;
+        }
+        let gap = last_seq
+            .get(&stream_key)
+            .is_some_and(|prev| prev.wrapping_add(1) != seq);
+        last_seq.insert(stream_key.clone(), seq);
+        if gap {
+            synced.insert(stream_key.clone(), false);
+            if let Some(decoder) = decoders.get_mut(&stream_key) {
+                let _ = decoder.reset();
+            }
+        }
+        if !keyframe && !synced.get(&stream_key).copied().unwrap_or(false) {
+            continue;
+        }
+        if keyframe {
+            synced.insert(stream_key.clone(), true);
+        }
+        if !decoders.contains_key(&stream_key) && decoders.len() >= CALL_VIDEO_MAX_DECODERS {
+            decoders.clear();
+        }
+        let decoder = match decoders.entry(stream_key.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Ok(decoder) = ctdozlite_native_video_codec::VideoDecoder::new() else {
+                    continue;
+                };
+                entry.insert(decoder)
+            }
+        };
+        match decoder.decode(&au) {
+            Ok(Some(frame)) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width, frame.height],
+                    &frame.rgba,
+                );
+                if event_tx
+                    .send(GuiEvent::StickerImageReady {
+                        key: stream_key,
+                        image,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                synced.insert(stream_key.clone(), false);
+                let _ = decoder.reset();
+            }
+        }
+    }
 }
 
 /// Handles a failed download, marking `permanent` failures exhausted immediately.
@@ -7579,6 +7690,11 @@ impl ZaloGuiApp {
                         call.state_label = "Không thể thực hiện cuộc gọi".into();
                         call.error_code = Some(code);
                         call.error_reason = Some(reason);
+                    }
+                }
+                GuiEvent::CallVideoAu(job) => {
+                    if self.remote && self.active_call.is_some() && !job.au.is_empty() {
+                        let _ = self.call_video_tx.try_send(job);
                     }
                 }
                 GuiEvent::StatusUpdate(msg) => {

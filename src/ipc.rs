@@ -8,8 +8,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, SeenEvent, Thread, TypingEvent};
@@ -19,6 +21,30 @@ use crate::gui::{GuiEvent, LocalHistoryRequest, WorkerCmd};
 pub const PROTOCOL_V: u32 = 1;
 /// Maximum accepted frame payload size (32 MiB).
 pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
+
+/// Largest encoded call-video access unit carried over IPC (1 MiB, the ingress
+/// assembly cap). Oversize units are dropped at this boundary, never truncated.
+pub const MAX_CALL_AU_BYTES: usize = 1024 * 1024;
+
+/// Worst-case base64 length of an access unit at [`MAX_CALL_AU_BYTES`].
+pub const MAX_CALL_AU_B64_CHARS: usize = (MAX_CALL_AU_BYTES + 2) / 3 * 4;
+
+/// Encoded call AUs dropped at the IPC boundary (oversize or undecodable).
+static CALL_AU_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Encoded call AUs dropped at the IPC boundary so far.
+pub fn call_au_dropped() -> u64 {
+    CALL_AU_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Records an access-unit drop without ever logging payload bytes.
+fn record_call_au_drop(stream_key: &str, bytes: usize, reason: &str) {
+    CALL_AU_DROPPED.fetch_add(1, Ordering::Relaxed);
+    crate::logger::log_error(
+        "call au",
+        &format!("drop stream={stream_key} bytes={bytes} reason={reason}"),
+    );
+}
 
 /// `Error.code` when a second viewer asks for the snapshot while one is attached.
 pub const ERR_BUSY: &str = "Busy";
@@ -387,6 +413,64 @@ pub enum WireEvent {
         code: i64,
         reason: String,
     },
+    /// One encoded call-video access unit for the remote viewer.
+    ///
+    /// The payload travels as a base64 string: JSON IPC never carries raw
+    /// bytes, and RGBA frames stay out of the wire entirely (the viewer
+    /// decodes with the same native codec the daemon uses).
+    CallVideoAu {
+        /// Stable stream key, matching the viewer texture key
+        /// (`call_local_video`, `call_remote_video[_N]`).
+        stream_key: String,
+        /// Encoded Annex-B access unit, base64 (standard alphabet).
+        au_b64: String,
+        /// True when the unit carries an IDR the decoder can start from.
+        keyframe: bool,
+        /// Monotonic per-stream unit counter; a gap means units were dropped.
+        seq: u32,
+        /// RTP timestamp shared by the unit's packets.
+        ts: u32,
+    },
+}
+
+/// Encodes one call access unit for the wire, dropping oversize payloads at
+/// the IPC boundary (the cap is enforced before base64, so a rejected unit
+/// never costs a wire frame).
+fn call_video_au_to_wire(job: &crate::gui::CallVideoAu) -> Option<WireEvent> {
+    if job.au.is_empty() {
+        record_call_au_drop(&job.stream_key, 0, "empty");
+        return None;
+    }
+    if job.au.len() > MAX_CALL_AU_BYTES {
+        record_call_au_drop(&job.stream_key, job.au.len(), "oversize");
+        return None;
+    }
+    Some(WireEvent::CallVideoAu {
+        stream_key: job.stream_key.clone(),
+        au_b64: B64.encode(&job.au),
+        keyframe: job.keyframe,
+        seq: job.seq,
+        ts: job.ts,
+    })
+}
+
+/// Decodes a wire access unit, enforcing the same cap on the decoded bytes.
+fn decode_call_au(stream_key: &str, au_b64: &str) -> Option<Vec<u8>> {
+    if au_b64.len() > MAX_CALL_AU_B64_CHARS {
+        record_call_au_drop(stream_key, au_b64.len(), "oversize_b64");
+        return None;
+    }
+    match B64.decode(au_b64) {
+        Ok(au) if au.len() <= MAX_CALL_AU_BYTES => Some(au),
+        Ok(au) => {
+            record_call_au_drop(stream_key, au.len(), "oversize");
+            None
+        }
+        Err(_) => {
+            record_call_au_drop(stream_key, au_b64.len(), "bad_base64");
+            None
+        }
+    }
 }
 
 impl WireEvent {
@@ -610,6 +694,10 @@ impl WireEvent {
             GuiEvent::CallRejected { code, reason } => WireEvent::CallRejected {
                 code: *code,
                 reason: reason.clone(),
+            },
+            GuiEvent::CallVideoAu(job) => match call_video_au_to_wire(job) {
+                Some(wire) => wire,
+                None => return None,
             },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
@@ -897,6 +985,19 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::CallVideoAu {
+                stream_key,
+                au_b64,
+                keyframe,
+                seq,
+                ts,
+            } => GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+                au: decode_call_au(&stream_key, &au_b64).unwrap_or_default(),
+                stream_key,
+                keyframe,
+                seq,
+                ts,
+            }),
         }
     }
 
@@ -934,7 +1035,8 @@ impl WireEvent {
             | WireEvent::HistoryStatusUpdate { .. }
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
-            | WireEvent::CallRejected { .. } => None,
+            | WireEvent::CallRejected { .. }
+            | WireEvent::CallVideoAu { .. } => None,
         }
     }
 }
@@ -1721,6 +1823,55 @@ mod tests {
     }
 
     #[test]
+    fn call_video_au_travels_as_base64_string_and_roundtrips() {
+        let au = vec![0u8, 0, 0, 1, 0x65, 0x88, 0x84];
+        let gui_event = GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+            stream_key: "call_remote_video_2".to_string(),
+            au: au.clone(),
+            keyframe: true,
+            seq: 9,
+            ts: 123_456,
+        });
+        let wire = WireEvent::from_gui_event(&gui_event).expect("call AU maps to wire");
+        let json = serde_json::to_value(ServerMsg::Event(wire.clone())).expect("AU serializes");
+        assert_eq!(json["type"], "call_video_au");
+        let encoded = json["c"]["au_b64"]
+            .as_str()
+            .expect("AU bytes must travel as a base64 string");
+        assert_eq!(B64.decode(encoded).expect("valid base64"), au);
+        assert!(
+            !json.to_string().contains("[0,0,0,1"),
+            "JSON must never carry the AU as a byte array"
+        );
+        match wire.into_gui_event() {
+            GuiEvent::CallVideoAu(job) => {
+                assert_eq!(job.stream_key, "call_remote_video_2");
+                assert_eq!(job.au, au);
+                assert!(job.keyframe);
+                assert_eq!(job.seq, 9);
+                assert_eq!(job.ts, 123_456);
+            }
+            _ => panic!("expected call AU back"),
+        }
+    }
+
+    #[test]
+    fn oversize_call_au_is_dropped_at_the_ipc_boundary() {
+        let gui_event = GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+            stream_key: "call_local_video".to_string(),
+            au: vec![0u8; MAX_CALL_AU_BYTES + 1],
+            keyframe: true,
+            seq: 0,
+            ts: 0,
+        });
+        assert!(
+            WireEvent::from_gui_event(&gui_event).is_none(),
+            "the frame cap drops oversize AUs instead of truncating them"
+        );
+        assert!(decode_call_au("call_local_video", "not base64!").is_none());
+    }
+
+    #[test]
     fn gui_event_and_worker_cmd_conversion_roundtrip() {
         let gui_event = GuiEvent::ThreadsUpdated {
             account: "123".to_string(),
@@ -1956,6 +2107,13 @@ mod tests {
                 code: 486,
                 reason: "bận".to_string(),
             },
+            WireEvent::CallVideoAu {
+                stream_key: "call_remote_video".to_string(),
+                au_b64: B64.encode([0u8, 0, 0, 1, 0x65, 0x88]),
+                keyframe: true,
+                seq: 7,
+                ts: 90_000,
+            },
         ]
     }
 
@@ -2041,7 +2199,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
