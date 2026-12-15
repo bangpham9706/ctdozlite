@@ -1000,6 +1000,12 @@ pub enum GuiEvent {
         /// Generation lúc request được gửi; stale completion bị bỏ qua.
         generation: u64,
     },
+    /// Kết quả tìm tin trong SQLite do worker trả về. `generation` khớp lần
+    /// gửi gần nhất thì mới áp; kết quả của query cũ bị bỏ.
+    MessageSearchResults {
+        generation: u64,
+        hits: Vec<crate::ipc::SearchHit>,
+    },
     GroupMembersLoaded {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
@@ -1073,6 +1079,9 @@ pub enum GuiEvent {
         thread_id: String,
         text: String,
         error: String,
+        /// Stored outbox cli id of the failed attempt, for live sends and for
+        /// sends recovered at startup; `None` only when no row was stored.
+        client_message_id: Option<String>,
     },
     SessionExpired(String),
     /// The server could not be reached: the session is intact, show it and retry (#21).
@@ -2236,6 +2245,9 @@ impl AppSettings {
         next_uin: &str,
         now_unix: i64,
     ) {
+        if prev_uin != Some(next_uin) {
+            logger::clear_error_ring();
+        }
         if let Some(prev) = prev_uin.filter(|u| crate::account_manager::is_safe_uin(u) && *u != next_uin) {
             self.save_account_preferences(prev);
         }
@@ -2727,6 +2739,22 @@ pub struct ZaloGuiApp {
     selected_thread_index: usize,
     thread_filter: ThreadFilter,
     search_query: String,
+    /// Generation of the newest DB message search dispatched for the sidebar.
+    search_generation: u64,
+    /// Raw query that generation was sent for: a mismatch means the cached
+    /// hits belong to an older query and must not be merged.
+    search_sent_query: String,
+    /// Query watched by the 500ms debounce before a search is dispatched.
+    search_debounce_query: String,
+    /// egui frame time (seconds) when `search_debounce_query` last changed.
+    search_debounce_at: f64,
+    /// egui frame time when the in-flight search was dispatched; `None` once
+    /// its answer was applied. A command dropped by an IPC reconnect leaves it
+    /// `Some`, so the sidebar can retry instead of waiting forever.
+    search_dispatched_at: Option<f64>,
+    /// Latest worker hits for `search_generation`, resolved against the
+    /// live thread list when merged into the sidebar.
+    search_db_hits: Vec<crate::ipc::SearchHit>,
     input_message: String,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
@@ -3011,6 +3039,10 @@ pub struct ZaloGuiApp {
     wants_background: bool,
     /// Frames still to keep a `--hidden` start's window hidden; 0 otherwise.
     hidden_start_frames: u8,
+    /// Whether the `first_frame` startup-trace milestone was already emitted.
+    /// The mark lives in the first `update_frame`, not in app construction
+    /// (which runs before startup ingest and would understate the timeline).
+    first_frame_traced: bool,
     event_rx: Receiver<GuiEvent>,
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
@@ -3378,6 +3410,12 @@ impl ZaloGuiApp {
 
             selected_thread_index,            thread_filter: ThreadFilter::All,
             search_query: String::new(),
+            search_generation: 0,
+            search_sent_query: String::new(),
+            search_debounce_query: String::new(),
+            search_debounce_at: 0.0,
+            search_dispatched_at: None,
+            search_db_hits: Vec::new(),
             input_message: String::new(),
             voice_recorder: None,
             replying_to: None,
@@ -3609,6 +3647,7 @@ impl ZaloGuiApp {
             maximize_on_start,
             wants_background: start_hidden,
             hidden_start_frames,
+            first_frame_traced: false,
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
@@ -4991,6 +5030,7 @@ impl ZaloGuiApp {
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
+                                    client_message_id: None,
                                 });
                             }
                         }
@@ -5468,6 +5508,11 @@ impl ZaloGuiApp {
         self.group_stats_loading.clear();
         self.group_summary_pending = None;
         self.group_jump_pending = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_sent_query.clear();
+        self.search_debounce_query.clear();
+        self.search_dispatched_at = None;
+        self.search_db_hits.clear();
     }
 
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
@@ -6293,6 +6338,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::StartupThreadsLoaded { .. } | GuiEvent::SyncThreadsUpdated { .. } => {}
                 GuiEvent::LocalHistoryLoaded { request, thread } => {
+                    let focused = self.effective_window_focused(ctx);
+                    let block_seen = self.settings.block_seen;
+                    let local_uin = self.user_uin.clone();
                     let Some(selected) = self.threads.get_mut(self.selected_thread_index) else {
                         continue;
                     };
@@ -6307,6 +6355,34 @@ impl ZaloGuiApp {
                     if let Some(page) = thread {
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
                         crate::chat::merge_thread_into(selected, page, true);
+                        if focused {
+                            let thread_id = selected.id.clone();
+                            let is_group = selected.is_group;
+                            if let Some(mid) = advance_thread_read_point(selected) {
+                                let thread_id = thread_id.clone();
+                                let uin = local_uin;
+                                std::thread::spawn(move || {
+                                    let db = crate::store::db_path_for_account(&uin);
+                                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                        let _ = store.set_thread_read(&thread_id, &mid);
+                                    }
+                                });
+                            }
+                            let last_msg_id = selected
+                                .messages
+                                .last()
+                                .map(|m| m.id.clone())
+                                .unwrap_or_default();
+                            if !block_seen && !last_msg_id.is_empty() {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::SendSeen {
+                                        thread_id,
+                                        is_group,
+                                        last_msg_id,
+                                    });
+                                }
+                            }
+                        }
                     } else {
                         self.local_history_failed = true;
                         self.show_toast(
@@ -7928,6 +8004,13 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                GuiEvent::MessageSearchResults { generation, hits } => {
+                    if generation == self.search_generation {
+                        self.search_db_hits = hits;
+                        self.search_dispatched_at = None;
+                        self.thread_list_cache = None;
+                    }
+                }
                 GuiEvent::GroupMembersLoaded { group_id, members } => {
                     self.fetching_group_members.remove(&group_id);
                     let previous_avatars: HashMap<String, Option<String>> = self
@@ -8009,10 +8092,29 @@ impl ZaloGuiApp {
                     thread_id,
                     text,
                     error,
+                    client_message_id,
                 } => {
-                    let marked = self.mark_pending_bubble_failed(&thread_id, &text);
-                    if !marked && self.input_message.is_empty() && !text.is_empty() {
-                        self.input_message = text;
+                    let marked = self.mark_pending_bubble_failed(
+                        &thread_id,
+                        &text,
+                        client_message_id.as_deref(),
+                    );
+                    let recovered = client_message_id
+                        .as_deref()
+                        .is_some_and(|cli| !cli.is_empty());
+                    let surfaced = marked
+                        || self.push_failed_bubble_if_absent(
+                            &thread_id,
+                            &text,
+                            client_message_id.as_deref(),
+                        );
+                    if !surfaced && !recovered && self.input_message.is_empty() && !text.is_empty()
+                    {
+                        self.input_message = match worker::parse_outbox_retry_key(&text) {
+                            Some(worker::OutboxRetryKey::Quote { body, .. })
+                            | Some(worker::OutboxRetryKey::Forward { body, .. }) => body,
+                            None => text,
+                        };
                     }
                     self.status_msg = format!("Không gửi được: {error}");
                 }
@@ -9045,6 +9147,7 @@ impl ZaloGuiApp {
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
+                                client_message_id: None,
                             });
                         }
                     }
@@ -9259,6 +9362,57 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Optimistic Pending bubble for a queued quote send, carrying the quoted
+    /// reference the same way a sent quote bubble does, so a failed quote
+    /// retries as a quote instead of falling back to plain text. When the
+    /// quoted source is not loaded in the thread at retry time, the retry
+    /// falls back to a plain text send that still claims its row by cli id,
+    /// losing only the quote linkage.
+    fn queue_pending_quote_bubble(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        quoted: &ChatMessage,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let reply_to_thumb = quoted
+            .link_thumb
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                quoted
+                    .link_url
+                    .clone()
+                    .filter(|u| crate::chat::is_zalo_photo_cdn_url(u))
+            });
+        let reply_to_text = {
+            let preview = crate::chat::quote_preview_text(quoted);
+            if preview.trim().is_empty() {
+                Some(quoted.text.clone())
+            } else {
+                Some(preview)
+            }
+        };
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.messages.push(ChatMessage {
+                id: format!("out_pending_{}", crate::chat::next_client_message_id()),
+                sender: "Tôi".into(),
+                text: text.to_string(),
+                time: crate::ui::clock(),
+                is_outgoing: true,
+                ts: crate::login::unix_now() * 1000,
+                delivery: crate::message_model::DeliveryState::Pending,
+                reply_to_id: Some(quoted.id.clone()),
+                reply_to_sender: Some(quoted.sender.clone()),
+                reply_to_text,
+                reply_to_thumb,
+                ..Default::default()
+            });
+        }
+    }
+
     /// Adopt the worker's client id on the optimistic bubble so the ack merges into it.
     fn adopt_pending_bubble(&mut self, thread_id: &str, text: &str, client_message_id: &str) {
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -9275,7 +9429,16 @@ impl ZaloGuiApp {
     }
 
     /// Mark the optimistic bubble for `text` as Failed; returns true when one was found.
-    fn mark_pending_bubble_failed(&mut self, thread_id: &str, text: &str) -> bool {
+    ///
+    /// A numeric stored cli id is adopted onto the bubble (`out_<cli>`), so a
+    /// later retry reuses the stored row instead of claiming by text, which a
+    /// quote row (stored under its retry key) would miss.
+    fn mark_pending_bubble_failed(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) -> bool {
         let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
             return false;
         };
@@ -9287,10 +9450,84 @@ impl ZaloGuiApp {
             return false;
         };
         m.delivery = crate::message_model::DeliveryState::Failed;
+        if m.client_message_id.is_empty() {
+            if let Some(cli) = client_message_id
+                .filter(|cli| !cli.is_empty() && cli.bytes().all(|b| b.is_ascii_digit()))
+            {
+                m.client_message_id = cli.to_string();
+                m.id = format!("out_{cli}");
+            }
+        }
+        true
+    }
+
+    /// Push the Failed bubble of a recovered outbox row whose optimistic bubble is gone.
+    ///
+    /// Returns true when the row is already visible (pushed here or appended by the
+    /// thread-open history load under the same `out_<cli>` id), false when there is no
+    /// client id or no such thread to attach it to. A stored quote/forward retry key
+    /// surfaces stripped: quotes keep `reply_to_id` and forwards keep their source
+    /// marker, mirroring the thread-open append in the worker, so either retry
+    /// replays its original command type. An empty body never pushes a blank bubble.
+    fn push_failed_bubble_if_absent(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) -> bool {
+        let Some(cli) = client_message_id.filter(|cli| !cli.is_empty()) else {
+            return false;
+        };
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let bubble_id = format!("out_{cli}");
+        if thread
+            .messages
+            .iter()
+            .any(|m| m.id == bubble_id || m.client_message_id == cli)
+        {
+            return true;
+        }
+        let (body, reply_to_id, history_source) = match worker::parse_outbox_retry_key(text) {
+            Some(worker::OutboxRetryKey::Quote { quoted_id, body, .. }) => {
+                (body, Some(quoted_id), None)
+            }
+            Some(worker::OutboxRetryKey::Forward {
+                source_id,
+                source_ts,
+                body,
+            }) => (
+                body,
+                None,
+                Some(worker::forward_source_marker(&source_id, source_ts)),
+            ),
+            None => (text.to_string(), None, None),
+        };
+        if body.trim().is_empty() {
+            return false;
+        }
+        thread.messages.push(ChatMessage {
+            id: bubble_id,
+            client_message_id: cli.to_string(),
+            sender: "Tôi".into(),
+            text: body,
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts: crate::login::unix_now() * 1000,
+            reply_to_id,
+            history_source,
+            delivery: crate::message_model::DeliveryState::Failed,
+            ..Default::default()
+        });
         true
     }
 
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.first_frame_traced {
+            self.first_frame_traced = true;
+            crate::chat::startup_trace::mark(crate::chat::startup_trace::Phase::FirstFrame);
+        }
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {

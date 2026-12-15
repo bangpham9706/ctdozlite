@@ -1,6 +1,12 @@
 //! Zalo client in Rust — complete TUI & GUI.
 //!
 //! Protocol reimplemented from Zalo PC 26.10.11.
+//!
+//! Startup trace (`CTDOZLITE_STARTUP_TRACE=1`) reports session load, ingest and
+//! hydrate for both frontends, and `first_frame` for the GUI only: it is marked
+//! on the first `update_frame`, while the TUI's first draw happens inside
+//! `tui::run_tui` with no hook to mark it (marking before the loop would
+//! misreport the phase).
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
@@ -526,7 +532,6 @@ fn main() -> Result<()> {
                 }
                 let app =
                     gui::ZaloGuiApp::new(cc, app_session, dev_mode, Vec::new(), hidden, remote);
-                chat::startup_trace::mark(chat::startup_trace::Phase::FirstFrame);
                 Ok(Box::new(app))
             }),
         )

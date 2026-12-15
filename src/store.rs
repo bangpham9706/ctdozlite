@@ -8,6 +8,56 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, Thread};
 
+/// Why a startup snapshot import failed.
+///
+/// The split decides what happens to the snapshot file: unparsable bytes (or a
+/// corrupt database) are quarantined, while a store error such as busy, I/O or
+/// disk-full must leave the pending file alone so the next startup retries it.
+#[derive(Debug)]
+pub enum SnapshotIngestError {
+    /// The snapshot is not valid JSON or not the expected shape.
+    Parse(String),
+    /// SQLite failed while importing; the snapshot bytes are still good.
+    Store(anyhow::Error),
+}
+
+impl SnapshotIngestError {
+    /// True when the source is unusable as-is: parse failure or a corrupt database.
+    pub fn is_corrupt_source(&self) -> bool {
+        match self {
+            Self::Parse(_) => true,
+            Self::Store(err) => err
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| match e {
+                    rusqlite::Error::SqliteFailure(code, _) => Some(matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                    )),
+                    _ => None,
+                })
+                .unwrap_or(false),
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotIngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "snapshot parse failed: {err}"),
+            Self::Store(err) => write!(f, "store failed while importing snapshot: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotIngestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse(_) => None,
+            Self::Store(err) => Some(err.as_ref()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct StoredMessage {
     pub msg_id: String,
@@ -262,6 +312,10 @@ pub struct PendingSend {
 /// Zalo message ids are decimal strings and compare numerically. When either side is not
 /// numeric the newer mark wins: an opaque id cannot be ordered, and keeping the older one
 /// could acknowledge less than the user has already read.
+///
+/// Test-only: [`MessageStore::queue_seen_mark`] performs the same order inside one SQL
+/// upsert, and these unit tests pin its semantics.
+#[cfg(test)]
 pub(crate) fn coalesce_seen_mark(current: Option<&str>, incoming: &str) -> String {
     let current = current.unwrap_or("");
     if incoming.is_empty() {
@@ -766,10 +820,10 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
 
 /// SQL shape chosen for one free-text message search.
 enum MessageSearchPlan {
-    /// FTS5 MATCH expression, already folded and tokenized.
-    Fts(String),
-    /// Escaped `%...%` pattern for the substring fallback.
+    /// Folded substring scan, escaped `%...%` pattern.
     Like(String),
+    /// FTS5 MATCH expression unioned with the folded substring scan.
+    FtsUnionLike { expr: String, pattern: String },
 }
 /// Page-level size counters used by the manual maintenance dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -854,23 +908,6 @@ impl MessageStore {
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
 
-    /// Newest-first projection driven by the FTS5 index.
-    const SEARCH_FTS_SQL: &str =
-        "SELECT m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts, m.is_outgoing, m.raw_json
-         FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
-         WHERE messages_fts MATCH ?1
-         ORDER BY m.ts DESC
-         LIMIT ?2";
-
-    /// Exact substring fallback over text and sender name.
-    const SEARCH_LIKE_SQL: &str =
-        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-         FROM messages
-         WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
-            OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
-         ORDER BY ts DESC
-         LIMIT ?2";
-
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
     /// bảng → các hàm đọc trả rỗng thay vì chờ `ALTER TABLE`.
@@ -948,11 +985,65 @@ impl MessageStore {
     /// `VACUUM` only moves live rows into a compact file; it never deletes them.
     /// It must run outside any transaction, and callers serialize it with the
     /// per-account storage lock so no writer holds the database meanwhile.
+    ///
+    /// `messages` has no `INTEGER PRIMARY KEY`, so `VACUUM` may renumber its
+    /// implicit rowids while the external-content FTS index keeps the old ones:
+    /// every search would then join the indexed term to the wrong message. The
+    /// index is therefore rebuilt from the content table after every vacuum.
     pub fn vacuum(&self) -> Result<()> {
         if !self.conn.is_autocommit() {
             anyhow::bail!("Không thể nén cơ sở dữ liệu khi đang có giao dịch mở");
         }
         self.conn.execute_batch("VACUUM")?;
+        if self.has_messages_fts() {
+            self.rebuild_fts_normalized()?;
+            if !self.fts_integrity_ok() {
+                crate::logger::log_error(
+                    "store::vacuum",
+                    "FTS5 integrity-check still reports problems after the rebuild",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// WAL checkpoint that also shrinks the `-wal` file, e.g. after a `VACUUM`.
+    pub fn checkpoint_wal_truncate(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Whether the FTS5 inverted index passes its internal integrity check.
+    ///
+    /// The check runs WITHOUT the content-table comparison (`rank` argument 0):
+    /// with external content the comparison tokenizes the raw text, while the
+    /// index holds the trigger-normalized `đ` → `d` form, so a perfectly healthy
+    /// Vietnamese index would be reported as corrupt.
+    fn fts_integrity_ok(&self) -> bool {
+        self.conn
+            .execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+                [],
+            )
+            .is_ok()
+    }
+
+    /// Reinsert every message into the FTS index through the trigger normalization.
+    ///
+    /// Never use the bare `'rebuild'` command here: it re-tokenizes the raw
+    /// `messages` content, so `đ`/`Đ` would enter the index unchanged (the
+    /// unicode61 tokenizer does not fold them to `d`) and `"đẹp"` would stop
+    /// matching `"dep"`. `delete-all` plus `INSERT ... SELECT` applies the same
+    /// `replace()` normalization as the sync triggers.
+    fn rebuild_fts_normalized(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT INTO messages_fts(messages_fts) VALUES('delete-all');
+             INSERT INTO messages_fts(rowid, text, sender_name)
+             SELECT rowid,
+                    replace(replace(COALESCE(text, ''), 'đ', 'd'), 'Đ', 'D'),
+                    replace(replace(COALESCE(sender_name, ''), 'đ', 'd'), 'Đ', 'D')
+             FROM messages;",
+        )?;
         Ok(())
     }
 
@@ -1200,6 +1291,8 @@ impl MessageStore {
                END;"#,
         )?;
         if !exists {
+            // Backfill through the same normalization as the triggers: a bare
+            // 'rebuild' command would index the raw text and lose đ/Đ → d folding.
             conn.execute_batch(
                 "INSERT INTO messages_fts(rowid, text, sender_name)
                  SELECT rowid,
@@ -2183,12 +2276,20 @@ impl MessageStore {
 
     /// Ghi (hoặc hồi sinh) 1 row outbox trước khi thử gửi. Cùng `cli_msg_id` → giữ id cũ,
     /// đưa state về Pending và xoá lỗi cũ (retry dùng lại đúng id, không sinh id mới).
+    ///
+    /// Test-only: production always queues and marks `Sending` in one transaction
+    /// through [`Self::queue_pending_send_sending`].
+    #[cfg(test)]
     pub(crate) fn queue_pending_send(&mut self, row: &PendingSend) -> Result<i64> {
+        Self::queue_pending_send_on(&self.conn, row)
+    }
+
+    /// The queue upsert itself; the caller owns the transaction.
+    fn queue_pending_send_on(conn: &Connection, row: &PendingSend) -> Result<i64> {
         use rusqlite::OptionalExtension;
         let now = crate::login::unix_now();
         if !row.cli_msg_id.is_empty() {
-            let existing: Option<i64> = self
-                .conn
+            let existing: Option<i64> = conn
                 .query_row(
                     "SELECT id FROM pending_sends WHERE cli_msg_id = ?1",
                     [&row.cli_msg_id],
@@ -2196,7 +2297,7 @@ impl MessageStore {
                 )
                 .optional()?;
             if let Some(id) = existing {
-                self.conn.execute(
+                conn.execute(
                     "UPDATE pending_sends SET thread_id = ?2, kind = ?3, text = ?4,
                         attachment_ref = ?5, msg_id = '', last_msg_id = '', state = ?6,
                         error = '', is_group = ?7, updated_ts = ?8 WHERE id = ?1",
@@ -2214,7 +2315,7 @@ impl MessageStore {
                 return Ok(id);
             }
         }
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref, cli_msg_id,
                 msg_id, last_msg_id, state, error, is_group, created_ts, updated_ts)
              VALUES (?1, ?2, ?3, ?4, ?5, '', '', ?6, '', ?7, ?8, ?8)",
@@ -2229,21 +2330,31 @@ impl MessageStore {
                 now
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
-    /// Đánh dấu row đã chuyển sang gửi thật (in-flight).
-    pub(crate) fn mark_pending_send_sending(&mut self, cli_msg_id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
-             WHERE cli_msg_id = ?1",
+    /// Queue one send and mark it `Sending` in ONE `BEGIN IMMEDIATE` transaction.
+    ///
+    /// The former two autocommit statements left a crash window where the row stayed
+    /// `Pending` (recovery only looked at `Sending`), and two retries could revive the
+    /// same row at once. Taking the write lock before the lookup makes queue+claim a
+    /// single unit: either the row is durably `Sending` or nothing was written.
+    pub(crate) fn queue_pending_send_sending(&mut self, row: &PendingSend) -> Result<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id = Self::queue_pending_send_on(&tx, row)?;
+        // By id, not cli_msg_id: rows with an empty client id share '' and would all match.
+        tx.execute(
+            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3 WHERE id = ?1",
             params![
-                cli_msg_id,
+                id,
                 PendingSendState::Sending.as_str(),
                 crate::login::unix_now()
             ],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Ghi lỗi và giữ row lại cho retry (Failed không bao giờ tự mất).
@@ -2270,15 +2381,21 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Tin nhắn Failed cũ nhất cùng thread + text: đích retry để giữ nguyên cli_msg_id.
-    pub(crate) fn find_failed_pending_send(
-        &self,
+    /// Atomically claim the oldest failed text row for `thread_id` + `text` and move it
+    /// to `Sending`, so two concurrent retries can never take the same `cli_msg_id`.
+    ///
+    /// Returns the claimed row (state already `Sending`), or `None` when another
+    /// attempt owns it or there is nothing to retry.
+    pub(crate) fn claim_pending_send_for_retry(
+        &mut self,
         thread_id: &str,
         text: &str,
     ) -> Result<Option<PendingSend>> {
         use rusqlite::OptionalExtension;
-        Ok(self
+        let tx = self
             .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found = tx
             .query_row(
                 &format!(
                     "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
@@ -2288,75 +2405,187 @@ impl MessageStore {
                 params![thread_id, text],
                 pending_send_from_row,
             )
-            .optional()?)
-    }
-
-    /// Sau crash: row kẹt ở Sending được đưa về Failed để người dùng thấy và retry,
-    /// không bao giờ bị gửi lại ngầm. Trả số row đã đổi.
-    pub(crate) fn recover_pending_sends(&mut self) -> Result<usize> {
-        let changed = self.conn.execute(
-            "UPDATE pending_sends SET state = ?1, error = ?2, updated_ts = ?3
-             WHERE state = 'sending'",
+            .optional()?;
+        let Some(mut row) = found else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let claimed = tx.execute(
+            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
+             WHERE id = ?1 AND state = 'failed'",
             params![
-                PendingSendState::Failed.as_str(),
-                "Ứng dụng đã đóng khi đang gửi",
+                row.id,
+                PendingSendState::Sending.as_str(),
                 crate::login::unix_now()
             ],
         )?;
+        tx.commit()?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        row.state = PendingSendState::Sending;
+        row.error.clear();
+        Ok(Some(row))
+    }
+
+    /// Claim the failed text row with exactly this `cli_msg_id` for one retry.
+    ///
+    /// A retried bubble carries its adopted client id, so the worker keys the
+    /// claim on it instead of `(thread_id, text)`: two failed rows with the
+    /// same text in one thread then keep their own rows. Returns the claimed
+    /// row (state already `Sending`), or `None` when no failed row owns the id.
+    pub(crate) fn claim_pending_send_for_retry_by_client_id(
+        &mut self,
+        thread_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<Option<PendingSend>> {
+        use rusqlite::OptionalExtension;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found = tx
+            .query_row(
+                &format!(
+                    "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
+                     WHERE thread_id = ?1 AND cli_msg_id = ?2 AND kind = 'text' AND state = 'failed'
+                     ORDER BY id ASC LIMIT 1"
+                ),
+                params![thread_id, cli_msg_id],
+                pending_send_from_row,
+            )
+            .optional()?;
+        let Some(mut row) = found else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let claimed = tx.execute(
+            "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
+             WHERE id = ?1 AND state = 'failed'",
+            params![
+                row.id,
+                PendingSendState::Sending.as_str(),
+                crate::login::unix_now()
+            ],
+        )?;
+        tx.commit()?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        row.state = PendingSendState::Sending;
+        row.error.clear();
+        Ok(Some(row))
+    }
+
+    /// Sau crash: row kẹt ở Sending (hoặc ở Pending) được đưa về Failed để người dùng
+    /// thấy và retry, không bao giờ bị gửi lại ngầm. Trả số row đã đổi.
+    ///
+    /// A text/media attempt is synchronous: [`Self::queue_pending_send_sending`] commits
+    /// `Sending` before the network call, so at startup a `Pending` text/media row is a
+    /// leftover from a crash or an older build, never an in-flight attempt. Seen marks
+    /// are excluded: they legitimately wait in `Pending` for their coalesced flush.
+    pub(crate) fn recover_pending_sends(&mut self) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE pending_sends SET state = ?1, error = ?2, updated_ts = ?3
+             WHERE state = 'sending' OR (state = 'pending' AND kind <> 'seen')",
+            params![
+                PendingSendState::Failed.as_str(),
+                "Lần gửi trước chưa hoàn tất",
+                crate::login::unix_now()
+            ],
+        )?;
+        tx.commit()?;
         Ok(changed)
     }
 
+    /// Failed or still-pending text/media sends of one thread, oldest first.
+    ///
+    /// The GUI turns each row into a Failed bubble when it opens the thread (the
+    /// durable row is the only owner of such a message: the messages table never
+    /// stores optimistic bubbles). `cli_msg_id` rides along so a retry reuses it.
+    pub(crate) fn failed_pending_sends_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<PendingSend>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
+             WHERE thread_id = ?1 AND kind <> 'seen' AND state IN ('failed', 'pending')
+             ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map([thread_id], pending_send_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Startup list of every failed or still-pending text/media send across threads.
+    ///
+    /// Media rows stay listed for diagnostics only: their retry payloads cannot
+    /// be replayed (a voice recording is deleted after a failed attempt), so
+    /// surfacing callers must exclude `Media` rows from user-facing counts and
+    /// bubbles instead of deleting the rows silently.
+    pub(crate) fn unresolved_pending_sends(&self) -> Result<Vec<PendingSend>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PENDING_SEND_COLUMNS} FROM pending_sends
+             WHERE kind <> 'seen' AND state IN ('failed', 'pending')
+             ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map([], pending_send_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Gom 1 seen mark vào outbox: mỗi thread chỉ giữ last_msg_id lớn nhất. Trả giá trị đã gom.
+    ///
+    /// The upsert is one `INSERT ... ON CONFLICT DO UPDATE`, so a mark queued while
+    /// another is being written can never overwrite a greater id (the old
+    /// select-then-write could), and the immediate transaction serializes it with
+    /// [`Self::ack_seen_mark`]. The `CASE` keeps the same order as the pure
+    /// `coalesce_seen_mark` helper: decimal ids compare numerically (length, then
+    /// lexicographic), anything else lets the incoming mark win.
     pub(crate) fn queue_seen_mark(
         &mut self,
         thread_id: &str,
         is_group: bool,
         last_msg_id: &str,
     ) -> Result<String> {
-        use rusqlite::OptionalExtension;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = crate::login::unix_now();
-        let existing: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT id, last_msg_id FROM pending_sends WHERE kind = 'seen' AND thread_id = ?1",
-                [thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let coalesced = match existing {
-            Some((id, current)) => {
-                let coalesced = coalesce_seen_mark(Some(&current), last_msg_id);
-                tx.execute(
-                    "UPDATE pending_sends SET last_msg_id = ?2, state = ?3, error = '',
-                        is_group = ?4, updated_ts = ?5 WHERE id = ?1",
-                    params![
-                        id,
-                        coalesced,
-                        PendingSendState::Pending.as_str(),
-                        i64::from(is_group),
-                        now
-                    ],
-                )?;
-                coalesced
-            }
-            None => {
-                let coalesced = coalesce_seen_mark(None, last_msg_id);
-                tx.execute(
-                    "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref,
-                        cli_msg_id, msg_id, last_msg_id, state, error, is_group,
-                        created_ts, updated_ts)
-                     VALUES (?1, 'seen', '', '', '', '', ?2, ?3, '', ?4, ?5, ?5)",
-                    params![
-                        thread_id,
-                        coalesced,
-                        PendingSendState::Pending.as_str(),
-                        i64::from(is_group),
-                        now
-                    ],
-                )?;
-                coalesced
-            }
-        };
+        let coalesced: String = tx.query_row(
+            "INSERT INTO pending_sends (thread_id, kind, text, attachment_ref,
+                cli_msg_id, msg_id, last_msg_id, state, error, is_group,
+                created_ts, updated_ts)
+             VALUES (?1, 'seen', '', '', '', '', ?2, ?3, '', ?4, ?5, ?5)
+             ON CONFLICT(thread_id) WHERE kind = 'seen' DO UPDATE SET
+                last_msg_id = CASE
+                    WHEN excluded.last_msg_id = '' THEN pending_sends.last_msg_id
+                    WHEN pending_sends.last_msg_id = '' THEN excluded.last_msg_id
+                    WHEN pending_sends.last_msg_id NOT GLOB '*[^0-9]*'
+                         AND excluded.last_msg_id NOT GLOB '*[^0-9]*'
+                    THEN CASE
+                        WHEN length(excluded.last_msg_id) > length(pending_sends.last_msg_id)
+                             OR (length(excluded.last_msg_id) = length(pending_sends.last_msg_id)
+                                 AND excluded.last_msg_id >= pending_sends.last_msg_id)
+                        THEN excluded.last_msg_id
+                        ELSE pending_sends.last_msg_id
+                    END
+                    ELSE excluded.last_msg_id
+                END,
+                state = excluded.state,
+                error = '',
+                is_group = excluded.is_group,
+                updated_ts = excluded.updated_ts
+             RETURNING last_msg_id",
+            params![
+                thread_id,
+                last_msg_id,
+                PendingSendState::Pending.as_str(),
+                i64::from(is_group),
+                now
+            ],
+            |row| row.get(0),
+        )?;
         tx.commit()?;
         Ok(coalesced)
     }
@@ -2371,10 +2600,13 @@ impl MessageStore {
     }
 
     /// Ack 1 seen mark: chỉ xoá khi row đã gom không vượt quá mốc vừa gửi thành công
-    /// (mark mới hơn đến trong lúc gửi phải còn lại). Trả true khi đã xoá.
+    /// (mark mới hơn đến trong lúc gửi phải còn lại) và `last_msg_id` vẫn đúng mốc đó.
+    /// Trả true khi đã xoá.
     pub(crate) fn ack_seen_mark(&mut self, thread_id: &str, acked_msg_id: &str) -> Result<bool> {
         use rusqlite::OptionalExtension;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<(i64, String)> = tx
             .query_row(
                 "SELECT id, last_msg_id FROM pending_sends WHERE kind = 'seen' AND thread_id = ?1",
@@ -2384,8 +2616,11 @@ impl MessageStore {
             .optional()?;
         let cleared = match existing {
             Some((id, stored)) if seen_mark_at_most(&stored, acked_msg_id) => {
-                tx.execute("DELETE FROM pending_sends WHERE id = ?1", [id])?;
-                true
+                // Guarded delete: a newer coalesced mark must survive the ack.
+                tx.execute(
+                    "DELETE FROM pending_sends WHERE id = ?1 AND last_msg_id = ?2",
+                    params![id, acked_msg_id],
+                )? > 0
             }
             _ => false,
         };
@@ -3198,6 +3433,27 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Vietnamese lowercase letters that fold to a base ASCII letter.
+    ///
+    /// One table feeds the query folding, the folded SQL `LIKE` and documents the
+    /// FTS trigger normalization: the tokenizer strips vowel diacritics itself but
+    /// never maps `đ` to `d`, so the index triggers `replace()` it explicitly.
+    const VN_FOLD_PAIRS: &'static [(char, char)] = &[
+        ('à', 'a'), ('á', 'a'), ('ạ', 'a'), ('ả', 'a'), ('ã', 'a'), ('â', 'a'),
+        ('ầ', 'a'), ('ấ', 'a'), ('ậ', 'a'), ('ẩ', 'a'), ('ẫ', 'a'), ('ă', 'a'),
+        ('ằ', 'a'), ('ắ', 'a'), ('ặ', 'a'), ('ẳ', 'a'), ('ẵ', 'a'),
+        ('è', 'e'), ('é', 'e'), ('ẹ', 'e'), ('ẻ', 'e'), ('ẽ', 'e'), ('ê', 'e'),
+        ('ề', 'e'), ('ế', 'e'), ('ệ', 'e'), ('ể', 'e'), ('ễ', 'e'),
+        ('ì', 'i'), ('í', 'i'), ('ị', 'i'), ('ỉ', 'i'), ('ĩ', 'i'),
+        ('ò', 'o'), ('ó', 'o'), ('ọ', 'o'), ('ỏ', 'o'), ('õ', 'o'), ('ô', 'o'),
+        ('ồ', 'o'), ('ố', 'o'), ('ộ', 'o'), ('ổ', 'o'), ('ỗ', 'o'), ('ơ', 'o'),
+        ('ờ', 'o'), ('ớ', 'o'), ('ợ', 'o'), ('ở', 'o'), ('ỡ', 'o'),
+        ('ù', 'u'), ('ú', 'u'), ('ụ', 'u'), ('ủ', 'u'), ('ũ', 'u'), ('ư', 'u'),
+        ('ừ', 'u'), ('ứ', 'u'), ('ự', 'u'), ('ử', 'u'), ('ữ', 'u'),
+        ('ỳ', 'y'), ('ý', 'y'), ('ỵ', 'y'), ('ỷ', 'y'), ('ỹ', 'y'),
+        ('đ', 'd'),
+    ];
+
     /// Fold Vietnamese text to lowercase ASCII: `"Nguyễn Văn Đẹp"` becomes `"nguyen van dep"`.
     ///
     /// Mirrors the FTS5 index normalization (`remove_diacritics 2` plus the `đ`/`Đ`
@@ -3207,18 +3463,10 @@ impl MessageStore {
         let mut out = String::with_capacity(input.len());
         for raw in input.chars() {
             for lower in raw.to_lowercase() {
-                let mapped = match lower {
-                    'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă'
-                    | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
-                    'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
-                    'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
-                    'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ'
-                    | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
-                    'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
-                    'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
-                    'đ' => 'd',
-                    other => other,
-                };
+                let mapped = Self::VN_FOLD_PAIRS
+                    .iter()
+                    .find_map(|(accented, base)| (*accented == lower).then_some(*base))
+                    .unwrap_or(lower);
                 if !('\u{0300}'..='\u{036F}').contains(&mapped) {
                     out.push(mapped);
                 }
@@ -3285,22 +3533,89 @@ impl MessageStore {
         )
     }
 
+    /// SQL expression that folds `column` the same way the FTS index does.
+    ///
+    /// Only the character classes occurring in the folded query are normalized:
+    /// a substring match aligns each query character with a text character of
+    /// the same folded value, so normalizing any other class cannot change the
+    /// result. `lower()` covers ASCII; the `replace()` chain covers the
+    /// Vietnamese letters SQLite does not case-fold.
+    fn folded_like_expr(column: &str, folded_query: &str) -> String {
+        let query_chars: std::collections::HashSet<char> = folded_query.chars().collect();
+        let mut expr = column.to_string();
+        for (accented, base) in Self::VN_FOLD_PAIRS {
+            if !query_chars.contains(base) {
+                continue;
+            }
+            for variant in [
+                *accented,
+                accented.to_uppercase().next().unwrap_or(*accented),
+            ] {
+                // The literal is a Vietnamese letter, never a quote; keep the
+                // escape anyway so the SQL stays correct if the table grows.
+                let literal = variant.to_string().replace('\'', "''");
+                expr = format!("replace({expr}, '{literal}', '{base}')");
+            }
+        }
+        format!("lower({expr})")
+    }
+
+    /// Folded substring scan over text and sender name, newest message first.
+    fn search_like_sql(folded_query: &str) -> String {
+        format!(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE {text} LIKE ?1 ESCAPE '\\' OR {sender} LIKE ?1 ESCAPE '\\'
+             ORDER BY ts DESC
+             LIMIT ?2",
+            text = Self::folded_like_expr("text", folded_query),
+            sender = Self::folded_like_expr("sender_name", folded_query),
+        )
+    }
+
+    /// FTS prefix hits UNION the folded substring scan, deduplicated by rowid.
+    ///
+    /// A prefix match can miss mid-word substrings ("hao" must also find
+    /// "chao"), so the index alone is never complete; the union keeps it as an
+    /// accelerator without dropping LIKE hits. `UNION` dedupes on the rowid.
+    fn search_union_sql(folded_query: &str) -> String {
+        format!(
+            "WITH hits(rowid) AS (
+                 SELECT m.rowid
+                 FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+                 WHERE messages_fts MATCH ?1
+                 UNION
+                 SELECT rowid FROM messages
+                 WHERE {text} LIKE ?2 ESCAPE '\\' OR {sender} LIKE ?2 ESCAPE '\\'
+             )
+             SELECT m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts, m.is_outgoing, m.raw_json
+             FROM hits JOIN messages m ON m.rowid = hits.rowid
+             ORDER BY m.ts DESC
+             LIMIT ?3",
+            text = Self::folded_like_expr("text", folded_query),
+            sender = Self::folded_like_expr("sender_name", folded_query),
+        )
+    }
+
     /// Pick the SQL shape for one free-text search.
     ///
-    /// FTS5 answers whole-token queries that hit the index; everything else keeps
-    /// the exact substring LIKE fallback (short tokens, mid-word fragments, and
-    /// databases without the index).
-    fn plan_message_search(&self, query: &str) -> MessageSearchPlan {
-        let trimmed = query.trim();
+    /// FTS5 answers only whole-token prefix queries, a strict subset of what a
+    /// substring search must return ("hao" must also find "chao"), so when the
+    /// index has a match it is unioned with the folded LIKE scan. Short tokens,
+    /// mid-word-only queries and databases without the index go straight to LIKE.
+    fn plan_message_search(&self, query: &str, folded: &str) -> MessageSearchPlan {
         if self.has_messages_fts() {
-            let tokens = Self::search_query_tokens(trimmed);
+            let tokens = Self::search_query_tokens(query);
             if let Some(expr) = Self::fts_match_expr(&tokens, None) {
                 if self.fts_has_match(&expr) {
-                    return MessageSearchPlan::Fts(expr);
+                    return MessageSearchPlan::FtsUnionLike {
+                        expr,
+                        pattern: Self::like_pattern(folded),
+                    };
                 }
             }
         }
-        MessageSearchPlan::Like(Self::like_pattern(trimmed))
+        MessageSearchPlan::Like(Self::like_pattern(folded))
     }
 
     /// Map one `messages` projection row (msg_id..raw_json) to [`StoredMessage`].
@@ -3319,10 +3634,19 @@ impl MessageStore {
         })
     }
 
-    /// FTS5 search over both indexed columns, newest message first.
-    fn search_messages_fts(&self, expr: &str, limit: usize) -> Result<Vec<StoredMessage>> {
-        let mut stmt = self.conn.prepare(Self::SEARCH_FTS_SQL)?;
-        let rows = stmt.query_map(params![expr, limit as i64], Self::stored_message_from_row)?;
+    /// FTS5 prefix hits unioned with the folded substring scan, newest first.
+    fn search_messages_fts_union(
+        &self,
+        expr: &str,
+        folded_query: &str,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(&Self::search_union_sql(folded_query))?;
+        let rows = stmt.query_map(
+            params![expr, pattern, limit as i64],
+            Self::stored_message_from_row,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -3330,9 +3654,14 @@ impl MessageStore {
         Ok(out)
     }
 
-    /// Exact substring LIKE search over text and sender name, newest message first.
-    fn search_messages_like(&self, pattern: &str, limit: usize) -> Result<Vec<StoredMessage>> {
-        let mut stmt = self.conn.prepare(Self::SEARCH_LIKE_SQL)?;
+    /// Folded substring search over text and sender name, newest message first.
+    fn search_messages_like(
+        &self,
+        folded_query: &str,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(&Self::search_like_sql(folded_query))?;
         let rows = stmt.query_map(params![pattern, limit as i64], Self::stored_message_from_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -3344,6 +3673,10 @@ impl MessageStore {
     // ── Search operators (WaveA2) ─────────────────────────────────
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
+    ///
+    /// Free words match as diacritic-folded substrings of the text, unioned
+    /// with any FTS5 prefix hits inside the filtered set, so a mid-word hit
+    /// ("hao" in "chao") survives even when a token-prefix hit exists.
     pub fn search_messages_advanced(&self, query: &crate::store::SearchQuery, limit: usize) -> Result<Vec<StoredMessage>> {
         let mut sql = String::from(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json FROM messages WHERE 1 = 1",
@@ -3396,27 +3729,51 @@ impl MessageStore {
             sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
             args.push(P::S(like(&format!("#{tag}"))));
         }
-        let words_fts = if query.words.is_empty() || !self.has_messages_fts() {
-            None
-        } else {
-            let tokens: Vec<String> = query
+        if !query.words.is_empty() {
+            let folded_words: Vec<String> = query
                 .words
                 .iter()
-                .flat_map(|word| Self::search_query_tokens(word))
+                .map(|word| Self::fold_vn_search(word))
                 .collect();
-            Self::fts_match_expr(&tokens, Some("text")).filter(|expr| self.fts_has_match(expr))
-        };
-        match words_fts {
-            Some(expr) => {
-                sql.push_str(
-                    " AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
-                );
-                args.push(P::S(expr));
-            }
-            None => {
-                for w in &query.words {
-                    sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-                    args.push(P::S(like(w)));
+            let like_conds = folded_words
+                .iter()
+                .map(|folded| {
+                    format!(
+                        "{} LIKE ? ESCAPE '\\'",
+                        Self::folded_like_expr("text", folded)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let words_fts = if !self.has_messages_fts() {
+                None
+            } else {
+                let tokens: Vec<String> = folded_words
+                    .iter()
+                    .flat_map(|word| Self::search_query_tokens(word))
+                    .collect();
+                Self::fts_match_expr(&tokens, Some("text"))
+                    .filter(|expr| self.fts_has_match(expr))
+            };
+            match words_fts {
+                Some(expr) => {
+                    sql.push_str(
+                        " AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR (",
+                    );
+                    sql.push_str(&like_conds);
+                    sql.push_str("))");
+                    args.push(P::S(expr));
+                    for folded in &folded_words {
+                        args.push(P::S(Self::like_pattern(folded)));
+                    }
+                }
+                None => {
+                    sql.push_str(" AND (");
+                    sql.push_str(&like_conds);
+                    sql.push(')');
+                    for folded in &folded_words {
+                        args.push(P::S(Self::like_pattern(folded)));
+                    }
                 }
             }
         }
@@ -4037,17 +4394,25 @@ impl MessageStore {
 
     /// Search messages across all threads by keyword (#35).
     ///
-    /// Whole-token queries (every token 3+ characters, at least one indexed match)
-    /// run on the FTS5 index with prefix matching over folded text, so `"dep"` finds
-    /// `"đẹp"` and `"đẹp"` finds `"dep"`. Short tokens, mid-word fragments and
-    /// unmatched queries keep the exact substring LIKE behaviour over the raw text.
+    /// Every query is an exact substring match on the diacritic-folded text and
+    /// sender name, so `"dep"` finds `"đẹp"`, `"hao"` finds both `"hảo hảo"` and
+    /// `"chao"`, and `"hoa"` finds `"thoáng"`. The FTS5 index accelerates
+    /// whole-token prefix hits when it has any, but its result is always unioned
+    /// with the folded LIKE scan because a prefix match can miss mid-word
+    /// substrings.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
-        if query.trim().is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        match self.plan_message_search(query) {
-            MessageSearchPlan::Fts(expr) => self.search_messages_fts(&expr, limit),
-            MessageSearchPlan::Like(pattern) => self.search_messages_like(&pattern, limit),
+        let folded = Self::fold_vn_search(trimmed);
+        match self.plan_message_search(trimmed, &folded) {
+            MessageSearchPlan::Like(pattern) => {
+                self.search_messages_like(&folded, &pattern, limit)
+            }
+            MessageSearchPlan::FtsUnionLike { expr, pattern } => {
+                self.search_messages_fts_union(&expr, &folded, &pattern, limit)
+            }
         }
     }
 
@@ -4062,15 +4427,25 @@ impl MessageStore {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let (sql, arg) = match self.plan_message_search(trimmed) {
-            MessageSearchPlan::Fts(expr) => (Self::SEARCH_FTS_SQL, expr),
-            MessageSearchPlan::Like(pattern) => (Self::SEARCH_LIKE_SQL, pattern),
-        };
-        let mut stmt = self.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-        let mut rows = stmt.query(params![arg, 25i64])?;
+        let folded = Self::fold_vn_search(trimmed);
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row.get::<_, String>(3)?);
+        match self.plan_message_search(trimmed, &folded) {
+            MessageSearchPlan::Like(pattern) => {
+                let sql = format!("EXPLAIN QUERY PLAN {}", Self::search_like_sql(&folded));
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query(params![pattern, 25i64])?;
+                while let Some(row) = rows.next()? {
+                    out.push(row.get::<_, String>(3)?);
+                }
+            }
+            MessageSearchPlan::FtsUnionLike { expr, pattern } => {
+                let sql = format!("EXPLAIN QUERY PLAN {}", Self::search_union_sql(&folded));
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query(params![expr, pattern, 25i64])?;
+                while let Some(row) = rows.next()? {
+                    out.push(row.get::<_, String>(3)?);
+                }
+            }
         }
         Ok(out)
     }
@@ -4524,12 +4899,18 @@ impl MessageStore {
     ///
     /// All rows of the snapshot commit together or not at all: a parse or
     /// persistence error rolls the whole file back, so readers never see a
-    /// partially imported snapshot.
+    /// partially imported snapshot. The transaction starts `IMMEDIATE`: the
+    /// import writes on every element, so taking the write lock up front avoids
+    /// a mid-file `SQLITE_BUSY` that would leave the snapshot half-processed.
     pub fn ingest_startup_snapshot_counted(
         &mut self,
         reader: impl std::io::Read,
-    ) -> Result<(Vec<Thread>, usize)> {
-        struct SnapshotVisitor<'a>(&'a mut MessageStore);
+    ) -> std::result::Result<(Vec<Thread>, usize), SnapshotIngestError> {
+        struct SnapshotVisitor<'a> {
+            store: &'a mut MessageStore,
+            /// First persistence failure; the serde error only carries its message.
+            store_error: &'a mut Option<anyhow::Error>,
+        }
 
         impl<'de> serde::de::Visitor<'de> for SnapshotVisitor<'_> {
             type Value = (Vec<Thread>, usize);
@@ -4570,9 +4951,12 @@ impl MessageStore {
                             thread.time = last.time.clone();
                         }
                     }
-                    self.0
-                        .persist_snapshot_thread(&thread)
-                        .map_err(serde::de::Error::custom)?;
+                    if let Err(err) = self.store.persist_snapshot_thread(&thread) {
+                        *self.store_error = Some(err);
+                        return Err(serde::de::Error::custom(
+                            "store error while importing snapshot",
+                        ));
+                    }
                     carried_messages += thread
                         .messages
                         .iter()
@@ -4586,21 +4970,35 @@ impl MessageStore {
             }
         }
 
-        self.conn.execute_batch("BEGIN")?;
-        let parsed = (|| -> Result<(Vec<Thread>, usize)> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| SnapshotIngestError::Store(e.into()))?;
+        let mut store_error: Option<anyhow::Error> = None;
+        let parsed = (|| -> std::result::Result<(Vec<Thread>, usize), serde_json::Error> {
             let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
-            let value = serde::Deserializer::deserialize_seq(&mut json, SnapshotVisitor(self))?;
+            let value = serde::Deserializer::deserialize_seq(
+                &mut json,
+                SnapshotVisitor {
+                    store: self,
+                    store_error: &mut store_error,
+                },
+            )?;
             json.end()?;
             Ok(value)
         })();
         match parsed {
             Ok(value) => {
-                self.conn.execute_batch("COMMIT")?;
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| SnapshotIngestError::Store(e.into()))?;
                 Ok(value)
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
-                Err(err)
+                match store_error {
+                    Some(store_err) => Err(SnapshotIngestError::Store(store_err)),
+                    None => Err(SnapshotIngestError::Parse(err.to_string())),
+                }
             }
         }
     }
@@ -5834,6 +6232,10 @@ fn persist_fingerprint(
 /// Whether the rows a cached fingerprint stands for still exist in this
 /// database; a database wiped, deleted or recreated at the same path must never
 /// be skipped.
+///
+/// The newest message is probed by timestamp, not by vector position: the
+/// incoming thread's messages need not be sorted, and a deleted newest row must
+/// force the rewrite even while an older message is still present.
 fn cached_thread_rows_present(
     store: &MessageStore,
     thread_id: &str,
@@ -5847,7 +6249,7 @@ fn cached_thread_rows_present(
     if !thread_present {
         return Ok(false);
     }
-    let Some(message) = messages.last() else {
+    let Some(message) = messages.iter().max_by_key(|m| m.ts) else {
         return Ok(true);
     };
     let message_present: bool = store.conn.query_row(
@@ -5916,6 +6318,39 @@ fn prepare_thread_persist(t: &Thread, with_user_state: bool) -> PreparedThreadPe
     }
 }
 
+/// Insert one persist pass's fingerprints, keeping the cache bounded by `cap`.
+///
+/// Entries of other databases are dropped first, since this database is the one
+/// being persisted; when this database alone fills the cap, arbitrary entries of
+/// it are evicted as well so the bound holds independently of how many
+/// databases the process touches. A dropped entry only costs one rewrite.
+fn remember_fingerprints(
+    cache: &mut std::collections::HashMap<(String, bool, String), PersistFingerprint>,
+    cap: usize,
+    db_identity: &str,
+    with_user_state: bool,
+    fingerprints: Vec<(String, PersistFingerprint)>,
+) {
+    if fingerprints.is_empty() {
+        return;
+    }
+    if cache.len() + fingerprints.len() > cap {
+        cache.retain(|(db, _, _), _| db == db_identity);
+    }
+    while cache.len() + fingerprints.len() > cap {
+        let Some(key) = cache.keys().next().cloned() else {
+            break;
+        };
+        cache.remove(&key);
+    }
+    for (thread_id, fingerprint) in fingerprints {
+        cache.insert(
+            (db_identity.to_string(), with_user_state, thread_id),
+            fingerprint,
+        );
+    }
+}
+
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
@@ -5931,13 +6366,13 @@ fn persist_threads_in_transaction(
     if !fingerprints.is_empty() {
         let db_identity = store.db_identity.clone();
         PERSIST_FINGERPRINTS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            for (thread_id, fingerprint) in fingerprints {
-                if cache.len() >= PERSIST_FINGERPRINT_CAP {
-                    cache.retain(|(db, _, _), _| db == &db_identity);
-                }
-                cache.insert((db_identity.clone(), with_user_state, thread_id), fingerprint);
-            }
+            remember_fingerprints(
+                &mut cache.borrow_mut(),
+                PERSIST_FINGERPRINT_CAP,
+                &db_identity,
+                with_user_state,
+                fingerprints,
+            );
         });
     }
     Ok(new_count)
@@ -7180,9 +7615,8 @@ mod tests {
                 cli_msg_id: "777".into(),
                 ..Default::default()
             };
-            let id = store.queue_pending_send(&row).unwrap();
+            let id = store.queue_pending_send_sending(&row).unwrap();
             assert!(id > 0);
-            store.mark_pending_send_sending("777").unwrap();
         }
         {
             let store = MessageStore::open(&path).unwrap();
@@ -7212,7 +7646,11 @@ mod tests {
             pending_row(&store, "42").unwrap().state,
             PendingSendState::Pending
         );
-        store.mark_pending_send_sending("42").unwrap();
+        store.queue_pending_send_sending(&row).unwrap();
+        assert_eq!(
+            pending_row(&store, "42").unwrap().state,
+            PendingSendState::Sending
+        );
         store.mark_pending_send_failed("42", "mất mạng").unwrap();
         let failed = pending_row(&store, "42").unwrap();
         assert_eq!(failed.state, PendingSendState::Failed);
@@ -7228,7 +7666,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_pending_send_is_found_for_retry_and_recovered_after_crash() {
+    fn failed_pending_send_is_claimed_once_and_recovered_after_crash() {
         let mut store = MessageStore::open(":memory:").unwrap();
         let row = PendingSend {
             thread_id: "u2".into(),
@@ -7237,22 +7675,124 @@ mod tests {
             cli_msg_id: "900".into(),
             ..Default::default()
         };
-        store.queue_pending_send(&row).unwrap();
-        store.mark_pending_send_sending("900").unwrap();
+        store.queue_pending_send_sending(&row).unwrap();
         assert_eq!(store.recover_pending_sends().unwrap(), 1);
         let recovered = pending_row(&store, "900").unwrap();
         assert_eq!(recovered.state, PendingSendState::Failed);
         assert!(!recovered.error.is_empty());
         let target = store
-            .find_failed_pending_send("u2", "trùng nội dung")
+            .claim_pending_send_for_retry("u2", "trùng nội dung")
             .unwrap()
             .expect("failed row is the retry target");
         assert_eq!(target.cli_msg_id, "900");
+        assert_eq!(target.state, PendingSendState::Sending);
+        assert!(
+            store
+                .claim_pending_send_for_retry("u2", "trùng nội dung")
+                .unwrap()
+                .is_none(),
+            "a second retry cannot claim the same cli_msg_id"
+        );
         assert!(store
-            .find_failed_pending_send("u2", "khác")
+            .claim_pending_send_for_retry("u2", "khác")
             .unwrap()
             .is_none());
-        assert_eq!(store.recover_pending_sends().unwrap(), 0);
+        assert_eq!(store.recover_pending_sends().unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_pending_send_is_claimed_by_its_client_id_among_duplicate_texts() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        for cli in ["910", "911"] {
+            let row = PendingSend {
+                thread_id: "u2".into(),
+                kind: PendingSendKind::Text,
+                text: "trùng nội dung".into(),
+                cli_msg_id: cli.into(),
+                ..Default::default()
+            };
+            store.queue_pending_send_sending(&row).unwrap();
+        }
+        assert_eq!(store.recover_pending_sends().unwrap(), 2);
+        let target = store
+            .claim_pending_send_for_retry_by_client_id("u2", "911")
+            .unwrap()
+            .expect("the row owning cli 911 is the retry target");
+        assert_eq!(target.cli_msg_id, "911");
+        assert_eq!(target.state, PendingSendState::Sending);
+        assert!(store
+            .claim_pending_send_for_retry_by_client_id("u2", "911")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_pending_send_for_retry_by_client_id("u2", "999")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_pending_send_for_retry_by_client_id("u9", "910")
+            .unwrap()
+            .is_none());
+        let oldest = store
+            .claim_pending_send_for_retry_by_client_id("u2", "910")
+            .unwrap()
+            .expect("cli 910 still owns its own failed row");
+        assert_eq!(oldest.cli_msg_id, "910");
+    }
+
+    #[test]
+    fn recovery_downgrades_stale_pending_text_but_keeps_seen_marks() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "u3".into(),
+            kind: PendingSendKind::Text,
+            text: "chưa gửi".into(),
+            cli_msg_id: "901".into(),
+            ..Default::default()
+        };
+        store.queue_pending_send(&row).unwrap();
+        store.queue_seen_mark("u4", false, "55").unwrap();
+
+        assert_eq!(store.recover_pending_sends().unwrap(), 1);
+
+        assert_eq!(
+            pending_row(&store, "901").unwrap().state,
+            PendingSendState::Failed
+        );
+        let seen = store.pending_seen_marks().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].state, PendingSendState::Pending);
+    }
+
+    #[test]
+    fn failed_pending_sends_are_listed_for_their_thread_and_at_startup() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let mut failed = PendingSend {
+            thread_id: "u5".into(),
+            kind: PendingSendKind::Text,
+            text: "mất mạng".into(),
+            cli_msg_id: "902".into(),
+            ..Default::default()
+        };
+        store.queue_pending_send_sending(&failed).unwrap();
+        // Startup recovery turns the interrupted attempt into a visible failure.
+        store.recover_pending_sends().unwrap();
+        failed.cli_msg_id = "903".into();
+        failed.text = "còn chờ".into();
+        store.queue_pending_send(&failed).unwrap();
+        store.queue_seen_mark("u6", false, "77").unwrap();
+
+        let thread_rows = store.failed_pending_sends_for_thread("u5").unwrap();
+        assert_eq!(
+            thread_rows
+                .iter()
+                .map(|r| r.cli_msg_id.as_str())
+                .collect::<Vec<_>>(),
+            ["902", "903"]
+        );
+        assert!(store.failed_pending_sends_for_thread("u6").unwrap().is_empty());
+        let startup = store.unresolved_pending_sends().unwrap();
+        assert_eq!(startup.len(), 2);
+        assert!(startup.iter().all(|r| r.kind != PendingSendKind::Seen));
     }
 
     #[test]
@@ -7530,6 +8070,64 @@ mod tests {
         assert!(thread_present);
     }
 
+    /// Deleting only the newest message row (thread row kept) forces a rewrite:
+    /// the probe looks at the newest message by timestamp even when the vector
+    /// is not sorted, so the deleted message is restored.
+    #[test]
+    fn deleted_newest_message_row_is_rewritten() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let mut thread = persist_thread("thread-a");
+        thread.messages.push(chat(
+            "thread-a-msg-2",
+            "tin mới",
+            1_760_000_500_000,
+            false,
+            "cli-a2",
+        ));
+        // Newest first: a positional probe would look at the older message.
+        thread.messages.reverse();
+        persist_threads(&mut store, std::slice::from_ref(&thread)).unwrap();
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE msg_id = 'thread-a-msg-2'", [])
+            .unwrap();
+
+        persist_threads(&mut store, &[thread]).unwrap();
+
+        let restored: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = 'thread-a-msg-2')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(restored, "deleted newest message must be persisted again");
+    }
+
+    /// The fingerprint cache stays bounded even when one database fills it:
+    /// entries of the current database are evicted too, not only other ones.
+    #[test]
+    fn fingerprint_cache_stays_bounded_within_one_database() {
+        let mut cache = std::collections::HashMap::new();
+        for i in 0..5u64 {
+            remember_fingerprints(
+                &mut cache,
+                2,
+                "db-a",
+                false,
+                vec![(format!("thread-{i}"), i)],
+            );
+            assert!(cache.len() <= 2, "cap holds inside one database");
+        }
+        remember_fingerprints(&mut cache, 2, "db-b", false, vec![("thread-b".into(), 9)]);
+        assert!(
+            cache.keys().all(|(db, _, _)| db == "db-b"),
+            "entries of the previous database are evicted first"
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
     /// A failed pass never caches its fingerprints: once the failure is gone
     /// the same snapshot is written again.
     #[test]
@@ -7604,8 +8202,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_snapshot_counts_carried_messages() {
-        let mut first = snapshot_thread("100", &["m1"]);
+    fn startup_snapshot_counts_carried_messages() {        let mut first = snapshot_thread("100", &["m1"]);
         first.messages.push(ChatMessage {
             id: "bubble".into(),
             text: "sendBubbleMessage".into(),
@@ -7628,11 +8225,93 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(carried, 0);
     }
+
+    /// Parse failures are the snapshot's fault (quarantine it), store failures
+    /// are not (keep the file for the next startup).
+    #[test]
+    fn snapshot_ingest_error_distinguishes_parse_from_store() {
+        let mut db = MessageStore::open(":memory:").unwrap();
+        let parse = db
+            .ingest_startup_snapshot_counted("[{".as_bytes())
+            .unwrap_err();
+        assert!(matches!(parse, SnapshotIngestError::Parse(_)));
+        assert!(parse.is_corrupt_source());
+
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER snapshot_boom BEFORE INSERT ON messages
+                 WHEN NEW.msg_id = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let thread = snapshot_thread("100", &["boom"]);
+        let input = serde_json::to_vec(&[&thread]).unwrap();
+        let store_err = db
+            .ingest_startup_snapshot_counted(input.as_slice())
+            .unwrap_err();
+        assert!(matches!(store_err, SnapshotIngestError::Store(_)));
+        assert!(
+            !store_err.is_corrupt_source(),
+            "an aborted write keeps the snapshot for the next startup"
+        );
+        assert!(db.messages_for("100", 10).unwrap().is_empty());
+
+        let corrupt = SnapshotIngestError::Store(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            )
+            .into(),
+        );
+        assert!(corrupt.is_corrupt_source());
+    }
     #[test]
     fn vacuum_reclaims_free_pages_and_keeps_every_live_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vacuum.db");
-        let store = MessageStore::open(path.to_str().unwrap()).unwrap();
+        let mut store = MessageStore::open(path.to_str().unwrap()).unwrap();
+        let stored = |id: &str, text: &str, ts: i64| StoredMessage {
+            msg_id: id.into(),
+            thread_id: "t-vac".into(),
+            sender_id: "s".into(),
+            sender_name: "S".into(),
+            text: text.into(),
+            msg_type: "chat.text".into(),
+            ts,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        };
+        for (i, (id, text)) in [
+            ("v1", "alpha"),
+            ("v2", "bravo"),
+            ("v3", "charlie đẹp"),
+            ("v4", "delta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.upsert_message(&stored(id, text, 1000 + i as i64)).unwrap();
+        }
+        // A rowid gap: VACUUM may renumber messages, which would break the
+        // external-content FTS index unless it is rebuilt afterwards.
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE msg_id = 'v2'", [])
+            .unwrap();
+        let messages_before: Vec<(String, String)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT msg_id, text FROM messages ORDER BY msg_id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let charlie_before = store.search_messages("charlie", 10).unwrap();
+        let dep_before = store.search_messages("dep", 10).unwrap();
+        assert_eq!(charlie_before.len(), 1);
+        assert_eq!(dep_before.len(), 1, "đ is folded to d in the index");
+
         store
             .conn
             .execute_batch("CREATE TABLE vacuum_probe (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
@@ -7689,6 +8368,20 @@ mod tests {
         assert_eq!(after_stats.freelist_count, 0);
         assert!(after_stats.page_count <= before_stats.page_count);
         assert_eq!(store.integrity_check().unwrap(), DbIntegrity::Healthy);
+
+        let messages_after: Vec<(String, String)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT msg_id, text FROM messages ORDER BY msg_id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(messages_before, messages_after);
+        assert_eq!(store.search_messages("charlie", 10).unwrap(), charlie_before);
+        assert_eq!(store.search_messages("dep", 10).unwrap(), dep_before);
     }
 
     #[test]

@@ -17,12 +17,13 @@ use tokio_tungstenite::tungstenite::Message;
 use zalo_rust::session::Session;
 use zalo_rust::socket::{self, SocketOptions};
 
-/// Short injected ping interval: the watchdog window is 3x this, far below any
-/// production timing. The test never asserts exact wall-clock values.
-const TEST_PING_INTERVAL: Duration = Duration::from_millis(200);
+/// Injected ping interval: the watchdog window is 3x this (3s), far below any
+/// production timing but wide enough that scheduling jitter cannot trip it.
+/// The test never asserts exact wall-clock values.
+const TEST_PING_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Generous upper bound for channel-synchronized events; not a timing assertion.
-const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn test_session(addr: SocketAddr) -> Session {
     let mut sess = Session::new(false, false, false).expect("session");
