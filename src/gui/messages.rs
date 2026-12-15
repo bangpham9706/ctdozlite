@@ -385,6 +385,32 @@ pub(super) fn open_external_url(url: &str) -> Result<(), String> {
     open_external_url_with_monitor(url, true)
 }
 
+/// Name of the OS mechanism that [`open_external_url`] uses for a local video,
+/// so toasts never claim one player on every platform.
+pub(super) fn external_video_player_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "trình phát video mặc định của Windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "QuickTime Player"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "trình phát video mặc định của hệ thống"
+    }
+}
+
+/// Vietnamese toast text for the result of handing a video to the OS player:
+/// success names the per-OS player, failure keeps the concrete error.
+pub(super) fn external_video_open_toast(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => format!("🎬 Đang phát video bằng {}…", external_video_player_name()),
+        Err(error) => format!("⚠️ Không mở được trình phát video: {error}"),
+    }
+}
+
 /// Mở URL; `monitor_exit=true` thì spawn watcher báo lỗi khi opener exit fail
 /// (xdg-open start được nhưng không mở được URL vẫn toast, #2311).
 pub(super) fn open_external_url_with_monitor(
@@ -4809,6 +4835,27 @@ pub(super) fn render_video_thumb_block(
         20.0,
         Color32::WHITE,
     );
+    if let Some(label) = video_duration_label(msg) {
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(
+                img_resp.rect.right() - 50.0,
+                img_resp.rect.bottom() - 24.0,
+            ),
+            Vec2::new(44.0, 18.0),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            Rounding::same(4.0),
+            Color32::from_black_alpha(170),
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+    }
     let save_clicked =
         media_save_overlay(ui, img_resp.rect, Id::new(("video_save", &msg.id, msg.ts)));
     ui.add_space(4.0);
@@ -4958,14 +5005,14 @@ fn render_video_fallback_card(
             .strong(),
     );
     ui.add_space(2.0);
+    let sub_label = match video_duration_label(msg) {
+        Some(label) => format!("{kind_label} · {label} · Bấm để xem"),
+        None => format!("{kind_label} · Bấm để xem"),
+    };
     let sub_resp = ui
         .add(
-            egui::Label::new(
-                RichText::new(format!("{kind_label} · Bấm để xem"))
-                    .size(12.5)
-                    .color(link_col),
-            )
-            .sense(Sense::click()),
+            egui::Label::new(RichText::new(sub_label).size(12.5).color(link_col))
+                .sense(Sense::click()),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
     if sub_resp.clicked() {
@@ -5394,6 +5441,20 @@ fn format_duration_mmss(secs: Option<u64>) -> String {
         Some(s) => format!("{:02}:{:02}", s / 60, s % 60),
         None => "--:--".to_string(),
     }
+}
+
+/// `mm:ss` (`h:mm:ss` past one hour) badge text for a video bubble, from the
+/// duration parsed on the incoming wire or probed on send. `None` when unknown,
+/// so no badge is drawn rather than a fabricated `00:00`.
+fn video_duration_label(msg: &ChatMessage) -> Option<String> {
+    let ms = msg.media_duration_ms.filter(|&ms| ms > 0)?;
+    let total = ms / 1000;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    Some(if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    })
 }
 
 
