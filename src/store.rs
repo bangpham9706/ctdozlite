@@ -608,6 +608,10 @@ impl MessageStore {
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
 
+    /// Cap on match ids returned for one in-chat search. Callers fetch one
+    /// extra row to detect truncation instead of silently under-counting.
+    pub const THREAD_SEARCH_MAX_MATCHES: usize = 500;
+
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
     /// bảng → các hàm đọc trả rỗng thay vì chờ `ALTER TABLE`.
@@ -2835,6 +2839,55 @@ impl MessageStore {
                 is_outgoing: is_outgoing_num != 0,
                 raw_json: row.get(8).unwrap_or_default(),
             })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Message IDs whose text (or sender name) matches `query` inside one
+    /// thread, oldest first.
+    ///
+    /// Bounded by `limit` and fully parameterized: the thread id and the
+    /// escaped `LIKE` pattern are bound, never interpolated, so a query
+    /// containing `%`, `_` or `\` matches literally. Matching mirrors the
+    /// in-chat filter (`text` or `sender_name`, like the global
+    /// [`Self::search_messages`]): the query is Unicode-lowercased in Rust
+    /// before binding, while stored text uses SQLite's ASCII-only `LOWER`, so
+    /// uppercase Vietnamese diacritics in *stored* text stay unmatched. An
+    /// empty thread id or query yields no ids without touching the table.
+    ///
+    /// # Errors
+    /// Returns an error if the query cannot be prepared or executed.
+    pub fn search_thread_message_ids(
+        &self,
+        thread_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let q = query.trim().to_lowercase();
+        if thread_id.trim().is_empty() || q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The backslash is the escape character itself, so it is escaped first.
+        let pattern = format!(
+            "%{}%",
+            q.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id FROM messages
+             WHERE thread_id = ?1
+               AND (LOWER(text) LIKE ?2 ESCAPE '\\'
+                    OR LOWER(sender_name) LIKE ?2 ESCAPE '\\')
+             ORDER BY ts ASC, rowid ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![thread_id, pattern, limit as i64], |row| {
+            row.get::<_, String>(0)
         })?;
         let mut out = Vec::new();
         for r in rows {
@@ -5655,5 +5708,72 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    #[test]
+    fn thread_search_is_scoped_case_insensitive_and_escaped() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        for (msg_id, thread_id, text, ts) in [
+            ("m1", "t1", "Chào buổi sáng", 3000),
+            ("m2", "t1", "chào bạn 100% chắc", 1000),
+            ("m3", "t2", "chào thread khác", 2000),
+            ("m4", "t1", "không khớp", 4000),
+            ("m5", "t1", "số 1000 không phải phần trăm", 5000),
+        ] {
+            store
+                .upsert_message(&StoredMessage {
+                    msg_id: msg_id.into(),
+                    thread_id: thread_id.into(),
+                    sender_id: "s1".into(),
+                    sender_name: "Sender".into(),
+                    text: text.into(),
+                    msg_type: "chat.text".into(),
+                    ts,
+                    is_outgoing: false,
+                    raw_json: "{}".into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.search_thread_message_ids("t1", "CHÀO", 10).unwrap(),
+            vec!["m2".to_string(), "m1".to_string()]
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "100%", 10).unwrap(),
+            vec!["m2".to_string()]
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "100_", 10).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(store
+            .search_thread_message_ids("t1", "  ", 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_thread_message_ids("", "chào", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chào", 1).unwrap(),
+            vec!["m2".to_string()]
+        );
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: "m6".into(),
+                thread_id: "t1".into(),
+                sender_id: "s6".into(),
+                sender_name: "Chào".into(),
+                text: "không liên quan".into(),
+                msg_type: "chat.text".into(),
+                ts: 6000,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chào", 10).unwrap(),
+            vec!["m2".to_string(), "m1".to_string(), "m6".to_string()]
+        );
     }
 }

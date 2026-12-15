@@ -134,6 +134,16 @@ pub enum WireCmd {
     LoadLocalHistory {
         request: LocalHistoryRequest,
     },
+    /// In-chat search over one thread's stored messages (daemon-side query).
+    ///
+    /// The terminal result needs a `GuiEvent` variant declared in `src/gui.rs`
+    /// (outside this slice); until the integrator adds it, only the request
+    /// crosses the wire.
+    SearchThreadMessages {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+    },
     LoadGroupHistory {
         group_id: String,
         is_group: bool,
@@ -185,6 +195,15 @@ impl std::fmt::Debug for WireCmd {
             WireCmd::LoadLocalHistory { request } => f
                 .debug_struct("LoadLocalHistory")
                 .field("request", request)
+                .finish(),
+            WireCmd::SearchThreadMessages {
+                thread_id,
+                query: _,
+                request_id,
+            } => f
+                .debug_struct("SearchThreadMessages")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
                 .finish(),
             WireCmd::LoadGroupHistory {
                 group_id,
@@ -952,6 +971,15 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         WorkerCmd::LoadLocalHistory(request) => WireCmd::LoadLocalHistory {
             request: request.clone(),
         },
+        WorkerCmd::SearchThreadMessages {
+            thread_id,
+            query,
+            request_id,
+        } => WireCmd::SearchThreadMessages {
+            thread_id: thread_id.clone(),
+            query: query.clone(),
+            request_id: *request_id,
+        },
         WorkerCmd::LoadGroupHistory {
             group_id,
             is_group,
@@ -1096,6 +1124,15 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
         WireCmd::RefreshThreads { manual: true } => WorkerCmd::RefreshThreadsManual,
         WireCmd::RefreshThreads { manual: false } => WorkerCmd::RefreshThreads,
         WireCmd::LoadLocalHistory { request } => WorkerCmd::LoadLocalHistory(request),
+        WireCmd::SearchThreadMessages {
+            thread_id,
+            query,
+            request_id,
+        } => WorkerCmd::SearchThreadMessages {
+            thread_id,
+            query,
+            request_id,
+        },
         WireCmd::LoadGroupHistory {
             group_id,
             is_group,
@@ -1758,6 +1795,20 @@ mod tests {
             "non-allowlisted commands do not cross the wire"
         );
 
+        // In-chat search survives the worker/wire roundtrip both ways.
+        let search_cmd = WorkerCmd::SearchThreadMessages {
+            thread_id: "t1".to_string(),
+            query: "chào".to_string(),
+            request_id: 7,
+        };
+        let wire_cmd =
+            worker_cmd_to_wire(&search_cmd).expect("SearchThreadMessages is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire_cmd),
+            WorkerCmd::SearchThreadMessages { ref thread_id, ref query, request_id: 7 }
+                if thread_id == "t1" && query == "chào"
+        ));
+
         // Refresh manual flag survives the roundtrip both ways.
         assert!(matches!(
             worker_cmd_to_wire(&WorkerCmd::RefreshThreads),
@@ -1965,6 +2016,11 @@ mod tests {
             WireCmd::LoadLocalHistory {
                 request: LocalHistoryRequest::new("123", "t1", 4, 1),
             },
+            WireCmd::SearchThreadMessages {
+                thread_id: "t1".to_string(),
+                query: "chào".to_string(),
+                request_id: 7,
+            },
             WireCmd::LoadGroupHistory {
                 group_id: "g1".to_string(),
                 is_group: true,
@@ -2050,7 +2106,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }

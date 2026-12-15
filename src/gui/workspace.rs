@@ -62,6 +62,211 @@ fn sync_chat_scroll_bottom_pass(
     }
 }
 
+/// Minimum wait between two history pages requested for one search jump.
+const SEARCH_JUMP_PAGE_RETRY: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Upper bound on history pages fetched for a single search jump.
+const SEARCH_JUMP_MAX_PAGES: u32 = 8;
+
+/// Process-wide request id source, so a stale worker reply can never be
+/// adopted by a later search after a thread switch.
+static NEXT_SEARCH_REQUEST_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// One in-chat search session: issued query, adopted matches and jump bookkeeping.
+///
+/// Lives in thread-local storage because `ZaloGuiApp`'s fields are declared in
+/// `src/gui.rs`, outside this slice. The session is keyed by thread id and
+/// trimmed query, so an external clear of `in_chat_search_query` reconciles on
+/// the next frame without extra wiring.
+#[derive(Default)]
+struct InChatSearchState {
+    thread_id: String,
+    issued_query: String,
+    request_id: u64,
+    match_ids: Vec<String>,
+    truncated: bool,
+    failed: bool,
+    pending: bool,
+    current: Option<usize>,
+    jump_target: Option<String>,
+    jump_issued_len: Option<usize>,
+    jump_issued_at: Option<std::time::Instant>,
+    jump_pages: u32,
+}
+
+thread_local! {
+    static IN_CHAT_SEARCH_STATE: std::cell::RefCell<InChatSearchState> =
+        std::cell::RefCell::new(InChatSearchState::default());
+}
+
+/// What the search bar shows for the current session in one frame.
+#[derive(Default)]
+struct InChatSearchView {
+    arrived: bool,
+    total: usize,
+    truncated: bool,
+    failed: bool,
+    pending: bool,
+    current: Option<usize>,
+}
+
+/// Next move for a queued search jump.
+enum InChatJumpAction {
+    None,
+    Focus { reference: String },
+    LoadOlder,
+    GiveUp,
+}
+
+/// Reconcile the session with the query text and poll the newest worker result.
+///
+/// Returns the `(query, request_id)` to dispatch when the trimmed query
+/// changed (an empty query never dispatches) plus the view for this frame.
+fn in_chat_search_sync(
+    thread_id: &str,
+    trimmed_q: &str,
+) -> (Option<(String, u64)>, InChatSearchView) {
+    IN_CHAT_SEARCH_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.thread_id != thread_id {
+            *st = InChatSearchState {
+                thread_id: thread_id.to_string(),
+                ..Default::default()
+            };
+        }
+        if trimmed_q.is_empty() {
+            *st = InChatSearchState {
+                thread_id: thread_id.to_string(),
+                ..Default::default()
+            };
+            return (None, InChatSearchView::default());
+        }
+        let mut issue = None;
+        if trimmed_q != st.issued_query {
+            st.issued_query = trimmed_q.to_string();
+            st.request_id =
+                NEXT_SEARCH_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            st.match_ids.clear();
+            st.truncated = false;
+            st.failed = false;
+            st.pending = true;
+            st.current = None;
+            st.jump_target = None;
+            st.jump_issued_len = None;
+            st.jump_issued_at = None;
+            st.jump_pages = 0;
+            issue = Some((trimmed_q.to_string(), st.request_id));
+        }
+        if st.pending {
+            if let Some(res) = super::worker::latest_thread_search_result() {
+                if res.request_id == st.request_id
+                    && res.thread_id == thread_id
+                    && res.query == trimmed_q
+                {
+                    st.match_ids = res.match_ids;
+                    st.truncated = res.truncated;
+                    st.failed = res.error.is_some();
+                    st.pending = false;
+                    st.current = None;
+                    st.jump_target = None;
+                    st.jump_issued_len = None;
+                    st.jump_issued_at = None;
+                    st.jump_pages = 0;
+                }
+            }
+        }
+        let view = InChatSearchView {
+            arrived: !st.pending && st.request_id != 0,
+            total: st.match_ids.len(),
+            truncated: st.truncated,
+            failed: st.failed,
+            pending: st.pending,
+            current: st.current,
+        };
+        (issue, view)
+    })
+}
+
+/// Advance/retreat the match position (wrapping) and queue that match to jump to.
+fn in_chat_search_step(thread_id: &str, backward: bool) {
+    IN_CHAT_SEARCH_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.thread_id != thread_id {
+            return;
+        }
+        let pos = crate::message_navigation::cycle_search_position(
+            st.current,
+            st.match_ids.len(),
+            backward,
+        );
+        st.current = pos;
+        st.jump_target = pos.and_then(|p| st.match_ids.get(p).cloned());
+        st.jump_issued_len = None;
+        st.jump_issued_at = None;
+        st.jump_pages = 0;
+    });
+}
+
+/// Queued jump target for `thread_id`, if any.
+fn in_chat_search_jump_target(thread_id: &str) -> Option<String> {
+    IN_CHAT_SEARCH_STATE.with(|cell| {
+        let st = cell.borrow();
+        if st.thread_id == thread_id {
+            st.jump_target.clone()
+        } else {
+            None
+        }
+    })
+}
+
+/// Decide the next jump move: focus once the target is loaded, else page older
+/// history (throttled, capped), giving up when the thread start was reached.
+fn in_chat_search_jump_step(
+    thread_id: &str,
+    target_in_memory: bool,
+    msg_len: usize,
+    reached_start: bool,
+    now: std::time::Instant,
+) -> InChatJumpAction {
+    IN_CHAT_SEARCH_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.thread_id != thread_id {
+            return InChatJumpAction::None;
+        }
+        let Some(target) = st.jump_target.clone() else {
+            return InChatJumpAction::None;
+        };
+        if target_in_memory {
+            st.jump_target = None;
+            st.jump_issued_len = None;
+            st.jump_issued_at = None;
+            st.jump_pages = 0;
+            return InChatJumpAction::Focus { reference: target };
+        }
+        let unchanged = st.jump_issued_len == Some(msg_len);
+        let cooled_down = st
+            .jump_issued_at
+            .is_none_or(|at| now.duration_since(at) >= SEARCH_JUMP_PAGE_RETRY);
+        let exhausted = reached_start && unchanged && cooled_down;
+        let capped = st.jump_pages >= SEARCH_JUMP_MAX_PAGES && cooled_down;
+        if exhausted || capped {
+            st.jump_target = None;
+            st.jump_issued_len = None;
+            st.jump_issued_at = None;
+            st.jump_pages = 0;
+            InChatJumpAction::GiveUp
+        } else if !unchanged || cooled_down {
+            st.jump_issued_len = Some(msg_len);
+            st.jump_issued_at = Some(now);
+            st.jump_pages += 1;
+            InChatJumpAction::LoadOlder
+        } else {
+            InChatJumpAction::None
+        }
+    })
+}
+
 /// Computes the overlay/panel width for the conversation Info Drawer at a given viewport width.
 pub(crate) fn compute_compact_drawer_width(screen_w: f32) -> f32 {
     if screen_w < 880.0 {
@@ -7238,6 +7443,20 @@ impl ZaloGuiApp {
                             self.in_chat_search_query.clear();
                         }
                     }
+                    let (search_issue, search_view) = if self.in_chat_search_open {
+                        in_chat_search_sync(&thread_id, self.in_chat_search_query.trim())
+                    } else {
+                        (None, InChatSearchView::default())
+                    };
+                    if let Some((query, request_id)) = search_issue {
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::SearchThreadMessages {
+                                thread_id: thread_id.clone(),
+                                query,
+                                request_id,
+                            });
+                        }
+                    }
                     if self.in_chat_search_open {
                         let q_low = self.in_chat_search_query.trim().to_lowercase();
                         let q_folded = fold_vn_search(&q_low);
@@ -7269,7 +7488,7 @@ impl ZaloGuiApp {
                                     let right_reserve = if q_low.is_empty() {
                                         86.0
                                     } else {
-                                        174.0
+                                        290.0
                                     };
                                     let pill_w = (bar_avail_w - right_reserve).max(140.0);
                                     egui::Frame::none()
@@ -7321,6 +7540,23 @@ impl ZaloGuiApp {
                                                     te_resp.request_focus();
                                                     self.in_chat_search_focus_pending = false;
                                                 }
+                                                if te_resp.has_focus() {
+                                                    if ui.input_mut(|i| {
+                                                        i.consume_key(
+                                                            egui::Modifiers::SHIFT,
+                                                            Key::Enter,
+                                                        )
+                                                    }) {
+                                                        in_chat_search_step(&thread_id, true);
+                                                    } else if ui.input_mut(|i| {
+                                                        i.consume_key(
+                                                            egui::Modifiers::NONE,
+                                                            Key::Enter,
+                                                        )
+                                                    }) {
+                                                        in_chat_search_step(&thread_id, false);
+                                                    }
+                                                }
                                                 if has_txt {
                                                     let (clr_r, clr_resp) = ui
                                                         .allocate_exact_size(
@@ -7353,10 +7589,40 @@ impl ZaloGuiApp {
                                         });
 
                                     if !q_low.is_empty() {
-                                        let (badge_accent, badge_fg) = if match_cnt > 0 {
-                                            (pal.accent_online, pal.accent_online)
+                                        let effective_total = if search_view.arrived {
+                                            search_view.total
                                         } else {
-                                            (pal.danger, pal.danger_text)
+                                            match_cnt
+                                        };
+                                        let (badge_accent, badge_fg) =
+                                            if search_view.pending && !search_view.arrived {
+                                                (pal.text_muted, pal.text_muted)
+                                            } else if effective_total > 0 {
+                                                (pal.accent_online, pal.accent_online)
+                                            } else {
+                                                (pal.danger, pal.danger_text)
+                                            };
+                                        let badge_text = if search_view.pending && !search_view.arrived
+                                        {
+                                            "Đang tìm…".to_string()
+                                        } else if search_view.arrived && search_view.failed {
+                                            "Lỗi tìm kiếm".to_string()
+                                        } else if search_view.arrived && search_view.total > 0 {
+                                            let total_lbl = if search_view.truncated {
+                                                format!("{}+", search_view.total)
+                                            } else {
+                                                search_view.total.to_string()
+                                            };
+                                            match search_view.current {
+                                                Some(pos) => {
+                                                    format!("{}/{} kết quả", pos + 1, total_lbl)
+                                                }
+                                                None => format!("{total_lbl} kết quả"),
+                                            }
+                                        } else if match_cnt > 0 {
+                                            format!("{match_cnt} kết quả")
+                                        } else {
+                                            "0 kết quả".to_string()
                                         };
                                         egui::Frame::none()
                                             .fill(pal.soft_tint(badge_accent))
@@ -7365,16 +7631,42 @@ impl ZaloGuiApp {
                                             .inner_margin(Margin::symmetric(8.0, 4.0))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new(if match_cnt > 0 {
-                                                        format!("{match_cnt} kết quả")
-                                                    } else {
-                                                        "0 kết quả".to_string()
-                                                    })
-                                                    .size(11.5)
-                                                    .color(badge_fg)
-                                                    .strong(),
+                                                    RichText::new(badge_text)
+                                                        .size(11.5)
+                                                        .color(badge_fg)
+                                                        .strong(),
                                                 );
                                             });
+                                    }
+
+                                    if !q_low.is_empty() {
+                                        let can_nav = search_view.arrived && search_view.total > 0;
+                                        let nav_btn = |label: &str| {
+                                            egui::Button::new(
+                                                RichText::new(label)
+                                                    .size(11.8)
+                                                    .color(pal.text_primary),
+                                            )
+                                            .fill(pal.bg_elevated)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .rounding(Rounding::same(6.0))
+                                        };
+                                        if ui
+                                            .add_enabled(can_nav, nav_btn("Trước"))
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Kết quả trước đó (Shift+Enter)")
+                                            .clicked()
+                                        {
+                                            in_chat_search_step(&thread_id, true);
+                                        }
+                                        if ui
+                                            .add_enabled(can_nav, nav_btn("Sau"))
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Kết quả tiếp theo (Enter)")
+                                            .clicked()
+                                        {
+                                            in_chat_search_step(&thread_id, false);
+                                        }
                                     }
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7400,6 +7692,62 @@ impl ZaloGuiApp {
                                     });
                                 });
                             });
+                    }
+
+                    if self.in_chat_search_open && !self.in_chat_search_query.trim().is_empty() {
+                        if let Some(target) = in_chat_search_jump_target(&thread_id) {
+                            let target_in_memory = self
+                                .threads
+                                .get(self.selected_thread_index)
+                                .is_some_and(|thread| {
+                                    crate::message_navigation::unique_reference_index(
+                                        &thread.messages,
+                                        &target,
+                                    )
+                                    .is_some()
+                                });
+                            let msg_len = self
+                                .threads
+                                .get(self.selected_thread_index)
+                                .map(|thread| thread.messages.len())
+                                .unwrap_or(0);
+                            let reached_start = self.history_reached_start.contains(&thread_id);
+                            match in_chat_search_jump_step(
+                                &thread_id,
+                                target_in_memory,
+                                msg_len,
+                                reached_start,
+                                std::time::Instant::now(),
+                            ) {
+                                InChatJumpAction::Focus { reference } => {
+                                    self.filter_starred_only = false;
+                                    self.quote_jump = Some(QuoteJump {
+                                        thread_id: thread_id.clone(),
+                                        reference,
+                                        highlight_until: std::time::Instant::now()
+                                            + std::time::Duration::from_secs(3),
+                                        scroll_pending: true,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                InChatJumpAction::LoadOlder => {
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(WorkerCmd::LoadGroupHistory {
+                                            group_id: thread_id.clone(),
+                                            is_group,
+                                            have: msg_len,
+                                            user_initiated: true,
+                                        });
+                                    }
+                                }
+                                InChatJumpAction::GiveUp => {
+                                    self.show_toast(
+                                        "Chưa tải được tin nhắn khớp — hãy tải thêm lịch sử rồi thử lại.",
+                                    );
+                                }
+                                InChatJumpAction::None => {}
+                            }
+                        }
                     }
 
                     let posting_restricted = self.threads.get(self.selected_thread_index)
@@ -7789,13 +8137,23 @@ impl ZaloGuiApp {
                                             if visible_indices.is_empty() && !in_chat_q.is_empty() {
                                                 ui.vertical_centered(|ui| {
                                                     ui.add_space(56.0);
-                                                    ui.label(
-                                                        RichText::new(format!(
+                                                    let hint = if search_view.arrived
+                                                        && search_view.total > 0
+                                                    {
+                                                        format!(
+                                                            "Có {} kết quả trong lịch sử đã lưu nhưng chưa tin nào đang hiển thị. Nhấn \"Sau\" để nhảy tới kết quả.",
+                                                            search_view.total
+                                                        )
+                                                    } else {
+                                                        format!(
                                                             "Không tìm thấy tin nhắn nào khớp từ khóa \"{}\".",
                                                             self.in_chat_search_query.trim()
-                                                        ))
-                                                        .size(13.5)
-                                                        .color(pal.text_muted),
+                                                        )
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(hint)
+                                                            .size(13.5)
+                                                            .color(pal.text_muted),
                                                     );
                                                 });
                                             }
@@ -12245,5 +12603,70 @@ impl ZaloGuiApp {
                 self.reminder_modal_open = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod in_chat_search_tests {
+    use super::*;
+
+    fn record(request_id: u64, ids: &[&str]) {
+        crate::gui::worker::record_thread_search_result(
+            crate::gui::worker::ThreadSearchResult {
+                thread_id: "thread-a".to_string(),
+                query: "chào".to_string(),
+                request_id,
+                match_ids: ids.iter().map(|id| id.to_string()).collect(),
+                truncated: false,
+                error: None,
+            },
+        );
+    }
+
+    #[test]
+    fn in_chat_search_session_issues_adopts_and_jumps() {
+        let (issue, view) = in_chat_search_sync("thread-a", "chào");
+        let (query, request_id) = issue.expect("first query dispatches");
+        assert_eq!(query, "chào");
+        assert!(view.pending);
+        assert!(!view.arrived);
+        assert!(in_chat_search_sync("thread-a", "chào").0.is_none());
+
+        record(request_id + 1, &["m9"]);
+        let (_, view) = in_chat_search_sync("thread-a", "chào");
+        assert!(!view.arrived, "a stale request id is ignored");
+
+        record(request_id, &["m1", "m2"]);
+        let (_, view) = in_chat_search_sync("thread-a", "chào");
+        assert!(view.arrived);
+        assert_eq!(view.total, 2);
+
+        in_chat_search_step("thread-a", false);
+        assert_eq!(in_chat_search_jump_target("thread-a").as_deref(), Some("m1"));
+
+        let now = std::time::Instant::now();
+        assert!(matches!(
+            in_chat_search_jump_step("thread-a", false, 10, false, now),
+            InChatJumpAction::LoadOlder
+        ));
+        assert!(matches!(
+            in_chat_search_jump_step("thread-a", false, 10, false, now),
+            InChatJumpAction::None
+        ));
+        assert!(matches!(
+            in_chat_search_jump_step("thread-a", false, 10, true, now + SEARCH_JUMP_PAGE_RETRY),
+            InChatJumpAction::GiveUp
+        ));
+        assert_eq!(in_chat_search_jump_target("thread-a"), None);
+
+        in_chat_search_step("thread-a", false);
+        assert!(matches!(
+            in_chat_search_jump_step("thread-a", true, 10, false, now),
+            InChatJumpAction::Focus { .. }
+        ));
+
+        let (_, view) = in_chat_search_sync("thread-a", "");
+        assert!(!view.arrived);
+        assert_eq!(view.total, 0);
     }
 }
