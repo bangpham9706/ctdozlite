@@ -30,6 +30,149 @@ pub const RESTORE_WINDOW_SIZE: [f32; 2] = [1020.0, 700.0];
 /// Minimum size restored together with [`RESTORE_WINDOW_SIZE`].
 pub const RESTORE_MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
 
+/// Largest window edge accepted when restoring, in points.
+///
+/// Beyond any plausible monitor span, so a corrupt value is treated as no
+/// geometry instead of being handed to the windowing system.
+const MAX_WINDOW_EDGE: f32 = 16384.0;
+
+/// Persisted main-window geometry, in egui points.
+///
+/// `x`/`y` are the outer window's top-left corner and `width`/`height` its
+/// outer size (`ViewportInfo::outer_rect`); `maximized` keeps the frame state
+/// so a maximized window restarts maximized while the stored rect stays the
+/// pre-maximize restore bounds.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowGeometry {
+    /// Whether the values are finite and usable to restore at all.
+    pub fn is_sane(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.width <= MAX_WINDOW_EDGE
+            && self.height <= MAX_WINDOW_EDGE
+    }
+
+    /// Replace unusable sizes with the default restore size and raise any
+    /// positive size to the restore minimum.
+    ///
+    /// Position is left untouched (non-finite coordinates become `0.0`);
+    /// monitor clamping is [`clamp_window_geometry`]'s job.
+    pub fn sanitized(self) -> Self {
+        let sanitize_size = |value: f32, fallback: f32, minimum: f32| {
+            if !value.is_finite() || value <= 0.0 {
+                fallback
+            } else {
+                value.clamp(minimum, MAX_WINDOW_EDGE)
+            }
+        };
+        Self {
+            x: if self.x.is_finite() { self.x } else { 0.0 },
+            y: if self.y.is_finite() { self.y } else { 0.0 },
+            width: sanitize_size(
+                self.width,
+                RESTORE_WINDOW_SIZE[0],
+                RESTORE_MIN_WINDOW_SIZE[0],
+            ),
+            height: sanitize_size(
+                self.height,
+                RESTORE_WINDOW_SIZE[1],
+                RESTORE_MIN_WINDOW_SIZE[1],
+            ),
+            maximized: self.maximized,
+        }
+    }
+
+    /// Round to whole points so sub-pixel resize jitter is not a fresh change.
+    pub fn rounded(self) -> Self {
+        Self {
+            x: self.x.round(),
+            y: self.y.round(),
+            width: self.width.round(),
+            height: self.height.round(),
+            maximized: self.maximized,
+        }
+    }
+}
+
+/// Clamp `geom` inside a work area (`work_left`, `work_top`, `work_width`,
+/// `work_height`, in the same point space as the geometry).
+///
+/// Sizes are raised to the restore minimum unless the work area itself is
+/// smaller. A rect that intersects the work area is shifted fully inside it;
+/// a rect lying entirely offscreen (stale monitor, unplugged display) falls
+/// back to a visible default: its size centered in the work area.
+pub fn clamp_window_geometry(
+    geom: WindowGeometry,
+    work_left: f32,
+    work_top: f32,
+    work_width: f32,
+    work_height: f32,
+) -> WindowGeometry {
+    if !(work_left.is_finite()
+        && work_top.is_finite()
+        && work_width.is_finite()
+        && work_height.is_finite())
+        || work_width <= 0.0
+        || work_height <= 0.0
+    {
+        return geom.sanitized();
+    }
+    let mut clamped = geom.sanitized();
+    // The work area wins over the restore minimum on small displays.
+    clamped.width = clamped
+        .width
+        .clamp(RESTORE_MIN_WINDOW_SIZE[0].min(work_width), work_width);
+    clamped.height = clamped
+        .height
+        .clamp(RESTORE_MIN_WINDOW_SIZE[1].min(work_height), work_height);
+    let work_right = work_left + work_width;
+    let work_bottom = work_top + work_height;
+    let fully_offscreen = clamped.x + clamped.width <= work_left
+        || clamped.x >= work_right
+        || clamped.y + clamped.height <= work_top
+        || clamped.y >= work_bottom;
+    if fully_offscreen {
+        clamped.x = work_left + ((work_width - clamped.width) / 2.0).max(0.0);
+        clamped.y = work_top + ((work_height - clamped.height) / 2.0).max(0.0);
+    } else {
+        clamped.x = clamped.x.clamp(work_left, work_right - clamped.width);
+        clamped.y = clamped.y.clamp(work_top, work_bottom - clamped.height);
+    }
+    clamped
+}
+
+/// Parse only the `window_geometry` field out of an `app_settings.json`
+/// document.
+///
+/// The rest of the document may hold secrets (proxy URL, API key), so it is
+/// never logged or copied anywhere.
+pub fn window_geometry_from_settings_json(text: &str) -> Option<WindowGeometry> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(value.get("window_geometry")?.clone()).ok()
+}
+
+/// The persisted window geometry from `app_settings.json`, if any.
+///
+/// Read once when the GUI viewport is built; a malformed or missing file
+/// simply has no geometry to restore.
+pub fn persisted_window_geometry() -> Option<WindowGeometry> {
+    let text = std::fs::read_to_string("app_settings.json").ok()?;
+    window_geometry_from_settings_json(&text)
+}
+
 /// Where this process keeps its data folder, for the entry to pass back.
 fn data_dir() -> String {
     std::env::current_dir()
@@ -405,6 +548,122 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use super::{clamp_window_geometry, window_geometry_from_settings_json, WindowGeometry};
+
+    fn geometry(x: f32, y: f32, width: f32, height: f32, maximized: bool) -> WindowGeometry {
+        WindowGeometry {
+            x,
+            y,
+            width,
+            height,
+            maximized,
+        }
+    }
+
+    #[test]
+    fn clamp_keeps_visible_geometry_inside_work_area() {
+        // Work area 1920x1040 at the origin: the rect pokes out on both axes
+        // and is shifted fully inside, keeping its size.
+        let clamped = clamp_window_geometry(
+            geometry(1800.0, 900.0, 1020.0, 700.0, false),
+            0.0,
+            0.0,
+            1920.0,
+            1040.0,
+        );
+        assert_eq!(clamped.x, 900.0);
+        assert_eq!(clamped.y, 340.0);
+        assert_eq!(clamped.width, 1020.0);
+        assert_eq!(clamped.height, 700.0);
+    }
+
+    #[test]
+    fn clamp_offscreen_geometry_falls_back_to_centered_default() {
+        // A monitor that no longer exists: the rect is fully outside.
+        let clamped = clamp_window_geometry(
+            geometry(5000.0, 5000.0, 1020.0, 700.0, true),
+            0.0,
+            0.0,
+            1920.0,
+            1040.0,
+        );
+        assert_eq!(clamped.x, (1920.0 - 1020.0) / 2.0);
+        assert_eq!(clamped.y, (1040.0 - 700.0) / 2.0);
+        assert!(clamped.maximized);
+    }
+
+    #[test]
+    fn clamp_supports_negative_origin_work_area() {
+        // Secondary monitor left of the primary: the work area origin is negative.
+        let inside = clamp_window_geometry(
+            geometry(-1900.0, 10.0, 1020.0, 700.0, false),
+            -1920.0,
+            0.0,
+            1920.0,
+            1040.0,
+        );
+        assert_eq!(inside.x, -1900.0);
+        assert_eq!(inside.y, 10.0);
+        let poking = clamp_window_geometry(
+            geometry(-100.0, 10.0, 1020.0, 700.0, false),
+            -1920.0,
+            0.0,
+            1920.0,
+            1040.0,
+        );
+        assert_eq!(poking.x, -1020.0);
+        assert_eq!(poking.y, 10.0);
+    }
+
+    #[test]
+    fn clamp_shrinks_oversized_geometry_to_work_area() {
+        let clamped = clamp_window_geometry(
+            geometry(100.0, 100.0, 4000.0, 3000.0, false),
+            0.0,
+            0.0,
+            1280.0,
+            720.0,
+        );
+        assert_eq!(clamped.width, 1280.0);
+        assert_eq!(clamped.height, 720.0);
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 0.0);
+    }
+
+    #[test]
+    fn clamp_sanitizes_unusable_geometry_without_a_work_area() {
+        let clamped = clamp_window_geometry(
+            geometry(f32::NAN, 30.0, 0.0, -5.0, false),
+            0.0,
+            0.0,
+            f32::NAN,
+            0.0,
+        );
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 30.0);
+        assert_eq!(clamped.width, super::RESTORE_WINDOW_SIZE[0]);
+        assert_eq!(clamped.height, super::RESTORE_WINDOW_SIZE[1]);
+    }
+
+    #[test]
+    fn window_geometry_parses_from_settings_json() {
+        let text = r#"{"proxy_url":"secret","window_geometry":{"x":10.0,"y":20.0,"width":900.0,"height":600.0,"maximized":true}}"#;
+        let geom = window_geometry_from_settings_json(text).expect("geometry parses");
+        assert_eq!(geom.x, 10.0);
+        assert_eq!(geom.width, 900.0);
+        assert!(geom.maximized);
+        assert_eq!(window_geometry_from_settings_json("{}"), None);
+        assert_eq!(window_geometry_from_settings_json("not json"), None);
+    }
+
+    #[test]
+    fn window_geometry_roundtrip_defaults_maximized() {
+        let text = r#"{"window_geometry":{"x":1.0,"y":2.0,"width":800.0,"height":600.0}}"#;
+        let geom = window_geometry_from_settings_json(text).expect("geometry parses");
+        assert!(!geom.maximized);
+        assert_eq!(geom.rounded(), geom);
+    }
+
     /// The Linux entry is built from `autostart_command`, so it must carry
     /// `--daemon` and not `--hidden` (ADR 0005, D3).
     #[test]

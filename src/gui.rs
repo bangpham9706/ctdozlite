@@ -1917,6 +1917,16 @@ impl TrayBubbleMode {
     }
 }
 
+/// Windows tray tooltip text driven by the live unread total.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_tray_tip(unread: usize) -> String {
+    if unread > 0 {
+        format!("ctdozlite — {unread} tin chưa đọc")
+    } else {
+        "ctdozlite".to_owned()
+    }
+}
+
 /// Format the simple count-only tray notification text ("Có n tin nhắn mới").
 pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
     let count = unread_total.max(1);
@@ -2033,6 +2043,9 @@ pub(crate) struct AppSettings {
     #[serde(default)]
     pub(crate) print_options: crate::image_print::PrintOptions,
     info_drawer_open: bool,
+    /// Main-window size, position and maximized state restored at startup.
+    #[serde(default)]
+    pub(crate) window_geometry: Option<crate::background::WindowGeometry>,
 }
 
 impl Default for AppSettings {
@@ -2125,6 +2138,7 @@ impl Default for AppSettings {
             llm_model: String::new(),
             print_options: crate::image_print::PrintOptions::default(),
             info_drawer_open: false,
+            window_geometry: None,
         }
     }
 }
@@ -2973,7 +2987,21 @@ pub struct ZaloGuiApp {
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
     /// Whether the first frame opens the window maximized.
+    /// A restored geometry supersedes it.
     maximize_on_start: bool,
+    /// Changed window geometry waiting for its resize/move burst to settle
+    /// before it is written to `app_settings.json` once.
+    window_geometry_pending: Option<crate::background::WindowGeometry>,
+    /// egui time (seconds) when `window_geometry_pending` last changed.
+    window_geometry_changed_at: Option<f64>,
+    /// Geometry capture stays off until this egui time so a just-applied
+    /// restore rect becomes the capture baseline instead of a change.
+    window_geometry_settle_until: f64,
+    /// Whether the window was in background mode last frame: showing it again
+    /// re-applies the persisted geometry instead of keeping the default size.
+    window_was_in_background: bool,
+    /// Whether the persisted geometry still has to be applied on the first frame.
+    window_geometry_restore_pending: bool,
     /// Whether the user launched the app in background mode (`--hidden`):
     /// the window goes back to the background after a login.
     wants_background: bool,
@@ -3103,6 +3131,17 @@ const HIDDEN_THREAD_MESSAGE_CAP: usize = 24;
 /// overridden; it is re-sent for a few frames to win.
 const HIDDEN_START_FRAMES: u8 = 3;
 
+/// Seconds a resize/move burst must settle before its geometry is saved once.
+///
+/// The write goes through the existing settings store (`AppSettings::save`),
+/// never per resize event; a save-on-close backstop covers a burst cut short
+/// by quitting.
+const WINDOW_GEOMETRY_SAVE_DEBOUNCE: f64 = 0.5;
+
+/// Seconds after a geometry restore during which capture stays off, so the
+/// asynchronously applied viewport rect is not mistaken for a user change.
+const WINDOW_GEOMETRY_RESTORE_SETTLE: f64 = 1.0;
+
 /// Whether the window is hidden right now.
 pub(crate) fn in_background_mode() -> bool {
     BACKGROUND_MODE.load(std::sync::atomic::Ordering::Acquire)
@@ -3188,9 +3227,13 @@ impl ZaloGuiApp {
         } else {
             0
         };
-        // A visible start opens maximized (on Windows via the frameless path that keeps its titlebar button in step).
-        let maximize_on_start = !hide_start && !cfg!(target_os = "windows");
         let mut loaded_settings = AppSettings::load();
+        let stored_window_geometry = loaded_settings
+            .window_geometry
+            .filter(|geom| geom.is_sane());
+        let maximize_on_start =
+            !hide_start && !cfg!(target_os = "windows") && stored_window_geometry.is_none();
+        let window_geometry_restore_pending = stored_window_geometry.is_some() && !hide_start;
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
         cc.egui_ctx.set_zoom_factor(safe_scale);
@@ -3569,6 +3612,11 @@ impl ZaloGuiApp {
                 tray::spawn(cc.egui_ctx.clone())
             },
             maximize_on_start,
+            window_geometry_pending: None,
+            window_geometry_changed_at: None,
+            window_geometry_settle_until: 0.0,
+            window_was_in_background: hide_start,
+            window_geometry_restore_pending,
             wants_background: start_hidden,
             hidden_start_frames,
             event_rx: rx,
@@ -8631,6 +8679,14 @@ impl eframe::App for ZaloGuiApp {
             self.hidden_start_frames -= 1;
             enter_background_mode(ctx);
         }
+        let in_background = in_background_mode();
+        if self.window_geometry_restore_pending {
+            self.window_geometry_restore_pending = false;
+            self.apply_restored_window_geometry(ctx);
+        } else if self.window_was_in_background && !in_background {
+            self.apply_restored_window_geometry(ctx);
+        }
+        self.window_was_in_background = in_background;
         // Open maximized: X11 drops the request for an unmapped window, so send it from the first frame.
         if self.maximize_on_start {
             self.maximize_on_start = false;
@@ -8674,6 +8730,7 @@ impl eframe::App for ZaloGuiApp {
         }
         #[cfg(windows)]
         drop(self.windows_tray.take());
+        self.apply_pending_window_geometry();
         #[cfg(not(windows))]
         self.settings.save();
         std::process::exit(0);
@@ -8682,6 +8739,7 @@ impl eframe::App for ZaloGuiApp {
 
 impl ZaloGuiApp {
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.track_window_geometry(ctx);
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
@@ -8714,6 +8772,8 @@ impl ZaloGuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 #[cfg(target_os = "macos")]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.apply_pending_window_geometry();
+                self.settings.save();
                 #[cfg(not(target_os = "macos"))]
                 {
                     enter_background_mode(ctx);
@@ -8797,6 +8857,10 @@ impl ZaloGuiApp {
         self.check_events(ctx);
         self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
+        #[cfg(windows)]
+        if let Some(tray) = self.windows_tray.as_mut() {
+            tray.set_unread(self.unread_counts.values().sum());
+        }
         // Hidden: keep uploads queued (textures would be evicted by `trim_for_background`).
         if !parked && !in_background_mode() {
             self.drain_pending_texture_uploads(ctx);
@@ -9092,6 +9156,179 @@ impl ZaloGuiApp {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = ctx;
+    }
+
+    /// Fold a debounced geometry change into the settings without a disk write.
+    ///
+    /// A caller that saves right after (the quit paths) uses this as its
+    /// save-on-close backstop.
+    fn apply_pending_window_geometry(&mut self) {
+        if let Some(pending) = self.window_geometry_pending.take() {
+            self.settings.window_geometry = Some(pending);
+        }
+        self.window_geometry_changed_at = None;
+    }
+
+    /// Capture the outer rect into the pending geometry and persist it once
+    /// the resize/move burst settles.
+    ///
+    /// Runs before the close/tray handling can park or hide the window, whose
+    /// rect stops being user geometry from then on. Capture is skipped while
+    /// hidden, parked, minimized or settling after a restore. A maximized rect
+    /// is the work area, not restore bounds, so the last non-maximized rect is
+    /// kept for a later un-maximize. The save goes through
+    /// `AppSettings::save`, the existing settings store, so a burst costs one
+    /// write instead of one per event.
+    fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let capture = !in_background_mode()
+            && !self.is_parked_in_windows_tray()
+            && self.hidden_start_frames == 0
+            && now >= self.window_geometry_settle_until;
+        if capture {
+            let captured = ctx.input(|i| {
+                let viewport = i.viewport();
+                let minimized = viewport.minimized.unwrap_or(false);
+                viewport.outer_rect.filter(|_| !minimized)
+            });
+            if let Some(outer) =
+                captured.filter(|rect| rect.width() >= 64.0 && rect.height() >= 64.0)
+            {
+                let maximized = self.is_window_maximized(ctx);
+                let mut geom = crate::background::WindowGeometry {
+                    x: outer.min.x,
+                    y: outer.min.y,
+                    width: outer.width(),
+                    height: outer.height(),
+                    maximized,
+                };
+                if maximized {
+                    let previous = self
+                        .window_geometry_pending
+                        .filter(|geom| !geom.maximized && geom.is_sane())
+                        .or_else(|| self.settings.window_geometry.filter(|geom| geom.is_sane()));
+                    if let Some(previous) = previous {
+                        geom.x = previous.x;
+                        geom.y = previous.y;
+                        geom.width = previous.width;
+                        geom.height = previous.height;
+                    }
+                }
+                let geom = geom.rounded();
+                let current = self
+                    .window_geometry_pending
+                    .or(self.settings.window_geometry);
+                if current.map(crate::background::WindowGeometry::rounded) != Some(geom) {
+                    self.window_geometry_pending = Some(geom);
+                    self.window_geometry_changed_at = Some(now);
+                }
+            }
+        }
+        if let (Some(pending), Some(changed_at)) = (
+            self.window_geometry_pending,
+            self.window_geometry_changed_at,
+        ) {
+            let elapsed = (now - changed_at).max(0.0);
+            if elapsed >= WINDOW_GEOMETRY_SAVE_DEBOUNCE {
+                self.settings.window_geometry = Some(pending);
+                self.window_geometry_pending = None;
+                self.window_geometry_changed_at = None;
+                self.settings.save();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(
+                    WINDOW_GEOMETRY_SAVE_DEBOUNCE - elapsed,
+                ));
+            }
+        }
+    }
+
+    /// Apply the persisted geometry, clamped to the target monitor work area.
+    ///
+    /// Also called when a background instance is shown again: that path
+    /// resizes the window to the default restore size, which must not replace
+    /// the saved bounds.
+    ///
+    /// Windows reuses the existing `win32_frameless` helpers
+    /// (`get_monitor_work_area`, `set_window_rect`) in physical pixels, so
+    /// secondary monitors and negative origins clamp correctly. Other
+    /// platforms use egui viewport commands clamped to `monitor_size`, which
+    /// carries no origin, so there the work area is assumed to start at
+    /// `(0, 0)`.
+    ///
+    /// Wayland compositors may ignore restored position (best effort there;
+    /// size and maximized still apply).
+    fn apply_restored_window_geometry(&mut self, ctx: &egui::Context) {
+        let Some(stored) = self.settings.window_geometry.filter(|geom| geom.is_sane()) else {
+            return;
+        };
+        self.window_geometry_settle_until = ctx.input(|i| i.time) + WINDOW_GEOMETRY_RESTORE_SETTLE;
+        #[cfg(target_os = "windows")]
+        if self.apply_restored_window_geometry_win32(ctx, stored) {
+            return;
+        }
+        let work = ctx.input(|i| i.viewport().monitor_size);
+        let clamped = match work.filter(|size| size.x > 0.0 && size.y > 0.0) {
+            Some(size) => {
+                crate::background::clamp_window_geometry(stored, 0.0, 0.0, size.x, size.y)
+            }
+            None => stored.sanitized(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            crate::background::RESTORE_MIN_WINDOW_SIZE.into(),
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+            clamped.x, clamped.y,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+            clamped.width,
+            clamped.height,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(clamped.maximized));
+        ctx.request_repaint();
+    }
+
+    /// Place the restored window through the existing Win32 helpers.
+    ///
+    /// Returns `false` when no window handle or work area is available yet, so
+    /// the caller falls back to viewport commands.
+    #[cfg(target_os = "windows")]
+    fn apply_restored_window_geometry_win32(
+        &mut self,
+        ctx: &egui::Context,
+        stored: crate::background::WindowGeometry,
+    ) -> bool {
+        let hwnd = self.resolve_windows_hwnd();
+        if hwnd == 0 {
+            return false;
+        }
+        let Some(work) = win32_frameless::get_monitor_work_area(hwnd) else {
+            return false;
+        };
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let clamped = crate::background::clamp_window_geometry(
+            stored,
+            work.left as f32 / ppp,
+            work.top as f32 / ppp,
+            work.width() as f32 / ppp,
+            work.height() as f32 / ppp,
+        );
+        let px = |value: f32| (value * ppp).round() as i32;
+        let rect = WinRect {
+            left: px(clamped.x),
+            top: px(clamped.y),
+            right: px(clamped.x + clamped.width),
+            bottom: px(clamped.y + clamped.height),
+        };
+        if clamped.maximized {
+            self.win_restore_rect = Some(rect);
+            win32_frameless::set_window_rect(hwnd, work, true);
+            self.win_maximized = true;
+        } else {
+            win32_frameless::set_window_rect(hwnd, rect, true);
+            self.win_maximized = false;
+        }
+        ctx.request_repaint();
+        true
     }
 
     fn is_window_maximized(&self, ctx: &egui::Context) -> bool {
@@ -11656,6 +11893,7 @@ impl ZaloGuiApp {
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::EndCall);
         }
+        self.apply_pending_window_geometry();
         self.settings.save();
         if worker::flush_app_settings() {
             let timeout_secs = 2.0_f64;
@@ -11756,6 +11994,13 @@ mod tray_bubble_tests {
         assert_eq!(format_simple_tray_notification(0), "Có 1 tin nhắn mới");
         assert_eq!(format_simple_tray_notification(1), "Có 1 tin nhắn mới");
         assert_eq!(format_simple_tray_notification(5), "Có 5 tin nhắn mới");
+    }
+
+    #[test]
+    fn windows_tray_tip_reports_live_unread() {
+        assert_eq!(windows_tray_tip(0), "ctdozlite");
+        assert_eq!(windows_tray_tip(1), "ctdozlite — 1 tin chưa đọc");
+        assert_eq!(windows_tray_tip(42), "ctdozlite — 42 tin chưa đọc");
     }
 
     #[test]

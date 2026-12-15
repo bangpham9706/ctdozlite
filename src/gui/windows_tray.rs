@@ -8,7 +8,8 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{
-            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_INTERNALPAINT,
+            CreateDIBSection, CreateRectRgn, DeleteObject, GetDC, RedrawWindow, ReleaseDC,
+            SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RDW_INTERNALPAINT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
@@ -40,6 +41,11 @@ struct Callbacks {
 pub(super) struct Tray {
     hwnd: HWND,
     icon: HICON,
+    /// Generated unread-badge icon (`null` while unread is zero), owned by
+    /// this tray and destroyed on swap/drop; the resource `icon` is never owned.
+    badge_icon: HICON,
+    /// Live unread total last applied to the tooltip and badge.
+    unread: usize,
     callbacks: Rc<Callbacks>,
     parked_window: ParkedWindow,
     parked_since_ms: i64,
@@ -188,6 +194,8 @@ impl Tray {
             let tray = Self {
                 hwnd,
                 icon,
+                badge_icon: null_mut(),
+                unread: 0,
                 callbacks,
                 parked_window,
                 parked_since_ms: crate::clock::normalize_ts_ms(crate::login::unix_now()),
@@ -222,13 +230,63 @@ impl Tray {
             .record(account, thread, messages, seen, self.parked_since_ms)
     }
 
+    /// The icon currently shown: the generated badge variant while unread,
+    /// else the resource icon loaded at construction.
+    fn current_icon(&self) -> HICON {
+        if self.badge_icon.is_null() {
+            self.icon
+        } else {
+            self.badge_icon
+        }
+    }
+
+    /// The tooltip for the live unread count.
+    fn current_tip(&self) -> String {
+        super::windows_tray_tip(self.unread)
+    }
+
+    /// Drive the tooltip and badge icon from the live unread total.
+    ///
+    /// No-ops when the count is unchanged, so per-frame calls stay free. The
+    /// badge reuses the shared count-badge renderer
+    /// (`theme::load_app_icon_with_badge`, the same one as the taskbar icon)
+    /// converted to an `HICON` below; on failure the previous icon stays and
+    /// only the tooltip updates.
+    pub(super) fn set_unread(&mut self, unread: usize) {
+        if unread == self.unread {
+            return;
+        }
+        self.unread = unread;
+        let mut replaced_icon: HICON = null_mut();
+        if unread > 0 {
+            let badge = super::theme::load_app_icon_with_badge(unread)
+                .and_then(|data| hicon_from_rgba(&data.rgba, data.width, data.height));
+            if let Some(badge) = badge {
+                replaced_icon = std::mem::replace(&mut self.badge_icon, badge);
+            }
+        } else {
+            replaced_icon = std::mem::replace(&mut self.badge_icon, null_mut());
+        }
+        let mut data = icon_data(self.hwnd);
+        data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.hIcon = self.current_icon();
+        data.szTip = wide_text(&self.current_tip());
+        // SAFETY: The callback window is live, and `data` outlives the call.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+            if !replaced_icon.is_null() {
+                DestroyIcon(replaced_icon);
+            }
+        }
+    }
+
     /// Reinstall the icon after Explorer has discarded its notification area.
     pub(super) fn register(&self) -> bool {
         let mut add_data = icon_data(self.hwnd);
         add_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        add_data.hIcon = self.icon;
+        add_data.hIcon = self.current_icon();
         add_data.uCallbackMessage = TRAY_MESSAGE;
-        add_data.szTip = wide_text("ctdozlite");
+        add_data.szTip = wide_text(&self.current_tip());
         // SAFETY: The callback window is live, and structs are initialized for Shell_NotifyIconW.
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, &add_data) == 0 {
@@ -241,7 +299,7 @@ impl Tray {
             }
             let mut tip_data = icon_data(self.hwnd);
             tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
-            tip_data.szTip = wide_text("ctdozlite");
+            tip_data.szTip = wide_text(&self.current_tip());
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
             true
         }
@@ -275,11 +333,121 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // SAFETY: The GUI thread still owns the window, class, and callbacks.
+        // SAFETY: The GUI thread still owns the window, class, callbacks and badge icon.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd));
+            if !self.badge_icon.is_null() {
+                DestroyIcon(self.badge_icon);
+            }
             DestroyWindow(self.hwnd);
             UnregisterClassW(CLASS, GetModuleHandleW(std::ptr::null()));
+        }
+    }
+}
+
+/// Build an owned `HICON` from straight RGBA pixels through GDI DIB sections.
+///
+/// A top-down 32bpp BGRA color bitmap carries the converted pixels and a
+/// zeroed 1bpp mask (rows padded to 32-bit boundaries) marks them opaque;
+/// `CreateIconIndirect` combines both. Returns `None` on any GDI failure, and
+/// every handle created here is released before returning.
+fn hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<HICON> {
+    if width == 0 || height == 0 || width > 256 || height > 256 {
+        return None;
+    }
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let color_bytes = pixels.checked_mul(4)?;
+    if rgba.len() < color_bytes {
+        return None;
+    }
+    let mask_row_bytes = (width as usize).div_ceil(32).checked_mul(4)?;
+    let mask_bytes = mask_row_bytes.checked_mul(height as usize)?;
+    // SAFETY: Every handle is created and released on this GUI thread; DIB-section writes stay within their sections.
+    unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let color_info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut color_bits: *mut std::ffi::c_void = null_mut();
+        let color_bmp = CreateDIBSection(
+            dc,
+            &color_info,
+            DIB_RGB_COLORS,
+            &mut color_bits,
+            null_mut(),
+            0,
+        );
+        if color_bmp.is_null() || color_bits.is_null() {
+            if !color_bmp.is_null() {
+                DeleteObject(color_bmp);
+            }
+            ReleaseDC(null_mut(), dc);
+            return None;
+        }
+        let dst = std::slice::from_raw_parts_mut(color_bits as *mut u8, color_bytes);
+        for index in 0..pixels {
+            let src = index * 4;
+            dst[src] = rgba[src + 2];
+            dst[src + 1] = rgba[src + 1];
+            dst[src + 2] = rgba[src];
+            dst[src + 3] = rgba[src + 3];
+        }
+        let mask_info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: height as i32,
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut mask_bits: *mut std::ffi::c_void = null_mut();
+        let mask_bmp = CreateDIBSection(
+            dc,
+            &mask_info,
+            DIB_RGB_COLORS,
+            &mut mask_bits,
+            null_mut(),
+            0,
+        );
+        ReleaseDC(null_mut(), dc);
+        if mask_bmp.is_null() || mask_bits.is_null() {
+            if !mask_bmp.is_null() {
+                DeleteObject(mask_bmp);
+            }
+            DeleteObject(color_bmp);
+            return None;
+        }
+        std::slice::from_raw_parts_mut(mask_bits as *mut u8, mask_bytes).fill(0);
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(mask_bmp);
+        DeleteObject(color_bmp);
+        if icon.is_null() {
+            None
+        } else {
+            Some(icon)
         }
     }
 }
