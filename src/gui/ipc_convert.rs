@@ -300,6 +300,8 @@ impl WireEvent {
             | GuiEvent::SocialTimelineLoaded(_)
             | GuiEvent::PinnedSnapshotSynced { .. }
             | GuiEvent::ThreadFlagReconciled { .. }
+            | GuiEvent::ThreadFlagDropped { .. }
+            | GuiEvent::MediaPageLoaded { .. }
             | GuiEvent::MuteEventsReceived { .. }
             | GuiEvent::ArchivedChatStatusSynced { .. }
             | GuiEvent::ArchivedChatStatusUpdated { .. }
@@ -814,6 +816,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RejectFriend { .. }
         | WorkerCmd::UndoFriend { .. }
         | WorkerCmd::PersistThreads { .. }
+        | WorkerCmd::LoadMediaPage { .. }
         | WorkerCmd::CheckForUpdates { .. }
         | WorkerCmd::DownloadAndApplyUpdate { .. }
         | WorkerCmd::ForgetLockAndSignOutAll

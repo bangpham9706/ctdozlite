@@ -258,6 +258,10 @@ struct SnapshotCache {
     /// generation cannot resurrect a ghost account via `ensure_account`.
     logged_out: bool,
     friends: Option<WireEvent>,
+    /// Net roster delta folded since the cached `FriendsLoaded`; replayed as
+    /// one `RosterUpdated` right after it on attach (friend ids are also
+    /// folded into `friends` directly).
+    roster_delta: Option<WireEvent>,
     mute: Option<WireEvent>,
     incoming_call: Option<WireEvent>,
     unread_total: usize,
@@ -265,6 +269,30 @@ struct SnapshotCache {
 
 /// Authoritative Startup identity fields for one account.
 type StartupIdentity<'a> = (&'a str, Option<&'a str>, &'a str, bool, bool);
+
+/// Fold a new add/remove batch into a net delta so opposite entries cancel:
+/// a member removed then re-added replays as one add at most.
+fn fold_roster_delta(
+    added: &mut Vec<String>,
+    removed: &mut Vec<String>,
+    add_ids: &[String],
+    remove_ids: &[String],
+) {
+    for id in add_ids {
+        if let Some(pos) = removed.iter().position(|x| x == id) {
+            removed.remove(pos);
+        } else if !added.contains(id) {
+            added.push(id.clone());
+        }
+    }
+    for id in remove_ids {
+        if let Some(pos) = added.iter().position(|x| x == id) {
+            added.remove(pos);
+        } else if !removed.contains(id) {
+            removed.push(id.clone());
+        }
+    }
+}
 
 impl SnapshotCache {
     /// Fold one worker event into the cache. Returns `true` when the thread
@@ -399,6 +427,61 @@ impl SnapshotCache {
                 });
                 false
             }
+            GuiEvent::RosterUpdated {
+                account,
+                epoch,
+                added_friends,
+                removed_friends,
+                added_groups,
+                removed_groups,
+            } => {
+                if self.is_stale_for(account, *epoch) {
+                    return false;
+                }
+                if let Some(WireEvent::FriendsLoaded {
+                    account: cached_account,
+                    epoch: cached_epoch,
+                    ids,
+                }) = self.friends.as_mut()
+                {
+                    if *cached_account == *account {
+                        ids.retain(|id| !removed_friends.contains(id));
+                        for id in added_friends {
+                            if !ids.contains(id) {
+                                ids.push(id.clone());
+                            }
+                        }
+                        *cached_epoch = (*cached_epoch).max(*epoch);
+                    }
+                }
+                let (mut add_f, mut rem_f, mut add_g, mut rem_g) =
+                    match self.roster_delta.take() {
+                        Some(WireEvent::RosterUpdated {
+                            added_friends,
+                            removed_friends,
+                            added_groups,
+                            removed_groups,
+                            ..
+                        }) => (
+                            added_friends,
+                            removed_friends,
+                            added_groups,
+                            removed_groups,
+                        ),
+                        _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                    };
+                fold_roster_delta(&mut add_f, &mut rem_f, added_friends, removed_friends);
+                fold_roster_delta(&mut add_g, &mut rem_g, added_groups, removed_groups);
+                self.roster_delta = Some(WireEvent::RosterUpdated {
+                    account: account.clone(),
+                    epoch: *epoch,
+                    added_friends: add_f,
+                    removed_friends: rem_f,
+                    added_groups: add_g,
+                    removed_groups: rem_g,
+                });
+                false
+            }
             GuiEvent::MuteSnapshotSynced {
                 account,
                 epoch,
@@ -510,6 +593,7 @@ impl SnapshotCache {
         self.threads_account = String::new();
         self.threads_epoch = 0;
         self.friends = None;
+        self.roster_delta = None;
         self.mute = None;
         self.incoming_call = None;
         self.unread_total = 0;
@@ -1557,13 +1641,14 @@ fn attach_connection(
         return;
     }
 
-    let (account, threads, friends, mute, incoming_call) = {
+    let (account, threads, friends, roster_delta, mute, incoming_call) = {
         let cache = lock(&shared.cache);
         let threads: Vec<Thread> = cache.threads.iter().map(ThreadSummary::to_thread).collect();
         (
             cache.account.clone(),
             threads,
             cache.friends.clone(),
+            cache.roster_delta.clone(),
             cache.mute.clone(),
             cache.incoming_call.clone(),
         )
@@ -1620,6 +1705,14 @@ fn attach_connection(
                     ok = false;
                     break;
                 }
+            }
+        }
+        if ok {
+            if let Some(delta) = roster_delta {
+                ok = matches!(
+                    handle.enqueue_snapshot(ServerMsg::Event(delta)),
+                    QueueOutcome::Queued(_)
+                );
             }
         }
         ok
@@ -2113,6 +2206,91 @@ mod tests {
         );
         for (a, b) in cache.threads.iter().zip(reference.iter()) {
             assert_eq!(format!("{:?}", a.to_thread()), format!("{b:?}"));
+        }
+    }
+
+    #[test]
+    fn roster_delta_folds_friends_and_replays_groups() {
+        let mut cache = SnapshotCache::default();
+        cache.apply(&GuiEvent::StartupThreadsLoaded {
+            account: "123".to_string(),
+            epoch: 3,
+            threads: Vec::new(),
+            name: String::new(),
+            avatar: None,
+            send2me_id: String::new(),
+            is_logged_in: true,
+            expired: false,
+        });
+        cache.apply(&GuiEvent::FriendsLoaded {
+            account: "123".to_string(),
+            epoch: 3,
+            ids: ["f1".to_string(), "f2".to_string()]
+                .into_iter()
+                .collect(),
+        });
+        cache.apply(&GuiEvent::RosterUpdated {
+            account: "123".to_string(),
+            epoch: 4,
+            added_friends: vec!["f3".to_string()],
+            removed_friends: vec!["f1".to_string()],
+            added_groups: vec!["g1".to_string()],
+            removed_groups: Vec::new(),
+        });
+        match cache.friends.as_ref().expect("cached friends") {
+            WireEvent::FriendsLoaded { ids, epoch, .. } => {
+                assert!(ids.iter().any(|id| id == "f2"));
+                assert!(ids.iter().any(|id| id == "f3"));
+                assert!(!ids.iter().any(|id| id == "f1"));
+                assert_eq!(*epoch, 4, "cached friends epoch follows the delta");
+            }
+            other => panic!("expected FriendsLoaded, got {other:?}"),
+        }
+        match cache.roster_delta.as_ref().expect("cached roster delta") {
+            WireEvent::RosterUpdated {
+                added_groups,
+                removed_groups,
+                ..
+            } => {
+                assert_eq!(added_groups, &vec!["g1".to_string()]);
+                assert!(removed_groups.is_empty());
+            }
+            other => panic!("expected RosterUpdated, got {other:?}"),
+        }
+
+        cache.apply(&GuiEvent::RosterUpdated {
+            account: "123".to_string(),
+            epoch: 5,
+            added_friends: Vec::new(),
+            removed_friends: Vec::new(),
+            added_groups: Vec::new(),
+            removed_groups: vec!["g1".to_string()],
+        });
+        match cache.roster_delta.as_ref().expect("cached roster delta") {
+            WireEvent::RosterUpdated {
+                added_groups,
+                removed_groups,
+                ..
+            } => {
+                assert!(added_groups.is_empty());
+                assert!(removed_groups.is_empty());
+            }
+            other => panic!("expected RosterUpdated, got {other:?}"),
+        }
+
+        cache.apply(&GuiEvent::RosterUpdated {
+            account: "123".to_string(),
+            epoch: 2,
+            added_friends: vec!["f9".to_string()],
+            removed_friends: Vec::new(),
+            added_groups: Vec::new(),
+            removed_groups: Vec::new(),
+        });
+        match cache.roster_delta.as_ref().expect("cached roster delta") {
+            WireEvent::RosterUpdated { added_friends, .. } => {
+                assert!(!added_friends.contains(&"f9".to_string()));
+            }
+            other => panic!("expected RosterUpdated, got {other:?}"),
         }
     }
 }

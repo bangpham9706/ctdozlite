@@ -73,6 +73,10 @@ pub struct SearchQuery {
     pub in_thread: Option<String>,
     pub has: Vec<SearchHas>,
     pub before_ms: Option<i64>,
+    /// Exclusive `(ts, msg_id)` cursor matching the `ts DESC, msg_id DESC`
+    /// order: rows strictly older than this pair, without dropping rows that
+    /// share the boundary timestamp.
+    pub before_row: Option<(i64, String)>,
     pub after_ms: Option<i64>,
     pub is_starred: bool,
     pub is_pinned: bool,
@@ -2734,19 +2738,38 @@ impl MessageStore {
         };
         stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))
             .ok()
-            .map(|rows| rows.flatten().collect())
+            .map(|rows| {
+                rows.flatten()
+                    .filter(|key| {
+                        !key.starts_with(Self::ROSTER_KEY_PREFIX)
+                            && key != Self::LEGACY_ROSTER_FRIEND_KEY
+                            && key != Self::LEGACY_ROSTER_GROUP_KEY
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
+    /// Reserved prefix of roster-cache keys in `thread_data`; rows keyed by a
+    /// member id must never surface as a thread's own KV entries.
+    const ROSTER_KEY_PREFIX: &str = "__roster:";
+
     /// Roster cache key under `thread_data` for friend memberships.
-    const ROSTER_FRIEND_KEY: &str = "roster_friend";
+    const ROSTER_FRIEND_KEY: &str = "__roster:friend";
 
     /// Roster cache key under `thread_data` for group memberships.
-    const ROSTER_GROUP_KEY: &str = "roster_group";
+    const ROSTER_GROUP_KEY: &str = "__roster:group";
+
+    /// Pre-namespace roster keys, still read (and dropped on the next delta for
+    /// that id) so existing installs keep their cache.
+    const LEGACY_ROSTER_FRIEND_KEY: &str = "roster_friend";
+
+    /// Pre-namespace group roster key (see [`Self::LEGACY_ROSTER_FRIEND_KEY`]).
+    const LEGACY_ROSTER_GROUP_KEY: &str = "roster_group";
 
     /// Load the cached roster membership ids `(friends, groups)` from `thread_data`.
     ///
-    /// The roster cache is one KV row per id (`roster_friend`/`roster_group`), so it
+    /// The roster cache is one KV row per id (`__roster:friend`/`__roster:group`), so it
     /// reuses the existing thread KV table without a schema change. A missing table
     /// reads as an empty roster.
     pub fn roster_cache_load(
@@ -2758,12 +2781,17 @@ impl MessageStore {
         let mut friends = std::collections::HashSet::new();
         let mut groups = std::collections::HashSet::new();
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT thread_id, key FROM thread_data WHERE key IN (?1, ?2)",
+            "SELECT thread_id, key FROM thread_data WHERE key IN (?1, ?2, ?3, ?4)",
         ) else {
             return (friends, groups);
         };
         let rows = stmt.query_map(
-            params![Self::ROSTER_FRIEND_KEY, Self::ROSTER_GROUP_KEY],
+            params![
+                Self::ROSTER_FRIEND_KEY,
+                Self::ROSTER_GROUP_KEY,
+                Self::LEGACY_ROSTER_FRIEND_KEY,
+                Self::LEGACY_ROSTER_GROUP_KEY
+            ],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         );
         if let Ok(rows) = rows {
@@ -2771,7 +2799,7 @@ impl MessageStore {
                 if id.is_empty() {
                     continue;
                 }
-                if key == Self::ROSTER_FRIEND_KEY {
+                if key == Self::ROSTER_FRIEND_KEY || key == Self::LEGACY_ROSTER_FRIEND_KEY {
                     friends.insert(id);
                 } else {
                     groups.insert(id);
@@ -2800,25 +2828,55 @@ impl MessageStore {
         let _ = Self::ensure_script_schema(&self.conn);
         let now = crate::login::unix_now();
         for id in removed_friends {
-            Self::roster_cache_write(&self.conn, id, Self::ROSTER_FRIEND_KEY, now, false)?;
+            Self::roster_cache_write(
+                &self.conn,
+                id,
+                Self::ROSTER_FRIEND_KEY,
+                Self::LEGACY_ROSTER_FRIEND_KEY,
+                now,
+                false,
+            )?;
         }
         for id in removed_groups {
-            Self::roster_cache_write(&self.conn, id, Self::ROSTER_GROUP_KEY, now, false)?;
+            Self::roster_cache_write(
+                &self.conn,
+                id,
+                Self::ROSTER_GROUP_KEY,
+                Self::LEGACY_ROSTER_GROUP_KEY,
+                now,
+                false,
+            )?;
         }
         for id in added_friends {
-            Self::roster_cache_write(&self.conn, id, Self::ROSTER_FRIEND_KEY, now, true)?;
+            Self::roster_cache_write(
+                &self.conn,
+                id,
+                Self::ROSTER_FRIEND_KEY,
+                Self::LEGACY_ROSTER_FRIEND_KEY,
+                now,
+                true,
+            )?;
         }
         for id in added_groups {
-            Self::roster_cache_write(&self.conn, id, Self::ROSTER_GROUP_KEY, now, true)?;
+            Self::roster_cache_write(
+                &self.conn,
+                id,
+                Self::ROSTER_GROUP_KEY,
+                Self::LEGACY_ROSTER_GROUP_KEY,
+                now,
+                true,
+            )?;
         }
         Ok(())
     }
 
-    /// Upsert or delete one roster cache row.
+    /// Upsert or delete one roster cache row, also dropping the id's legacy
+    /// pre-namespace row so a removal cannot be resurrected by it.
     fn roster_cache_write(
         conn: &Connection,
         id: &str,
         key: &str,
+        legacy_key: &str,
         now: i64,
         insert: bool,
     ) -> Result<()> {
@@ -2839,6 +2897,10 @@ impl MessageStore {
                 params![id, key],
             )?;
         }
+        conn.execute(
+            "DELETE FROM thread_data WHERE thread_id = ?1 AND key = ?2",
+            params![id, legacy_key],
+        )?;
         Ok(())
     }
 
@@ -3378,6 +3440,12 @@ impl MessageStore {
             sql.push_str(" AND ts < ?");
             args.push(P::I(b));
         }
+        if let Some((ts, msg_id)) = &query.before_row {
+            sql.push_str(" AND (ts < ? OR (ts = ? AND msg_id < ?))");
+            args.push(P::I(*ts));
+            args.push(P::I(*ts));
+            args.push(P::S(msg_id.clone()));
+        }
         if let Some(a) = query.after_ms {
             sql.push_str(" AND ts > ?");
             args.push(P::I(a));
@@ -3420,7 +3488,7 @@ impl MessageStore {
                 }
             }
         }
-        sql.push_str(" ORDER BY ts DESC LIMIT ?");
+        sql.push_str(" ORDER BY ts DESC, msg_id DESC LIMIT ?");
         args.push(P::I(limit as i64));
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args.iter().map(|a| match a {
@@ -7754,6 +7822,38 @@ mod tests {
     }
 
     #[test]
+    fn search_before_row_keeps_same_ts_boundary_rows() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let msg = |id: &str, ts: i64| StoredMessage {
+            msg_id: id.to_string(),
+            thread_id: "t1".to_string(),
+            sender_id: String::new(),
+            sender_name: String::new(),
+            text: "[Hình ảnh]".to_string(),
+            msg_type: "photo".to_string(),
+            ts,
+            is_outgoing: false,
+            raw_json: String::new(),
+        };
+        for (id, ts) in [("m5", 100), ("m4", 100), ("m3", 100), ("m2", 90), ("m1", 80)] {
+            store.upsert_message(&msg(id, ts)).unwrap();
+        }
+        let query = crate::store::SearchQuery {
+            in_thread: Some("t1".to_string()),
+            has: vec![crate::store::SearchHas::Image],
+            before_row: Some((100, "m4".to_string())),
+            ..Default::default()
+        };
+        let rows = store.search_messages_advanced(&query, 10).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.msg_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["m3", "m2", "m1"],
+            "rows sharing the cursor timestamp but a smaller id must not be dropped"
+        );
+    }
+
+    #[test]
     fn roster_cache_persists_only_deltas() {
         let mut store = MessageStore::open(":memory:").unwrap();
         store
@@ -7777,12 +7877,15 @@ mod tests {
         let rows: i64 = store
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM thread_data WHERE key IN ('roster_friend', 'roster_group')",
+                "SELECT COUNT(*) FROM thread_data WHERE key IN ('__roster:friend', '__roster:group')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(rows, 1, "removed ids delete their row instead of accumulating");
+
+        assert!(store.thread_kv_list("f2").is_empty());
+        assert!(store.thread_kv_list("g1").is_empty());
 
         store.roster_cache_apply(&[], &[], &[], &[]).unwrap();
         let (friends, _) = store.roster_cache_load();
