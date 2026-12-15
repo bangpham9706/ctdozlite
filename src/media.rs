@@ -32,6 +32,48 @@ static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static CALL_ADAPT_LADDER_ENABLED: AtomicBool = AtomicBool::new(false);
+static CALL_NOISE_SUPPRESSION_ENABLED: AtomicBool = AtomicBool::new(false);
+static VIDEO_TARGET_BPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(750_000);
+static VIDEO_TARGET_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(24);
+
+/// Enable or disable the sender adaptation ladder (default off pending live-call validation).
+pub fn set_call_adaptation_enabled(enabled: bool) {
+    CALL_ADAPT_LADDER_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the sender adaptation ladder is active.
+pub fn call_adaptation_enabled() -> bool {
+    CALL_ADAPT_LADDER_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable RNNoise-style noise suppression on the capture path.
+pub fn set_noise_suppression_enabled(enabled: bool) {
+    CALL_NOISE_SUPPRESSION_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether noise suppression runs before Opus encode.
+pub fn noise_suppression_enabled() -> bool {
+    CALL_NOISE_SUPPRESSION_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Current outbound video bitrate target in bits/s (set by the adaptation ladder).
+pub fn video_target_bps() -> u32 {
+    VIDEO_TARGET_BPS.load(Ordering::Relaxed)
+}
+
+/// Current outbound video frame rate target (set by the adaptation ladder).
+pub fn video_target_fps() -> u32 {
+    VIDEO_TARGET_FPS.load(Ordering::Relaxed)
+}
+
+fn set_video_target_bps(bps: u32) {
+    VIDEO_TARGET_BPS.store(bps.max(100_000), Ordering::Relaxed);
+}
+
+fn set_video_target_fps(fps: u32) {
+    VIDEO_TARGET_FPS.store(fps.clamp(1, 30), Ordering::Relaxed);
+}
 
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).
 pub fn set_mic_gain_percent(pct: u32) {
@@ -1043,6 +1085,322 @@ fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
     }
 }
 
+const NS_FFT_SIZE: usize = 512;
+const NS_HOP: usize = NS_FFT_SIZE / 2;
+const NS_GAIN_FLOOR: f32 = 0.10;
+
+#[derive(Clone, Copy, Default)]
+struct NsComplex {
+    re: f32,
+    im: f32,
+}
+
+fn ns_fft(buf: &mut [NsComplex], inverse: bool) {
+    let n = buf.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * std::f64::consts::TAU / len as f64;
+        let (wr, wi) = (ang.cos() as f32, ang.sin() as f32);
+        let mut i = 0;
+        while i < n {
+            let (mut cr, mut ci) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let a = buf[i + k];
+                let b = buf[i + k + len / 2];
+                let tr = b.re * cr - b.im * ci;
+                let ti = b.re * ci + b.im * cr;
+                buf[i + k] = NsComplex {
+                    re: a.re + tr,
+                    im: a.im + ti,
+                };
+                buf[i + k + len / 2] = NsComplex {
+                    re: a.re - tr,
+                    im: a.im - ti,
+                };
+                let next_cr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next_cr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        for c in buf.iter_mut() {
+            c.re /= n as f32;
+            c.im /= n as f32;
+        }
+    }
+}
+
+/// RNNoise-style spectral noise suppressor for the capture path: per-bin minimum-tracked
+/// noise floor plus an oversubtracted Wiener gain, 50% overlap-add on 512-point FFT hops.
+pub struct NoiseSuppressor {
+    window: Vec<f32>,
+    input_queue: VecDeque<f32>,
+    output_queue: VecDeque<f32>,
+    smooth_power: Vec<f32>,
+    noise_psd: Vec<f32>,
+    gains: Vec<f32>,
+    overlap: Vec<f32>,
+    primed: bool,
+}
+
+impl Default for NoiseSuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoiseSuppressor {
+    pub fn new() -> Self {
+        let window = (0..NS_FFT_SIZE)
+            .map(|i| {
+                let hann = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / NS_FFT_SIZE as f32).cos();
+                hann.max(0.0).sqrt()
+            })
+            .collect();
+        Self {
+            window,
+            input_queue: VecDeque::with_capacity(NS_FFT_SIZE * 2),
+            output_queue: VecDeque::with_capacity(NS_FFT_SIZE * 2),
+            smooth_power: vec![0.0; NS_FFT_SIZE / 2 + 1],
+            noise_psd: vec![0.0; NS_FFT_SIZE / 2 + 1],
+            gains: vec![1.0; NS_FFT_SIZE / 2 + 1],
+            overlap: vec![0.0; NS_HOP],
+            primed: false,
+        }
+    }
+
+    /// Suppress background noise in `samples` in place (16 kHz mono, any length).
+    pub fn process(&mut self, samples: &mut [f32]) {
+        for s in samples.iter() {
+            self.input_queue.push_back(*s);
+        }
+        let mut buf = vec![NsComplex::default(); NS_FFT_SIZE];
+        while self.input_queue.len() >= NS_HOP {
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let x = self.input_queue.get(i).copied().unwrap_or(0.0);
+                *slot = NsComplex {
+                    re: x * self.window[i],
+                    im: 0.0,
+                };
+            }
+            ns_fft(&mut buf, false);
+            for k in 0..=NS_FFT_SIZE / 2 {
+                let power = buf[k].re * buf[k].re + buf[k].im * buf[k].im;
+                if !self.primed {
+                    self.smooth_power[k] = power;
+                    self.noise_psd[k] = power;
+                } else {
+                    self.smooth_power[k] = 0.8 * self.smooth_power[k] + 0.2 * power;
+                    if self.smooth_power[k] < self.noise_psd[k] {
+                        self.noise_psd[k] = self.smooth_power[k];
+                    } else {
+                        self.noise_psd[k] = (self.noise_psd[k] * 1.0002).min(self.smooth_power[k]);
+                    }
+                }
+                let snr = power / (self.noise_psd[k] + 1e-20);
+                let target = (1.0 - 1.8 / snr.max(1.0)).clamp(NS_GAIN_FLOOR, 1.0);
+                self.gains[k] = 0.5 * self.gains[k] + 0.5 * target;
+            }
+            self.primed = true;
+            for k in 0..NS_FFT_SIZE {
+                let mirror = if k <= NS_FFT_SIZE / 2 {
+                    k
+                } else {
+                    NS_FFT_SIZE - k
+                };
+                buf[k].re *= self.gains[mirror];
+                buf[k].im *= self.gains[mirror];
+            }
+            ns_fft(&mut buf, true);
+            for i in 0..NS_HOP {
+                self.output_queue
+                    .push_back(self.overlap[i] + buf[i].re * self.window[i]);
+                self.overlap[i] = buf[NS_HOP + i].re * self.window[NS_HOP + i];
+            }
+            for _ in 0..NS_HOP {
+                self.input_queue.pop_front();
+            }
+        }
+        for s in samples.iter_mut() {
+            *s = self.output_queue.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
+/// One RTCP interval of sender-side link quality, in the units the adaptation ladder consumes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SenderQualitySample {
+    pub loss_fraction: f32,
+    pub jitter_ms: f32,
+    pub remb_bps: Option<u32>,
+}
+
+/// Effective sender parameters chosen by the adaptation ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderProfile {
+    pub level: u8,
+    pub opus_bps: u32,
+    pub video_fps: u32,
+    pub video_bps: u32,
+    pub video_tx: bool,
+}
+
+/// The three Opus rates the ladder steps through: 24k -> 16k -> 8k.
+pub const ADAPT_OPUS_STEPS_BPS: [u32; 3] = [24_000, 16_000, 8_000];
+
+impl SenderProfile {
+    /// Profile for ladder level 0 (full quality) through 3 (video TX stopped, audio keeps flowing).
+    pub fn for_level(level: u8) -> Self {
+        match level.min(3) {
+            0 => Self {
+                level: 0,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[0],
+                video_fps: 24,
+                video_bps: 750_000,
+                video_tx: true,
+            },
+            1 => Self {
+                level: 1,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[1],
+                video_fps: 18,
+                video_bps: 500_000,
+                video_tx: true,
+            },
+            2 => Self {
+                level: 2,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[2],
+                video_fps: 12,
+                video_bps: 300_000,
+                video_tx: true,
+            },
+            _ => Self {
+                level: 3,
+                opus_bps: ADAPT_OPUS_STEPS_BPS[2],
+                video_fps: 12,
+                video_bps: 300_000,
+                video_tx: false,
+            },
+        }
+    }
+}
+
+const ADAPT_DOWN_LOSS: f32 = 0.08;
+const ADAPT_DOWN_JITTER_MS: f32 = 80.0;
+const ADAPT_DOWN_HOLD: Duration = Duration::from_secs(2);
+const ADAPT_VIDEO_CUT_LOSS: f32 = 0.40;
+const ADAPT_VIDEO_CUT_HOLD: Duration = Duration::from_secs(3);
+const ADAPT_UP_LOSS: f32 = 0.02;
+const ADAPT_UP_JITTER_MS: f32 = 30.0;
+const ADAPT_UP_HOLD: Duration = Duration::from_secs(12);
+const ADAPT_MIN_DWELL: Duration = Duration::from_secs(5);
+
+/// Hysteretic sender adaptation ladder: sustained loss/jitter steps quality down,
+/// sustained clean intervals step it back up one level at a time.
+#[derive(Debug, Clone)]
+pub struct SenderAdaptation {
+    profile: SenderProfile,
+    since_step: Duration,
+    pressure_since: Option<Duration>,
+    high_loss_since: Option<Duration>,
+    clean_since: Option<Duration>,
+}
+
+impl Default for SenderAdaptation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SenderAdaptation {
+    pub fn new() -> Self {
+        Self {
+            profile: SenderProfile::for_level(0),
+            since_step: Duration::ZERO,
+            pressure_since: None,
+            high_loss_since: None,
+            clean_since: None,
+        }
+    }
+
+    /// Current sender profile (level 0 until a sustained-pressure sample steps it down).
+    pub fn profile(&self) -> SenderProfile {
+        self.profile
+    }
+
+    /// Feed one RTCP-interval sample taken at `now` (time since call start) and return the new profile.
+    pub fn observe(&mut self, sample: &SenderQualitySample, now: Duration) -> SenderProfile {
+        let loss = sample.loss_fraction.clamp(0.0, 1.0);
+        let jitter = sample.jitter_ms.max(0.0);
+        let low_remb = sample.remb_bps.map(|b| b < 200_000).unwrap_or(false);
+        let comfortable_remb = sample.remb_bps.map(|b| b >= 400_000).unwrap_or(true);
+        let pressured = loss >= ADAPT_DOWN_LOSS || jitter >= ADAPT_DOWN_JITTER_MS || low_remb;
+        let high_loss = loss >= ADAPT_VIDEO_CUT_LOSS;
+        if pressured {
+            self.pressure_since.get_or_insert(now);
+            self.clean_since = None;
+        } else {
+            self.pressure_since = None;
+        }
+        if high_loss {
+            self.high_loss_since.get_or_insert(now);
+        } else {
+            self.high_loss_since = None;
+        }
+        let dwell_ok = now.saturating_sub(self.since_step) >= ADAPT_MIN_DWELL;
+        if self.profile.level < 3 && dwell_ok {
+            if let Some(hs) = self.high_loss_since {
+                if now.saturating_sub(hs) >= ADAPT_VIDEO_CUT_HOLD {
+                    self.step_to(3, now);
+                    return self.profile;
+                }
+            }
+        }
+        if dwell_ok && self.profile.level < 3 {
+            if let Some(ps) = self.pressure_since {
+                if now.saturating_sub(ps) >= ADAPT_DOWN_HOLD {
+                    self.step_to(self.profile.level + 1, now);
+                    return self.profile;
+                }
+            }
+        }
+        if self.profile.level > 0
+            && !pressured
+            && loss < ADAPT_UP_LOSS
+            && jitter < ADAPT_UP_JITTER_MS
+            && comfortable_remb
+        {
+            let cs = *self.clean_since.get_or_insert(now);
+            if now.saturating_sub(cs) >= ADAPT_UP_HOLD && dwell_ok {
+                self.step_to(self.profile.level - 1, now);
+            }
+        }
+        self.profile
+    }
+
+    fn step_to(&mut self, level: u8, now: Duration) {
+        self.profile = SenderProfile::for_level(level);
+        self.since_step = now;
+        self.pressure_since = None;
+        self.clean_since = None;
+    }
+}
+
 /// True if a raw relay-framed datagram is RTCP (PT 200..=207) containing a PLI or FIR.
 
 const VIDEO_PT: u8 = 97;
@@ -1965,6 +2323,30 @@ pub fn build_camera_ffmpeg_output_args() -> &'static [&'static str] {
     ]
 }
 
+/// Camera encoder args for a ladder-selected bitrate; `750_000` keeps the base defaults.
+pub fn build_camera_ffmpeg_output_args_for_bitrate(bps: u32) -> Vec<String> {
+    let mut args: Vec<String> = build_camera_ffmpeg_output_args()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if bps == 750_000 {
+        return args;
+    }
+    let bps = bps.clamp(100_000, 2_000_000);
+    let kbps = bps / 1000;
+    let maxrate = kbps + kbps / 4;
+    let bufsize = (kbps / 2).max(100);
+    for i in 0..args.len().saturating_sub(1) {
+        match args[i].as_str() {
+            "-b:v" => args[i + 1] = format!("{kbps}k"),
+            "-maxrate" => args[i + 1] = format!("{maxrate}k"),
+            "-bufsize" => args[i + 1] = format!("{bufsize}k"),
+            _ => {}
+        }
+    }
+    args
+}
+
 /// Spawn a background webcam capture thread via `ffmpeg -f dshow` (on Windows) that encodes live 320x240 15fps
 /// Constrained Baseline H.264 access units for RTP transmission AND decodes a local PIP preview for the call window.
 fn spawn_camera_capture_thread(
@@ -1980,6 +2362,7 @@ fn spawn_camera_capture_thread(
         use std::process::Stdio;
 
         let mut current_dev = String::new();
+        let mut current_bps = 0u32;
         let mut child_opt: Option<std::process::Child> = None;
         let mut failed_devs: Vec<String> = Vec::new();
         let mut read_buf = [0u8; 8192];
@@ -2052,12 +2435,14 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
-            if child_opt.is_none() || current_dev != desired {
+            let target_bps = video_target_bps();
+            if child_opt.is_none() || current_dev != desired || current_bps != target_bps {
                 if let Some(mut c) = child_opt.take() {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
                 current_dev = desired.clone();
+                current_bps = target_bps;
                 stream_acc.clear();
 
                 let mut cmd = ffmpeg_command();
@@ -2082,7 +2467,7 @@ fn spawn_camera_capture_thread(
                 ]);
                 #[cfg(target_os = "linux")]
                 cmd.args(["-f", "v4l2", "-i", &current_dev]);
-                cmd.args(build_camera_ffmpeg_output_args())
+                cmd.args(build_camera_ffmpeg_output_args_for_bitrate(current_bps))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -2798,6 +3183,16 @@ fn run_media_loop(
     let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
     let mut tx_layer_byte: u8 = 0x00;
+    let mut adaptation = SenderAdaptation::new();
+    let mut applied_profile = adaptation.profile();
+    let mut noise_suppressor = NoiseSuppressor::new();
+    let mut last_adapt_sample = std::time::Instant::now();
+    let mut adapt_have_rr = false;
+    let mut adapt_rr_loss_max: f32 = 0.0;
+    let mut adapt_rr_jitter_max: f32 = 0.0;
+    let mut adapt_twcc_lost: u32 = 0;
+    let mut adapt_twcc_total: u32 = 0;
+    let mut adapt_remb_bps: Option<u32> = None;
     if partner_uid_u32 != 0 && partner_uid_u32 != from_uid_u32 {
         room_partners.push(partner_uid_u32);
     }
@@ -2813,6 +3208,9 @@ fn run_media_loop(
         }
         if frame.len() == FRAME_SAMPLES {
             last_rtp_tx = std::time::Instant::now();
+            if noise_suppression_enabled() {
+                noise_suppressor.process(&mut frame);
+            }
             let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut peak = 0.0_f32;
             if mic_muted.load(Ordering::Relaxed) || gain <= 0.001 {
@@ -2905,8 +3303,25 @@ fn run_media_loop(
                     }
                 }
             }
+            let adapt_on = call_adaptation_enabled();
+            let video_tx_allowed = !adapt_on || applied_profile.video_tx;
+            let video_interval = if adapt_on {
+                Duration::from_millis(
+                    (1000 / applied_profile.video_fps.max(1) as u64).max(VIDEO_TX_INTERVAL_MS),
+                )
+            } else {
+                Duration::from_millis(VIDEO_TX_INTERVAL_MS)
+            };
             let vid_elapsed = last_video_tx.elapsed();
-            let live_au = if cam_on {
+            let live_au = if !video_tx_allowed {
+                while let Ok(au) = cam_au_rx.try_recv() {
+                    if au_has_idr(&au) {
+                        last_cam_idr = Some(au);
+                    }
+                }
+                outbound_cam_queue.clear();
+                None
+            } else if cam_on && (!adapt_on || vid_elapsed >= video_interval) {
                 outbound_cam_queue.pop_next()
             } else {
                 None
@@ -2914,7 +3329,7 @@ fn run_media_loop(
             let au_opt = if live_au.is_some() {
                 let _ = want_keyframe.swap(false, Ordering::Relaxed);
                 live_au
-            } else if vid_elapsed >= Duration::from_millis(VIDEO_TX_INTERVAL_MS) {
+            } else if video_tx_allowed && vid_elapsed >= video_interval {
                 let force_kf = vid_frame_no == 0
                     || vid_gop_pos >= H264_PSLICES.len()
                     || vid_frame_no % VIDEO_IDR_INTERVAL_FRAMES == 0
@@ -3297,6 +3712,20 @@ fn run_media_loop(
             }
             if let Some(inner_rtp) = unwrap_zalo_relay_rtp(&raw_pkt) {
                 if matches!(inner_rtp.get(1), Some(b) if (200..=207).contains(b)) {
+                    for block in crate::call::parse_rtcp_report_blocks(inner_rtp) {
+                        adapt_have_rr = true;
+                        adapt_rr_loss_max =
+                            adapt_rr_loss_max.max(block.fraction_lost as f32 / 256.0);
+                        let jitter_ms = block.jitter as f32 / (SAMPLE_RATE as f32 / 1000.0);
+                        adapt_rr_jitter_max = adapt_rr_jitter_max.max(jitter_ms);
+                    }
+                    if let Some(tw) = crate::call::parse_rtcp_twcc_feedback(inner_rtp) {
+                        adapt_twcc_lost = adapt_twcc_lost.saturating_add(tw.lost);
+                        adapt_twcc_total = adapt_twcc_total.saturating_add(tw.total);
+                    }
+                    if let Some(bps) = crate::call::parse_rtcp_remb_bps(inner_rtp) {
+                        adapt_remb_bps = Some(bps);
+                    }
                     if let Some(m) = sr_middle_ntp(inner_rtp) {
                         let now_sr = std::time::Instant::now();
                         match raw_pkt[0] {
@@ -3594,6 +4023,69 @@ fn run_media_loop(
                 pli_sent += 1;
             }
         }
+        if !call_adaptation_enabled() {
+            if applied_profile.level != 0 {
+                let _ = encoder.set_bitrate(opus::Bitrate::Bits(
+                    SenderProfile::for_level(0).opus_bps as i32,
+                ));
+                set_video_target_fps(SenderProfile::for_level(0).video_fps);
+                set_video_target_bps(SenderProfile::for_level(0).video_bps);
+                applied_profile = SenderProfile::for_level(0);
+                adaptation = SenderAdaptation::new();
+            }
+        } else if last_adapt_sample.elapsed() >= Duration::from_secs(1) {
+            last_adapt_sample = std::time::Instant::now();
+            let rr_loss = if adapt_have_rr { adapt_rr_loss_max } else { 0.0 };
+            let twcc_loss = if adapt_twcc_total > 0 {
+                adapt_twcc_lost as f32 / adapt_twcc_total as f32
+            } else {
+                0.0
+            };
+            let sample = SenderQualitySample {
+                loss_fraction: rr_loss.max(twcc_loss),
+                jitter_ms: adapt_rr_jitter_max,
+                remb_bps: adapt_remb_bps,
+            };
+            let profile = adaptation.observe(&sample, call_started_at.elapsed());
+            if profile != applied_profile {
+                if profile.opus_bps != applied_profile.opus_bps {
+                    let _ = encoder.set_bitrate(opus::Bitrate::Bits(profile.opus_bps as i32));
+                }
+                if profile.video_fps != applied_profile.video_fps {
+                    set_video_target_fps(profile.video_fps);
+                }
+                if profile.video_bps != applied_profile.video_bps {
+                    set_video_target_bps(profile.video_bps);
+                }
+                if profile.video_tx && !applied_profile.video_tx {
+                    want_keyframe.store(true, Ordering::Relaxed);
+                    if let Some(idr) = last_cam_idr.clone() {
+                        outbound_cam_queue.push(idr);
+                    }
+                }
+                crate::voip_log::line(
+                    "ADAPT",
+                    format!(
+                        "level={} opus_bps={} video_fps={} video_bps={} video_tx={} loss={:.3} jitter_ms={:.1} remb={:?}",
+                        profile.level,
+                        profile.opus_bps,
+                        profile.video_fps,
+                        profile.video_bps,
+                        profile.video_tx,
+                        sample.loss_fraction,
+                        sample.jitter_ms,
+                        sample.remb_bps
+                    ),
+                );
+                applied_profile = profile;
+            }
+            adapt_have_rr = false;
+            adapt_rr_loss_max = 0.0;
+            adapt_rr_jitter_max = 0.0;
+            adapt_twcc_lost = 0;
+            adapt_twcc_total = 0;
+            adapt_remb_bps = None;
+        }
         let gap = last_iter.elapsed();
         last_iter = std::time::Instant::now();
         if gap > max_loop_gap {
@@ -3758,4 +4250,199 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+#[cfg(test)]
+mod capture_enhancement_tests {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    fn lcg_noise(state: &mut u64, amp: f32) -> Vec<f32> {
+        (0..FRAME_SAMPLES)
+            .map(|_| {
+                *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let unit = ((*state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                unit * amp
+            })
+            .collect()
+    }
+
+    #[test]
+    fn noise_suppressor_reduces_steady_noise() {
+        let mut ns = NoiseSuppressor::new();
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut last_in = Vec::new();
+        let mut last_out = Vec::new();
+        for _ in 0..120 {
+            let mut frame = lcg_noise(&mut state, 0.05);
+            last_in = frame.clone();
+            ns.process(&mut frame);
+            last_out = frame;
+        }
+        assert!(
+            rms(&last_in) > 0.02,
+            "input noise should have energy: {}",
+            rms(&last_in)
+        );
+        assert!(
+            rms(&last_out) < 0.7 * rms(&last_in),
+            "steady noise must be attenuated: in={} out={}",
+            rms(&last_in),
+            rms(&last_out)
+        );
+    }
+
+    #[test]
+    fn noise_suppressor_keeps_a_speech_band_tone() {
+        let mut ns = NoiseSuppressor::new();
+        let mut state = 0x0BAD_F00D_DEAD_BEEFu64;
+        for _ in 0..120 {
+            let mut frame = lcg_noise(&mut state, 0.02);
+            ns.process(&mut frame);
+        }
+        let mut last_in = Vec::new();
+        let mut last_out = Vec::new();
+        for i in 0..8 {
+            let mut frame: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|n| {
+                    let t = (i * FRAME_SAMPLES + n) as f32 / SAMPLE_RATE as f32;
+                    0.3 * (std::f32::consts::TAU * 440.0 * t).sin()
+                })
+                .collect();
+            last_in = frame.clone();
+            ns.process(&mut frame);
+            last_out = frame;
+        }
+        assert!(
+            rms(&last_out) > 0.5 * rms(&last_in),
+            "speech-band tone must survive: in={} out={}",
+            rms(&last_in),
+            rms(&last_out)
+        );
+    }
+
+    #[test]
+    fn bitrate_args_scale_encoder_targets() {
+        let base = build_camera_ffmpeg_output_args_for_bitrate(750_000);
+        let default_args: Vec<String> = build_camera_ffmpeg_output_args()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(base, default_args);
+        let low = build_camera_ffmpeg_output_args_for_bitrate(300_000);
+        let pair = |args: &[String], flag: &str| {
+            args.windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(pair(&low, "-b:v"), "300k");
+        assert_eq!(pair(&low, "-maxrate"), "375k");
+        assert_eq!(pair(&low, "-bufsize"), "150k");
+        assert!(low.iter().any(|a| a.contains("keyint=24")));
+    }
+
+    #[test]
+    fn adaptation_and_noise_toggles_default_off() {
+        assert!(!call_adaptation_enabled());
+        assert!(!noise_suppression_enabled());
+        set_call_adaptation_enabled(true);
+        set_noise_suppression_enabled(true);
+        assert!(call_adaptation_enabled());
+        assert!(noise_suppression_enabled());
+        set_call_adaptation_enabled(false);
+        set_noise_suppression_enabled(false);
+    }
+    #[test]
+    fn ladder_steps_opus_down_under_sustained_loss_and_back_up_with_hysteresis() {
+        let mut ladder = SenderAdaptation::new();
+        assert_eq!(ladder.profile().level, 0);
+        assert_eq!(ladder.profile().opus_bps, 24_000);
+        assert!(ladder.profile().video_tx);
+
+        let lossy = SenderQualitySample {
+            loss_fraction: 0.12,
+            jitter_ms: 10.0,
+            remb_bps: None,
+        };
+        for sec in 0..8 {
+            ladder.observe(&lossy, Duration::from_secs(sec));
+        }
+        assert!(ladder.profile().level >= 1, "sustained loss must step down");
+        assert_eq!(ladder.profile().opus_bps, 16_000);
+
+        let clean = SenderQualitySample {
+            loss_fraction: 0.0,
+            jitter_ms: 5.0,
+            remb_bps: Some(2_500_000),
+        };
+        let after_down = ladder.profile().level;
+        ladder.observe(&clean, Duration::from_secs(9));
+        ladder.observe(&clean, Duration::from_secs(12));
+        assert_eq!(
+            ladder.profile().level,
+            after_down,
+            "short clean spell must not step back up"
+        );
+        for sec in 13..40 {
+            ladder.observe(&clean, Duration::from_secs(sec));
+        }
+        assert!(
+            ladder.profile().level < after_down,
+            "long clean spell steps one level up"
+        );
+    }
+
+    #[test]
+    fn ladder_cuts_video_only_after_sustained_high_loss() {
+        let mut ladder = SenderAdaptation::new();
+        let heavy = SenderQualitySample {
+            loss_fraction: 0.55,
+            jitter_ms: 20.0,
+            remb_bps: None,
+        };
+        ladder.observe(&heavy, Duration::from_secs(6));
+        assert!(ladder.profile().video_tx);
+        ladder.observe(&heavy, Duration::from_secs(8));
+        assert!(ladder.profile().video_tx, "video cut needs about 3 s of high loss");
+        for sec in 9..16 {
+            ladder.observe(&heavy, Duration::from_secs(sec));
+        }
+        assert!(!ladder.profile().video_tx);
+        assert_eq!(ladder.profile().level, 3);
+        assert!(ladder.profile().opus_bps <= 16_000);
+    }
+
+    #[test]
+    fn ladder_does_not_oscillate_on_alternating_samples() {
+        let mut ladder = SenderAdaptation::new();
+        let mut level_changes = 0usize;
+        let mut prev = ladder.profile().level;
+        for sec in 0..60 {
+            let lossy = sec % 2 == 0;
+            let sample = SenderQualitySample {
+                loss_fraction: if lossy { 0.12 } else { 0.0 },
+                jitter_ms: 5.0,
+                remb_bps: None,
+            };
+            ladder.observe(&sample, Duration::from_secs(sec));
+            if ladder.profile().level != prev {
+                level_changes += 1;
+                prev = ladder.profile().level;
+            }
+        }
+        assert!(level_changes <= 2, "alternating samples caused {level_changes} steps");
+    }
+
+    #[test]
+    fn opus_steps_are_exactly_24k_16k_8k() {
+        assert_eq!(SenderProfile::for_level(0).opus_bps, 24_000);
+        assert_eq!(SenderProfile::for_level(1).opus_bps, 16_000);
+        assert_eq!(SenderProfile::for_level(2).opus_bps, 8_000);
+        assert_eq!(SenderProfile::for_level(3).opus_bps, 8_000);
+        assert!(!SenderProfile::for_level(3).video_tx);
+    }
 }
