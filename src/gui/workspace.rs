@@ -4186,6 +4186,25 @@ impl ZaloGuiApp {
                                 })
                                 .unwrap_or_default();
                             let is_fetching = self.fetching_group_members.contains(d_id);
+                            let server_total = self
+                                .threads
+                                .iter()
+                                .find(|t| t.id == d_id.as_str())
+                                .and_then(|t| t.presentation.member_count);
+                            let loaded_count = group_members.len();
+                            let member_count_text = match server_total {
+                                Some(total) => {
+                                    if loaded_count > 0 && (loaded_count as u64) < total {
+                                        format!("{total} thành viên · đã tải {loaded_count}")
+                                    } else {
+                                        format!("{total} thành viên")
+                                    }
+                                }
+                                None if loaded_count > 0 => {
+                                    format!("Đã tải {loaded_count} thành viên")
+                                }
+                                None => "Chưa rõ số thành viên".to_string(),
+                            };
                             let sec_mem_id = Id::new(("drw_sec_members", d_id.as_str()));
                             let mut sec_mem_open: bool =
                                 ui.ctx().data(|d| d.get_temp(sec_mem_id)).unwrap_or(true);
@@ -4263,12 +4282,9 @@ impl ZaloGuiApp {
                                             );
                                             ui.add_space(6.0);
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} thành viên",
-                                                    group_members.len()
-                                                ))
-                                                .size(12.5)
-                                                .color(pal.text_primary),
+                                                RichText::new(member_count_text.clone())
+                                                    .size(12.5)
+                                                    .color(pal.text_primary),
                                             );
                                         });
                                     ui.add_space(8.0);
@@ -4312,23 +4328,24 @@ impl ZaloGuiApp {
                                         }
 
                                         let q = self.group_member_search.trim().to_lowercase();
+                                        let q_folded = fold_vn_search(&q);
                                         let filtered_members: Vec<&crate::chat::SidebarMember> =
                                             group_members
                                                 .iter()
                                                 .filter(|m| {
                                                     q.is_empty()
-                                                        || m.name.to_lowercase().contains(&q)
+                                                        || matches_vn_query(&m.name, &q, &q_folded)
                                                         || m.id.contains(&q)
                                                 })
                                                 .collect();
 
+                                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt("info_drawer_members_scroll")
                                             .max_height(200.0)
                                             .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
-                                                for m in filtered_members {
+                                            .show_rows(ui, 26.0, filtered_members.len(), |ui, row_range| {
+                                                for m in filtered_members[row_range].iter().copied() {
                                                     ui.horizontal(|ui| {
                                                         let (av_r, _) = ui.allocate_exact_size(
                                                             Vec2::new(26.0, 26.0),
@@ -6397,9 +6414,9 @@ impl ZaloGuiApp {
                                                 let who = self.typing_map.get(&thread_id).map(|(w, _)| w.as_str()).unwrap_or("Đang");
                                                 (format!("✍ {who} đang soạn thảo…"), pal.primary)
                                             } else if is_group {
-                                                let m_cnt = self.group_members_map.get(&thread_id)
-                                                    .map(|m| m.len())
-                                                    .or(self.threads.get(self.selected_thread_index).and_then(|t| t.presentation.member_count).map(|c| c as usize))
+                                                let m_cnt = self.threads.iter()
+                                                    .find(|t| t.id == thread_id)
+                                                    .and_then(|t| t.presentation.member_count)
                                                     .unwrap_or(0);
                                                 let txt = if m_cnt > 0 {
                                                     format!("👥 {m_cnt} thành viên")

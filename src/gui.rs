@@ -7582,7 +7582,6 @@ impl ZaloGuiApp {
                     }
                     if let Some(t) = self.threads.iter_mut().find(|th| th.id == group_id) {
                         t.presentation.members = members.clone();
-                        t.presentation.member_count = Some(members.len() as u64);
                     }
                     self.group_members_map.insert(group_id, members);
                 }
