@@ -232,15 +232,16 @@ API điều khiển âm thanh/nguồn media ảo tương ứng trên bridge.
 | `zalo_call_audio` | Phát/thu âm thanh cuộc gọi (chưa hỗ trợ — thiếu API CallBridge âm thanh) |
 | `zalo_call_virtual_media` | Nguồn camera/micro ảo (chưa hỗ trợ — thiếu API CallBridge media ảo) |
 
-### Công cụ phiên và sự kiện (bổ sung khi hợp nhất lane runtime)
+### Công cụ phiên và sự kiện (6)
 
-Nhóm này được lane runtime bổ sung vào cùng danh mục `tools/list` (tổng danh mục sau hợp
-nhất là 39 công cụ: 8 legacy + 18 mở rộng + 7 gọi + 6 phiên/sự kiện):
+Nhóm này nằm cùng danh mục `tools/list` (tổng danh mục là 39 công cụ: 8 ổn định + 18 mở
+rộng + 7 gọi + 6 phiên/sự kiện):
 
 | Tool | Mô tả |
 | :--- | :--- |
 | `zalo_validate_session` | Kiểm tra phiên Zalo còn hợp lệ hay đã hết hạn, không gửi tin nhắn |
-| `zalo_login_qr` | Bắt đầu/lấy trạng thái luồng đăng nhập QR của tiến trình MCP độc lập |
+| `zalo_login_qr_start` | Tạo mã QR đăng nhập Zalo mới và trả ảnh PNG (khối image MCP) để quét trên điện thoại |
+| `zalo_login_qr_complete` | Chờ quét và xác nhận mã QR từ `zalo_login_qr_start` để hoàn tất đăng nhập và lưu `session.json` |
 | `zalo_accounts` | Liệt kê/chuyển tài khoản đã lưu của tiến trình chủ sở hữu |
 | `zalo_get_events` | Đọc các sự kiện đã đệm trong event bus theo `since_cursor`/`limit` |
 | `zalo_wait_for_events` | Chờ tối đa timeout để có sự kiện mới rồi trả về cùng lúc |
