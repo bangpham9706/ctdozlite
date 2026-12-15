@@ -1,8 +1,14 @@
 //! Headless MCP runtime: session snapshot/ownership, history access, auto-reply rules, and
-//! the HTTP MCP session registry shared by the protocol and transport layers.
+//! the HTTP MCP session registry shared by the protocol and transport layers, plus the
+//! owner-process call workflows bridged onto [`crate::call::CallBridge`].
 //!
-//! This is a wiring seam: `runtime-calls` owns live Zalo sync, call/voice flows, and event
-//! producers. The transport slice keeps the shared plumbing it needs to serve requests.
+//! The runtime is constructed only by the process that owns the live Zalo session: a standalone
+//! `--mcp`/`--api-only` owner, or the embedded server inside the GUI/worker owner. A remote GUI
+//! viewer never serves MCP and never holds a [`CallBridge`], so call tools here answer with a
+//! Vietnamese unavailable error instead of fabricating success.
+//!
+//! Every event is published after the relevant snapshot is taken and never while the Zalo
+//! session lock is held. Frame payloads and credentials are never logged or put on the bus.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,17 +18,24 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
+use crate::call::CallBridge;
 use crate::chat;
 use crate::scheduler;
 use crate::session::Session;
 use crate::store::{self, MessageStore};
 
+use super::config::{normalize_thread_key, McpConfig};
+use super::events::{McpEvent, McpEventBus};
+
 /// Vietnamese error shown when a SQLite profile belongs to another account or nobody is logged in.
 pub const PROFILE_ACCESS_ERROR: &str = "Hồ sơ dữ liệu thuộc tài khoản khác hoặc chưa đăng nhập";
 /// JSON-RPC error code mapped to [`PROFILE_ACCESS_ERROR`] (HTTP 403 on the REST surface).
 pub const PROFILE_ACCESS_RPC_CODE: i64 = -32000;
+/// Error returned by headless call tools when the owner process has no call engine handle.
+pub const CALL_BRIDGE_UNAVAILABLE: &str = "Không khả dụng: tiến trình MCP này không có CallBridge. Hãy chạy MCP trong tiến trình GUI đang sở hữu phiên Zalo; chế độ --mcp độc lập không điều khiển được cuộc gọi.";
 
 #[derive(Debug)]
 struct ProfileAccessDenied;
@@ -408,6 +421,14 @@ pub fn match_autoreply_rule(
     None
 }
 
+/// Outcome of one [`McpRuntime::poll_sync_once`] cycle.
+pub struct PollSyncOutcome {
+    pub inserted: Vec<(String, String, bool, crate::store::StoredMessage)>,
+    pub thread_count: usize,
+    pub fetched_remote: bool,
+    pub is_baseline: bool,
+}
+
 /// Shared headless runtime powering the MCP server and local REST API.
 pub struct McpRuntime {
     /// Live Zalo session.
@@ -415,14 +436,17 @@ pub struct McpRuntime {
     /// Explicitly configured SQLite path (empty means derive from the active UIN).
     pub db_path: String,
     /// Guardrail configuration.
-    pub config: Arc<super::config::McpConfig>,
+    pub config: Arc<McpConfig>,
     /// Event bus feeding notifications, SSE, and resources.
-    pub events: Arc<super::events::McpEventBus>,
+    pub events: Arc<McpEventBus>,
+    /// Pending QR login flow owned by the standalone MCP process, if any.
+    pub pending_qr: Arc<Mutex<Option<crate::qr::QrLogin>>>,
     /// Subscribed resource URIs.
     pub subscriptions: Arc<StdMutex<HashSet<String>>>,
     /// Current MCP log level.
     pub log_level: Arc<StdMutex<String>>,
     download_hook: RwLock<Option<DownloadHook>>,
+    call_bridge: RwLock<Option<Arc<CallBridge>>>,
     bound_thread_is_group: RwLock<Option<(u64, bool)>>,
     session_gen: AtomicU64,
     mcp_sessions: StdMutex<McpSessionStore>,
@@ -435,17 +459,19 @@ impl McpRuntime {
     pub fn new(
         session: Arc<Mutex<Session>>,
         db_path: String,
-        config: super::config::McpConfig,
+        config: McpConfig,
     ) -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             session,
             db_path,
             config: Arc::new(config),
-            events: Arc::new(super::events::McpEventBus::new()),
+            events: Arc::new(McpEventBus::new()),
+            pending_qr: Arc::new(Mutex::new(None)),
             subscriptions: Arc::new(StdMutex::new(HashSet::new())),
             log_level: Arc::new(StdMutex::new("info".to_string())),
             download_hook: RwLock::new(None),
+            call_bridge: RwLock::new(None),
             bound_thread_is_group: RwLock::new(None),
             session_gen: AtomicU64::new(1),
             mcp_sessions: StdMutex::new(McpSessionStore::default()),
@@ -470,12 +496,36 @@ impl McpRuntime {
         self.shutdown_tx.subscribe()
     }
 
-    /// Start background sync workers.
-    ///
-    /// Seam: `runtime-calls` owns the WebSocket/polling/scheduler loops; the transport slice
-    /// starts nothing here.
+    /// MCP-STUB: background WebSocket/polling/scheduler workers need base APIs that do not
+    /// exist yet. blocked_on: `chat::poll_new_messages_fetch_remote`,
+    /// `store::persist_threads_returning_new_preserving_local`, `store::hydrate_threads_normalized`,
+    /// `store::InferredThreadType` + `MessageStore::infer_unambiguous_thread_type`,
+    /// `scheduler::init_scheduler_schema_in_tx`, `scheduler::claim_next_due_scheduled_message_scoped_typed`,
+    /// `scheduler::recover_stale_sending_messages_for_owner_typed`,
+    /// `scheduler::release_claimed_scheduled_message`,
+    /// `scheduler::mark_scheduled_failed_for_owner`, `scheduler::mark_scheduled_sent_for_owner`,
+    /// `scheduler::mark_scheduled_delivered_unreconciled`,
+    /// `scheduler::cleanup_delivered_pending_delete`, `scheduler::FOREIGN_STALE_CLAIM_SECS`,
+    /// `scheduler::SCHEDULED_SEND_TIMEOUT_SECS`, `store::extract_attachment_info`.
+    /// The server still answers every on-demand tool call; only live push is unavailable.
     pub fn start_background_workers(&self) {
         self.workers_started.store(true, Ordering::SeqCst);
+        eprintln!(
+            "⚠️ Đồng bộ nền MCP chưa khả dụng trên bản này: máy chủ vẫn trả lời các lệnh gọi công cụ trực tiếp."
+        );
+    }
+
+
+    /// MCP-STUB: one polling cycle needs the missing base APIs listed on
+    /// [`McpRuntime::start_background_workers`]. blocked_on: same list.
+    ///
+    /// # Errors
+    /// Always returns a Vietnamese unavailable error on this tree.
+    pub async fn poll_sync_once(
+        self: &Arc<Self>,
+        _is_baseline: bool,
+    ) -> Result<(SessionContext, PollSyncOutcome)> {
+        anyhow::bail!("Chưa hỗ trợ đồng bộ tin nhắn nền trong tiến trình MCP này")
     }
 
     /// Return `true` once [`Self::start_background_workers`] was called.
@@ -504,6 +554,23 @@ impl McpRuntime {
             uin,
             db_path,
         }
+    }
+
+    /// Resolve the active session's UIN and effective SQLite database path dynamically.
+    pub async fn resolve_session_context(&self) -> (String, Option<String>) {
+        let ctx = self.snapshot_session_context().await;
+        (ctx.uin, ctx.db_path)
+    }
+
+    /// Atomically install a new logged-in or switched session and reset generation-scoped state.
+    pub async fn replace_session(&self, new_session: Session) {
+        {
+            let mut s = self.session.lock().await;
+            *s = new_session;
+            self.session_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        *self.pending_qr.lock().await = None;
+        self.events.clear_buffer();
     }
 
     /// Run a blocking SQLite operation against `ctx`'s database using profile-ownership
@@ -679,7 +746,7 @@ impl McpRuntime {
     /// Return `true` when `ev` is permitted under current App Lock and typed thread scope.
     pub fn is_event_permitted(
         &self,
-        ev: &super::events::McpEvent,
+        ev: &McpEvent,
         bound_is_group_hint: Option<bool>,
     ) -> bool {
         if self.is_app_locked() {
@@ -795,5 +862,530 @@ impl McpRuntime {
         for (_, tx) in drained {
             let _ = tx.send(true);
         }
+    }
+
+    /// Publish a live event without holding the Zalo session lock.
+    ///
+    /// Callers must snapshot any session state first, drop the guard, and only then publish.
+    pub fn publish_event(&self, kind: &str, thread_id: Option<String>, data: Value) -> McpEvent {
+        self.events.publish(kind, thread_id, data)
+    }
+
+    /// Inject the owner process's call engine handle. Only the process owning the live
+    /// [`Session`] and its GUI call engine may call this; remote viewers have no bridge.
+    pub fn set_call_bridge(&self, bridge: Arc<CallBridge>) {
+        if let Ok(mut guard) = self.call_bridge.write() {
+            *guard = Some(bridge);
+        }
+    }
+
+    /// Drop the injected call engine handle (for example when the GUI call engine stops).
+    pub fn clear_call_bridge(&self) {
+        if let Ok(mut guard) = self.call_bridge.write() {
+            *guard = None;
+        }
+    }
+
+    /// Return `true` when this owner process has an injected call engine handle.
+    pub fn has_call_bridge(&self) -> bool {
+        self.call_bridge().is_some()
+    }
+
+    /// Clone the injected call engine handle, if any.
+    pub fn call_bridge(&self) -> Option<Arc<CallBridge>> {
+        self.call_bridge
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
+    fn call_write_denied(&self, tool: &str) -> Option<(u16, Value)> {
+        if self.config.read_only {
+            return Some((
+                400,
+                json!({
+                    "error": format!("Chế độ chỉ đọc (--mcp-read-only) đang bật: từ chối thao tác '{tool}'")
+                }),
+            ));
+        }
+        None
+    }
+
+    fn call_thread_denied(&self, tool: &str, target: Option<&str>) -> Option<(u16, Value)> {
+        let want = self.config.bound_thread.as_ref()?;
+        let got = target.map(str::trim).filter(|s| !s.is_empty());
+        let matches = got.is_some_and(|got| {
+            got == want.trim() || normalize_thread_key(got) == normalize_thread_key(want)
+        });
+        if matches {
+            return None;
+        }
+        Some((
+            400,
+            json!({
+                "error": format!("wrong_thread: công cụ '{tool}' bị khóa vào hội thoại '{want}'")
+            }),
+        ))
+    }
+
+    fn call_bridge_unavailable(&self) -> (u16, Value) {
+        (503, json!({ "error": CALL_BRIDGE_UNAVAILABLE }))
+    }
+
+    fn call_make(&self, args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_make") {
+            return reject;
+        }
+        let Some(partner_id) = args
+            .get("partner_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                400,
+                json!({ "error": "Thiếu tham số bắt buộc: partner_id" }),
+            );
+        };
+        if let Some(reject) = self.call_thread_denied("zalo_call_make", Some(partner_id)) {
+            return reject;
+        }
+        let partner_name = args
+            .get("partner_name")
+            .and_then(Value::as_str)
+            .unwrap_or(partner_id);
+        let is_video = args
+            .get("is_video")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_group = args
+            .get("is_group")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(bridge) = self.call_bridge() else {
+            return self.call_bridge_unavailable();
+        };
+        bridge.make_call(partner_id, partner_name, None, is_video, is_group);
+        self.publish_event(
+            "call_updated",
+            Some(partner_id.to_string()),
+            json!({
+                "action": "make",
+                "queued": true,
+                "is_video": is_video,
+                "is_group": is_group,
+            }),
+        );
+        (
+            200,
+            json!({
+                "ok": true,
+                "queued": true,
+                "action": "make_call",
+                "partner_id": partner_id,
+                "is_video": is_video,
+                "is_group": is_group,
+            }),
+        )
+    }
+
+    fn call_answer(&self, args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_answer") {
+            return reject;
+        }
+        let accept = args.get("accept").and_then(Value::as_bool).unwrap_or(true);
+        let cam_start_off = args
+            .get("cam_start_off")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(bridge) = self.call_bridge() else {
+            return self.call_bridge_unavailable();
+        };
+        bridge.answer_call(accept, cam_start_off);
+        self.publish_event(
+            "call_updated",
+            None,
+            json!({
+                "action": if accept { "answer" } else { "decline" },
+                "queued": true,
+                "cam_start_off": cam_start_off,
+            }),
+        );
+        (
+            200,
+            json!({
+                "ok": true,
+                "queued": true,
+                "action": if accept { "answer_call" } else { "decline_call" },
+                "cam_start_off": cam_start_off,
+            }),
+        )
+    }
+
+    fn call_media(&self, args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_media") {
+            return reject;
+        }
+        let Some(mic_on) = args.get("mic_on").and_then(Value::as_bool) else {
+            return (
+                400,
+                json!({ "error": "Thiếu tham số bắt buộc: mic_on (boolean)" }),
+            );
+        };
+        let Some(cam_on) = args.get("cam_on").and_then(Value::as_bool) else {
+            return (
+                400,
+                json!({ "error": "Thiếu tham số bắt buộc: cam_on (boolean)" }),
+            );
+        };
+        let Some(bridge) = self.call_bridge() else {
+            return self.call_bridge_unavailable();
+        };
+        bridge.set_media_state(mic_on, cam_on);
+        self.publish_event(
+            "call_updated",
+            None,
+            json!({ "action": "media", "queued": true, "mic_on": mic_on, "cam_on": cam_on }),
+        );
+        (
+            200,
+            json!({
+                "ok": true,
+                "queued": true,
+                "action": "set_media_state",
+                "mic_on": mic_on,
+                "cam_on": cam_on,
+            }),
+        )
+    }
+
+    fn call_invite(&self, args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_invite") {
+            return reject;
+        }
+        let user_ids: Vec<String> = args
+            .get("user_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if user_ids.is_empty() {
+            return (
+                400,
+                json!({ "error": "Thiếu tham số bắt buộc: user_ids (mảng ID người dùng)" }),
+            );
+        }
+        let Some(bridge) = self.call_bridge() else {
+            return self.call_bridge_unavailable();
+        };
+        let count = user_ids.len();
+        bridge.invite_group_members(user_ids);
+        self.publish_event(
+            "call_updated",
+            None,
+            json!({ "action": "invite", "queued": true, "invited_count": count }),
+        );
+        (
+            200,
+            json!({
+                "ok": true,
+                "queued": true,
+                "action": "invite_group_members",
+                "invited_count": count,
+            }),
+        )
+    }
+
+    fn call_end(&self, _args: &Value) -> (u16, Value) {
+        if let Some(reject) = self.call_write_denied("zalo_call_end") {
+            return reject;
+        }
+        let Some(bridge) = self.call_bridge() else {
+            return self.call_bridge_unavailable();
+        };
+        bridge.end_call();
+        self.publish_event(
+            "call_updated",
+            None,
+            json!({ "action": "end", "queued": true }),
+        );
+        (
+            200,
+            json!({ "ok": true, "queued": true, "action": "end_call" }),
+        )
+    }
+
+    /// MCP-STUB: audio playback/recording for calls needs a CallBridge audio API that the
+    /// headless base does not expose. blocked_on: `call.rs` `CallBridge` (e.g.
+    /// `set_audio_playback(&self, path: &Path)` and `start_call_recording(&self, dir: &Path)`).
+    fn call_audio(&self, _args: &Value) -> (u16, Value) {
+        (
+            400,
+            json!({
+                "error": "Chưa hỗ trợ: điều khiển phát/thu âm thanh cuộc gọi qua MCP chưa có API CallBridge tương ứng"
+            }),
+        )
+    }
+
+    /// MCP-STUB: virtual camera/microphone sources need a CallBridge media-source API that the
+    /// headless base does not expose. blocked_on: `call.rs` `CallBridge` (e.g.
+    /// `set_virtual_media(&self, source: VirtualMediaSource)`).
+    fn call_virtual_media(&self, _args: &Value) -> (u16, Value) {
+        (
+            400,
+            json!({
+                "error": "Chưa hỗ trợ: nguồn camera/micro ảo qua MCP chưa có API CallBridge tương ứng"
+            }),
+        )
+    }
+
+    /// Dispatch one call tool by name, returning `None` for tools outside this slice.
+    ///
+    /// Mutating tools honor read-only mode; `zalo_call_make` also honors `--thread` binding.
+    /// A process without an injected [`CallBridge`] answers with a Vietnamese unavailable error.
+    pub async fn execute_call_tool(&self, name: &str, args: &Value) -> Option<(u16, Value)> {
+        let out = match name {
+            "zalo_call_make" => self.call_make(args),
+            "zalo_call_answer" => self.call_answer(args),
+            "zalo_call_media" => self.call_media(args),
+            "zalo_call_invite" => self.call_invite(args),
+            "zalo_call_end" => self.call_end(args),
+            "zalo_call_audio" => self.call_audio(args),
+            "zalo_call_virtual_media" => self.call_virtual_media(args),
+            _ => return None,
+        };
+        Some(out)
+    }
+}
+
+/// Return `true` when `name` belongs to the call tool family owned by this slice.
+pub fn is_call_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "zalo_call_make"
+            | "zalo_call_answer"
+            | "zalo_call_media"
+            | "zalo_call_invite"
+            | "zalo_call_end"
+            | "zalo_call_audio"
+            | "zalo_call_virtual_media"
+    )
+}
+
+/// Tool definitions for the call family, to be appended to `tools/list`.
+pub fn call_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "zalo_call_make",
+            "description": "Bắt đầu cuộc gọi thoại/video Zalo tới một người hoặc nhóm (cần tiến trình GUI đang sở hữu phiên)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "partner_id": { "type": "string", "description": "ID người nhận hoặc nhóm" },
+                    "partner_name": { "type": "string", "description": "Tên hiển thị (mặc định dùng partner_id)" },
+                    "is_video": { "type": "boolean", "description": "true để gọi video" },
+                    "is_group": { "type": "boolean", "description": "true nếu gọi nhóm" }
+                },
+                "required": ["partner_id"]
+            }
+        }),
+        json!({
+            "name": "zalo_call_answer",
+            "description": "Chấp nhận hoặc từ chối cuộc gọi đến",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "accept": { "type": "boolean", "description": "true để nghe, false để từ chối (mặc định true)" },
+                    "cam_start_off": { "type": "boolean", "description": "true để bật camera ở trạng thái tắt khi nghe" }
+                }
+            }
+        }),
+        json!({
+            "name": "zalo_call_media",
+            "description": "Bật/tắt micro và camera trong cuộc gọi đang diễn ra",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mic_on": { "type": "boolean", "description": "Bật micro" },
+                    "cam_on": { "type": "boolean", "description": "Bật camera" }
+                },
+                "required": ["mic_on", "cam_on"]
+            }
+        }),
+        json!({
+            "name": "zalo_call_invite",
+            "description": "Mời thêm thành viên vào cuộc gọi nhóm đang diễn ra",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "user_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Danh sách ID người dùng cần mời"
+                    }
+                },
+                "required": ["user_ids"]
+            }
+        }),
+        json!({
+            "name": "zalo_call_end",
+            "description": "Kết thúc hoặc hủy cuộc gọi hiện tại",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "zalo_call_audio",
+            "description": "Phát/thu âm thanh cuộc gọi (chưa hỗ trợ: thiếu API CallBridge âm thanh)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start_playback", "stop_playback", "start_recording", "stop_recording"],
+                        "description": "Hành động âm thanh"
+                    },
+                    "path": { "type": "string", "description": "Đường dẫn tệp âm thanh (khi phát)" }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "zalo_call_virtual_media",
+            "description": "Nguồn camera/micro ảo cho cuộc gọi (chưa hỗ trợ: thiếu API CallBridge media ảo)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["camera", "microphone"], "description": "Loại nguồn" },
+                    "source": { "type": "string", "enum": ["file", "tone", "none"], "description": "Loại nguồn phát" },
+                    "path": { "type": "string", "description": "Đường dẫn tệp nguồn (khi source=file)" }
+                },
+                "required": ["kind", "source"]
+            }
+        }),
+    ]
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime_with(config: McpConfig) -> Arc<McpRuntime> {
+        McpRuntime::new(
+            Arc::new(Mutex::new(
+                Session::new(false, false, false).expect("session"),
+            )),
+            String::new(),
+            config,
+        )
+    }
+
+    #[tokio::test]
+    async fn call_tools_without_bridge_report_unavailable() {
+        let runtime = runtime_with(McpConfig::default());
+        let (status, payload) = runtime
+            .execute_call_tool("zalo_call_make", &json!({ "partner_id": "u1" }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 503);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CallBridge"));
+    }
+
+    #[tokio::test]
+    async fn mutating_call_tools_honor_read_only_mode() {
+        let runtime = runtime_with(McpConfig {
+            read_only: true,
+            ..McpConfig::default()
+        });
+        for tool in [
+            "zalo_call_make",
+            "zalo_call_answer",
+            "zalo_call_media",
+            "zalo_call_invite",
+            "zalo_call_end",
+        ] {
+            let (status, payload) = runtime
+                .execute_call_tool(tool, &json!({ "partner_id": "u1", "mic_on": true, "cam_on": false, "user_ids": ["u2"] }))
+                .await
+                .expect("call tool");
+            assert_eq!(status, 400, "{tool}");
+            assert!(
+                payload["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("chỉ đọc"),
+                "{tool}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn make_call_honors_bound_thread() {
+        let runtime = runtime_with(McpConfig {
+            bound_thread: Some("group_1".into()),
+            ..McpConfig::default()
+        });
+        let (status, payload) = runtime
+            .execute_call_tool("zalo_call_make", &json!({ "partner_id": "2" }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 400);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("wrong_thread"));
+        let (status, _) = runtime
+            .execute_call_tool("zalo_call_make", &json!({ "partner_id": "g1" }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 503);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_not_owned_here() {
+        let runtime = runtime_with(McpConfig::default());
+        assert!(runtime
+            .execute_call_tool("zalo_send_message", &json!({}))
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn call_definitions_cover_every_owned_tool() {
+        let names: Vec<String> = call_tool_definitions()
+            .iter()
+            .filter_map(|def| def.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for expected in [
+            "zalo_call_make",
+            "zalo_call_answer",
+            "zalo_call_media",
+            "zalo_call_invite",
+            "zalo_call_end",
+            "zalo_call_audio",
+            "zalo_call_virtual_media",
+        ] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
+            assert!(is_call_tool(expected));
+        }
+    }
+
+    #[test]
+    fn db_resolution_respects_configured_and_fallback() {
+        assert_eq!(resolve_db_for_uin("", ""), None);
+        assert_eq!(
+            resolve_db_for_uin("u1", "/tmp/x.db").as_deref(),
+            Some("/tmp/x.db")
+        );
+        assert!(resolve_db_for_uin_with_fallback("", "", true).is_some());
     }
 }
