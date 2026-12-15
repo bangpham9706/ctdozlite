@@ -19,13 +19,16 @@ use crate::ipc::{
     self, AccountInfo, ClientMsg, Envelope, ServerMsg, ThreadSummary, WireEvent, ERR_BUSY,
     ERR_UNKNOWN_MESSAGE, ERR_UNSUPPORTED_PROTOCOL, PROTOCOL_V,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Live-event queue bound: at most this many frames waiting for the writer.
 const MAX_QUEUED_FRAMES: usize = 256;
+/// Streams the latest-per-key call-AU mailbox can hold (one per participant
+/// video stream plus headroom). One entry per key bounds it by construction.
+const MAX_MAILBOX_STREAMS: usize = 8;
 /// Live-event queue bound: at most this many serialized bytes queued.
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 /// The first frame on a connection must arrive within this window.
@@ -41,9 +44,9 @@ const WATCHDOG_TICK: Duration = Duration::from_secs(5);
 /// 32 MiB wire cap, so lists split into same-kind frames under this size.
 const MAX_THREAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Whether a GUI viewer currently has the snapshot attached. The daemon's
-/// call ringtone checks this: while attached, the viewer rings in-app and
-/// the daemon only sends the OS call banner (ADR 0005, D7).
+/// Whether a GUI viewer currently has the snapshot attached. The call ring
+/// is daemon-owned regardless: an attached viewer never plays a call
+/// ringtone (ADR 0005, D7).
 static GUI_ATTACHED: AtomicBool = AtomicBool::new(false);
 
 /// Next attach generation; lets a stale reader/writer avoid detaching a
@@ -260,6 +263,10 @@ struct SnapshotCache {
     friends: Option<WireEvent>,
     mute: Option<WireEvent>,
     incoming_call: Option<WireEvent>,
+    /// Latest non-`"free"` call state, replayed after `SnapshotEnd` so a
+    /// viewer attaching mid-call rebuilds the overlay (with the cached
+    /// incoming-call params) instead of receiving video with no call state.
+    call_state: Option<WireEvent>,
     unread_total: usize,
 }
 
@@ -430,8 +437,18 @@ impl SnapshotCache {
                 });
                 false
             }
-            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => {
+            GuiEvent::CallStateChanged(state) => {
+                if state == "free" {
+                    self.incoming_call = None;
+                    self.call_state = None;
+                } else {
+                    self.call_state = Some(WireEvent::CallStateChanged(state.clone()));
+                }
+                false
+            }
+            GuiEvent::CallRejected { .. } => {
                 self.incoming_call = None;
+                self.call_state = None;
                 false
             }
             GuiEvent::LoggedOut => {
@@ -491,6 +508,7 @@ impl SnapshotCache {
         self.friends = None;
         self.mute = None;
         self.incoming_call = None;
+        self.call_state = None;
         self.unread_total = 0;
     }
 
@@ -678,57 +696,209 @@ fn publish_watch_lists(cache: &SnapshotCache) {
     }
 }
 
+/// Latest encoded call AU per stream key, bounded by stream count.
+///
+/// Newest wins: a newer unit for the same key replaces (and drops) the stale
+/// one, and a new key evicts the oldest when full. Frames the writer queue
+/// cannot take stay here instead of overflowing the viewer queue: video is
+/// lossy, so a slow viewer misses units, it is not disconnected.
+struct AuMailbox {
+    entries: VecDeque<(String, ServerMsg)>,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl AuMailbox {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity: capacity.max(1),
+            dropped: 0,
+        }
+    }
+
+    /// Stores the newest unit for `key`, coalescing a pending stale one and
+    /// enforcing the frame cap on the base64 payload as a final boundary.
+    fn insert(&mut self, key: String, msg: ServerMsg) {
+        if let ServerMsg::Event(wire) = &msg {
+            if let WireEvent::CallVideoAu { au_b64, .. } = &**wire {
+                if au_b64.len() > ipc::MAX_CALL_AU_B64_CHARS {
+                    self.dropped += 1;
+                    return;
+                }
+            }
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|(pending, _)| *pending == key) {
+            entry.1 = msg;
+            self.dropped += 1;
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back((key, msg));
+    }
+
+    fn pop_front(&mut self) -> Option<(String, ServerMsg)> {
+        self.entries.pop_front()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Hands mailbox entries to the writer until it fills. A full writer drops the
+/// unit: the next one for that stream is newer anyway, so the bridge thread
+/// never blocks on a slow viewer and no stale frame is delivered late.
+fn flush_au_mailbox(mailbox: &mut AuMailbox, slot: &ClientHandle) {
+    while let Some((_, msg)) = mailbox.pop_front() {
+        if !slot.queue.video_has_room() {
+            mailbox.dropped += 1;
+            break;
+        }
+        match slot.enqueue(msg) {
+            QueueOutcome::Queued(_) | QueueOutcome::Dropped => {}
+            QueueOutcome::Overflow => {
+                mailbox.dropped += 1;
+                break;
+            }
+            QueueOutcome::Closed => {
+                mailbox.clear();
+                break;
+            }
+        }
+    }
+}
+
+/// Coalesces one drained batch of queued events: within each segment
+/// between call boundaries, only the newest `CallVideoAu` per stream key
+/// survives. Superseded units are counted for the caller to surface; the
+/// resulting sequence gap is expected and the viewer decoder resyncs on
+/// the next keyframe.
+fn coalesce_call_au_batch(batch: Vec<GuiEvent>) -> (Vec<GuiEvent>, u64) {
+    let mut slots: Vec<Option<GuiEvent>> = Vec::with_capacity(batch.len());
+    let mut last_pos: HashMap<String, usize> = HashMap::new();
+    let mut dropped: u64 = 0;
+    for event in batch {
+        match &event {
+            GuiEvent::CallStateChanged(_)
+            | GuiEvent::CallRejected { .. }
+            | GuiEvent::IncomingCall { .. } => {
+                last_pos.clear();
+                slots.push(Some(event));
+            }
+            GuiEvent::CallVideoAu(job) => {
+                if let Some(pos) = last_pos.get(&job.stream_key).copied() {
+                    slots[pos] = None;
+                    dropped += 1;
+                }
+                last_pos.insert(job.stream_key.clone(), slots.len());
+                slots.push(Some(event));
+            }
+            _ => slots.push(Some(event)),
+        }
+    }
+    (slots.into_iter().flatten().collect(), dropped)
+}
+
 /// Sole consumer of the daemon's `GuiEvent` channel (ADR 0005, D6).
+///
+/// Residual: the producer channel created in `daemon::run` is the shared
+/// unbounded std `mpsc` for every `GuiEvent`, so this loop cannot bound
+/// what producers queue while it stalls. Draining coalesces that backlog
+/// per stream key to the newest unit before the mailbox, so no stale unit
+/// is delivered once draining resumes, but memory queued upstream during
+/// a stall is only bounded by a dedicated bounded handoff in the media
+/// forwarder, which is outside this bridge.
 fn consumer_loop(
     rx: mpsc::Receiver<GuiEvent>,
     mut notifier: Notifier,
     shared: Arc<BridgeShared>,
 ) {
-    for event in rx.iter() {
-        // A delayed LoginSuccess for a previous account must not reach the
-        // viewer (or its notifications) either: the cache guard applies here.
-        if let GuiEvent::LoginSuccess { uin, .. } = &event {
-            if crate::account_manager::active_uin() != *uin {
-                continue;
+    let mut au_mailbox = AuMailbox::new(MAX_MAILBOX_STREAMS);
+    let mut reported_dropped: u64 = 0;
+    loop {
+        let first = match rx.recv() {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        let mut batch = vec![first];
+        while let Ok(event) = rx.try_recv() {
+            batch.push(event);
+        }
+        let (batch, coalesced) = coalesce_call_au_batch(batch);
+        ipc::record_call_au_drops(coalesced, "coalesced_batch");
+        for event in batch {
+            if let GuiEvent::LoginSuccess { uin, .. } = &event {
+                if crate::account_manager::active_uin() != *uin {
+                    continue;
+                }
             }
-        }
-        notifier.handle(&event);
-        {
-            let mut cache = lock(&shared.cache);
-            if cache.apply(&event) {
-                publish_watch_lists(&cache);
+            notifier.handle(&event);
+            {
+                let mut cache = lock(&shared.cache);
+                if cache.apply(&event) {
+                    publish_watch_lists(&cache);
+                }
             }
-        }
-        if matches!(
-            &event,
-            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
-        ) {
-            super::daemon::stop_ringing();
-        }
-        if matches!(&event, GuiEvent::IncomingCall { .. })
-            && shared.ring_enabled
-            && !gui_attached()
-        {
-            super::daemon::start_ringing();
-            if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
+            if matches!(
+                event,
+                GuiEvent::CallStateChanged(_)
+                    | GuiEvent::CallRejected { .. }
+                    | GuiEvent::IncomingCall { .. }
+            ) {
+                au_mailbox.clear();
+            }
+            if matches!(event, GuiEvent::IncomingCall { .. })
+                && !forward_show(&shared, None)
+            {
+                enqueue_pending_show(&shared, None);
+            }
+            if matches!(
+                &event,
+                GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
+            ) {
                 super::daemon::stop_ringing();
             }
-        }
-        let Some(wire) = WireEvent::from_gui_event_owned(event) else {
-            continue;
-        };
-        let Some(slot) = current_client(&shared) else {
-            continue;
-        };
-        // Chunk oversize thread lists at enqueue so no single frame nears
-        // the wire cap; the writer drains between chunks.
-        let msgs: Vec<ServerMsg> = chunk_wire_event(wire)
-            .into_iter()
-            .map(|wire| ServerMsg::Event(Box::new(wire)))
-            .collect();
-        if slot.enqueue_many(msgs) == QueueOutcome::Overflow {
-            // Slow viewer: disconnect rather than block the bridge thread.
-            detach_client(&shared, slot.id);
+            if matches!(&event, GuiEvent::IncomingCall { .. })
+                && shared.ring_enabled
+                && !gui_attached()
+            {
+                super::daemon::start_ringing();
+                if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
+                    super::daemon::stop_ringing();
+                }
+            }
+            let Some(wire) = WireEvent::from_gui_event_owned(event) else {
+                continue;
+            };
+            if let WireEvent::CallVideoAu { stream_key, .. } = &wire {
+                let stream_key = stream_key.clone();
+                let Some(slot) = current_client(&shared) else {
+                    au_mailbox.clear();
+                    continue;
+                };
+                au_mailbox.insert(stream_key, ServerMsg::Event(Box::new(wire)));
+                flush_au_mailbox(&mut au_mailbox, &slot);
+                if au_mailbox.dropped > reported_dropped {
+                    let delta = au_mailbox.dropped - reported_dropped;
+                    reported_dropped = au_mailbox.dropped;
+                    ipc::record_call_au_drops(delta, "mailbox");
+                }
+                continue;
+            }
+            let Some(slot) = current_client(&shared) else {
+                continue;
+            };
+            let msgs: Vec<ServerMsg> = chunk_wire_event(wire)
+                .into_iter()
+                .map(|wire| ServerMsg::Event(Box::new(wire)))
+                .collect();
+            if slot.enqueue_many(msgs) == QueueOutcome::Overflow {
+                detach_client(&shared, slot.id);
+            }
         }
     }
     shared.consumer_alive.store(false, Ordering::Release);
@@ -792,11 +962,13 @@ impl Drop for DetachGuard {
     }
 }
 
-/// Record a probe's show request for the daemon loop to consume, oldest
+/// Record a show request for the daemon loop to consume, oldest
 /// first. A plain show never overwrites or erases a queued intent: any
 /// queued intent (plain or threaded) already shows the window, so a plain
 /// show arriving behind one is redundant and dropped. Threaded intents
-/// always queue behind earlier ones, in arrival order.
+/// always queue behind earlier ones, in arrival order. Incoming calls enqueue
+/// a plain show too: the daemon loop forwards it to an attached viewer or
+/// falls back to spawning the GUI.
 fn enqueue_pending_show(shared: &BridgeShared, open_thread: Option<String>) {
     let target = open_thread.filter(|id| valid_thread_id(id));
     let mut queue = lock(&shared.pending_show);
@@ -1148,6 +1320,12 @@ impl WriterQueue {
         QueueOutcome::Queued(seq)
     }
 
+    /// Whether video may enter: half the frame bound stays reserved for
+    /// control and message frames, so a video burst never starves them.
+    fn video_has_room(&self) -> bool {
+        lock(&self.state).frames.len() < MAX_QUEUED_FRAMES / 2
+    }
+
     /// Pop the next frame, blocking until one arrives or the queue closes
     /// and drains.
     fn pop_blocking(&self) -> Option<QueuedFrame> {
@@ -1470,7 +1648,8 @@ fn probe_connection(
 
 /// Attach connection: claim the single client slot, spawn the writer, replay
 /// the snapshot (HelloAck, Begin, one frame per thread, End, then cached
-/// friends/mute/incoming-call), then serve `Cmd`/`Ping` until `Bye`/EOF.
+/// friends/mute/incoming-call and the latest non-`"free"` call state), then
+/// serve `Cmd`/`Ping` until `Bye`/EOF.
 #[cfg(unix)]
 fn attach_connection(
     mut reader: ipc::IpcStream,
@@ -1536,7 +1715,7 @@ fn attach_connection(
         return;
     }
 
-    let (account, threads, friends, mute, incoming_call) = {
+    let (account, threads, friends, mute, incoming_call, call_state) = {
         let cache = lock(&shared.cache);
         let threads: Vec<Thread> = cache.threads.iter().map(ThreadSummary::to_thread).collect();
         (
@@ -1545,6 +1724,7 @@ fn attach_connection(
             cache.friends.clone(),
             cache.mute.clone(),
             cache.incoming_call.clone(),
+            cache.call_state.clone(),
         )
     };
     let total_threads = threads.len();
@@ -1591,7 +1771,7 @@ fn attach_connection(
             );
         }
         if ok {
-            for cached in [friends, mute, incoming_call].into_iter().flatten() {
+            for cached in [friends, mute, incoming_call, call_state].into_iter().flatten() {
                 if !matches!(
                     handle.enqueue_snapshot(ServerMsg::Event(Box::new(cached))),
                     QueueOutcome::Queued(_)
@@ -2039,5 +2219,111 @@ mod tests {
         for (a, b) in cache.threads.iter().zip(reference.iter()) {
             assert_eq!(format!("{:?}", a.to_thread()), format!("{b:?}"));
         }
+    }
+    fn au_msg(key: &str, seq: u32) -> ServerMsg {
+        ServerMsg::Event(Box::new(WireEvent::CallVideoAu {
+            stream_key: key.to_string(),
+            au_b64: "AAAAAQ==".to_string(),
+            keyframe: true,
+            seq,
+            ts: seq,
+        }))
+    }
+
+    fn au_seq(msg: &ServerMsg) -> u32 {
+        match msg {
+            ServerMsg::Event(wire) => match &**wire {
+                WireEvent::CallVideoAu { seq, .. } => *seq,
+                other => panic!("expected call AU, got {other:?}"),
+            },
+            other => panic!("expected call AU, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn au_mailbox_keeps_newest_per_key_and_bounds_streams() {
+        let mut mailbox = AuMailbox::new(2);
+        mailbox.insert("a".to_string(), au_msg("a", 1));
+        mailbox.insert("a".to_string(), au_msg("a", 2));
+        assert_eq!(mailbox.entries.len(), 1, "same key coalesces");
+        assert_eq!(mailbox.dropped, 1);
+        let (_, newest) = mailbox.pop_front().unwrap();
+        assert_eq!(au_seq(&newest), 2, "newest wins");
+
+        mailbox.insert("b".to_string(), au_msg("b", 1));
+        mailbox.insert("c".to_string(), au_msg("c", 1));
+        assert_eq!(mailbox.entries.len(), 2, "bounded by stream count");
+        let (key, _) = mailbox.pop_front().unwrap();
+        assert_eq!(key, "b", "oldest stream evicted first");
+    }
+
+    #[test]
+    fn au_mailbox_rejects_oversize_payload() {
+        let mut mailbox = AuMailbox::new(2);
+        mailbox.insert(
+            "a".to_string(),
+            ServerMsg::Event(Box::new(WireEvent::CallVideoAu {
+                stream_key: "a".to_string(),
+                au_b64: "A".repeat(ipc::MAX_CALL_AU_B64_CHARS + 1),
+                keyframe: true,
+                seq: 1,
+                ts: 1,
+            })),
+        );
+        assert!(mailbox.entries.is_empty());
+        assert_eq!(mailbox.dropped, 1);
+    }
+
+    /// Latest AU per stream wins within a segment; a call boundary resets the segment.
+    #[test]
+    fn coalesce_batch_keeps_newest_au_per_key_within_segment() {
+        fn au(key: &str, seq: u32) -> GuiEvent {
+            GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+                stream_key: key.to_string(),
+                au: vec![0u8; 4],
+                keyframe: true,
+                seq,
+                ts: seq,
+            })
+        }
+        let (out, dropped) = coalesce_call_au_batch(vec![
+            au("a", 1),
+            au("a", 2),
+            au("b", 1),
+            GuiEvent::CallStateChanged("incall".to_string()),
+            au("a", 3),
+            au("a", 4),
+        ]);
+        assert_eq!(dropped, 2);
+        let seqs: Vec<u32> = out
+            .iter()
+            .filter_map(|event| match event {
+                GuiEvent::CallVideoAu(job) => Some(job.seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, vec![2, 1, 4]);
+    }
+
+    /// Mid-call attach state survives answering and clears only on `"free"`.
+    #[test]
+    fn call_state_cached_until_free_and_incoming_survives_answer() {
+        let mut cache = SnapshotCache::default();
+        cache.apply(&GuiEvent::IncomingCall {
+            call_id: 7,
+            caller_id: "caller-1".to_string(),
+            caller_name: "An".to_string(),
+            is_video: true,
+            is_group: false,
+        });
+        cache.apply(&GuiEvent::CallStateChanged("incall".to_string()));
+        assert!(cache.incoming_call.is_some(), "incoming params kept for replay");
+        assert!(matches!(
+            &cache.call_state,
+            Some(WireEvent::CallStateChanged(state)) if state == "incall"
+        ));
+        cache.apply(&GuiEvent::CallStateChanged("free".to_string()));
+        assert!(cache.incoming_call.is_none());
+        assert!(cache.call_state.is_none());
     }
 }

@@ -7,6 +7,28 @@ use super::{GuiEvent, WorkerCmd};
 use crate::ipc::{SnapshotKind, WireCmd, WireEvent};
 use std::collections::HashSet;
 
+/// Encodes one call access unit for the wire, dropping oversize payloads at
+/// the IPC boundary (the cap is enforced before base64, so a rejected unit
+/// never costs a wire frame).
+fn call_video_au_to_wire(job: &super::CallVideoAu) -> Option<WireEvent> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    if job.au.is_empty() {
+        crate::ipc::record_call_au_drop(&job.stream_key, 0, "empty");
+        return None;
+    }
+    if job.au.len() > crate::ipc::MAX_CALL_AU_BYTES {
+        crate::ipc::record_call_au_drop(&job.stream_key, job.au.len(), "oversize");
+        return None;
+    }
+    Some(WireEvent::CallVideoAu {
+        stream_key: job.stream_key.clone(),
+        au_b64: B64.encode(&job.au),
+        keyframe: job.keyframe,
+        seq: job.seq,
+        ts: job.ts,
+    })
+}
+
 impl WireEvent {
     pub fn from_gui_event(ev: &GuiEvent) -> Option<Self> {
         Some(match ev {
@@ -252,6 +274,8 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
+            GuiEvent::CallVideoAu(job) => call_video_au_to_wire(job)?,
+            GuiEvent::CallParticipants(list) => WireEvent::CallParticipants(list.clone()),
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -469,6 +493,8 @@ impl WireEvent {
                 thread_id,
                 msg: Box::new(msg),
             },
+            GuiEvent::CallVideoAu(job) => call_video_au_to_wire(&job)?,
+            GuiEvent::CallParticipants(list) => WireEvent::CallParticipants(list),
             GuiEvent::TypingEventsReceived(events) => WireEvent::TypingEventsReceived(events),
             GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events),
             other => return Self::from_gui_event(&other),
@@ -699,6 +725,20 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::CallVideoAu {
+                stream_key,
+                au_b64,
+                keyframe,
+                seq,
+                ts,
+            } => GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+                au: crate::ipc::decode_call_au(&stream_key, &au_b64).unwrap_or_default(),
+                stream_key,
+                keyframe,
+                seq,
+                ts,
+            }),
+            WireEvent::CallParticipants(list) => GuiEvent::CallParticipants(list),
         }
     }
 }
@@ -770,6 +810,21 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         } => WireCmd::SetCallMediaState {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
+        },
+        WorkerCmd::SetCallDevices {
+            mic,
+            camera,
+            speaker,
+            gain,
+            ns_enabled,
+            adapt_enabled,
+        } => WireCmd::SetCallDevices {
+            mic: mic.clone(),
+            camera: camera.clone(),
+            speaker: speaker.clone(),
+            gain: *gain,
+            ns_enabled: *ns_enabled,
+            adapt_enabled: *adapt_enabled,
         },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
@@ -914,6 +969,21 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
         } => WorkerCmd::SetCallMediaState {
             is_on_mic,
             is_on_cam,
+        },
+        WireCmd::SetCallDevices {
+            mic,
+            camera,
+            speaker,
+            gain,
+            ns_enabled,
+            adapt_enabled,
+        } => WorkerCmd::SetCallDevices {
+            mic,
+            camera,
+            speaker,
+            gain,
+            ns_enabled,
+            adapt_enabled,
         },
     }
 }

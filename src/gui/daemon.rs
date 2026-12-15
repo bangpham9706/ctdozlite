@@ -267,8 +267,9 @@ pub(super) fn start_ringing() {
     }
 }
 
-/// Stop the ring once the call is no longer incoming. Also called by the
-/// IPC bridge when a viewer attaches (it rings in-app from then on).
+/// Stop the ring once the call is no longer incoming. A viewer attach must
+/// never call this: the viewer does not ring, so stopping would leave the
+/// incoming call silent.
 pub(super) fn stop_ringing() {
     RING_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
@@ -328,9 +329,9 @@ impl Notifier {
                 ..
             } => {
                 if self.enabled {
-                    // Ring unless a viewer is attached and rings in-app; the
-                    // OS call banner still sends (ADR 0005, D7).
-                    if self.sound && !super::ipc_bridge::gui_attached() {
+                    // The daemon is the single call ringer: ring whether or
+                    // not a viewer is attached; the OS banner still sends.
+                    if self.sound {
                         start_ringing();
                     }
                     let is_video = *is_video;

@@ -877,6 +877,17 @@ pub enum WorkerCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Switch mic/camera/speaker devices and mic gain during a call (`""` = system default).
+    SetCallDevices {
+        mic: String,
+        camera: String,
+        speaker: String,
+        gain: u32,
+        /// Noise suppression toggle from the GUI (default off).
+        ns_enabled: bool,
+        /// Call adaptation ladder toggle from the GUI (default off).
+        adapt_enabled: bool,
+    },
     InviteGroupCallMembers {
         user_ids: Vec<String>,
     },
@@ -8164,6 +8175,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_on_cam,
                         } => {
                             call_bridge.set_media_state(is_on_mic, is_on_cam);
+                            egui_ctx.request_repaint();
+                        }
+                        WorkerCmd::SetCallDevices {
+                            mic,
+                            camera,
+                            speaker,
+                            gain,
+                            ns_enabled,
+                            adapt_enabled,
+                        } => {
+                            crate::media::apply_call_devices(crate::media::CallDeviceSelection {
+                                mic,
+                                camera,
+                                speaker,
+                                gain,
+                            });
+                            crate::media::set_noise_suppression_enabled(ns_enabled);
+                            crate::media::set_call_adaptation_enabled(adapt_enabled);
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::InviteGroupCallMembers { user_ids } => {

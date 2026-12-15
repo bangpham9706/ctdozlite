@@ -99,6 +99,11 @@ fn main() -> Result<()> {
     if data_dir::set_persistent_directory(&args)? {
         return Ok(());
     }
+    // Private camera helper modes (`--list-cameras`, `--capture-camera <id>`)
+    // run before credentials, logging or the data directory are touched.
+    if media::run_camera_helper_if_requested(&std::env::args().collect::<Vec<_>>())? {
+        return Ok(());
+    }
     let data_path = data_dir::initialize(&args)?;
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());

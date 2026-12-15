@@ -8,8 +8,10 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, SeenEvent, Thread, TypingEvent};
@@ -19,6 +21,43 @@ use crate::store::ReminderItem;
 pub const PROTOCOL_V: u32 = 1;
 /// Maximum accepted frame payload size (32 MiB).
 pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
+
+/// Largest encoded call-video access unit carried over IPC (1 MiB, the ingress
+/// assembly cap). Oversize units are dropped at this boundary, never truncated.
+pub const MAX_CALL_AU_BYTES: usize = 1024 * 1024;
+
+/// Worst-case base64 length of an access unit at [`MAX_CALL_AU_BYTES`].
+pub const MAX_CALL_AU_B64_CHARS: usize = MAX_CALL_AU_BYTES.div_ceil(3) * 4;
+
+/// Encoded call AUs dropped at the IPC boundary (oversize or undecodable).
+static CALL_AU_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Encoded call AUs dropped at the IPC boundary so far.
+pub fn call_au_dropped() -> u64 {
+    CALL_AU_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Records an access-unit drop without ever logging payload bytes.
+pub(crate) fn record_call_au_drop(stream_key: &str, bytes: usize, reason: &str) {
+    CALL_AU_DROPPED.fetch_add(1, Ordering::Relaxed);
+    crate::logger::log_error(
+        "call au",
+        &format!("drop stream={stream_key} bytes={bytes} reason={reason}"),
+    );
+}
+
+/// Records a batch of access-unit drops (bridge coalescing/mailbox overflow)
+/// in the same counter and log path as single drops, one log line per batch.
+pub(crate) fn record_call_au_drops(count: u64, reason: &str) {
+    if count == 0 {
+        return;
+    }
+    CALL_AU_DROPPED.fetch_add(count, Ordering::Relaxed);
+    crate::logger::log_error(
+        "call au",
+        &format!("drop_many count={count} reason={reason}"),
+    );
+}
 
 /// `Error.code` when a second viewer asks for the snapshot while one is attached.
 pub const ERR_BUSY: &str = "Busy";
@@ -169,6 +208,20 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Runtime call device switching: mic/camera/speaker names ("" = system default)
+    /// plus microphone gain in percent (`0..=200`).
+    SetCallDevices {
+        mic: String,
+        camera: String,
+        speaker: String,
+        gain: u32,
+        /// Noise suppression toggle pushed from the GUI viewer (absent = off).
+        #[serde(default)]
+        ns_enabled: bool,
+        /// Call adaptation ladder toggle pushed from the GUI viewer (absent = off).
+        #[serde(default)]
+        adapt_enabled: bool,
+    },
 }
 
 /// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
@@ -308,6 +361,22 @@ impl std::fmt::Debug for WireCmd {
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
                 .finish(),
+            WireCmd::SetCallDevices {
+                mic,
+                camera,
+                speaker,
+                gain,
+                ns_enabled,
+                adapt_enabled,
+            } => f
+                .debug_struct("SetCallDevices")
+                .field("mic", mic)
+                .field("camera", camera)
+                .field("speaker", speaker)
+                .field("gain", gain)
+                .field("ns_enabled", ns_enabled)
+                .field("adapt_enabled", adapt_enabled)
+                .finish(),
         }
     }
 }
@@ -320,6 +389,21 @@ pub enum SnapshotKind {
     Live,
     Sync,
     Startup,
+}
+
+/// One remote participant of a group call, keyed by uid so tiles and media
+/// flags follow the member identity instead of a display name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallParticipant {
+    /// Zalo user id of the participant.
+    pub uid: String,
+    /// Display name when the daemon knows it; the viewer may resolve it from
+    /// its group member list when empty.
+    pub name: String,
+    /// Whether the participant's audio is above the speaking threshold.
+    pub speaking: bool,
+    /// Whether the participant sent video within the activity window.
+    pub has_video: bool,
 }
 
 /// The M1 subset of [`GuiEvent`] that crosses the IPC boundary.
@@ -471,6 +555,45 @@ pub enum WireEvent {
         code: i64,
         reason: String,
     },
+    /// One encoded call-video access unit for the remote viewer.
+    ///
+    /// The payload travels as a base64 string: JSON IPC never carries raw
+    /// bytes, and RGBA frames stay out of the wire entirely (the viewer
+    /// decodes with the same native codec the daemon uses).
+    CallVideoAu {
+        /// Stable stream key, matching the viewer texture key
+        /// (`call_local_video`, `call_remote_video[_N]`).
+        stream_key: String,
+        /// Encoded Annex-B access unit, base64 (standard alphabet).
+        au_b64: String,
+        /// True when the unit carries an IDR the decoder can start from.
+        keyframe: bool,
+        /// Monotonic per-stream unit counter; a gap means units were dropped.
+        seq: u32,
+        /// RTP timestamp shared by the unit's packets.
+        ts: u32,
+    },
+    /// Live group-call roster with per-participant media flags, keyed by uid.
+    CallParticipants(Vec<CallParticipant>),
+}
+
+/// Decodes a wire access unit, enforcing the same cap on the decoded bytes.
+pub(crate) fn decode_call_au(stream_key: &str, au_b64: &str) -> Option<Vec<u8>> {
+    if au_b64.len() > MAX_CALL_AU_B64_CHARS {
+        record_call_au_drop(stream_key, au_b64.len(), "oversize_b64");
+        return None;
+    }
+    match B64.decode(au_b64) {
+        Ok(au) if au.len() <= MAX_CALL_AU_BYTES => Some(au),
+        Ok(au) => {
+            record_call_au_drop(stream_key, au.len(), "oversize");
+            None
+        }
+        Err(_) => {
+            record_call_au_drop(stream_key, au_b64.len(), "bad_base64");
+            None
+        }
+    }
 }
 
 impl WireEvent {
@@ -514,7 +637,9 @@ impl WireEvent {
             | WireEvent::HistoryStatusUpdate { .. }
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
-            | WireEvent::CallRejected { .. } => None,
+            | WireEvent::CallRejected { .. }
+            | WireEvent::CallVideoAu { .. }
+            | WireEvent::CallParticipants(_) => None,
         }
     }
 }
@@ -1266,6 +1391,55 @@ mod tests {
     }
 
     #[test]
+    fn call_video_au_travels_as_base64_string_and_roundtrips() {
+        let au = vec![0u8, 0, 0, 1, 0x65, 0x88, 0x84];
+        let gui_event = GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+            stream_key: "call_remote_video_2".to_string(),
+            au: au.clone(),
+            keyframe: true,
+            seq: 9,
+            ts: 123_456,
+        });
+        let wire = WireEvent::from_gui_event(&gui_event).expect("call AU maps to wire");
+        let json = serde_json::to_value(ServerMsg::Event(Box::new(wire.clone()))).expect("AU serializes");
+        assert_eq!(json["type"], "call_video_au");
+        let encoded = json["c"]["au_b64"]
+            .as_str()
+            .expect("AU bytes must travel as a base64 string");
+        assert_eq!(B64.decode(encoded).expect("valid base64"), au);
+        assert!(
+            !json.to_string().contains("[0,0,0,1"),
+            "JSON must never carry the AU as a byte array"
+        );
+        match wire.into_gui_event() {
+            GuiEvent::CallVideoAu(job) => {
+                assert_eq!(job.stream_key, "call_remote_video_2");
+                assert_eq!(job.au, au);
+                assert!(job.keyframe);
+                assert_eq!(job.seq, 9);
+                assert_eq!(job.ts, 123_456);
+            }
+            _ => panic!("expected call AU back"),
+        }
+    }
+
+    #[test]
+    fn oversize_call_au_is_dropped_at_the_ipc_boundary() {
+        let gui_event = GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+            stream_key: "call_local_video".to_string(),
+            au: vec![0u8; MAX_CALL_AU_BYTES + 1],
+            keyframe: true,
+            seq: 0,
+            ts: 0,
+        });
+        assert!(
+            WireEvent::from_gui_event(&gui_event).is_none(),
+            "the frame cap drops oversize AUs instead of truncating them"
+        );
+        assert!(decode_call_au("call_local_video", "not base64!").is_none());
+    }
+
+    #[test]
     fn gui_event_and_worker_cmd_conversion_roundtrip() {
         let gui_event = GuiEvent::ThreadsUpdated {
             account: "123".to_string(),
@@ -1348,6 +1522,20 @@ mod tests {
                 assert!(removed_groups.is_empty());
             }
             _ => panic!("wire RosterUpdated maps back to RosterUpdated"),
+}
+        let participants = vec![CallParticipant {
+            uid: "u1".to_string(),
+            name: "Bình".to_string(),
+            speaking: false,
+            has_video: true,
+        }];
+        let wire = WireEvent::from_gui_event(&GuiEvent::CallParticipants(participants.clone()))
+            .expect("CallParticipants maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::CallParticipants(back) => {
+                assert_eq!(back, participants, "participant roster survives the roundtrip")
+            }
+            _ => panic!("expected CallParticipants back"),
         }
 
         let worker_cmd = WorkerCmd::SendMessage {
@@ -1612,6 +1800,19 @@ mod tests {
                 code: 486,
                 reason: "bận".to_string(),
             },
+            WireEvent::CallVideoAu {
+                stream_key: "call_remote_video".to_string(),
+                au_b64: B64.encode([0u8, 0, 0, 1, 0x65, 0x88]),
+                keyframe: true,
+                seq: 7,
+                ts: 90_000,
+            },
+            WireEvent::CallParticipants(vec![CallParticipant {
+                uid: "u1".to_string(),
+                name: "Bình".to_string(),
+                speaking: true,
+                has_video: false,
+            }]),
         ]
     }
 
@@ -1657,6 +1858,14 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::SetCallDevices {
+                mic: "Micro USB".to_string(),
+                camera: "Camera 0".to_string(),
+                speaker: "Loa USB".to_string(),
+                gain: 120,
+                ns_enabled: true,
+                adapt_enabled: false,
+            },
         ]
     }
 
@@ -1697,7 +1906,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 30, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -1706,7 +1915,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -2160,5 +2369,21 @@ mod tests {
         assert_eq!(shell.preview, "mới");
         assert_eq!(shell.time, "11:00");
         assert_eq!(shell.unread.last_seen_id.as_deref(), Some("7"));
+}
+    /// Legacy `SetCallDevices` frames without the toggle fields decode as off.
+    #[test]
+    fn set_call_devices_toggles_default_off_when_absent() {
+        let legacy: WireCmd = serde_json::from_str(
+            r#"{"type":"set_call_devices","mic":"m","camera":"c","speaker":"s","gain":100}"#,
+        )
+        .expect("legacy frame decodes");
+        assert!(matches!(
+            legacy,
+            WireCmd::SetCallDevices {
+                ns_enabled: false,
+                adapt_enabled: false,
+                ..
+            }
+        ));
     }
 }
