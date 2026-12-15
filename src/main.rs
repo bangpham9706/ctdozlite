@@ -111,7 +111,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     std::panic::set_hook(Box::new(|info| {
-        use std::io::Write;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -119,13 +118,7 @@ fn main() -> Result<()> {
         let bt = std::backtrace::Backtrace::force_capture();
         let msg = format!("[{ts}] PANIC: {info}\n{bt}\n");
         eprint!("{msg}");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("crash.log")
-        {
-            let _ = f.write_all(msg.as_bytes());
-        }
+        let _ = crate::logger::append_crash_log(std::path::Path::new("crash.log"), &msg);
     }));
     let dev_mode = args
         .iter()
@@ -565,18 +558,14 @@ fn main() -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
         if let Err(ref e) = res {
-            use std::io::Write;
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("crash.log")
-            {
-                let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {e}");
-            }
+            let _ = crate::logger::append_crash_log(
+                std::path::Path::new("crash.log"),
+                &format!("[{ts}] EFRAME_EXIT_ERR: {e}"),
+            );
         }
         if res.is_ok() {
             std::process::exit(0);
@@ -692,6 +681,9 @@ fn main() -> Result<()> {
     }
 
     let mut initial_threads = chat::load_threads_cache();
+    for notice in chat::take_snapshot_notices() {
+        eprintln!("⚠️ {notice}");
+    }
     let tui_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
     let tui_db = store::db_path_for_account(tui_uin);
     store::load_history_into_threads(&tui_db, &mut initial_threads, 200);

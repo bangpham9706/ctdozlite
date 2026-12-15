@@ -2277,6 +2277,117 @@ mod startup_trace_tests {
         assert!(parse_enabled(Some("1")));
     }
 }
+static SNAPSHOT_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const SNAPSHOT_NOTICE_CAP: usize = 8;
+
+fn push_snapshot_notice(message: String) {
+    if let Ok(mut notices) = SNAPSHOT_NOTICES.lock() {
+        if notices.len() >= SNAPSHOT_NOTICE_CAP {
+            notices.remove(0);
+        }
+        notices.push(message);
+    }
+}
+
+/// Drain queued quarantine notices so the GUI can toast them (or the TUI print them).
+pub fn take_snapshot_notices() -> Vec<String> {
+    SNAPSHOT_NOTICES
+        .lock()
+        .map(|mut notices| std::mem::take(&mut *notices))
+        .unwrap_or_default()
+}
+
+/// Preserve a corrupt snapshot under `<name>.corrupt-<unix_ts>` instead of deleting it.
+///
+/// The original bytes stay untouched, an existing quarantine file is never
+/// overwritten (a numeric suffix is added on collision), and the source path is
+/// gone afterwards so startup can continue without it.
+pub fn quarantine_corrupt_snapshot(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    quarantine_corrupt_snapshot_at(path, crate::login::unix_now())
+}
+
+fn quarantine_corrupt_snapshot_at(
+    path: &std::path::Path,
+    unix_ts: i64,
+) -> Option<std::path::PathBuf> {
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    for attempt in 0..1000u32 {
+        let candidate = if attempt == 0 {
+            format!("{file_name}.corrupt-{unix_ts}")
+        } else {
+            format!("{file_name}.corrupt-{unix_ts}-{attempt}")
+        };
+        let target = path.with_file_name(candidate);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        match std::fs::rename(path, &target) {
+            Ok(()) => {
+                crate::logger::log_error(
+                    "chat::quarantine_snapshot",
+                    &format!("corrupt snapshot preserved at {}", target.display()),
+                );
+                push_snapshot_notice(format!(
+                    "Bản lưu hội thoại bị hỏng đã được giữ lại tại {}",
+                    target.display()
+                ));
+                return Some(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                crate::logger::log_error("chat::quarantine_snapshot", &err.to_string());
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Parse a thread snapshot; a corrupt file is quarantined and treated as absent
+/// so startup falls back to SQLite instead of failing.
+fn parse_thread_snapshot_or_quarantine(
+    path: &std::path::Path,
+    text: &str,
+) -> Option<Vec<Thread>> {
+    match serde_json::from_str::<Vec<Thread>>(text) {
+        Ok(threads) => Some(threads),
+        Err(err) => {
+            crate::logger::log_error(
+                "chat::load_threads_cache",
+                &format!("snapshot parse failed: {err}"),
+            );
+            quarantine_corrupt_snapshot(path);
+            None
+        }
+    }
+}
+
+/// Ingest one startup snapshot source; a corrupt source is quarantined and
+/// reported as absent instead of aborting startup. Returns the restored
+/// summaries together with the number of carried messages.
+fn ingest_snapshot_or_quarantine(
+    store: &mut crate::store::MessageStore,
+    source: &std::path::Path,
+) -> anyhow::Result<Option<(Vec<Thread>, usize)>> {
+    match std::fs::File::open(source) {
+        Ok(file) => match store.ingest_startup_snapshot_counted(file) {
+            Ok(ingested) => Ok(Some(ingested)),
+            Err(err) => {
+                crate::logger::log_error(
+                    "chat::load_gui_thread_summaries",
+                    &err.to_string(),
+                );
+                if quarantine_corrupt_snapshot(source).is_some() {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
 
 pub(crate) fn has_saved_account_snapshots() -> bool {
     let Ok(entries) = std::fs::read_dir("accounts") else {
@@ -2294,7 +2405,9 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
         return with_account_storage_lock(|| {
             let acc_path = crate::account_manager::threads_snapshot_path(uin);
             if let Ok(text) = std::fs::read_to_string(&acc_path) {
-                if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
+                if let Some(mut threads) =
+                    parse_thread_snapshot_or_quarantine(std::path::Path::new(&acc_path), &text)
+                {
                     deduplicate_threads(&mut threads, None);
                     repair_poll_notices(&mut threads);
                     prune_invalid_placeholder_threads(&mut threads);
@@ -2309,7 +2422,10 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
     }
     if std::path::Path::new("session.json").exists() {
         if let Ok(text) = std::fs::read_to_string("threads_cache.json") {
-            if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
+            if let Some(mut threads) = parse_thread_snapshot_or_quarantine(
+                std::path::Path::new("threads_cache.json"),
+                &text,
+            ) {
                 deduplicate_threads(&mut threads, None);
                 repair_poll_notices(&mut threads);
                 prune_invalid_placeholder_threads(&mut threads);
@@ -2344,18 +2460,12 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
         let mut has_pending = false;
         let mut pending_messages = 0usize;
         for (source, importing) in [(&pending, true), (&snapshot, false)] {
-            match std::fs::File::open(source) {
-                Ok(file) => {
-                    let (threads, carried_messages) =
-                        store.ingest_startup_snapshot_counted(file)?;
-                    summaries.extend(threads);
-                    has_pending |= importing;
-                    if importing {
-                        pending_messages = carried_messages;
-                    }
+            if let Some((threads, carried_messages)) = ingest_snapshot_or_quarantine(&mut store, source)? {
+                summaries.extend(threads);
+                has_pending |= importing;
+                if importing {
+                    pending_messages = carried_messages;
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
             }
         }
         startup_trace::mark(startup_trace::Phase::Ingest);
@@ -7294,6 +7404,97 @@ pub(crate) fn build_recall_payload(
 #[cfg(test)]
 mod recall_payload_tests {
     use super::*;
+
+    static NOTICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn quarantine_renames_corrupt_snapshot_and_preserves_bytes() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_threads.json");
+        let original = b"{not a snapshot";
+        std::fs::write(&path, original).unwrap();
+        let _ = take_snapshot_notices();
+
+        let quarantined = quarantine_corrupt_snapshot(&path).unwrap();
+
+        assert!(!path.exists());
+        assert!(quarantined
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(".corrupt-"));
+        assert_eq!(std::fs::read(&quarantined).unwrap(), original);
+        let notices = take_snapshot_notices();
+        assert!(notices.iter().any(|n| n.contains("giữ lại")));
+    }
+
+    #[test]
+    fn quarantine_never_overwrites_an_existing_quarantine_file() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_threads.json");
+        let reserved = dir.path().join("123_threads.json.corrupt-1700000000");
+        std::fs::write(&reserved, b"older quarantine").unwrap();
+
+        std::fs::write(&path, b"first").unwrap();
+        let first = quarantine_corrupt_snapshot_at(&path, 1_700_000_000).unwrap();
+        std::fs::write(&path, b"second").unwrap();
+        let second = quarantine_corrupt_snapshot_at(&path, 1_700_000_000).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&reserved).unwrap(), b"older quarantine");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+    }
+
+    #[test]
+    fn corrupt_thread_snapshot_is_quarantined_and_treated_as_absent() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_threads.json");
+        std::fs::write(&path, b"[broken").unwrap();
+        assert!(parse_thread_snapshot_or_quarantine(&path, "[broken").is_none());
+        assert!(!path.exists());
+        assert!(dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-")));
+
+        let valid = dir.path().join("456_threads.json");
+        std::fs::write(&valid, b"[]").unwrap();
+        let parsed = parse_thread_snapshot_or_quarantine(&valid, "[]");
+        assert_eq!(parsed.map(|t| t.len()), Some(0));
+        assert!(valid.exists());
+    }
+
+    #[test]
+    fn corrupt_startup_snapshot_is_quarantined_and_ingest_continues() {
+        let _serial = NOTICE_TEST_LOCK.lock().unwrap();
+        let mut store = crate::store::MessageStore::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("pending_threads.json");
+        std::fs::write(&corrupt, b"[broken").unwrap();
+
+        let result = ingest_snapshot_or_quarantine(&mut store, &corrupt).unwrap();
+
+        assert!(result.is_none());
+        assert!(!corrupt.exists());
+        let missing = dir.path().join("missing_threads.json");
+        assert!(ingest_snapshot_or_quarantine(&mut store, &missing)
+            .unwrap()
+            .is_none());
+        let empty = dir.path().join("empty_threads.json");
+        std::fs::write(&empty, b"[]").unwrap();
+        assert_eq!(
+            ingest_snapshot_or_quarantine(&mut store, &empty)
+                .unwrap()
+                .map(|(threads, _)| threads.len()),
+            Some(0)
+        );
+    }
 
     #[test]
     fn restored_recall_rejects_conflicting_client_ids() {

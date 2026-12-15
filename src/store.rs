@@ -751,6 +751,83 @@ enum MessageSearchPlan {
     /// Escaped `%...%` pattern for the substring fallback.
     Like(String),
 }
+/// Page-level size counters used by the manual maintenance dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DbPageStats {
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+}
+
+impl DbPageStats {
+    /// Bytes the next `VACUUM` can return to the filesystem (free pages only).
+    pub fn reclaimable_bytes(&self) -> u64 {
+        u64::try_from(self.freelist_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+
+    /// Total bytes currently allocated by the database file.
+    pub fn allocated_bytes(&self) -> u64 {
+        u64::try_from(self.page_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+}
+
+/// Outcome of `PRAGMA integrity_check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbIntegrity {
+    Healthy,
+    Problems(Vec<String>),
+}
+
+impl DbIntegrity {
+    pub fn is_healthy(&self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+
+    /// One line per reported problem, or `ok` when healthy.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Healthy => "ok".to_string(),
+            Self::Problems(problems) => problems.join("; "),
+        }
+    }
+}
+
+/// Read `page_count`, `freelist_count` and `page_size`; all three PRAGMAs are read-only.
+pub fn db_page_stats(conn: &Connection) -> Result<DbPageStats> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    Ok(DbPageStats {
+        page_count,
+        freelist_count,
+        page_size,
+    })
+}
+
+/// Run `PRAGMA integrity_check` and collect every reported problem.
+///
+/// The check only reads the database; a structurally unreadable file surfaces
+/// as `Err` from SQLite instead of a problem list.
+pub fn db_integrity_check(conn: &Connection) -> Result<DbIntegrity> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let mut rows = stmt.query([])?;
+    let mut problems = Vec::new();
+    while let Some(row) = rows.next()? {
+        let line: String = row.get(0)?;
+        if line != "ok" {
+            problems.push(line);
+        }
+    }
+    if problems.is_empty() {
+        Ok(DbIntegrity::Healthy)
+    } else {
+        Ok(DbIntegrity::Problems(problems))
+    }
+}
 
 impl MessageStore {
     /// Messages per thread loaded at startup / on refresh. The list only needs the newest one
@@ -833,6 +910,29 @@ impl MessageStore {
         let _ = self.conn.execute_batch(
             "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize; PRAGMA shrink_memory;",
         );
+        Ok(())
+    }
+
+    /// Read the page counters shown by the manual maintenance dialog.
+    pub fn page_stats(&self) -> Result<DbPageStats> {
+        db_page_stats(&self.conn)
+    }
+
+    /// Run a read-only `PRAGMA integrity_check` on this connection.
+    pub fn integrity_check(&self) -> Result<DbIntegrity> {
+        db_integrity_check(&self.conn)
+    }
+
+    /// Rebuild the database file and return its free pages to the filesystem.
+    ///
+    /// `VACUUM` only moves live rows into a compact file; it never deletes them.
+    /// It must run outside any transaction, and callers serialize it with the
+    /// per-account storage lock so no writer holds the database meanwhile.
+    pub fn vacuum(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            anyhow::bail!("Không thể nén cơ sở dữ liệu khi đang có giao dịch mở");
+        }
+        self.conn.execute_batch("VACUUM")?;
         Ok(())
     }
 
@@ -6934,5 +7034,129 @@ mod tests {
         let (empty, carried) = db.ingest_startup_snapshot_counted("[]".as_bytes()).unwrap();
         assert!(empty.is_empty());
         assert_eq!(carried, 0);
+    }
+    #[test]
+    fn vacuum_reclaims_free_pages_and_keeps_every_live_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vacuum.db");
+        let store = MessageStore::open(path.to_str().unwrap()).unwrap();
+        store
+            .conn
+            .execute_batch("CREATE TABLE vacuum_probe (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+            .unwrap();
+        let payload = vec![7u8; 4096];
+        store.conn.execute_batch("BEGIN").unwrap();
+        for id in 0..400i64 {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO vacuum_probe (id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![id, payload],
+                )
+                .unwrap();
+        }
+        store.conn.execute_batch("COMMIT").unwrap();
+        store
+            .conn
+            .execute("DELETE FROM vacuum_probe WHERE id > 0", [])
+            .unwrap();
+
+        let before_stats = store.page_stats().unwrap();
+        assert!(before_stats.page_count > 0);
+        assert!(before_stats.page_size > 0);
+        assert!(before_stats.freelist_count > 0);
+        assert!(before_stats.reclaimable_bytes() > 0);
+        assert_eq!(store.integrity_check().unwrap(), DbIntegrity::Healthy);
+        let rows_before: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT id, payload FROM vacuum_probe ORDER BY id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+
+        store.vacuum().unwrap();
+
+        let rows_after: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT id, payload FROM vacuum_probe ORDER BY id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(rows_before, rows_after);
+        assert_eq!(rows_after.len(), 1);
+        let after_stats = store.page_stats().unwrap();
+        assert_eq!(after_stats.freelist_count, 0);
+        assert!(after_stats.page_count <= before_stats.page_count);
+        assert_eq!(store.integrity_check().unwrap(), DbIntegrity::Healthy);
+    }
+
+    #[test]
+    fn vacuum_refuses_to_run_inside_a_transaction() {
+        let store = MessageStore::open(":memory:").unwrap();
+        store.conn.execute_batch("BEGIN").unwrap();
+        assert!(store.vacuum().is_err());
+        store.conn.execute_batch("ROLLBACK").unwrap();
+        assert!(store.vacuum().is_ok());
+    }
+
+    #[test]
+    fn integrity_check_reports_healthy_for_a_fresh_store() {
+        let store = MessageStore::open(":memory:").unwrap();
+        let report = store.integrity_check().unwrap();
+        assert_eq!(report, DbIntegrity::Healthy);
+        assert_eq!(report.summary(), "ok");
+    }
+
+    #[test]
+    fn integrity_check_reports_corruption_without_mutating_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                 BEGIN;",
+            )
+            .unwrap();
+            for id in 0..300i64 {
+                conn.execute(
+                    "INSERT INTO t (id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![id, "x".repeat(512)],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 8192);
+        let header = 4096 + 3;
+        bytes[header] = 0xFF;
+        bytes[header + 1] = 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let after_corruption = std::fs::read(&path).unwrap();
+
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let report = db_integrity_check(&conn);
+        let not_healthy = match &report {
+            Ok(DbIntegrity::Healthy) => false,
+            Ok(DbIntegrity::Problems(problems)) => !problems.is_empty(),
+            Err(_) => true,
+        };
+        assert!(not_healthy, "corrupt database must not pass integrity_check");
+        drop(conn);
+        assert_eq!(std::fs::read(&path).unwrap(), after_corruption);
     }
 }

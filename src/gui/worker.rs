@@ -2179,6 +2179,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     return;
                 }
             };
+            let _ = WORKER_RUNTIME.set(rt.handle().clone());
 
             rt.block_on(async move {
                 let (archived_status_tx, archived_status_rx) =
@@ -9765,6 +9766,311 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
     }
 }
 
+/// Shared reading of the active account database shown by the maintenance dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbMaintenanceState {
+    pub uin: String,
+    pub db_path: String,
+    pub main_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+    pub integrity: Option<String>,
+    pub busy: bool,
+    pub last_vacuum_reclaimed: Option<u64>,
+    pub export_path: Option<String>,
+}
+
+impl DbMaintenanceState {
+    /// Bytes the next `VACUUM` can return to the filesystem.
+    pub fn reclaimable_bytes(&self) -> u64 {
+        u64::try_from(self.freelist_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+
+    /// Bytes currently allocated by the main database file's pages.
+    pub fn allocated_bytes(&self) -> u64 {
+        u64::try_from(self.page_count.max(0))
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(self.page_size.max(0)).unwrap_or(0))
+    }
+}
+
+static DB_MAINTENANCE: std::sync::Mutex<Option<DbMaintenanceState>> =
+    std::sync::Mutex::new(None);
+static DB_MAINTENANCE_TOASTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static DB_MAINTENANCE_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WORKER_RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+const DB_MAINTENANCE_TOAST_CAP: usize = 8;
+
+/// Latest maintenance reading for the dialog; a short lock, never I/O.
+pub fn db_maintenance_state() -> Option<DbMaintenanceState> {
+    DB_MAINTENANCE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// Drain queued Vietnamese maintenance toasts for the toast overlay.
+pub fn take_db_maintenance_toasts() -> Vec<String> {
+    DB_MAINTENANCE_TOASTS
+        .lock()
+        .map(|mut toasts| std::mem::take(&mut *toasts))
+        .unwrap_or_default()
+}
+
+fn push_db_maintenance_toast(message: String) {
+    if let Ok(mut toasts) = DB_MAINTENANCE_TOASTS.lock() {
+        if toasts.len() >= DB_MAINTENANCE_TOAST_CAP {
+            toasts.remove(0);
+        }
+        toasts.push(message);
+    }
+}
+
+fn update_db_maintenance(update: impl FnOnce(&mut DbMaintenanceState)) {
+    if let Ok(mut guard) = DB_MAINTENANCE.lock() {
+        update(guard.get_or_insert_with(DbMaintenanceState::default));
+    }
+}
+
+fn apply_db_measurement(measured: DbMaintenanceState) {
+    if let Ok(mut guard) = DB_MAINTENANCE.lock() {
+        let mut next = measured;
+        if let Some(old) = guard.as_ref() {
+            next.busy = old.busy;
+            if old.uin == next.uin {
+                next.last_vacuum_reclaimed = old.last_vacuum_reclaimed;
+                next.export_path = old.export_path.clone();
+            }
+        }
+        *guard = Some(next);
+    }
+}
+
+fn file_len(path: &str) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Spawn one maintenance task on the worker runtime's blocking pool.
+///
+/// Returns `false` and queues a Vietnamese toast when another task is already
+/// running or when no local worker runtime exists (remote viewer: the database
+/// belongs to the daemon process).
+fn spawn_db_maintenance(task: impl FnOnce() + Send + 'static) -> bool {
+    if DB_MAINTENANCE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        push_db_maintenance_toast("Đang chạy tác vụ bảo trì, vui lòng chờ…".to_string());
+        return false;
+    }
+    let Some(handle) = WORKER_RUNTIME.get() else {
+        DB_MAINTENANCE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        push_db_maintenance_toast(
+            "Chỉ khả dụng trên máy đang giữ cơ sở dữ liệu (chế độ cục bộ).".to_string(),
+        );
+        return false;
+    };
+    update_db_maintenance(|state| state.busy = true);
+    let _ = handle.spawn_blocking(move || {
+        task();
+        DB_MAINTENANCE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        update_db_maintenance(|state| state.busy = false);
+    });
+    true
+}
+
+fn measure_db_maintenance(uin: &str) -> anyhow::Result<DbMaintenanceState> {
+    crate::chat::with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        let stats = store.page_stats()?;
+        let integrity = store.integrity_check()?;
+        Ok(DbMaintenanceState {
+            uin: uin.to_string(),
+            db_path: db_path.clone(),
+            main_bytes: file_len(&db_path),
+            wal_bytes: file_len(&format!("{db_path}-wal")),
+            shm_bytes: file_len(&format!("{db_path}-shm")),
+            page_count: stats.page_count,
+            freelist_count: stats.freelist_count,
+            page_size: stats.page_size,
+            integrity: Some(integrity.summary()),
+            ..DbMaintenanceState::default()
+        })
+    })
+}
+
+/// Read page counters, file sizes and the integrity result off the UI thread.
+pub fn request_db_maintenance_stats(uin: &str) {
+    let uin = uin.to_string();
+    let _ = spawn_db_maintenance(move || match measure_db_maintenance(&uin) {
+        Ok(measured) => apply_db_measurement(measured),
+        Err(err) => push_db_maintenance_toast(format!(
+            "⚠️ Không đọc được thông tin cơ sở dữ liệu: {err}"
+        )),
+    });
+}
+
+/// Run `VACUUM` off the UI thread under the per-account storage lock.
+///
+/// An integrity problem aborts before the rewrite, and a lock or I/O error only
+/// queues a Vietnamese toast: no row is ever removed by this path.
+pub fn request_db_vacuum(uin: &str) {
+    let uin = uin.to_string();
+    let _ = spawn_db_maintenance(move || {
+        let outcome = crate::chat::with_account_storage_lock(
+            || -> anyhow::Result<(crate::store::DbPageStats, crate::store::DbPageStats)> {
+                let db_path = crate::store::db_path_for_account(&uin);
+                let mut store = crate::store::MessageStore::open(&db_path)?;
+                store.ensure_storage_owner(&uin)?;
+                let integrity = store.integrity_check()?;
+                if !integrity.is_healthy() {
+                    anyhow::bail!("cơ sở dữ liệu có lỗi toàn vẹn: {}", integrity.summary());
+                }
+                let before = store.page_stats()?;
+                store.vacuum()?;
+                let after = store.page_stats()?;
+                Ok((before, after))
+            },
+        );
+        match outcome {
+            Ok((before, after)) => {
+                let reclaimed = before
+                    .reclaimable_bytes()
+                    .saturating_sub(after.reclaimable_bytes());
+                update_db_maintenance(|state| {
+                    state.page_count = after.page_count;
+                    state.freelist_count = after.freelist_count;
+                    state.page_size = after.page_size;
+                    state.last_vacuum_reclaimed = Some(reclaimed);
+                });
+                if reclaimed > 0 {
+                    push_db_maintenance_toast(format!(
+                        "✅ Đã nén cơ sở dữ liệu, giải phóng {}",
+                        crate::storage_manager::format_bytes(reclaimed)
+                    ));
+                } else {
+                    push_db_maintenance_toast(
+                        "✅ Cơ sở dữ liệu đã gọn, không có trang trống cần giải phóng."
+                            .to_string(),
+                    );
+                }
+            }
+            Err(err) => push_db_maintenance_toast(format!(
+                "⚠️ Không nén được cơ sở dữ liệu: {err}"
+            )),
+        }
+    });
+}
+
+/// One allowlisted diagnostics bundle input.
+///
+/// It deliberately holds no session, cookie, message body or database row:
+/// adding a field here is the only way new content can reach the bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticsInput {
+    pub app_version: String,
+    pub platform: String,
+    pub trace_enabled: bool,
+    pub db_main_bytes: u64,
+    pub db_wal_bytes: u64,
+    pub db_shm_bytes: u64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+    pub integrity: String,
+    pub error_log_lines: Vec<String>,
+    pub crash_log_lines: Vec<String>,
+}
+
+/// Render the allowlisted diagnostics bundle text.
+pub fn build_diagnostics_report(input: &DiagnosticsInput, generated_at_unix: i64) -> String {
+    let reclaimable = u64::try_from(input.freelist_count.max(0))
+        .unwrap_or(0)
+        .saturating_mul(u64::try_from(input.page_size.max(0)).unwrap_or(0));
+    let mut out = String::new();
+    out.push_str("ctdozlite diagnostics\n");
+    out.push_str(&format!("generated_at_unix: {generated_at_unix}\n"));
+    out.push_str(&format!("app_version: {}\n", input.app_version));
+    out.push_str(&format!("platform: {}\n", input.platform));
+    out.push_str(&format!(
+        "startup_trace: {}\n",
+        if input.trace_enabled { "on" } else { "off" }
+    ));
+    out.push_str(&format!("db_main_bytes: {}\n", input.db_main_bytes));
+    out.push_str(&format!("db_wal_bytes: {}\n", input.db_wal_bytes));
+    out.push_str(&format!("db_shm_bytes: {}\n", input.db_shm_bytes));
+    out.push_str(&format!("page_count: {}\n", input.page_count));
+    out.push_str(&format!("freelist_count: {}\n", input.freelist_count));
+    out.push_str(&format!("page_size: {}\n", input.page_size));
+    out.push_str(&format!("reclaimable_bytes: {reclaimable}\n"));
+    out.push_str(&format!("integrity_check: {}\n", input.integrity));
+    out.push_str("--- error log tail ---\n");
+    for line in &input.error_log_lines {
+        out.push_str(&crate::logger::redact_for_export(line));
+        out.push('\n');
+    }
+    out.push_str("--- crash.log tail ---\n");
+    for line in &input.crash_log_lines {
+        out.push_str(&crate::logger::redact_for_export(line));
+        out.push('\n');
+    }
+    out
+}
+
+fn build_and_write_diagnostics(uin: &str) -> anyhow::Result<std::path::PathBuf> {
+    let measured = measure_db_maintenance(uin)?;
+    let trace_enabled = std::env::var("CTDOZLITE_STARTUP_TRACE")
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "1" || value == "true" || value == "on"
+        })
+        .unwrap_or(false);
+    let input = DiagnosticsInput {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        trace_enabled,
+        db_main_bytes: measured.main_bytes,
+        db_wal_bytes: measured.wal_bytes,
+        db_shm_bytes: measured.shm_bytes,
+        page_count: measured.page_count,
+        freelist_count: measured.freelist_count,
+        page_size: measured.page_size,
+        integrity: measured.integrity.unwrap_or_else(|| "unknown".to_string()),
+        error_log_lines: crate::logger::error_tail_for_export(50),
+        crash_log_lines: crate::logger::crash_log_tail(
+            std::path::Path::new("crash.log"),
+            40,
+            8192,
+        ),
+    };
+    let now = crate::login::unix_now();
+    let report = build_diagnostics_report(&input, now);
+    let path = std::env::current_dir()?.join(format!("diagnostics-{now}.txt"));
+    crate::data_dir::write_private_atomic(&path, report.as_bytes())?;
+    Ok(path)
+}
+
+/// Export the allowlisted diagnostics bundle off the UI thread.
+pub fn request_diagnostics_export(uin: &str) {
+    let uin = uin.to_string();
+    let _ = spawn_db_maintenance(move || match build_and_write_diagnostics(&uin) {
+        Ok(path) => {
+            let shown = path.display().to_string();
+            update_db_maintenance(|state| state.export_path = Some(shown.clone()));
+            push_db_maintenance_toast(format!("📄 Đã xuất gói chẩn đoán: {shown}"));
+        }
+        Err(err) => push_db_maintenance_toast(format!(
+            "⚠️ Không xuất được gói chẩn đoán: {err}"
+        )),
+    });
+}
+
 #[cfg(test)]
 mod streaming_download_tests {
     use super::*;
@@ -10187,5 +10493,82 @@ mod thread_list_index_tests {
         positions.push(&mut list, thread("a"));
         assert_eq!(positions.get("a"), Some(0));
         assert_eq!(list.len(), 4);
+    }
+}
+mod db_maintenance_tests {
+    use super::*;
+
+    fn sample_input() -> DiagnosticsInput {
+        DiagnosticsInput {
+            app_version: "1.2.3".into(),
+            platform: "linux x86_64".into(),
+            trace_enabled: true,
+            db_main_bytes: 4096,
+            db_wal_bytes: 128,
+            db_shm_bytes: 64,
+            page_count: 10,
+            freelist_count: 3,
+            page_size: 4096,
+            integrity: "ok".into(),
+            error_log_lines: vec!["ctx: boom".into()],
+            crash_log_lines: vec!["[1] PANIC: nope".into()],
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_contains_the_allowlisted_fields() {
+        let report = build_diagnostics_report(&sample_input(), 42);
+        for expected in [
+            "generated_at_unix: 42",
+            "app_version: 1.2.3",
+            "platform: linux x86_64",
+            "startup_trace: on",
+            "db_main_bytes: 4096",
+            "db_wal_bytes: 128",
+            "db_shm_bytes: 64",
+            "page_count: 10",
+            "freelist_count: 3",
+            "page_size: 4096",
+            "reclaimable_bytes: 12288",
+            "integrity_check: ok",
+            "ctx: boom",
+            "[1] PANIC: nope",
+        ] {
+            assert!(report.contains(expected), "missing {expected}");
+        }
+        assert!(!report.contains("session.json"));
+        assert!(!report.contains("cookie"));
+    }
+
+    #[test]
+    fn diagnostics_report_redacts_secret_values_in_log_lines() {
+        let mut input = sample_input();
+        input.error_log_lines = vec!["login zpw_sek=supersecret cookie=abc".into()];
+        input.crash_log_lines = vec!["token another-secret".into()];
+        let report = build_diagnostics_report(&input, 7);
+        assert!(!report.contains("supersecret"));
+        assert!(!report.contains("abc"));
+        assert!(!report.contains("another-secret"));
+        assert!(report.contains("zpw_sek=[redacted]"));
+    }
+
+    #[test]
+    fn maintenance_state_derives_reclaimable_and_allocated_bytes() {
+        let state = DbMaintenanceState {
+            page_count: 10,
+            freelist_count: 3,
+            page_size: 4096,
+            ..DbMaintenanceState::default()
+        };
+        assert_eq!(state.reclaimable_bytes(), 12_288);
+        assert_eq!(state.allocated_bytes(), 40_960);
+    }
+
+    #[test]
+    fn maintenance_without_worker_runtime_reports_local_only() {
+        let _ = take_db_maintenance_toasts();
+        request_db_maintenance_stats("123");
+        let toasts = take_db_maintenance_toasts();
+        assert!(toasts.iter().any(|toast| toast.contains("cục bộ")));
     }
 }

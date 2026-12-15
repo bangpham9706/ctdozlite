@@ -1383,6 +1383,11 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_toast_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let mut pending_notices: Vec<String> = crate::chat::take_snapshot_notices();
+        pending_notices.extend(crate::gui::worker::take_db_maintenance_toasts());
+        if !pending_notices.is_empty() {
+            self.show_toast(pending_notices.join(" · "));
+        }
         let is_locked = self.app_locked;
         let mask_avatar = self.should_mask_notifications();
         let allow_interact = crate::app_lock::popup_allows_interaction(is_locked);
@@ -4210,6 +4215,144 @@ impl ZaloGuiApp {
                                                 });
                                             ui.add_space(12.0);
 
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(inner_w - 28.0);
+                                                    ui.horizontal(|ui| {
+                                                        let (ic_r, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(28.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        paint_cylinder_icon(
+                                                            ui.painter(),
+                                                            ic_r.center(),
+                                                            pal.text_secondary,
+                                                            false,
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.vertical(|ui| {
+                                                            ui.set_max_width(
+                                                                (inner_w - 175.0).max(140.0),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new("Bảo trì cơ sở dữ liệu")
+                                                                    .color(pal.text_primary)
+                                                                    .size(13.5)
+                                                                    .strong(),
+                                                            );
+                                                            ui.add_space(2.0);
+                                                            ui.label(
+                                                                RichText::new("Nén tệp dữ liệu, kiểm tra toàn vẹn và xuất gói chẩn đoán. Gói chẩn đoán không chứa tin nhắn hay phiên đăng nhập.")
+                                                                    .color(pal.text_secondary)
+                                                                    .size(11.8),
+                                                            );
+                                                        });
+                                                    });
+                                                    ui.add_space(6.0);
+                                                    let maintenance = crate::gui::worker::db_maintenance_state()
+                                                        .filter(|m| m.uin == active_uin);
+                                                    if let Some(m) = maintenance.as_ref() {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Dữ liệu: {} (WAL {} · SHM {})",
+                                                                crate::storage_manager::format_bytes(m.main_bytes),
+                                                                crate::storage_manager::format_bytes(m.wal_bytes),
+                                                                crate::storage_manager::format_bytes(m.shm_bytes),
+                                                            ))
+                                                            .color(pal.text_primary)
+                                                            .size(12.0),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Số trang: {} · Trang trống: {} · Kích thước trang: {} B · Dung lượng trang: {}",
+                                                                m.page_count,
+                                                                m.freelist_count,
+                                                                m.page_size,
+                                                                crate::storage_manager::format_bytes(m.allocated_bytes())
+                                                            ))
+                                                            .color(pal.text_secondary)
+                                                            .size(11.8),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Có thể thu hồi khoảng {}",
+                                                                crate::storage_manager::format_bytes(m.reclaimable_bytes())
+                                                            ))
+                                                            .color(pal.text_secondary)
+                                                            .size(11.8),
+                                                        );
+                                                        if let Some(integrity) = &m.integrity {
+                                                            ui.label(
+                                                                RichText::new(format!("Toàn vẹn: {integrity}"))
+                                                                    .color(if integrity == "ok" { pal.text_secondary } else { pal.danger_text })
+                                                                    .size(11.8),
+                                                            );
+                                                        }
+                                                        if let Some(reclaimed) = m.last_vacuum_reclaimed {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Lần nén gần nhất: giải phóng {}",
+                                                                    crate::storage_manager::format_bytes(reclaimed)
+                                                                ))
+                                                                .color(pal.text_secondary)
+                                                                .size(11.8),
+                                                            );
+                                                        }
+                                                        if let Some(path) = &m.export_path {
+                                                            ui.label(
+                                                                RichText::new(format!("Gói chẩn đoán: {path}"))
+                                                                    .color(pal.text_secondary)
+                                                                    .size(11.8),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("Chưa đọc thông tin cơ sở dữ liệu.")
+                                                                .color(pal.text_muted)
+                                                                .size(11.8),
+                                                        );
+                                                    }
+                                                    if maintenance.as_ref().is_some_and(|m| m.busy) {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spinner();
+                                                            ui.label(
+                                                                RichText::new("Đang chạy tác vụ bảo trì…")
+                                                                    .color(pal.text_secondary)
+                                                                    .size(11.8),
+                                                            );
+                                                        });
+                                                        ctx.request_repaint_after(Duration::from_millis(120));
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    let can_run = !self.remote && !active_uin.is_empty();
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        if ui.add_enabled(can_run, egui::Button::new(RichText::new("Đọc dung lượng").size(12.0))).clicked() {
+                                                            crate::gui::worker::request_db_maintenance_stats(&active_uin);
+                                                        }
+                                                        if ui.add_enabled(can_run, egui::Button::new(RichText::new("Nén cơ sở dữ liệu…").size(12.0))).clicked() {
+                                                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("db_vacuum_confirm_open"), true));
+                                                            if maintenance.as_ref().is_none_or(|m| m.uin != active_uin) {
+                                                                crate::gui::worker::request_db_maintenance_stats(&active_uin);
+                                                            }
+                                                        }
+                                                        if ui.add_enabled(can_run, egui::Button::new(RichText::new("Xuất chẩn đoán").size(12.0))).clicked() {
+                                                            crate::gui::worker::request_diagnostics_export(&active_uin);
+                                                        }
+                                                    });
+                                                    if self.remote {
+                                                        ui.label(
+                                                            RichText::new("Chỉ khả dụng trên máy đang giữ cơ sở dữ liệu (chế độ cục bộ).")
+                                                                .color(pal.text_muted)
+                                                                .size(11.0),
+                                                        );
+                                                    }
+                                                });
+                                            ui.add_space(12.0);
+
                                             ui.horizontal(|ui| {
                                                 let ts_text = if scanning {
                                                     "Đang tính toán dung lượng dữ liệu…".to_string()
@@ -6278,6 +6421,103 @@ impl ZaloGuiApp {
             self.show_toast("Đã lưu cấu hình mẫu autoreply_rules.json");
         }
 
+        let vacuum_confirm_id = egui::Id::new("db_vacuum_confirm_open");
+        let vacuum_confirm_open = ctx
+            .data(|d| d.get_temp::<bool>(vacuum_confirm_id))
+            .unwrap_or(false);
+        if vacuum_confirm_open {
+            let mut keep_open = true;
+            let active_uin = if !self.user_uin.is_empty() {
+                self.user_uin.clone()
+            } else {
+                crate::account_manager::active_uin()
+            };
+            let maintenance =
+                crate::gui::worker::db_maintenance_state().filter(|m| m.uin == active_uin);
+            egui::Window::new("db_vacuum_confirm_window")
+                .order(egui::Order::Foreground)
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::symmetric(18.0, 16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(
+                        RichText::new("Nén cơ sở dữ liệu?")
+                            .color(pal.text_primary)
+                            .size(14.5)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Tệp dữ liệu sẽ được viết lại để thu hồi các trang trống. Tin nhắn đang có không bị xoá.")
+                            .color(pal.text_secondary)
+                            .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                    match maintenance.as_ref() {
+                        Some(m) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Số trang: {} · Trang trống: {} · Kích thước trang: {} B",
+                                    m.page_count, m.freelist_count, m.page_size
+                                ))
+                                .color(pal.text_secondary)
+                                .size(11.8),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Có thể thu hồi khoảng {}",
+                                    crate::storage_manager::format_bytes(m.reclaimable_bytes())
+                                ))
+                                .color(pal.text_primary)
+                                .size(12.5)
+                                .strong(),
+                            );
+                            if let Some(integrity) = &m.integrity {
+                                ui.label(
+                                    RichText::new(format!("Toàn vẹn: {integrity}"))
+                                        .color(if integrity == "ok" { pal.text_secondary } else { pal.danger_text })
+                                        .size(11.8),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("Đang đọc thông tin cơ sở dữ liệu…")
+                                    .color(pal.text_secondary)
+                                    .size(11.8),
+                            );
+                            ctx.request_repaint_after(Duration::from_millis(120));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let busy = maintenance.as_ref().is_some_and(|m| m.busy);
+                        let healthy = maintenance
+                            .as_ref()
+                            .is_some_and(|m| m.integrity.as_deref() == Some("ok"));
+                        if ui
+                            .add_enabled(healthy && !busy, egui::Button::new("Nén ngay"))
+                            .clicked()
+                        {
+                            crate::gui::worker::request_db_vacuum(&active_uin);
+                            keep_open = false;
+                        }
+                        if ui.button("Hủy").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+            ctx.data_mut(|d| d.insert_temp(vacuum_confirm_id, keep_open));
+        }
         if !open {
             self.settings_modal_open = false;
             self.settings.save();
