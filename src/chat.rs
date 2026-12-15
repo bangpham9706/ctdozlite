@@ -3278,7 +3278,7 @@ fn probe_mp4_metadata_from_file(path: &std::path::Path) -> Option<(u64, u32, u32
     None
 }
 
-fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
+pub(crate) fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
     if let Some((dur, w, h)) = probe_mp4_metadata_from_file(path) {
         return (
             dur,
