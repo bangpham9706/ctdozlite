@@ -2099,8 +2099,25 @@ pub fn parse_zrtp_init_response(buf: &[u8]) -> Option<(i32, u32, u32, Option<(St
     Some((res, ret_call_id, token, public_p2p))
 }
 
+/// Route a probe/keepalive datagram to the inbox owned by its media leg.
+///
+/// A tagged entry is drained only by the media loop of `leg_slot`; `None`
+/// keeps the legacy untagged inbox, which the primary slot (0) drains.
+fn push_inbox_pkt(leg_slot: Option<u16>, pkt: &[u8]) {
+    match leg_slot {
+        Some(slot) => crate::media::push_rtcp_inbox_for_slot(slot, pkt),
+        None => crate::media::push_rtcp_inbox(pkt),
+    }
+}
+
 /// Bind RTP & RTCP UDP sockets, run the Echo (`cmd=5`) + ZRTP Init (`cmd=12`/`11`) handshake
 /// against the relay servers, collect public P2P & RTT measurements, and spawn the keepalive loop.
+///
+/// `leg_slot` is the media slot that owns these sockets (0 for the primary
+/// leg, `idx + 1` for extra group legs); datagrams forwarded to the media
+/// inbox are tagged with it so group legs never drain each other's media.
+/// `None` is for callers with no leg context (single-leg probes).
+#[allow(clippy::too_many_arguments)]
 pub async fn start_zrtp_udp_relay_session_with_probe(
     payload: &Value,
     from_uid: u32,
@@ -2109,6 +2126,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     is_caller: bool,
     sess_id: &str,
     group_id: Option<u32>,
+    leg_slot: Option<u16>,
 ) -> (
     Option<Arc<tokio::net::UdpSocket>>,
     Option<Arc<tokio::net::UdpSocket>>,
@@ -2235,7 +2253,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 } else {
-                    crate::media::push_rtcp_inbox(&recv_buf[..n]);
+                    push_inbox_pkt(leg_slot, &recv_buf[..n]);
                 }
             }
             res = rtcp_sock.recv_from(&mut rtcp_buf) => {
@@ -2276,7 +2294,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 } else {
-                    crate::media::push_rtcp_inbox(&rtcp_buf[..n]);
+                    push_inbox_pkt(leg_slot, &rtcp_buf[..n]);
                 }
             }
         }
@@ -2389,7 +2407,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                     } else {
                         note_relay_token(cur_token, &buf_rtp[..n], &mut logged_relay_tokens);
                         // Not a ZRTP init reply: hand it to the media loop so inbound RTP is never swallowed.
-                        crate::media::push_rtcp_inbox(&buf_rtp[..n]);
+                        push_inbox_pkt(leg_slot, &buf_rtp[..n]);
                     }
                 }
                 Ok((n, peer)) = rtcp_loop.recv_from(&mut buf_rtcp) => {
@@ -2403,7 +2421,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                     } else {
                         note_relay_token(cur_token, &buf_rtcp[..n], &mut logged_relay_tokens);
                         // Not a ZRTP init reply: hand it to the media loop (PLI/FIR handling).
-                        crate::media::push_rtcp_inbox(&buf_rtcp[..n]);
+                        push_inbox_pkt(leg_slot, &buf_rtcp[..n]);
                     }
                 }
             }
@@ -2435,6 +2453,7 @@ pub async fn start_zrtp_udp_relay_session(
         call_id,
         is_caller,
         sess_id,
+        None,
         None,
     )
     .await;
@@ -3476,6 +3495,8 @@ impl CallBridge {
                                             true,
                                             &sess_id_raw,
                                             Some(group_id_u32),
+                                            // Primary leg of the group call: slot 0.
+                                            Some(0),
                                         )
                                         .await;
                                         let (rtp_ip, rtcp_ip, mut sess_id, codec_str, extend_str) =
@@ -3720,6 +3741,10 @@ impl CallBridge {
                                             true,
                                             &sess_id_raw,
                                             None,
+                                            // Candidate order matches the leg slot: the first
+                                            // successful dial becomes primary (0), the rest are
+                                            // extra legs (idx + 1) as passed to start_with_sockets.
+                                            Some(c_idx as u16),
                                         )
                                         .await;
                                         let (rtp_ip, rtcp_ip, sess_id, codec_str, extend_str) =
@@ -4176,6 +4201,8 @@ impl CallBridge {
                                             } else {
                                                 None
                                             },
+                                            // Incoming call: primary leg, slot 0.
+                                            Some(0),
                                         )
                                         .await;
                                     let (

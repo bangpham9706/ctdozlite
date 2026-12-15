@@ -6365,10 +6365,13 @@ mod ingress_routing_tests {
     #[test]
     fn inbox_entries_are_drained_only_by_their_owning_slot() {
         let _guard = locked_inbox();
+        // call.rs tags the primary leg 0 and extra legs idx + 1.
+        push_rtcp_inbox_for_slot(0, b"primary");
         push_rtcp_inbox_for_slot(1, b"leg-1");
         push_rtcp_inbox_for_slot(2, b"leg-2");
         assert_eq!(drain_rtcp_inbox(1), vec![b"leg-1".to_vec()]);
         assert_eq!(drain_rtcp_inbox(2), vec![b"leg-2".to_vec()]);
+        assert_eq!(drain_rtcp_inbox(0), vec![b"primary".to_vec()]);
         assert!(drain_rtcp_inbox(1).is_empty());
     }
 

@@ -501,6 +501,8 @@ async fn call(s: &Session, uid: &str, video: bool, zrtp: bool, secs: f64) -> Res
             true,
             &sess_id_raw,
             None,
+            // Diagnostic single-leg probe: no media slot to own the inbox.
+            None,
         )
         .await;
         bound_port = Some(probe.local_port);
@@ -845,6 +847,8 @@ async fn serve(
                     call_id as u32,
                     false,
                     &sess_id_raw,
+                    None,
+                    // Diagnostic single-leg probe: no media slot to own the inbox.
                     None,
                 )
                 .await;
