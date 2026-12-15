@@ -1382,7 +1382,98 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Focus the composer once a banner-opened conversation arrives.
+    ///
+    /// In two-process mode the daemon owns the Linux banner connection, so a
+    /// "Trả lời" action cannot hand the GUI a focus bit directly: it opens the
+    /// conversation through the normal show/open path. The window therefore
+    /// latches an arrival when it leaves the background, gains OS focus, or
+    /// was launched with `--open-thread`, and spends that latch on the next
+    /// conversation selection. A standalone GUI shares its process with the
+    /// action listener, so its pending focus is drained directly from
+    /// [`crate::os_notify`].
+    fn focus_composer_after_banner_open(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ARRIVED: AtomicBool = AtomicBool::new(false);
+        static WAS_BACKGROUND: AtomicBool = AtomicBool::new(false);
+        static FOCUS_SEEN: AtomicBool = AtomicBool::new(false);
+        static STARTUP_FOCUS_SPENT: AtomicBool = AtomicBool::new(false);
+        static LAST_THREAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        fn startup_open_thread() -> Option<&'static str> {
+            static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            VALUE
+                .get_or_init(|| {
+                    let mut args = std::env::args().skip(1);
+                    while let Some(arg) = args.next() {
+                        if arg == "--open-thread" {
+                            return args.next();
+                        }
+                    }
+                    None
+                })
+                .as_deref()
+        }
+        if self.app_locked {
+            return;
+        }
+        let background = crate::gui::in_background_mode();
+        if WAS_BACKGROUND.swap(background, Ordering::AcqRel) && !background {
+            ARRIVED.store(true, Ordering::Release);
+        }
+        let gained_focus = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::WindowFocused(true)))
+        });
+        // A launch's initial focus is not an arrival; a new GUI opened on a
+        // thread is covered by `--open-thread` below instead.
+        if gained_focus && FOCUS_SEEN.swap(true, Ordering::AcqRel) {
+            ARRIVED.store(true, Ordering::Release);
+        }
+        if let Some(wanted) = crate::os_notify::banner_reply_focus_pending() {
+            let selected = self
+                .threads
+                .get(self.selected_thread_index)
+                .map(|t| t.id.as_str());
+            if selected == Some(wanted.as_str()) {
+                self.composer_focus_pending = true;
+                crate::os_notify::clear_banner_reply_focus();
+                ctx.request_repaint();
+            }
+        }
+        let selected = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone());
+        if !STARTUP_FOCUS_SPENT.load(Ordering::Acquire) {
+            if let Some(wanted) = startup_open_thread() {
+                if selected.as_deref() == Some(wanted) {
+                    STARTUP_FOCUS_SPENT.store(true, Ordering::Release);
+                    self.composer_focus_pending = true;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        let changed = {
+            let mut last = LAST_THREAD
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let changed = selected.is_some() && *last != selected;
+            *last = selected;
+            changed
+        };
+        if changed {
+            let arrived = ARRIVED.swap(false, Ordering::AcqRel);
+            let pointer_pressed = ctx.input(|i| i.pointer.any_pressed());
+            if arrived && !pointer_pressed {
+                self.composer_focus_pending = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
     pub(super) fn render_toast_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        self.focus_composer_after_banner_open(ctx);
         let is_locked = self.app_locked;
         let mask_avatar = self.should_mask_notifications();
         let allow_interact = crate::app_lock::popup_allows_interaction(is_locked);

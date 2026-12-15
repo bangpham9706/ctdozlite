@@ -1,4 +1,18 @@
 //! Bounded macOS notification authorization bridge, without notification delivery.
+
+/// Whether the bundled macOS helper can deliver notification categories with
+/// actions (reply / answer / reject).
+///
+/// Always `false` today, proven from `native/macos/DailyNotifier.swift`: it
+/// never calls `setNotificationCategories` (so no `UNNotificationCategory` or
+/// `UNNotificationAction` exists), sets no `categoryIdentifier` on its
+/// content, restricts `Payload.validate()` to the hardcoded generic
+/// title/body ("Zalo" / "You have a new message."), and its delegate handles
+/// only `UNNotificationDefaultActionIdentifier` - every other action
+/// identifier is acknowledged and dropped. Callers must not fake macOS
+/// actions while this is `false`; real ones need helper changes first.
+pub const NOTIFICATION_ACTIONS_SUPPORTED: bool = false;
+
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
