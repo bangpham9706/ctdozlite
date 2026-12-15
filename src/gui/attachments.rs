@@ -506,15 +506,37 @@ pub fn take_queue_rejections() -> Vec<RejectedAttachment> {
 
 pub use crate::media::{UploadBatchProgress, UploadFileProgress, UploadFileState};
 
-/// A batch whose last progress update is older than the per-request upload
-/// timeout plus a wide margin is treated as abandoned, so the active-send gate
-/// cannot stay wedged after a worker panic or a dropped daemon event.
+/// A live batch can stay quiet after its last chunk progress event while:
+/// - `chat.rs` `FILE_DONE_TIMEOUT` waits up to 90 s for the `file_done` event,
+/// - the final `post_form` is bounded by the 35 s HTTP timeout in `session.rs`,
+/// - a video thumbnail calls `post_multipart`, bounded by
+///   [`crate::session::Session::MULTIPART_UPLOAD_TIMEOUT_SECS`] (90 s).
+/// Probe/thumbnail shell-outs have no own timeout, so add a 60 s margin:
+/// 90 + 35 + 90 + 60 = 275 s before treating an active batch as abandoned.
 const UPLOAD_PROGRESS_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(
-    crate::session::Session::MULTIPART_UPLOAD_TIMEOUT_SECS + 30,
+    crate::chat::FILE_DONE_TIMEOUT.as_secs()
+        + 35
+        + crate::session::Session::MULTIPART_UPLOAD_TIMEOUT_SECS
+        + 60,
 );
+
+/// Monotonic batch id; callbacks from an older detached task carry a stale id
+/// and are ignored instead of mutating a newer batch.
+static NEXT_UPLOAD_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_upload_generation() -> u64 {
+    NEXT_UPLOAD_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One upload batch's generation and shared per-send cancel token.
+pub struct UploadBatchHandle {
+    pub generation: u64,
+    pub cancel: Arc<AtomicBool>,
+}
 
 /// The single upload batch tracked for send gating and progress snapshots.
 struct UploadRegistry {
+    generation: u64,
     files: Vec<UploadFileProgress>,
     cancel: Arc<AtomicBool>,
     active: bool,
@@ -527,12 +549,13 @@ fn upload_registry() -> std::sync::MutexGuard<'static, Option<UploadRegistry>> {
     UPLOAD_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Start watching a new upload batch and return its per-send cancel token.
+/// Start watching a new upload batch and return its generation plus per-send cancel token.
 ///
 /// The token follows the existing `Arc<AtomicBool>` style: the UI flips it and the
 /// upload loop checks it between chunks and between files.
-pub fn begin_upload_batch(paths: &[PathBuf]) -> Arc<AtomicBool> {
+pub fn begin_upload_batch(paths: &[PathBuf]) -> UploadBatchHandle {
     let cancel = Arc::new(AtomicBool::new(false));
+    let generation = next_upload_generation();
     let total_files = paths.len();
     let files = paths
         .iter()
@@ -546,18 +569,26 @@ pub fn begin_upload_batch(paths: &[PathBuf]) -> Arc<AtomicBool> {
         })
         .collect();
     *upload_registry() = Some(UploadRegistry {
+        generation,
         files,
         cancel: cancel.clone(),
         active: true,
         last_progress: std::time::Instant::now(),
     });
-    cancel
+    UploadBatchHandle { generation, cancel }
 }
 
-/// Record one uploaded chunk for the file at `index`.
-pub fn report_upload_chunk(index: usize, progress: crate::chat::UploadChunkProgress) {
+/// Record one uploaded chunk for the file at `index` when `generation` matches.
+pub fn report_upload_chunk(
+    generation: u64,
+    index: usize,
+    progress: crate::chat::UploadChunkProgress,
+) {
     let mut guard = upload_registry();
     let Some(reg) = guard.as_mut() else { return };
+    if reg.generation != generation {
+        return;
+    }
     let Some(file) = reg.files.get_mut(index) else { return };
     if file.state.is_terminal() {
         return;
@@ -570,10 +601,14 @@ pub fn report_upload_chunk(index: usize, progress: crate::chat::UploadChunkProgr
     reg.last_progress = std::time::Instant::now();
 }
 
-/// Mark the file at `index` terminal.
-pub fn finish_upload_file(index: usize, state: UploadFileState) {
+/// Mark the file at `index` terminal when `generation` matches.
+pub fn finish_upload_file(generation: u64, index: usize, state: UploadFileState) {
     let mut guard = upload_registry();
     let Some(reg) = guard.as_mut() else { return };
+    if reg.generation != generation {
+        return;
+    }
+    reg.last_progress = std::time::Instant::now();
     let Some(file) = reg.files.get_mut(index) else { return };
     file.state = state;
     if state == UploadFileState::Sent {
@@ -582,11 +617,16 @@ pub fn finish_upload_file(index: usize, state: UploadFileState) {
     }
 }
 
-/// Close the batch. With `cancelled` every still-pending file is marked
-/// [`UploadFileState::Cancelled`] so the progress snapshot records what did not go out.
-pub fn finish_upload_batch(cancelled: bool) {
+/// Close the batch when `generation` matches. With `cancelled` every still-pending
+/// file is marked [`UploadFileState::Cancelled`] so the progress snapshot records
+/// what did not go out.
+pub fn finish_upload_batch(generation: u64, cancelled: bool) {
     let mut guard = upload_registry();
     let Some(reg) = guard.as_mut() else { return };
+    if reg.generation != generation {
+        return;
+    }
+    reg.last_progress = std::time::Instant::now();
     reg.active = false;
     if cancelled {
         for file in &mut reg.files {
@@ -609,6 +649,7 @@ pub fn apply_remote_upload_progress(progress: UploadBatchProgress) {
         }
         None => {
             *guard = Some(UploadRegistry {
+                generation: next_upload_generation(),
                 files: progress.files,
                 cancel: Arc::new(AtomicBool::new(false)),
                 active: progress.active,
@@ -639,10 +680,12 @@ pub fn request_upload_cancel() {
 /// Drop the tracked upload batch (logout / account switch / daemon reset).
 pub fn reset_upload_registry() {
     *upload_registry() = None;
+    NEXT_UPLOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether an upload batch is still running; a stale active batch is cleared
-/// so the composer's send gate can recover without an explicit cancel action.
+/// and its generation retired so the composer's send gate can recover without
+/// an explicit cancel action and old callbacks cannot touch the next batch.
 pub fn is_upload_active() -> bool {
     let mut guard = upload_registry();
     let stale_active = {
@@ -656,6 +699,7 @@ pub fn is_upload_active() -> bool {
     };
     if stale_active {
         *guard = None;
+        NEXT_UPLOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     true
@@ -1349,35 +1393,39 @@ mod tests {
 
     static UPLOAD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    fn progress(done_chunks: u64, total_chunks: u64) -> crate::chat::UploadChunkProgress {
+        crate::chat::UploadChunkProgress {
+            done_chunks,
+            total_chunks,
+            done_bytes: done_chunks * 5,
+            total_bytes: total_chunks * 5,
+        }
+    }
+
     #[test]
     fn upload_registry_tracks_batch_progress_and_cancel() {
         let _guard = UPLOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let first = temp_file("reg_first.bin", 10);
         let second = temp_file("reg_second.bin", 20);
-        let cancel = begin_upload_batch(&[first.clone(), second.clone()]);
+        let batch = begin_upload_batch(&[first.clone(), second.clone()]);
+        let generation = batch.generation;
+        let cancel = batch.cancel;
         assert!(!cancel.load(Ordering::SeqCst));
         assert!(is_upload_active());
-        report_upload_chunk(
-            0,
-            crate::chat::UploadChunkProgress {
-                done_chunks: 1,
-                total_chunks: 2,
-                done_bytes: 5,
-                total_bytes: 10,
-            },
-        );
+        report_upload_chunk(generation, 0, progress(1, 2));
         let snapshot = upload_progress().expect("active batch");
         assert_eq!(snapshot.files[0].done_chunks, 1);
         assert_eq!(snapshot.files[0].state, UploadFileState::Uploading);
         assert!((snapshot.files[0].fraction() - 0.5).abs() < f32::EPSILON);
         request_upload_cancel();
         assert!(cancel.load(Ordering::SeqCst));
-        finish_upload_file(0, UploadFileState::Cancelled);
-        finish_upload_batch(true);
+        finish_upload_file(generation, 0, UploadFileState::Cancelled);
+        finish_upload_batch(generation, true);
         let snapshot = upload_progress().expect("finished batch kept until next begin");
         assert!(!snapshot.active);
         assert_eq!(snapshot.files[0].state, UploadFileState::Cancelled);
         assert_eq!(snapshot.files[1].state, UploadFileState::Cancelled);
+        reset_upload_registry();
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
     }
@@ -1386,7 +1434,8 @@ mod tests {
     fn upload_gate_clears_stale_active_batch() {
         let _guard = UPLOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_file("reg_stale.bin", 10);
-        begin_upload_batch(&[path.clone()]);
+        let batch = begin_upload_batch(&[path.clone()]);
+        let old_generation = batch.generation;
         assert!(is_upload_active());
         {
             let mut guard = upload_registry();
@@ -1397,6 +1446,48 @@ mod tests {
         }
         assert!(!is_upload_active());
         assert!(upload_progress().is_none(), "stale active batch cleared");
+
+        let next_path = temp_file("reg_stale_next.bin", 10);
+        let next_batch = begin_upload_batch(&[next_path.clone()]);
+        assert_ne!(old_generation, next_batch.generation);
+        report_upload_chunk(old_generation, 0, progress(1, 2));
+        finish_upload_file(old_generation, 0, UploadFileState::Sent);
+        finish_upload_batch(old_generation, false);
+        let snapshot = upload_progress().expect("new batch remains tracked");
+        assert!(snapshot.active);
+        assert_eq!(snapshot.files[0].state, UploadFileState::Pending);
+        assert_eq!(snapshot.files[0].done_chunks, 0);
+        reset_upload_registry();
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(next_path);
+    }
+
+    #[test]
+    fn upload_callbacks_require_current_generation() {
+        let _guard = UPLOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = temp_file("reg_old_gen.bin", 10);
+        let second = temp_file("reg_new_gen.bin", 10);
+        let old_batch = begin_upload_batch(&[first.clone()]);
+        let new_batch = begin_upload_batch(&[second.clone()]);
+        assert_ne!(old_batch.generation, new_batch.generation);
+        report_upload_chunk(old_batch.generation, 0, progress(1, 2));
+        finish_upload_file(old_batch.generation, 0, UploadFileState::Failed);
+        finish_upload_batch(old_batch.generation, false);
+        let snapshot = upload_progress().expect("new batch still active");
+        assert!(snapshot.active);
+        assert_eq!(snapshot.files[0].state, UploadFileState::Pending);
+        assert_eq!(snapshot.files[0].done_chunks, 0);
+
+        report_upload_chunk(new_batch.generation, 0, progress(1, 2));
+        let snapshot = upload_progress().expect("fresh generation applies");
+        assert_eq!(snapshot.files[0].state, UploadFileState::Uploading);
+        assert_eq!(snapshot.files[0].done_chunks, 1);
+        finish_upload_file(new_batch.generation, 0, UploadFileState::Sent);
+        let snapshot = upload_progress().expect("fresh finish applies");
+        assert_eq!(snapshot.files[0].state, UploadFileState::Sent);
+        assert_eq!(snapshot.files[0].done_chunks, 2);
+        reset_upload_registry();
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
     }
 }
