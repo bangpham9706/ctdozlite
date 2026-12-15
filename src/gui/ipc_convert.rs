@@ -211,6 +211,7 @@ impl WireEvent {
                 }
             }
             GuiEvent::StatusUpdate(text) => WireEvent::StatusUpdate(text.clone()),
+            GuiEvent::Toast(text) => WireEvent::Toast(text.clone()),
             GuiEvent::RefreshFinished {
                 threads,
                 messages,
@@ -307,6 +308,8 @@ impl WireEvent {
             | GuiEvent::SocialTimelineLoaded(_)
             | GuiEvent::PinnedSnapshotSynced { .. }
             | GuiEvent::ThreadFlagReconciled { .. }
+            | GuiEvent::ThreadFlagDropped { .. }
+            | GuiEvent::MediaPageLoaded { .. }
             | GuiEvent::MuteEventsReceived { .. }
             | GuiEvent::ArchivedChatStatusSynced { .. }
             | GuiEvent::ArchivedChatStatusUpdated { .. }
@@ -670,6 +673,7 @@ impl WireEvent {
                 GuiEvent::MessageSearchResults { generation, hits }
             }
             WireEvent::StatusUpdate(text) => GuiEvent::StatusUpdate(text),
+            WireEvent::Toast(text) => GuiEvent::Toast(text),
             WireEvent::RefreshFinished {
                 threads,
                 messages,
@@ -834,6 +838,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RejectFriend { .. }
         | WorkerCmd::UndoFriend { .. }
         | WorkerCmd::PersistThreads { .. }
+        | WorkerCmd::LoadMediaPage { .. }
         | WorkerCmd::CheckForUpdates { .. }
         | WorkerCmd::DownloadAndApplyUpdate { .. }
         | WorkerCmd::ForgetLockAndSignOutAll

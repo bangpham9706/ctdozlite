@@ -797,7 +797,7 @@ pub(crate) const REMOTE_UNSUPPORTED_MSG: &str =
     "⚠️ Không hỗ trợ thao tác này khi đang xem qua tiến trình nền.";
 
 /// Which thread flag a [`GuiEvent::ThreadFlagReconciled`] reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThreadFlagKind {
     Pin,
     MarkUnread,
@@ -811,6 +811,37 @@ pub enum ThreadFlagSnapshot {
     Pinned(Vec<String>),
     /// `/api/conv/getUnreadMark` manual unread marks.
     ManualUnread(Vec<crate::unread::ManualUnreadMark>),
+}
+
+/// Local state saved when a thread flag is applied optimistically.
+///
+/// A failed mutation restores exactly these values instead of guessing (`1`
+/// unread, pinned appended at the end), and a later mutation of the same flag
+/// supersedes the entry so its stale reconcile cannot clobber newer state.
+#[derive(Clone, Debug)]
+enum ThreadFlagPrev {
+    Pin {
+        pinned: bool,
+        list_index: Option<usize>,
+        thread_pinned: Option<bool>,
+    },
+    MarkUnread {
+        unread: Option<usize>,
+        reaction_unread: Option<usize>,
+        marked_unread: Option<bool>,
+    },
+    Hide {
+        hidden: bool,
+    },
+}
+
+/// Monotonic sequence for optimistic thread-flag mutations. The pending map
+/// keeps only the newest sequence per flag, so a global counter gives the same
+/// per-flag ordering as a counter per flag (mirrors `op_seq`/`MUTE_SYNC_EPOCH`).
+static THREAD_FLAG_OP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_thread_flag_op_seq() -> u64 {
+    THREAD_FLAG_OP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
 pub enum GuiEvent {
@@ -1101,6 +1132,8 @@ pub enum GuiEvent {
         reason: String,
     },
     StatusUpdate(String),
+    /// Visible toast notice; rendered via the toast overlay (`show_toast`).
+    Toast(String),
     RefreshFinished {
         threads: usize,
         messages: usize,
@@ -1159,6 +1192,26 @@ pub enum GuiEvent {
         ok: bool,
         error: Option<String>,
         snapshot: Option<ThreadFlagSnapshot>,
+        /// Sequence assigned when the mutation was dispatched; a reconcile for
+        /// an older sequence is ignored so concurrent toggles cannot reorder.
+        op_seq: u64,
+    },
+    /// A flag mutation was dropped locally (remote mode has no wire mapping):
+    /// roll the optimistic pin/hide/unread state back without a server round.
+    ThreadFlagDropped {
+        kind: ThreadFlagKind,
+        thread_id: String,
+        desired: bool,
+        op_seq: u64,
+        message: String,
+    },
+    /// One page of stored media rows from the worker; `request_id` routes it
+    /// back to the media drawer state that asked for it.
+    MediaPageLoaded {
+        request_id: u64,
+        rows: Vec<crate::store::StoredMessage>,
+        has_more: bool,
+        error: Option<String>,
     },
     MuteEventsReceived {
         account: String,
@@ -2858,6 +2911,12 @@ pub struct ZaloGuiApp {
     pending_attachments: Vec<attachments::PendingAttachment>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
+    /// Latest optimistic pin/mark-unread/hide op per flag: sequence, the exact
+    /// pre-mutation state to restore when the mutation fails, and whether the
+    /// success toast is suppressed because a bulk summary toast covers this op.
+    thread_flag_pending: HashMap<(ThreadFlagKind, String), (u64, ThreadFlagPrev, bool)>,
+    /// In-flight media-drawer page requests: `request_id` → drawer temp-state id.
+    media_page_requests: HashMap<u64, egui::Id>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
     notified_msg_ids: HashSet<String>,
     /// `(uin, banner progress)`: persisted so replayed reactions do not re-banner.
@@ -3509,6 +3568,8 @@ impl ZaloGuiApp {
             pending_attachments: Vec::new(),
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
+            thread_flag_pending: HashMap::new(),
+            media_page_requests: HashMap::new(),
             notified_msg_ids: HashSet::new(),
             reaction_banner_mark: (String::new(), Default::default()),
             link_metadata_cache: HashMap::new(),
@@ -5236,18 +5297,20 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn apply_hide_thread(&mut self, tid: String, is_group: bool, hide: bool) {
+        let prev_hidden = self.is_thread_hidden(
+            &tid,
+            self.threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.presentation.hidden)
+                .unwrap_or(false),
+        );
         if hide {
             self.settings.hidden_threads.insert(tid.clone());
             self.unlocked_hidden_threads.remove(&tid);
-            if self.settings.has_hidden_chat_pin() {
-                self.show_toast("🙈 Đã ẩn trò chuyện (nhập mã PIN vào ô Tìm kiếm để mở lại)");
-            } else {
-                self.show_toast("🙈 Đã ẩn trò chuyện (gõ tên vào ô Tìm kiếm để mở lại)");
-            }
         } else {
             self.settings.hidden_threads.remove(&tid);
             self.unlocked_hidden_threads.remove(&tid);
-            self.show_toast("Đã bỏ ẩn trò chuyện");
         }
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
             th.presentation.hidden = hide;
@@ -5268,19 +5331,30 @@ impl ZaloGuiApp {
         self.thread_list_cache = None;
         self.settings.save();
         self.persist_threads_async();
+        let op_seq = self.begin_thread_flag_op(
+            ThreadFlagKind::Hide,
+            &tid,
+            ThreadFlagPrev::Hide {
+                hidden: prev_hidden,
+            },
+        );
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::HideThread {
                 thread_id: tid,
                 is_group,
                 hide,
+                op_seq,
             });
         }
     }
 
-    /// Reconcile one pin/mark-unread/hide mutation outcome: re-assert the
-    /// server-confirmed state on success, or revert the optimistic update with
-    /// a Vietnamese toast naming the failed action. A snapshot carried by the
-    /// same event is applied afterwards, so server truth wins over both.
+    /// Reconcile one pin/mark-unread/hide mutation outcome: confirm the newest
+    /// optimistic update, or restore its exact previous state with a Vietnamese
+    /// toast naming the failed action. A snapshot carried by the same event is
+    /// applied afterwards, so server truth wins over both. Returns whether the
+    /// event was the newest op for this flag (stale events change nothing). Bulk
+    /// ops registered with suppression skip only the success toast (their caller
+    /// already showed a summary); failure toasts are always shown.
     fn reconcile_thread_flag(
         &mut self,
         ctx: &egui::Context,
@@ -5289,12 +5363,36 @@ impl ZaloGuiApp {
         desired: bool,
         ok: bool,
         error: Option<&str>,
-    ) {
+        op_seq: u64,
+    ) -> bool {
+        let Some((prev, suppress_ok_toast)) =
+            self.take_thread_flag_op(kind, tid, op_seq)
+        else {
+            return false;
+        };
         if ok {
             if kind == ThreadFlagKind::Hide {
                 self.apply_hidden_flag_state(tid, desired);
             }
-            return;
+            if suppress_ok_toast {
+                return true;
+            }
+            let done = match (kind, desired) {
+                (ThreadFlagKind::Pin, true) => "📌 Đã ghim hội thoại",
+                (ThreadFlagKind::Pin, false) => "Đã bỏ ghim hội thoại",
+                (ThreadFlagKind::MarkUnread, true) => "Đã đánh dấu chưa đọc",
+                (ThreadFlagKind::MarkUnread, false) => "Đã đánh dấu đã đọc",
+                (ThreadFlagKind::Hide, true) => {
+                    if self.settings.has_hidden_chat_pin() {
+                        "🙈 Đã ẩn trò chuyện (nhập mã PIN vào ô Tìm kiếm để mở lại)"
+                    } else {
+                        "🙈 Đã ẩn trò chuyện (gõ tên vào ô Tìm kiếm để mở lại)"
+                    }
+                }
+                (ThreadFlagKind::Hide, false) => "Đã bỏ ẩn trò chuyện",
+            };
+            self.show_toast(done);
+            return true;
         }
         let action = match (kind, desired) {
             (ThreadFlagKind::Pin, true) => "Ghim hội thoại",
@@ -5306,28 +5404,64 @@ impl ZaloGuiApp {
         };
         let detail = error.map(|e| format!(": {e}")).unwrap_or_default();
         self.show_toast(format!("❌ {action} thất bại{detail}"));
-        match kind {
-            ThreadFlagKind::Pin => {
-                if desired {
+        match prev {
+            ThreadFlagPrev::Pin {
+                pinned,
+                list_index,
+                thread_pinned,
+            } => {
+                if pinned {
+                    if let Some(cur) = self.settings.pinned_threads.iter().position(|x| x == tid) {
+                        if let Some(idx) = list_index {
+                            if cur != idx {
+                                let id = self.settings.pinned_threads.remove(cur);
+                                let at = idx.min(self.settings.pinned_threads.len());
+                                self.settings.pinned_threads.insert(at, id);
+                            }
+                        }
+                    } else {
+                        let at = list_index
+                            .unwrap_or(self.settings.pinned_threads.len())
+                            .min(self.settings.pinned_threads.len());
+                        self.settings.pinned_threads.insert(at, tid.to_string());
+                    }
+                } else {
                     self.settings.pinned_threads.retain(|x| x != tid);
-                } else if !self.settings.pinned_threads.iter().any(|x| x == tid) {
-                    self.settings.pinned_threads.push(tid.to_string());
                 }
-                if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
-                    th.presentation.pinned = !desired;
+                if let Some(tp) = thread_pinned {
+                    if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+                        th.presentation.pinned = tp;
+                    }
                 }
                 self.thread_list_cache = None;
                 self.settings.save();
                 self.persist_threads_async();
             }
-            ThreadFlagKind::MarkUnread => {
-                if desired {
-                    self.unread_counts.remove(tid);
-                } else {
-                    self.unread_counts.insert(tid.to_string(), 1);
+            ThreadFlagPrev::MarkUnread {
+                unread,
+                reaction_unread,
+                marked_unread,
+            } => {
+                match unread {
+                    Some(v) => {
+                        self.unread_counts.insert(tid.to_string(), v);
+                    }
+                    None => {
+                        self.unread_counts.remove(tid);
+                    }
                 }
-                if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
-                    th.unread.marked_unread = !desired;
+                match reaction_unread {
+                    Some(v) => {
+                        self.reaction_unread_counts.insert(tid.to_string(), v);
+                    }
+                    None => {
+                        self.reaction_unread_counts.remove(tid);
+                    }
+                }
+                if let Some(mu) = marked_unread {
+                    if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+                        th.unread.marked_unread = mu;
+                    }
                 }
                 self.persist_threads_async();
                 let total_unread: usize = self.unread_counts.values().sum();
@@ -5338,7 +5472,68 @@ impl ZaloGuiApp {
                 };
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
-            ThreadFlagKind::Hide => self.apply_hidden_flag_state(tid, !desired),
+            ThreadFlagPrev::Hide { hidden } => self.apply_hidden_flag_state(tid, hidden),
+        }
+        true
+    }
+
+    /// Assign the sequence of one optimistic flag change and stash the exact
+    /// state it replaces. A newer op for the same flag supersedes the entry.
+    fn begin_thread_flag_op(
+        &mut self,
+        kind: ThreadFlagKind,
+        tid: &str,
+        prev: ThreadFlagPrev,
+    ) -> u64 {
+        self.begin_thread_flag_op_inner(kind, tid, prev, false)
+    }
+
+    /// Like [`Self::begin_thread_flag_op`], but the caller shows one bulk
+    /// summary toast for the whole batch (ResetAll), so the per-thread success
+    /// toast is suppressed; failure toasts still fire per thread.
+    fn begin_thread_flag_op_bulk(
+        &mut self,
+        kind: ThreadFlagKind,
+        tid: &str,
+        prev: ThreadFlagPrev,
+    ) -> u64 {
+        self.begin_thread_flag_op_inner(kind, tid, prev, true)
+    }
+
+    /// Stash one optimistic op with its success-toast suppression flag.
+    fn begin_thread_flag_op_inner(
+        &mut self,
+        kind: ThreadFlagKind,
+        tid: &str,
+        prev: ThreadFlagPrev,
+        suppress_ok_toast: bool,
+    ) -> u64 {
+        let seq = next_thread_flag_op_seq();
+        self.thread_flag_pending
+            .insert((kind, tid.to_string()), (seq, prev, suppress_ok_toast));
+        seq
+    }
+
+    /// Remove and return the stashed state (and its suppression flag) only when
+    /// `op_seq` is still the newest op for the flag; stale or unknown events
+    /// return `None`.
+    fn take_thread_flag_op(
+        &mut self,
+        kind: ThreadFlagKind,
+        tid: &str,
+        op_seq: u64,
+    ) -> Option<(ThreadFlagPrev, bool)> {
+        let key = (kind, tid.to_string());
+        let is_newest = matches!(
+            self.thread_flag_pending.get(&key),
+            Some((seq, ..)) if *seq == op_seq
+        );
+        if is_newest {
+            self.thread_flag_pending
+                .remove(&key)
+                .map(|(_, prev, suppress_ok_toast)| (prev, suppress_ok_toast))
+        } else {
+            None
         }
     }
 
@@ -5513,6 +5708,8 @@ impl ZaloGuiApp {
         self.search_debounce_query.clear();
         self.search_dispatched_at = None;
         self.search_db_hits.clear();
+        self.media_page_requests.clear();
+        self.thread_flag_pending.clear();
     }
 
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
@@ -6021,6 +6218,7 @@ impl ZaloGuiApp {
                     ok,
                     error,
                     snapshot,
+                    op_seq,
                 } => {
                     if !event_matches_active
                         || self.user_uin != account
@@ -6038,6 +6236,7 @@ impl ZaloGuiApp {
                         ok,
                         error,
                         snapshot,
+                        op_seq,
                     }
                 }
                 GuiEvent::MuteEventsReceived {
@@ -8214,6 +8413,9 @@ impl ZaloGuiApp {
                 GuiEvent::StatusUpdate(msg) => {
                     self.status_msg = msg;
                 }
+                GuiEvent::Toast(msg) => {
+                    self.show_toast(msg);
+                }
                 GuiEvent::ScriptToast { thread_id, message } => {
                     if thread_id.is_empty() {
                         self.refresh_saved_credentials_cache();
@@ -8579,24 +8781,73 @@ impl ZaloGuiApp {
                     ok,
                     error,
                     snapshot,
+                    op_seq,
                     ..
                 } => {
-                    self.reconcile_thread_flag(
+                    let is_latest = self.reconcile_thread_flag(
                         ctx,
                         kind,
                         &thread_id,
                         desired,
                         ok,
                         error.as_deref(),
+                        op_seq,
                     );
-                    if let Some(snapshot) = snapshot {
-                        match snapshot {
-                            ThreadFlagSnapshot::Pinned(ids) => self.apply_pinned_snapshot(&ids),
-                            ThreadFlagSnapshot::ManualUnread(marks) => {
-                                crate::unread::merge_manual_unread_marks(&mut self.threads, &marks);
-                                self.persist_threads_async();
+                    if is_latest {
+                        if let Some(snapshot) = snapshot {
+                            match snapshot {
+                                ThreadFlagSnapshot::Pinned(ids) => {
+                                    self.apply_pinned_snapshot(&ids)
+                                }
+                                ThreadFlagSnapshot::ManualUnread(marks) => {
+                                    crate::unread::merge_manual_unread_marks(
+                                        &mut self.threads,
+                                        &marks,
+                                    );
+                                    self.persist_threads_async();
+                                }
                             }
                         }
+                    }
+                }
+                GuiEvent::ThreadFlagDropped {
+                    kind,
+                    thread_id,
+                    desired,
+                    op_seq,
+                    message,
+                } => {
+                    self.reconcile_thread_flag(
+                        ctx,
+                        kind,
+                        &thread_id,
+                        desired,
+                        false,
+                        Some(&message),
+                        op_seq,
+                    );
+                }
+                GuiEvent::MediaPageLoaded {
+                    request_id,
+                    rows,
+                    has_more,
+                    error,
+                } => {
+                    if let Some(state_id) = self.media_page_requests.remove(&request_id) {
+                        let mut state: (Vec<crate::store::StoredMessage>, bool) = ctx
+                            .data(|d| d.get_temp(state_id))
+                            .unwrap_or((Vec::new(), true));
+                        if let Some(err) = error {
+                            self.show_toast(format!("Không tải thêm được lịch sử: {err}"));
+                        } else {
+                            for row in rows {
+                                if !state.0.iter().any(|r| r.msg_id == row.msg_id) {
+                                    state.0.push(row);
+                                }
+                            }
+                            state.1 = has_more;
+                        }
+                        ctx.data_mut(|d| d.insert_temp(state_id, state));
                     }
                 }
                 GuiEvent::MuteEventsReceived { events, .. } => {
@@ -8836,16 +9087,17 @@ impl ZaloGuiApp {
                     error,
                 } => {
                     if let Some(err) = error {
-                        // The server refused the board call: roll the optimistic flip back.
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                             if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
                                 m.is_pinned = !pin;
-                                if !pin {
-                                    m.board_topic_id.clear();
-                                }
                             }
                         }
-                        let msg = format!("⚠️ Không ghim được tin nhắn: {err}");
+                        self.persist_threads_async();
+                        let msg = if pin {
+                            format!("⚠️ Không ghim được tin nhắn: {err}")
+                        } else {
+                            format!("⚠️ Không bỏ ghim được tin nhắn: {err}")
+                        };
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
                     } else if !topic_id.is_empty() {

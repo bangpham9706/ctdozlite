@@ -3133,25 +3133,39 @@ impl ZaloGuiApp {
                 if let Some(act) = pending_ctx_action {
                     match act {
                         ThreadCtxAction::TogglePin(tid, is_group, pin) => {
+                            let prev = ThreadFlagPrev::Pin {
+                                pinned: self.settings.pinned_threads.iter().any(|x| x == &tid),
+                                list_index: self
+                                    .settings
+                                    .pinned_threads
+                                    .iter()
+                                    .position(|x| x == &tid),
+                                thread_pinned: self
+                                    .threads
+                                    .iter()
+                                    .find(|t| t.id == tid)
+                                    .map(|t| t.presentation.pinned),
+                            };
                             if pin {
                                 if !self.settings.pinned_threads.contains(&tid) {
                                     self.settings.pinned_threads.push(tid.clone());
                                 }
-                                self.show_toast("📌 Đã ghim hội thoại");
                             } else {
                                 self.settings.pinned_threads.retain(|x| x != &tid);
-                                self.show_toast("Đã bỏ ghim hội thoại");
                             }
                             if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
                                 th.presentation.pinned = pin;
                             }
                             self.settings.save();
                             self.persist_threads_async();
+                            let op_seq =
+                                self.begin_thread_flag_op(ThreadFlagKind::Pin, &tid, prev);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::PinThread {
                                     thread_id: tid,
                                     is_group,
                                     pin,
+                                    op_seq,
                                 });
                             }
                         }
@@ -3210,9 +3224,17 @@ impl ZaloGuiApp {
                             self.settings.save();
                         }
                         ThreadCtxAction::ToggleUnread(tid, is_group, unread) => {
+                            let prev = ThreadFlagPrev::MarkUnread {
+                                unread: self.unread_counts.get(&tid).copied(),
+                                reaction_unread: self.reaction_unread_counts.get(&tid).copied(),
+                                marked_unread: self
+                                    .threads
+                                    .iter()
+                                    .find(|t| t.id == tid)
+                                    .map(|t| t.unread.marked_unread),
+                            };
                             if unread {
                                 self.unread_counts.insert(tid.clone(), 1);
-                                self.show_toast("Đã đánh dấu chưa đọc");
                             } else {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
@@ -3227,11 +3249,17 @@ impl ZaloGuiApp {
                                 "ctdozlite".to_string()
                             };
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            let op_seq = self.begin_thread_flag_op(
+                                ThreadFlagKind::MarkUnread,
+                                &tid,
+                                prev,
+                            );
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MarkThreadUnread {
                                     thread_id: tid,
                                     is_group,
                                     unread,
+                                    op_seq,
                                 });
                             }
                         }
@@ -3454,40 +3482,50 @@ impl ZaloGuiApp {
 
         if show_info_drawer {
             if let Some((ref d_id, ref d_name, ref d_ava, d_is_group, d_msg_count, ref d_vanish)) = thread_meta {
-                let shared_photos: Vec<(String, String, String, String)> = self
+                let shared_photos: Vec<((String, String, String, String), i64, String)> = self
                     .threads
                     .get(self.selected_thread_index)
                     .map(|t| {
                         t.messages
                             .iter()
                             .rev()
-                            .filter_map(media_photo_item)
+                            .filter_map(|m| {
+                                media_photo_item(m).map(|item| (item, m.ts, m.id.clone()))
+                            })
                             .take(40)
                             .collect()
                     })
                     .unwrap_or_default();
 
-                let shared_files: Vec<(String, String, String, &'static str, Color32, String, String)> = self
+                let shared_files: Vec<(
+                    (String, String, String, &'static str, Color32, String, String),
+                    i64,
+                    String,
+                )> = self
                     .threads
                     .get(self.selected_thread_index)
                     .map(|t| {
                         t.messages
                             .iter()
                             .rev()
-                            .filter_map(media_file_item)
+                            .filter_map(|m| {
+                                media_file_item(m).map(|item| (item, m.ts, m.id.clone()))
+                            })
                             .take(30)
                             .collect()
                     })
                     .unwrap_or_default();
 
-                let shared_links: Vec<(String, String, String, String)> = self
+                let shared_links: Vec<((String, String, String, String), i64, String)> = self
                     .threads
                     .get(self.selected_thread_index)
                     .map(|t| {
                         t.messages
                             .iter()
                             .rev()
-                            .filter_map(media_link_item)
+                            .filter_map(|m| {
+                                media_link_item(m).map(|item| (item, m.ts, m.id.clone()))
+                            })
                             .take(30)
                             .collect()
                     })
@@ -3946,8 +3984,34 @@ impl ZaloGuiApp {
                                         .clicked()
                                         {
                                             let new_pin = !is_pinned;
+                                            let prev = ThreadFlagPrev::Pin {
+                                                pinned: self
+                                                    .settings
+                                                    .pinned_threads
+                                                    .iter()
+                                                    .any(|x| x == d_id),
+                                                list_index: self
+                                                    .settings
+                                                    .pinned_threads
+                                                    .iter()
+                                                    .position(|x| x == d_id),
+                                                thread_pinned: self
+                                                    .threads
+                                                    .iter()
+                                                    .find(|t| &t.id == d_id)
+                                                    .map(|t| t.presentation.pinned),
+                                            };
                                             if new_pin {
-                                                self.settings.pinned_threads.push(d_id.clone());
+                                                if !self
+                                                    .settings
+                                                    .pinned_threads
+                                                    .iter()
+                                                    .any(|x| x == d_id)
+                                                {
+                                                    self.settings
+                                                        .pinned_threads
+                                                        .push(d_id.clone());
+                                                }
                                             } else {
                                                 self.settings.pinned_threads.retain(|x| x != d_id);
                                             }
@@ -3958,16 +4022,17 @@ impl ZaloGuiApp {
                                             }
                                             self.settings.save();
                                             self.persist_threads_async();
-                                            self.show_toast(if new_pin {
-                                                "📌 Đã ghim hội thoại"
-                                            } else {
-                                                "Đã bỏ ghim hội thoại"
-                                            });
+                                            let op_seq = self.begin_thread_flag_op(
+                                                ThreadFlagKind::Pin,
+                                                d_id,
+                                                prev,
+                                            );
                                             if let Some(tx) = WORKER_TX.get() {
                                                 let _ = tx.send(WorkerCmd::PinThread {
                                                     thread_id: d_id.clone(),
                                                     is_group: d_is_group,
                                                     pin: new_pin,
+                                                    op_seq,
                                                 });
                                             }
                                         }
@@ -3976,7 +4041,7 @@ impl ZaloGuiApp {
                                             if draw_circle_action(
                                                 ui,
                                                 lucide::USERS,
-                                                "Thêm",
+                                                "Danh sách",
                                                 "thành viên",
                                                 false,
                                             )
@@ -5249,18 +5314,6 @@ impl ZaloGuiApp {
                                 }
                             }
 
-                        let media_ram_ids: std::collections::HashSet<String> = self
-                            .threads
-                            .get(self.selected_thread_index)
-                            .map(|t| t.messages.iter().map(|m| m.id.clone()).collect())
-                            .unwrap_or_default();
-                        let media_oldest_ts = self
-                            .threads
-                            .get(self.selected_thread_index)
-                            .and_then(|t| t.messages.first())
-                            .map(|m| m.ts)
-                            .unwrap_or(0);
-
                         {
                             let sec_media_id = Id::new(("drw_sec_media", d_id.as_str()));
                             let mut sec_media_open: bool =
@@ -5273,8 +5326,8 @@ impl ZaloGuiApp {
                                 .ctx()
                                 .data(|d| d.get_temp(media_db_id))
                                 .unwrap_or_default();
-                            let shared_photos =
-                                merge_media_items(shared_photos, &media_ram_ids, &media_db, media_photo_item);
+                            let (shared_photos, oldest_photo, stored_appended_photo) =
+                                merge_media_items(shared_photos, &media_db, media_photo_item);
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -5315,7 +5368,11 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_media { usize::MAX } else { 8 };
+                                            let limit = if show_all_media {
+                                                MEDIA_RAM_EXPANDED_CAP + stored_appended_photo
+                                            } else {
+                                                8
+                                            };
                                             let gap = 6.0_f32;
                                             let grid_w = (ui.available_width() - 4.0).max(160.0);
                                             let cell_sz =
@@ -5450,18 +5507,24 @@ impl ZaloGuiApp {
                                             }
                                         }
                                         ui.add_space(4.0);
-                                        let _ = media_history_page(
+                                        if let Some((request_id, cursor)) = media_history_page(
                                             ui,
                                             media_db_id,
-                                            MediaHistoryTarget {
-                                                uin: &self.user_uin,
-                                                thread_id: d_id,
-                                                kind: MediaTabKind::Photo,
-                                                oldest_ram_ts: media_oldest_ts,
-                                            },
+                                            oldest_photo,
                                             pal,
                                             drawer_w,
-                                        );
+                                        ) {
+                                            self.media_page_requests.insert(request_id, media_db_id);
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::LoadMediaPage {
+                                                    request_id,
+                                                    thread_id: d_id.clone(),
+                                                    has: MediaTabKind::Photo.search_has(),
+                                                    before: cursor,
+                                                    limit: MEDIA_PAGE_SIZE,
+                                                });
+                                            }
+                                        }
                                     }
                                 });
 
@@ -5482,12 +5545,8 @@ impl ZaloGuiApp {
                                 .ctx()
                                 .data(|d| d.get_temp(media_db_id))
                                 .unwrap_or_default();
-                            let shared_files = merge_media_items(
-                                shared_files,
-                                &media_ram_ids,
-                                &media_db,
-                                media_file_item,
-                            );
+                            let (shared_files, oldest_file, stored_appended_file) =
+                                merge_media_items(shared_files, &media_db, media_file_item);
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -5528,7 +5587,11 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_files { usize::MAX } else { 3 };
+                                            let limit = if show_all_files {
+                                                MEDIA_RAM_EXPANDED_CAP + stored_appended_file
+                                            } else {
+                                                3
+                                            };
                                             for (_fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
                                                 shared_files.iter().take(limit)
                                             {
@@ -5663,18 +5726,24 @@ impl ZaloGuiApp {
                                             }
                                         }
                                         ui.add_space(4.0);
-                                        let _ = media_history_page(
+                                        if let Some((request_id, cursor)) = media_history_page(
                                             ui,
                                             media_db_id,
-                                            MediaHistoryTarget {
-                                                uin: &self.user_uin,
-                                                thread_id: d_id,
-                                                kind: MediaTabKind::File,
-                                                oldest_ram_ts: media_oldest_ts,
-                                            },
+                                            oldest_file,
                                             pal,
                                             drawer_w,
-                                        );
+                                        ) {
+                                            self.media_page_requests.insert(request_id, media_db_id);
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::LoadMediaPage {
+                                                    request_id,
+                                                    thread_id: d_id.clone(),
+                                                    has: MediaTabKind::File.search_has(),
+                                                    before: cursor,
+                                                    limit: MEDIA_PAGE_SIZE,
+                                                });
+                                            }
+                                        }
                                     }
                                 });
 
@@ -5695,12 +5764,8 @@ impl ZaloGuiApp {
                                 .ctx()
                                 .data(|d| d.get_temp(media_db_id))
                                 .unwrap_or_default();
-                            let shared_links = merge_media_items(
-                                shared_links,
-                                &media_ram_ids,
-                                &media_db,
-                                media_link_item,
-                            );
+                            let (shared_links, oldest_link, stored_appended_link) =
+                                merge_media_items(shared_links, &media_db, media_link_item);
 
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(16.0, 12.0))
@@ -5741,7 +5806,11 @@ impl ZaloGuiApp {
                                                     .color(pal.text_muted),
                                             );
                                         } else {
-                                            let limit = if show_all_links { usize::MAX } else { 3 };
+                                            let limit = if show_all_links {
+                                                MEDIA_RAM_EXPANDED_CAP + stored_appended_link
+                                            } else {
+                                                3
+                                            };
                                             for (ltitle, lurl, ldomain, ltime) in
                                                 shared_links.iter().take(limit)
                                             {
@@ -5852,18 +5921,24 @@ impl ZaloGuiApp {
                                             }
                                         }
                                         ui.add_space(4.0);
-                                        let _ = media_history_page(
+                                        if let Some((request_id, cursor)) = media_history_page(
                                             ui,
                                             media_db_id,
-                                            MediaHistoryTarget {
-                                                uin: &self.user_uin,
-                                                thread_id: d_id,
-                                                kind: MediaTabKind::Link,
-                                                oldest_ram_ts: media_oldest_ts,
-                                            },
+                                            oldest_link,
                                             pal,
                                             drawer_w,
-                                        );
+                                        ) {
+                                            self.media_page_requests.insert(request_id, media_db_id);
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::LoadMediaPage {
+                                                    request_id,
+                                                    thread_id: d_id.clone(),
+                                                    has: MediaTabKind::Link.search_has(),
+                                                    before: cursor,
+                                                    limit: MEDIA_PAGE_SIZE,
+                                                });
+                                            }
+                                        }
                                     }
                                 });
 
@@ -11596,8 +11671,28 @@ enum MediaTabKind {
     Link,
 }
 
+impl MediaTabKind {
+    /// Store `has:` operator served by this tab.
+    const fn search_has(self) -> crate::store::SearchHas {
+        match self {
+            Self::Photo => crate::store::SearchHas::Image,
+            Self::File => crate::store::SearchHas::File,
+            Self::Link => crate::store::SearchHas::Link,
+        }
+    }
+}
+
 /// How many stored rows one "Tải thêm" page reads.
 const MEDIA_PAGE_SIZE: usize = 24;
+
+/// Upper bound of the RAM-built portion of one media tab (and of the expanded
+/// render before stored pages are added); stored pages the user explicitly
+/// loaded through the SQLite pager below the list are appended untruncated.
+const MEDIA_RAM_EXPANDED_CAP: usize = 240;
+
+/// Request ids of asynchronous media pages, so a late
+/// `GuiEvent::MediaPageLoaded` can be routed to the drawer state that asked.
+static MEDIA_PAGE_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Rebuild the media fields of a message from one stored row.
 ///
@@ -11629,40 +11724,6 @@ fn chat_message_from_stored(sm: crate::store::StoredMessage) -> ChatMessage {
 
 /// Read one page of media-bearing messages for `thread_id` from SQLite.
 ///
-/// Reuses the existing advanced-search read path (`in:` + `has:` + `before:` cursor +
-/// LIMIT), so no schema, migration or new query is needed. `before_ms == 0` starts at
-/// the newest row; the caller passes the last loaded timestamp to continue.
-fn load_media_page(
-    uin: &str,
-    thread_id: &str,
-    kind: MediaTabKind,
-    before_ms: i64,
-    limit: usize,
-) -> Vec<crate::store::StoredMessage> {
-    use crate::store::{MessageStore, SearchHas, SearchQuery};
-    let db = crate::store::db_path_for_account(uin);
-    if !std::path::Path::new(&db).exists() {
-        return Vec::new();
-    }
-    let Ok(store) = MessageStore::open_no_migrate(&db) else {
-        return Vec::new();
-    };
-    let has = match kind {
-        MediaTabKind::Photo => SearchHas::Image,
-        MediaTabKind::File => SearchHas::File,
-        MediaTabKind::Link => SearchHas::Link,
-    };
-    let query = SearchQuery {
-        in_thread: Some(thread_id.to_string()),
-        has: vec![has],
-        before_ms: (before_ms > 0).then_some(before_ms),
-        ..Default::default()
-    };
-    store
-        .search_messages_advanced(&query, limit)
-        .unwrap_or_default()
-}
-
 /// One Ảnh/Video grid cell: `(texture key, thumb url, full url, title)`.
 fn media_photo_item(m: &ChatMessage) -> Option<(String, String, String, String)> {
     let is_photo = is_zalo_photo_message(m)
@@ -11794,48 +11855,62 @@ fn media_link_item(m: &ChatMessage) -> Option<(String, String, String, String)> 
     Some((title, raw_url.to_string(), domain, m.time.clone()))
 }
 
-/// Merge stored media messages into a RAM-built list, newest first and deduped by id.
+/// Merge stored media messages into a RAM-built list, newest first and deduped by
+/// id. RAM entries carry their source message `(ts, id)` so the returned cursor is
+/// the oldest item of the pre-truncate merge in `(ts DESC, msg_id DESC)` order,
+/// never a guess from the thread's oldest message. Only the RAM portion is capped
+/// at [`MEDIA_RAM_EXPANDED_CAP`]; stored pages are appended untruncated, so the
+/// cursor advances past the cap and the next page differs instead of refetching
+/// the same page forever. The returned stored-appended count lets the expanded
+/// render take `MEDIA_RAM_EXPANDED_CAP + stored_appended` rows.
 fn merge_media_items<T>(
-    ram: Vec<T>,
-    ram_ids: &std::collections::HashSet<String>,
+    ram: Vec<(T, i64, String)>,
     stored: &[crate::store::StoredMessage],
     extract: impl Fn(&ChatMessage) -> Option<T>,
-) -> Vec<T> {
-    let mut out = ram;
+) -> (Vec<T>, Option<(i64, String)>, usize) {
+    let ram_ids: std::collections::HashSet<String> =
+        ram.iter().map(|(_, _, id)| id.clone()).collect();
+    let mut oldest: Option<(i64, String)> =
+        ram.iter().map(|(_, ts, id)| (*ts, id.clone())).min();
+    let mut merged: Vec<(T, i64, String)> = ram;
+    merged.truncate(MEDIA_RAM_EXPANDED_CAP);
     let mut seen = std::collections::HashSet::new();
+    let mut stored_appended: usize = 0;
     for sm in stored {
         let msg = chat_message_from_stored(sm.clone());
         if ram_ids.contains(&msg.id) || !seen.insert(msg.id.clone()) {
             continue;
         }
         if let Some(item) = extract(&msg) {
-            out.push(item);
+            let key = (msg.ts, msg.id.clone());
+            if oldest.as_ref().is_none_or(|cur| key < *cur) {
+                oldest = Some(key);
+            }
+            merged.push((item, msg.ts, msg.id.clone()));
+            stored_appended += 1;
         }
     }
-    out
+    (
+        merged.into_iter().map(|(item, _, _)| item).collect(),
+        oldest,
+        stored_appended,
+    )
 }
 
-/// Conversation and tab context for one media-history page.
-struct MediaHistoryTarget<'a> {
-    uin: &'a str,
-    thread_id: &'a str,
-    kind: MediaTabKind,
-    oldest_ram_ts: i64,
-}
-
-/// Draw one media tab's "Tải thêm từ lịch sử" control and page SQLite on click.
+/// Draw one media tab's "Tải thêm từ lịch sử" control.
 ///
-/// Returns the stored rows loaded so far for this tab; the caller merges them with the
-/// RAM list. State lives in egui temp data keyed by `state_id`, so no new app field is
-/// needed and the page survives frames until the thread changes.
+/// The SQLite page itself runs in the worker (never on the UI thread), so a
+/// click only returns the `(request_id, cursor)` the caller dispatches as
+/// `WorkerCmd::LoadMediaPage`. Loaded rows live in egui temp data keyed by
+/// `state_id` and are filled in by `GuiEvent::MediaPageLoaded`.
 fn media_history_page(
     ui: &mut egui::Ui,
     state_id: Id,
-    target: MediaHistoryTarget<'_>,
+    oldest_displayed: Option<(i64, String)>,
     pal: &ThemePalette,
     drawer_w: f32,
-) -> Vec<crate::store::StoredMessage> {
-    let (items, has_more): (Vec<crate::store::StoredMessage>, bool) =
+) -> Option<(u64, Option<(i64, String)>)> {
+    let (_, has_more): (Vec<crate::store::StoredMessage>, bool) =
         ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or((Vec::new(), true));
     let btn = egui::Button::new(
         RichText::new(if has_more {
@@ -11861,20 +11936,11 @@ fn media_history_page(
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked();
     if clicked {
-        let cursor = items
-            .last()
-            .map(|sm| sm.ts)
-            .filter(|ts| *ts > 0)
-            .unwrap_or(target.oldest_ram_ts);
-        let mut next = load_media_page(target.uin, target.thread_id, target.kind, cursor, MEDIA_PAGE_SIZE);
-        let has_more = next.len() >= MEDIA_PAGE_SIZE;
-        let mut items = items;
-        items.append(&mut next);
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(state_id, (items.clone(), has_more)));
-        return items;
+        let request_id =
+            MEDIA_PAGE_REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        return Some((request_id, oldest_displayed));
     }
-    items
+    None
 }
 
 /// Render the collapsed "Tin nhắn từ người lạ" sidebar row matching Zalo PC/Web.
@@ -13046,5 +13112,99 @@ mod thread_list_sort_tests {
             vec![0, 2, 1],
             "keys are max(presentation, last message): 100, 30, 20"
         );
+    }
+}
+
+#[cfg(test)]
+mod media_merge_tests {
+    use super::*;
+
+    fn stored(id: &str, ts: i64) -> crate::store::StoredMessage {
+        crate::store::StoredMessage {
+            msg_id: id.to_string(),
+            thread_id: "t1".to_string(),
+            sender_id: String::new(),
+            sender_name: String::new(),
+            text: format!("[Hình ảnh] {id}"),
+            msg_type: "photo".to_string(),
+            ts,
+            is_outgoing: false,
+            raw_json: String::new(),
+        }
+    }
+
+    fn extract(m: &ChatMessage) -> Option<String> {
+        (!m.id.is_empty()).then(|| m.id.clone())
+    }
+
+    #[test]
+    fn merge_media_items_cursor_is_oldest_displayed_row() {
+        let ram = vec![("ram-new".to_string(), 300, "ram-new".to_string())];
+        let stored = vec![stored("s0", 200), stored("s1", 199), stored("s2", 198)];
+        let (items, oldest, stored_appended) = merge_media_items(ram, &stored, extract);
+        assert_eq!(items, vec!["ram-new", "s0", "s1", "s2"]);
+        assert_eq!(oldest, Some((198, "s2".to_string())));
+        assert_eq!(stored_appended, 3);
+    }
+
+    #[test]
+    fn merge_media_items_dedupes_against_displayed_ids_only() {
+        let ram = vec![("a".to_string(), 10, "a".to_string())];
+        let stored = vec![stored("a", 10), stored("b", 9), stored("b", 9)];
+        let (items, oldest, stored_appended) = merge_media_items(ram, &stored, extract);
+        assert_eq!(items, vec!["a", "b"]);
+        assert_eq!(oldest, Some((9, "b".to_string())));
+        assert_eq!(stored_appended, 1);
+    }
+
+    #[test]
+    fn merge_media_items_caps_only_the_ram_portion() {
+        let ram: Vec<_> = (0..(MEDIA_RAM_EXPANDED_CAP as i64 + 10))
+            .map(|i| (format!("r{i}"), 2000 - i, format!("r{i}")))
+            .collect();
+        let stored: Vec<_> = (0..10)
+            .map(|i| stored(&format!("s{i}"), 1000 - i))
+            .collect();
+        let (items, oldest, stored_appended) = merge_media_items(ram, &stored, extract);
+        assert_eq!(items.len(), MEDIA_RAM_EXPANDED_CAP + 10);
+        assert_eq!(items[MEDIA_RAM_EXPANDED_CAP - 1], "r239");
+        assert_eq!(items[MEDIA_RAM_EXPANDED_CAP], "s0");
+        assert_eq!(stored_appended, 10);
+        assert_eq!(oldest, Some((991, "s9".to_string())));
+    }
+
+    #[test]
+    fn merge_media_items_cursor_advances_past_cap_across_pages() {
+        let universe: Vec<_> = (0..300)
+            .map(|i| stored(&format!("s{i}"), 1000 - i))
+            .collect();
+        let mut fetched: Vec<crate::store::StoredMessage> = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        for page_no in 0..3 {
+            let page: Vec<_> = universe
+                .iter()
+                .filter(|row| {
+                    cursor.as_ref().is_none_or(|(ts, id)| (row.ts, &row.msg_id) < (*ts, id))
+                })
+                .take(120)
+                .cloned()
+                .collect();
+            assert!(!page.is_empty());
+            if page_no == 2 {
+                assert_eq!(page[0].msg_id, "s240");
+            }
+            fetched.extend(page);
+            let (items, oldest, stored_appended) =
+                merge_media_items(Vec::new(), &fetched, extract);
+            assert_eq!(items.len(), fetched.len());
+            assert_eq!(stored_appended, fetched.len());
+            assert_ne!(oldest, cursor);
+            cursor = oldest;
+            if fetched.len() == MEDIA_RAM_EXPANDED_CAP {
+                assert_eq!(cursor, Some((761, "s239".to_string())));
+            }
+        }
+        assert_eq!(fetched.len(), 300);
+        assert_eq!(cursor, Some((701, "s299".to_string())));
     }
 }

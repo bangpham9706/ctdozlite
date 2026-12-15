@@ -717,6 +717,15 @@ pub enum WorkerCmd {
         known_threads: Vec<(String, String, bool)>,
     },
     LoadLocalHistory(LocalHistoryRequest),
+    /// Read one page of stored media messages for the drawer off the UI
+    /// thread; answered by `GuiEvent::MediaPageLoaded`.
+    LoadMediaPage {
+        request_id: u64,
+        thread_id: String,
+        has: crate::store::SearchHas,
+        before: Option<(i64, String)>,
+        limit: usize,
+    },
     LoadGroupHistory {
         group_id: String,
         is_group: bool,
@@ -937,6 +946,8 @@ pub enum WorkerCmd {
         thread_id: String,
         is_group: bool,
         pin: bool,
+        /// GUI-assigned sequence of this optimistic toggle.
+        op_seq: u64,
     },
     /// Reload pinned board items for one conversation (server is the source of truth).
     RefreshBoardPins {
@@ -966,6 +977,8 @@ pub enum WorkerCmd {
         thread_id: String,
         is_group: bool,
         unread: bool,
+        /// GUI-assigned sequence of this optimistic toggle.
+        op_seq: u64,
     },
     MuteThread {
         thread_id: String,
@@ -977,6 +990,8 @@ pub enum WorkerCmd {
         thread_id: String,
         is_group: bool,
         hide: bool,
+        /// GUI-assigned sequence of this optimistic toggle.
+        op_seq: u64,
     },
     /// Toggle `archivedChatStatus` (`split_priority_inbox`) via `/api/setting/update`.
     SetSplitPriorityInbox {
@@ -1217,13 +1232,33 @@ pub(super) fn extract_msg_id(resp: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+/// First non-zero `error_code` in a response envelope or its wrapped payload
+/// (`data` object, JSON string, or `data.data`), mirroring the unread checks.
 pub(super) fn resp_error_code(resp: &serde_json::Value) -> Option<i64> {
-    resp.get("error_code")
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        })
-        .filter(|c| *c != 0)
+    fn code_of(value: &serde_json::Value) -> Option<i64> {
+        value
+            .get("error_code")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .filter(|c| *c != 0)
+    }
+    if let Some(code) = code_of(resp) {
+        return Some(code);
+    }
+    let data = resp.get("data")?;
+    if let Some(code) = code_of(data) {
+        return Some(code);
+    }
+    if let Some(text) = data.as_str() {
+        let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+        if let Some(code) = code_of(&parsed) {
+            return Some(code);
+        }
+        return parsed.get("data").and_then(code_of);
+    }
+    data.get("data").and_then(code_of)
 }
 
 static MUTE_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1371,7 +1406,9 @@ impl ThreadFlagOp {
 /// truth, mirroring the mute-thread flow: run the mutation, check the server
 /// `error_code`, refetch the flag's snapshot through its existing read path,
 /// then emit `GuiEvent::ThreadFlagReconciled` carrying both the outcome and the
-/// snapshot so the GUI can roll back an optimistic update and converge.
+/// snapshot so the GUI can roll back an optimistic update and converge. A
+/// confirmed write is re-asserted into the snapshot before it is sent, because
+/// the refetch may still miss it (eventual consistency).
 ///
 /// Hidden threads have no implemented read path yet: cmd 10048
 /// `/api/hiddenconvers/get-all` is documented in `docs/re-notes/02_chat_data.md`
@@ -1385,6 +1422,7 @@ async fn run_thread_flag_mutation(
     thread_id: String,
     is_group: bool,
     desired: bool,
+    op_seq: u64,
 ) {
     let action_uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let action_epoch = crate::account_manager::account_epoch();
@@ -1415,7 +1453,7 @@ async fn run_thread_flag_mutation(
             (false, Some(err.to_string()))
         }
     };
-    let snapshot = match op {
+    let mut snapshot = match op {
         ThreadFlagOp::Pin => match crate::chat::get_pinned(s).await {
             Ok(resp) => match crate::chat::parse_pinned_conversations_checked(&resp) {
                 Some(ids) => Some(super::ThreadFlagSnapshot::Pinned(ids)),
@@ -1447,6 +1485,33 @@ async fn run_thread_flag_mutation(
         },
         ThreadFlagOp::Hide => None,
     };
+    if ok {
+        match snapshot.as_mut() {
+            Some(super::ThreadFlagSnapshot::Pinned(ids)) => {
+                if desired {
+                    if !ids.iter().any(|id| id == &thread_id) {
+                        ids.push(thread_id.clone());
+                    }
+                } else {
+                    ids.retain(|id| id != &thread_id);
+                }
+            }
+            Some(super::ThreadFlagSnapshot::ManualUnread(marks)) => {
+                if desired {
+                    if !marks.iter().any(|m| m.thread_id == thread_id) {
+                        marks.push(crate::unread::ManualUnreadMark {
+                            thread_id: thread_id.clone(),
+                            client_message_id: String::new(),
+                            from_uid: String::new(),
+                        });
+                    }
+                } else {
+                    marks.retain(|m| m.thread_id != thread_id);
+                }
+            }
+            None => {}
+        }
+    }
     if session_matches_activation(s, &action_uin, action_epoch) {
         let _ = gui_tx.send(GuiEvent::ThreadFlagReconciled {
             account: action_uin,
@@ -1457,6 +1522,7 @@ async fn run_thread_flag_mutation(
             ok,
             error,
             snapshot,
+            op_seq,
         });
     }
     ctx.request_repaint();
@@ -2592,21 +2658,21 @@ type RosterDelta = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
 ///
 /// Only membership ids are compared: display-name/avatar freshness belongs to the
 /// profile loop, so profile-only differences never produce a delta here.
-async fn resync_roster_once(s: Session, gui_tx: GuiTx) {
+async fn resync_roster_once(s: Session, gui_tx: GuiTx) -> bool {
     let uin = active_session_uin(&s);
     if uin.is_empty() {
-        return;
+        return false;
     }
     let epoch = crate::account_manager::account_epoch();
     let (fetched_friends, fetched_groups) = match crate::chat::fetch_roster_ids(&s).await {
         Ok(ids) => ids,
         Err(e) => {
             crate::logger::log_error("gui::roster_resync", &e.to_string());
-            return;
+            return false;
         }
     };
     if fetched_friends.is_empty() && fetched_groups.is_empty() {
-        return;
+        return true;
     }
     let db_path = crate::store::db_path_for_account(&uin);
     let store_uin = uin.clone();
@@ -2632,25 +2698,25 @@ async fn resync_roster_once(s: Session, gui_tx: GuiTx) {
     })
     .await;
     let Ok(Ok((added_friends, removed_friends, added_groups, removed_groups))) = persisted else {
-        return;
+        return false;
     };
-    if added_friends.is_empty()
-        && removed_friends.is_empty()
-        && added_groups.is_empty()
-        && removed_groups.is_empty()
+    if !added_friends.is_empty()
+        || !removed_friends.is_empty()
+        || !added_groups.is_empty()
+        || !removed_groups.is_empty()
     {
-        return;
+        if session_matches_activation(&s, &uin, epoch) {
+            let _ = gui_tx.send(GuiEvent::RosterUpdated {
+                account: uin,
+                epoch,
+                added_friends,
+                removed_friends,
+                added_groups,
+                removed_groups,
+            });
+        }
     }
-    if session_matches_activation(&s, &uin, epoch) {
-        let _ = gui_tx.send(GuiEvent::RosterUpdated {
-            account: uin,
-            epoch,
-            added_friends,
-            removed_friends,
-            added_groups,
-            removed_groups,
-        });
-    }
+    true
 }
 
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
@@ -3059,7 +3125,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ROSTER_DIRTY.store(false, std::sync::atomic::Ordering::Release);
                                 let gui_tx_roster = gui_tx_tick.clone();
                                 tokio::spawn(async move {
-                                    resync_roster_once(s_roster, gui_tx_roster).await;
+                                    if !resync_roster_once(s_roster, gui_tx_roster).await {
+                                        ROSTER_DIRTY.store(
+                                            true,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                    }
                                     ROSTER_SYNC_RUNNING
                                         .store(false, std::sync::atomic::Ordering::Release);
                                 });
@@ -3335,11 +3406,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 }
                                             }
                                             if !expired_ids.is_empty() {
+                                                let mut flipped_ids = Vec::new();
                                                 for msg_id in &expired_ids {
-                                                    let _ =
-                                                        store.mark_message_vanished(&tid, msg_id);
+                                                    if matches!(
+                                                        store.mark_message_vanished(&tid, msg_id),
+                                                        Ok(true)
+                                                    ) {
+                                                        flipped_ids.push(msg_id.clone());
+                                                    }
                                                 }
-                                                out.push((tid, expired_ids));
+                                                if !flipped_ids.is_empty() {
+                                                    out.push((tid, flipped_ids));
+                                                }
                                             }
                                         }
                                         out
@@ -3379,6 +3457,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let cur_epoch = crate::account_manager::account_epoch();
+                            let claim_scope =
+                                crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                    &cur_uin,
+                                );
                             let now_sec = crate::login::unix_now() as i64;
                             let due: Vec<crate::store::ReminderItem> =
                                 tokio::task::spawn_blocking(move || {
@@ -3389,18 +3471,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         return out;
                                     }
                                     let db = crate::store::db_path_for_account(&cur_uin);
-                                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                        if store.ensure_storage_owner(&cur_uin).is_err() {
-                                            return out;
+                                    crate::chat::with_account_storage_lock(|| {
+                                        if let Ok(mut store) =
+                                            crate::store::MessageStore::open(&db)
+                                        {
+                                            if store.ensure_storage_owner(&cur_uin).is_ok() {
+                                                out.extend(store.claim_due_reminders(now_sec));
+                                            }
                                         }
-                                        out.extend(store.claim_due_reminders(now_sec));
-                                    }
+                                    });
                                     out.sort_by_key(|r| r.due_at);
                                     out
                                 })
                                 .await
                                 .unwrap_or_default();
-                            if due.is_empty() {
+                            if due.is_empty() || !claim_scope.is_current() {
                                 continue;
                             }
                             let _ = gui_tx_rem.send(GuiEvent::ReminderDue(due));
@@ -4561,6 +4646,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             thread_id,
                             is_group,
                             pin,
+                            op_seq,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -4575,6 +4661,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     thread_id,
                                     is_group,
                                     pin,
+                                    op_seq,
                                 )
                                 .await;
                             });
@@ -4583,6 +4670,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             thread_id,
                             is_group,
                             unread,
+                            op_seq,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -4597,6 +4685,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     thread_id,
                                     is_group,
                                     unread,
+                                    op_seq,
                                 )
                                 .await;
                             });
@@ -4692,6 +4781,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             thread_id,
                             is_group,
                             hide,
+                            op_seq,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -4706,6 +4796,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     thread_id,
                                     is_group,
                                     hide,
+                                    op_seq,
                                 )
                                 .await;
                             });
@@ -4980,6 +5071,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             .map(|l| l.uin.clone())
                                                             .unwrap_or_default();
                                                         crate::account_manager::set_active_uin(&uin);
+                                                        if crate::account_manager::is_safe_uin(&uin) {
+                                                            let finalize_uin = uin.clone();
+                                                            let _ = tokio::task::spawn_blocking(move || {
+                                                                if let Err(error) =
+                                                                    crate::account_manager::finalize_interrupted_local_data_wipe(
+                                                                        &finalize_uin,
+                                                                    )
+                                                                {
+                                                                    crate::logger::log_error(
+                                                                        "gui::worker::finalize_local_data_wipe",
+                                                                        &error.to_string(),
+                                                                    );
+                                                                }
+                                                            })
+                                                            .await;
+                                                        }
                                                         let login_epoch =
                                                             crate::account_manager::account_epoch();
                                                         let login_scope =
@@ -5873,6 +5980,77 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                 }
                                 crate::history_sync::RUNNING.store(false, Ordering::SeqCst);
+                            });
+                        }
+                        WorkerCmd::LoadMediaPage {
+                            request_id,
+                            thread_id,
+                            has,
+                            before,
+                            limit,
+                        } => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            let session_clone = session.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let uin = s
+                                    .login
+                                    .as_ref()
+                                    .map(|l| l.uin.clone())
+                                    .unwrap_or_default();
+                                let epoch = crate::account_manager::account_epoch();
+                                let db_path = crate::store::db_path_for_account(&uin);
+                                if uin.is_empty()
+                                    || !std::path::Path::new(&db_path).exists()
+                                {
+                                    let _ = gui_tx_clone.send(GuiEvent::MediaPageLoaded {
+                                        request_id,
+                                        rows: Vec::new(),
+                                        has_more: false,
+                                        error: None,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                let outcome = tokio::task::spawn_blocking(
+                                    move || -> anyhow::Result<(
+                                        Vec<crate::store::StoredMessage>,
+                                        bool,
+                                    )> {
+                                        let store =
+                                            crate::store::MessageStore::open_no_migrate(&db_path)?;
+                                        let query = crate::store::SearchQuery {
+                                            in_thread: Some(thread_id),
+                                            has: vec![has],
+                                            before_row: before,
+                                            ..Default::default()
+                                        };
+                                        let mut rows = store.search_messages_advanced(
+                                            &query,
+                                            limit.saturating_add(1),
+                                        )?;
+                                        let has_more = rows.len() > limit;
+                                        rows.truncate(limit);
+                                        Ok((rows, has_more))
+                                    },
+                                )
+                                .await;
+                                if !session_matches_activation(&s, &uin, epoch) {
+                                    return;
+                                }
+                                let (rows, has_more, error) = match outcome {
+                                    Ok(Ok((rows, has_more))) => (rows, has_more, None),
+                                    Ok(Err(e)) => (Vec::new(), true, Some(e.to_string())),
+                                    Err(e) => (Vec::new(), true, Some(e.to_string())),
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::MediaPageLoaded {
+                                    request_id,
+                                    rows,
+                                    has_more,
+                                    error,
+                                });
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::LoadLocalHistory(request) => {
@@ -8682,21 +8860,33 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if let Ok((status, is_oa)) =
-                                    crate::chat::check_friendship_or_oa(&s, &user_id).await
-                                {
-                                    let online_opt = if is_oa {
-                                        None
-                                    } else {
-                                        crate::chat::get_user_online_status(&s, &user_id).await.ok()
-                                    };
-                                    let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                        user_id,
-                                        status,
-                                        online: online_opt,
-                                        is_oa,
-                                    });
-                                    ctx_clone.request_repaint();
+                                match crate::chat::check_friendship_or_oa(&s, &user_id).await {
+                                    Ok((status, is_oa)) => {
+                                        let online_opt = if is_oa {
+                                            None
+                                        } else {
+                                            crate::chat::get_user_online_status(&s, &user_id)
+                                                .await
+                                                .ok()
+                                        };
+                                        let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
+                                            user_id,
+                                            status,
+                                            online: online_opt,
+                                            is_oa,
+                                        });
+                                        ctx_clone.request_repaint();
+                                    }
+                                    Err(e) => {
+                                        crate::logger::log_error(
+                                            "gui::check_friend_status",
+                                            &format!("check_friendship_or_oa failed: {e}"),
+                                        );
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
+                                            "Không thể kiểm tra trạng thái kết bạn: {e}"
+                                        )));
+                                        ctx_clone.request_repaint();
+                                    }
                                 }
                             });
                         }
@@ -8715,7 +8905,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             online: None,
                                             is_oa: false,
                                         });
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Đã đồng ý kết bạn với {user_name}!"
                                         )));
                                         if let Some(tx) = WORKER_TX.get() {
@@ -8725,7 +8915,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
                                             "Không thể đồng ý kết bạn với {user_name}: {e}"
                                         )));
                                     }
@@ -8739,21 +8929,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if crate::chat::reject_friend_request(&s, &user_id)
-                                    .await
-                                    .is_ok()
-                                {
-                                    mark_roster_dirty();
-                                    let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                        user_id,
-                                        status: crate::chat::FriendshipStatus::Stranger,
-                                        online: None,
-                                        is_oa: false,
-                                    });
-                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                        "Đã từ chối lời mời kết bạn của {user_name}."
-                                    )));
-                                    ctx_clone.request_repaint();
+                                match crate::chat::reject_friend_request(&s, &user_id).await {
+                                    Ok(_) => {
+                                        mark_roster_dirty();
+                                        let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
+                                            user_id: user_id.clone(),
+                                            status: crate::chat::FriendshipStatus::Stranger,
+                                            online: None,
+                                            is_oa: false,
+                                        });
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
+                                            "Đã từ chối lời mời kết bạn của {user_name}."
+                                        )));
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                                                user_id: user_id.clone(),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
+                                            "Không thể từ chối lời mời kết bạn của {user_name}: {e}"
+                                        )));
+                                    }
                                 }
                                 ctx_clone.request_repaint();
                             });
@@ -8764,18 +8962,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if crate::chat::undo_friend_request(&s, &user_id).await.is_ok() {
-                                    mark_roster_dirty();
-                                    let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
-                                        user_id,
-                                        status: crate::chat::FriendshipStatus::Stranger,
-                                        online: None,
-                                        is_oa: false,
-                                    });
-                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                        "Đã hủy lời mời kết bạn tới {user_name}."
-                                    )));
-                                    ctx_clone.request_repaint();
+                                match crate::chat::undo_friend_request(&s, &user_id).await {
+                                    Ok(_) => {
+                                        mark_roster_dirty();
+                                        let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
+                                            user_id: user_id.clone(),
+                                            status: crate::chat::FriendshipStatus::Stranger,
+                                            online: None,
+                                            is_oa: false,
+                                        });
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
+                                            "Đã hủy lời mời kết bạn tới {user_name}."
+                                        )));
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                                                user_id: user_id.clone(),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::Toast(format!(
+                                            "Không thể hủy lời mời kết bạn tới {user_name}: {e}"
+                                        )));
+                                    }
                                 }
                                 ctx_clone.request_repaint();
                             });
@@ -8888,6 +9097,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     .map(|l| l.uin.clone())
                                                     .unwrap_or_default();
                                                 crate::account_manager::set_active_uin(&uin);
+                                                if crate::account_manager::is_safe_uin(&uin) {
+                                                    let finalize_uin = uin.clone();
+                                                    let _ = tokio::task::spawn_blocking(move || {
+                                                        if let Err(error) =
+                                                            crate::account_manager::finalize_interrupted_local_data_wipe(
+                                                                &finalize_uin,
+                                                            )
+                                                        {
+                                                            crate::logger::log_error(
+                                                                "gui::worker::finalize_local_data_wipe",
+                                                                &error.to_string(),
+                                                            );
+                                                        }
+                                                    })
+                                                    .await;
+                                                }
                                                 let login_epoch =
                                                     crate::account_manager::account_epoch();
                                                 let login_scope =
@@ -11063,6 +11288,46 @@ pub fn request_diagnostics_export(uin: &str) {
             "⚠️ Không xuất được gói chẩn đoán: {err}"
         )),
     });
+}
+
+#[cfg(test)]
+mod thread_flag_tests {
+    use super::*;
+
+    #[test]
+    fn resp_error_code_reads_top_level_and_nested_payloads() {
+        assert_eq!(resp_error_code(&serde_json::json!({})), None);
+        assert_eq!(
+            resp_error_code(&serde_json::json!({"error_code": 0})),
+            None
+        );
+        assert_eq!(
+            resp_error_code(&serde_json::json!({"error_code": 114})),
+            Some(114)
+        );
+        assert_eq!(
+            resp_error_code(&serde_json::json!({"error_code": "114"})),
+            Some(114)
+        );
+        assert_eq!(
+            resp_error_code(
+                &serde_json::json!({"error_code": 0, "data": {"error_code": 7}})
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            resp_error_code(&serde_json::json!({"data": "{\"error_code\": 9}"})),
+            Some(9)
+        );
+        assert_eq!(
+            resp_error_code(&serde_json::json!({"data": "not-json"})),
+            None
+        );
+        assert_eq!(
+            resp_error_code(&serde_json::json!({"data": {"error_code": 0}})),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

@@ -478,6 +478,8 @@ pub enum WireEvent {
         hits: Vec<SearchHit>,
     },
     StatusUpdate(String),
+    /// Visible toast notice; paired with `GuiEvent::Toast`.
+    Toast(String),
     RefreshFinished {
         threads: usize,
         messages: usize,
@@ -547,6 +549,7 @@ impl WireEvent {
             | WireEvent::SeenEventsReceived(_)
             | WireEvent::MessageSearchResults { .. }
             | WireEvent::StatusUpdate(_)
+            | WireEvent::Toast(_)
             | WireEvent::RefreshFinished { .. }
             | WireEvent::HistoryReachedStart { .. }
             | WireEvent::HistoryLoadFinished { .. }
@@ -611,6 +614,25 @@ impl ThreadSummary {
             }
         }
         self.0 = merged;
+    }
+
+    /// Replace the cached preview with the vanish tombstone when an expired
+    /// id is (or may be) the preview's source message. The shell carries no
+    /// message bodies, so attribution uses `presentation.last_message_id`
+    /// when known and fails closed when it is not.
+    pub(crate) fn apply_vanish_expired(&mut self, expired_ids: &[String]) -> bool {
+        if expired_ids.is_empty() {
+            return false;
+        }
+        let last_id = &self.0.presentation.last_message_id;
+        if !last_id.is_empty() && !expired_ids.iter().any(|id| id == last_id) {
+            return false;
+        }
+        if self.0.preview == crate::chat::VANISH_EXPIRED_TEXT {
+            return false;
+        }
+        self.0.preview = crate::chat::VANISH_EXPIRED_TEXT.to_string();
+        true
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -1685,6 +1707,7 @@ mod tests {
                 seen_ts: 7,
             }]),
             WireEvent::StatusUpdate("xin chào".to_string()),
+            WireEvent::Toast("thông báo".to_string()),
             WireEvent::RefreshFinished {
                 threads: 3,
                 messages: 42,
@@ -1814,7 +1837,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 30, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 31, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }

@@ -22,8 +22,8 @@ const TAG: &str = "reqqr";
 /// ```text
 /// qr_timeout     180
 /// qr_retry       3
-/// token_id       "zaloqr:v2_DZ1DIqmkC2unDpaoDJ4rD3GtEJKpBZKpOpXcDMOqOcOpP3HaE3anDJXZOpCqD3GuD3XXD6Cu"
-/// qr_cnt         "http://zaloapp.com/qr/l?tk=zaloqr:v2_DZ1DIqmkC2unDpaoDJ4rD3GtEJKpBZKpOpXcDMOqOcOpP3HaE3anDJXZOpCqD3GuD3XXD6Cu"
+/// token_id       "<redacted>"
+/// qr_cnt         "http://zaloapp.com/qr/l?tk=<redacted>"
 /// chk_wait_scan  "https://qr-id.zaloapp.com/polling/qr/waiting?src=pc&code=60MKL.0.1792515447953.53c8f5f4bf3d4d89158cc3444848a4c8"
 /// chk_wait_cfirm "https://qr-id.zaloapp.com/polling/qr/pc-status?src=pc&code=60MKL.0.1792515447953.53c8f5f4bf3d4d89158cc3444848a4c8"
 /// ```
