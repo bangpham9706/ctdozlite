@@ -5716,6 +5716,8 @@ pub(super) fn remove_cached_texture<T>(
 
 /// Clears remote call video textures (and local preview when `include_local` is true) from
 /// both `textures` and `texture_lru` so stale frame byte counts do not leak across calls.
+/// Extra legs publish under a reserved namespace with a dynamic slot suffix, so those keys
+/// are swept by prefix rather than from the fixed list.
 pub(super) fn clear_call_video_textures<T>(
     textures: &mut HashMap<String, T>,
     texture_lru: &mut crate::media_resources::ResourceLru,
@@ -5724,6 +5726,14 @@ pub(super) fn clear_call_video_textures<T>(
 ) {
     for key in CALL_REMOTE_VIDEO_KEYS {
         remove_cached_texture(textures, texture_lru, last_frame_textures, key);
+    }
+    let leg_keys: Vec<String> = textures
+        .keys()
+        .filter(|key| key.starts_with("call_remote_video_leg_"))
+        .cloned()
+        .collect();
+    for key in leg_keys {
+        remove_cached_texture(textures, texture_lru, last_frame_textures, &key);
     }
     if include_local {
         remove_cached_texture(textures, texture_lru, last_frame_textures, "call_local_video");
@@ -16302,6 +16312,33 @@ mod call_video_tests {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.call_noise_suppression_enabled);
         assert!(!legacy.call_adaptation_enabled);
+    }
+
+    /// Call-end cleanup drops the dynamic leg namespace as well as the fixed keys.
+    #[test]
+    fn call_video_cleanup_drops_leg_namespaced_textures() {
+        let mut textures: HashMap<String, ()> = HashMap::from([
+            ("call_remote_video".to_string(), ()),
+            ("call_remote_video_1".to_string(), ()),
+            ("call_remote_video_leg_1".to_string(), ()),
+            ("call_local_video".to_string(), ()),
+            ("sticker".to_string(), ()),
+        ]);
+        let mut lru = crate::media_resources::ResourceLru::new(1024);
+        for key in textures.keys() {
+            lru.insert(key.clone(), 10);
+        }
+        let mut last_frame: HashSet<String> = textures.keys().cloned().collect();
+        clear_call_video_textures(&mut textures, &mut lru, &mut last_frame, false);
+        assert!(!textures.contains_key("call_remote_video"));
+        assert!(!textures.contains_key("call_remote_video_1"));
+        assert!(!textures.contains_key("call_remote_video_leg_1"));
+        assert!(
+            textures.contains_key("call_local_video"),
+            "local preview survives without include_local"
+        );
+        assert!(textures.contains_key("sticker"));
+        assert_eq!(lru.used(), 20);
     }
 }
 

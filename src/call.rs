@@ -2129,9 +2129,10 @@ fn assign_leg_slots(cells: &[&Arc<AtomicU16>]) {
 /// Re-establish the slot invariant after a promotion or removal: the primary leg owns
 /// slot 0 and extra legs own 1..n-1 in list order.
 ///
-/// The unassigned sentinel is written first so two legs never briefly share a live slot;
-/// inbox entries hold the cell and resolve its value at drain time, so a datagram queued
-/// before the renumber reaches the leg's final slot (the media loop ignores the sentinel).
+/// The unassigned sentinel is written first so no two legs are ever assigned the same
+/// live slot. A media loop whose cell holds the sentinel pauses ingress and resumes
+/// only after adopting the real slot, so a datagram queued before the renumber is
+/// drained by the leg the cell names afterwards, never by the previous occupant.
 fn renumber_slot_cells(primary: &Arc<AtomicU16>, extras: &[&Arc<AtomicU16>]) {
     primary.store(u16::MAX, std::sync::atomic::Ordering::Relaxed);
     for cell in extras {
