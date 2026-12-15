@@ -16,11 +16,32 @@ use zalo_rust::store::{self, MessageStore, StoredMessage, StoredThread};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+/// Restores an environment variable when dropped, including on test panic.
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 #[tokio::test]
 async fn local_http_requires_an_api_token_before_listening() {
-    if std::env::var("CTDOZLITE_API_TOKEN").is_ok_and(|value| !value.trim().is_empty()) {
-        return;
-    }
+    let _env_guard = EnvVarGuard::unset("CTDOZLITE_API_TOKEN");
     let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -477,4 +498,76 @@ async fn read_http_request_rejects_oversized_and_malformed_content_length() {
         .unwrap();
     drop(client2);
     assert_eq!(read_http_request(&mut server2).await.unwrap_err().0, 400);
+}
+
+#[tokio::test]
+async fn read_http_request_rejects_truncated_head_on_eof() {
+    let (mut client, mut server) = tokio::io::duplex(256);
+    client
+        .write_all(b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0")
+        .await
+        .unwrap();
+    drop(client);
+    assert_eq!(read_http_request(&mut server).await.unwrap_err().0, 400);
+}
+
+#[tokio::test]
+async fn configured_history_denies_scheduled_writes_from_another_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    MessageStore::open(db)
+        .unwrap()
+        .ensure_profile_owner("owner-1")
+        .unwrap();
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    set_logged_in(&mut *session.lock().await, "other-1", "Another account");
+    let request = json!({
+        "to_id": "thread-1",
+        "text": "hen gio",
+        "when": "+15m"
+    })
+    .to_string();
+    let (status, response) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/schedule",
+        &request,
+        db,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        response["error"],
+        "Hồ sơ dữ liệu thuộc tài khoản khác hoặc chưa đăng nhập"
+    );
+}
+
+#[tokio::test]
+async fn configured_history_denies_mcp_privacy_writes_from_another_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    MessageStore::open(db)
+        .unwrap()
+        .ensure_profile_owner("owner-1")
+        .unwrap();
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    set_logged_in(&mut *session.lock().await, "other-1", "Another account");
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+            "name": "zalo_privacy",
+            "arguments": { "action": "on", "thread_id": "thread-1" }
+        }
+    });
+    let response = handle_mcp_request(&session, &request, db).await.unwrap();
+    assert_eq!(response["id"], 21);
+    assert_eq!(response["error"]["code"], -32000);
+    assert_eq!(
+        response["error"]["message"],
+        "Hồ sơ dữ liệu thuộc tài khoản khác hoặc chưa đăng nhập"
+    );
 }
