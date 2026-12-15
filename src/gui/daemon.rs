@@ -57,12 +57,11 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let open_thread: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     {
-        // Notification click: end the ring, remember the conversation, ask
-        // for the window.
+        // Notification click: remember the conversation and ask for the
+        // window; only answer/reject/end stops the call ring.
         let show = show_requested.clone();
         let open_thread = open_thread.clone();
         crate::os_notify::set_open_callback(move |tag| {
-            stop_ringing();
             if let Some(tag) = tag {
                 *open_thread
                     .lock()
@@ -246,9 +245,10 @@ fn launch_gui(thread: Option<String>) -> bool {
 static RING_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Ring for an incoming call until the call state changes. Also called by
-/// the IPC bridge when the last viewer detaches mid-call (the viewer rung
-/// in-app, so the daemon ring resumes on detach).
+/// Ring for an incoming call until the call state changes (answered,
+/// rejected or ended). The daemon is the single call ringer: an attached
+/// viewer never plays a call ringtone, so attaching neither silences nor
+/// doubles this ring.
 pub(super) fn start_ringing() {
     let generation = RING_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let spawned = std::thread::Builder::new()
@@ -269,8 +269,9 @@ pub(super) fn start_ringing() {
     }
 }
 
-/// Stop the ring once the call is no longer incoming. Also called by the
-/// IPC bridge when a viewer attaches (it rings in-app from then on).
+/// Stop the ring once the call is no longer incoming. A viewer attach must
+/// never call this: the viewer does not ring, so stopping would leave the
+/// incoming call silent.
 pub(super) fn stop_ringing() {
     RING_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
@@ -311,13 +312,6 @@ pub(super) struct Notifier {
 }
 
 impl Notifier {
-    /// Whether incoming calls should ring audibly (notifications and sound
-    /// both on). The IPC bridge snapshots this at startup to resume a daemon
-    /// ring when the last viewer detaches mid-call.
-    pub(super) fn ring_enabled(&self) -> bool {
-        self.enabled && self.sound
-    }
-
     pub(super) fn handle(&mut self, event: &GuiEvent) {
         match event {
             GuiEvent::ThreadsUpdated { threads, .. }
@@ -330,9 +324,9 @@ impl Notifier {
                 ..
             } => {
                 if self.enabled {
-                    // Ring unless a viewer is attached and rings in-app; the
-                    // OS call banner still sends (ADR 0005, D7).
-                    if self.sound && !super::ipc_bridge::gui_attached() {
+                    // The daemon is the single call ringer: ring whether or
+                    // not a viewer is attached; the OS banner still sends.
+                    if self.sound {
                         start_ringing();
                     }
                     let is_video = *is_video;

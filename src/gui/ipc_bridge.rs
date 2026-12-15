@@ -41,9 +41,9 @@ const WATCHDOG_TICK: Duration = Duration::from_secs(5);
 /// 32 MiB wire cap, so lists split into same-kind frames under this size.
 const MAX_THREAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Whether a GUI viewer currently has the snapshot attached. The daemon's
-/// call ringtone checks this: while attached, the viewer rings in-app and
-/// the daemon only sends the OS call banner (ADR 0005, D7).
+/// Whether a GUI viewer currently has the snapshot attached. The call ring
+/// is daemon-owned regardless: an attached viewer never plays a call
+/// ringtone (ADR 0005, D7).
 static GUI_ATTACHED: AtomicBool = AtomicBool::new(false);
 
 /// Next attach generation; lets a stale reader/writer avoid detaching a
@@ -166,7 +166,6 @@ pub(crate) fn start(
     initial_account: Option<AccountInfo>,
 ) -> BridgeHandle {
     let epoch_floor = initial_account.as_ref().map_or(0, |a| a.epoch);
-    let ring_enabled = notifier.ring_enabled();
     let shared = Arc::new(BridgeShared {
         cache: Mutex::new(SnapshotCache {
             account: initial_account,
@@ -174,7 +173,6 @@ pub(crate) fn start(
             ..SnapshotCache::default()
         }),
         pending_show: Mutex::new(VecDeque::new()),
-        ring_enabled,
         client: Mutex::new(None),
         next_seq: Arc::new(AtomicU64::new(0)),
         daemon_session: daemon_session_id(),
@@ -217,10 +215,6 @@ struct BridgeShared {
     /// any. A FIFO, not a single slot: a second threaded probe must not
     /// overwrite the first one's intent.
     pending_show: Mutex<VecDeque<Option<String>>>,
-    /// Whether incoming calls ring audibly in the daemon (snapshotted from
-    /// the notifier at `start`): detach resumes the daemon ring mid-call
-    /// only when this is set.
-    ring_enabled: bool,
     /// The one attached viewer, if any (M1 is single-client).
     client: Mutex<Option<Arc<ClientHandle>>>,
     /// Daemon→GUI sequence source; the writer queue assigns from it.
@@ -707,23 +701,8 @@ fn consumer_loop(
                 publish_watch_lists(&cache);
             }
         }
-        // Clear then stop: a detach racing this call-end may have resumed the
-        // ring between the notifier's stop and the cache clear.
-        if matches!(
-            event,
-            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
-        ) {
-            super::daemon::stop_ringing();
-        }
-        // A viewer may have detached between the notifier call and the cache
-        // store above: if the call is now cached with nobody attached, ring.
-        // `start_ringing` is generation-based, so a duplicate is harmless.
-        if matches!(event, GuiEvent::IncomingCall { .. }) && shared.ring_enabled && !gui_attached()
-        {
-            super::daemon::start_ringing();
-            if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
-                super::daemon::stop_ringing();
-            }
+        if matches!(event, GuiEvent::IncomingCall { .. }) {
+            enqueue_pending_show(&shared, None);
         }
         let Some(wire) = WireEvent::from_gui_event(&event) else {
             continue;
@@ -771,16 +750,6 @@ fn detach_client(shared: &BridgeShared, id: u64) {
     if let Some(slot) = detached {
         slot.queue.close();
         let _ = slot.stream.shutdown(std::net::Shutdown::Both);
-        // The viewer rung in-app and attach stopped the ring: resume it if a
-        // call is still incoming. The recheck after starting also stops when
-        // the call ended or a new viewer attached in between (it rings
-        // in-app from then on), so no double ring survives the race.
-        if shared.ring_enabled && lock(&shared.cache).incoming_call.is_some() {
-            super::daemon::start_ringing();
-            if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
-                super::daemon::stop_ringing();
-            }
-        }
     }
 }
 
@@ -804,11 +773,13 @@ impl Drop for DetachGuard {
     }
 }
 
-/// Record a probe's show request for the daemon loop to consume, oldest
+/// Record a show request for the daemon loop to consume, oldest
 /// first. A plain show never overwrites or erases a queued intent: any
 /// queued intent (plain or threaded) already shows the window, so a plain
 /// show arriving behind one is redundant and dropped. Threaded intents
-/// always queue behind earlier ones, in arrival order.
+/// always queue behind earlier ones, in arrival order. Incoming calls enqueue
+/// a plain show too: the daemon loop forwards it to an attached viewer or
+/// falls back to spawning the GUI.
 fn enqueue_pending_show(shared: &BridgeShared, open_thread: Option<String>) {
     let target = open_thread.filter(|id| valid_thread_id(id));
     let mut queue = lock(&shared.pending_show);
@@ -1547,8 +1518,7 @@ fn attach_connection(
     }
     // From here every path out detaches through the guard.
     let _detach_guard = DetachGuard::new(shared.clone(), id);
-    // The viewer rings in-app now; a ring started before it attached ends.
-    super::daemon::stop_ringing();
+    // Attach never stops the call ring: the daemon is the single ringer.
 
     let activity = Arc::new(ClientActivity::new());
     let writer_shared = shared.clone();
@@ -1804,7 +1774,6 @@ mod tests {
         BridgeShared {
             cache: Mutex::new(SnapshotCache::default()),
             pending_show: Mutex::new(VecDeque::new()),
-            ring_enabled: false,
             client: Mutex::new(None),
             next_seq: Arc::new(AtomicU64::new(0)),
             daemon_session: 1,
