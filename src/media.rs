@@ -120,6 +120,139 @@ pub fn is_remote_speaking() -> bool {
     REMOTE_AUDIO_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Per-SSRC media activity of one remote group-call participant.
+#[derive(Default, Clone)]
+struct ParticipantActivity {
+    level_permille: u16,
+    last_audio: Option<std::time::Instant>,
+    last_video: Option<std::time::Instant>,
+}
+
+/// Group-call member identity by SSRC (the low 32 bits of the member uid):
+/// `(uid, display name)`. Filled by the call engine, read when reporting.
+static PARTICIPANT_NAMES: Mutex<BTreeMap<u32, (String, String)>> = Mutex::new(BTreeMap::new());
+/// Live per-SSRC media activity observed on the RTP streams.
+static PARTICIPANTS: Mutex<BTreeMap<u32, ParticipantActivity>> = Mutex::new(BTreeMap::new());
+/// Whether participant reporting is on: armed per group call, off otherwise,
+/// so one-to-one calls never populate the roster.
+static PARTICIPANTS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// A participant with no audio or video for this long is considered gone.
+const PARTICIPANT_ACTIVE_WINDOW: Duration = Duration::from_secs(15);
+/// Decoded audio newer than this counts as speaking.
+const PARTICIPANT_SPEAKING_WINDOW: Duration = Duration::from_millis(400);
+/// Peak level (permille) above which decoded audio counts as speaking.
+const PARTICIPANT_SPEAKING_PERMILLE: u16 = 20;
+/// Video packets newer than this mark the participant as sending video,
+/// matching the frozen-texture timeout used by the video path.
+const PARTICIPANT_VIDEO_WINDOW: Duration = Duration::from_millis(1800);
+
+/// Replace the group-call member roster (`(uid, display name)` pairs) and
+/// arm participant reporting for the call that just started.
+pub fn set_group_participants(members: &[(String, String)]) {
+    {
+        let Ok(mut names) = PARTICIPANT_NAMES.lock() else {
+            return;
+        };
+        names.clear();
+        for (uid, name) in members {
+            let ssrc = crate::call::uid_str_to_u32(uid);
+            if ssrc == 0 || uid.trim().is_empty() {
+                continue;
+            }
+            names.insert(ssrc, (uid.trim().to_string(), name.trim().to_string()));
+        }
+    }
+    if let Ok(mut activity) = PARTICIPANTS.lock() {
+        activity.clear();
+    }
+    PARTICIPANTS_ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Drop the group-call roster and stop participant reporting (call ended).
+pub fn clear_group_participants() {
+    PARTICIPANTS_ARMED.store(false, Ordering::Relaxed);
+    if let Ok(mut names) = PARTICIPANT_NAMES.lock() {
+        names.clear();
+    }
+    if let Ok(mut activity) = PARTICIPANTS.lock() {
+        activity.clear();
+    }
+}
+
+fn note_participant_audio(ssrc: u32, peak: f32) {
+    if ssrc == 0 || !PARTICIPANTS_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut map) = PARTICIPANTS.lock() {
+        let entry = map.entry(ssrc).or_default();
+        entry.level_permille = (peak.clamp(0.0, 1.0) * 1000.0) as u16;
+        entry.last_audio = Some(std::time::Instant::now());
+    }
+}
+
+fn note_participant_video(ssrc: u32) {
+    if ssrc == 0 || !PARTICIPANTS_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut map) = PARTICIPANTS.lock() {
+        map.entry(ssrc).or_default().last_video = Some(std::time::Instant::now());
+    }
+}
+
+/// Snapshot of the live group-call roster for the GUI, keyed by uid.
+fn participant_snapshot() -> Vec<crate::gui::CallParticipant> {
+    let mut observed: Vec<(u32, crate::gui::CallParticipant)> = Vec::new();
+    match PARTICIPANTS.lock() {
+        Ok(map) => {
+            for (ssrc, a) in map.iter() {
+                let latest = a.last_audio.into_iter().chain(a.last_video).max();
+                if latest
+                    .map(|t| t.elapsed() >= PARTICIPANT_ACTIVE_WINDOW)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                observed.push((
+                    *ssrc,
+                    crate::gui::CallParticipant {
+                        uid: String::new(),
+                        name: String::new(),
+                        speaking: a
+                            .last_audio
+                            .map(|t| {
+                                t.elapsed() < PARTICIPANT_SPEAKING_WINDOW
+                                    && a.level_permille >= PARTICIPANT_SPEAKING_PERMILLE
+                            })
+                            .unwrap_or(false),
+                        has_video: a
+                            .last_video
+                            .map(|t| t.elapsed() < PARTICIPANT_VIDEO_WINDOW)
+                            .unwrap_or(false),
+                    },
+                ));
+            }
+        }
+        Err(_) => return Vec::new(),
+    }
+    let names: BTreeMap<u32, (String, String)> = PARTICIPANT_NAMES
+        .lock()
+        .map(|n| n.clone())
+        .unwrap_or_default();
+    observed
+        .into_iter()
+        .map(|(ssrc, mut participant)| {
+            if let Some((uid, name)) = names.get(&ssrc) {
+                participant.uid = uid.clone();
+                participant.name = name.clone();
+            } else {
+                participant.uid = ssrc.to_string();
+            }
+            participant
+        })
+        .collect()
+}
+
 /// Filter out infrared/Windows Hello depth cameras and virtual audio monitor loopbacks.
 pub fn is_ignored_virtual_or_ir_device(name: &str) -> bool {
     let low = name.trim().to_lowercase();
@@ -3662,6 +3795,8 @@ fn run_media_loop(
     // Send outcome counters + longest main-loop stall, reported as `TXST` every 5 s.
     let mut txs = TxStats::default();
     let mut last_txst = std::time::Instant::now();
+    let mut last_participant_snapshot: Vec<crate::gui::CallParticipant> = Vec::new();
+    let mut last_participant_emit = std::time::Instant::now();
     let mut last_iter = std::time::Instant::now();
     let mut max_loop_gap = Duration::ZERO;
     // Peer video that cannot be decoded yet (no SPS/IDR seen) or has a hole -> we ask for a keyframe (PLI).
@@ -4424,6 +4559,9 @@ fn run_media_loop(
                         if decoder.decode_float(payload, &mut pcm, false).is_ok() {
                             let r_peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
                             REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
+                            if let Some(ref h) = parsed_h {
+                                note_participant_audio(h.ssrc, r_peak);
+                            }
                             push_peer_bridge_audio(slot_idx, &pcm);
                             if let Ok(mut b) = output_buf.lock() {
                                 b.push_samples(&pcm);
@@ -4432,6 +4570,7 @@ fn run_media_loop(
                     }
                 } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) || raw_pkt[0] == 0x0E {
                     let pkt_ssrc = parsed_h.as_ref().map(|h| h.ssrc).unwrap_or(0);
+                    note_participant_video(pkt_ssrc);
                     let dec_vid_payload: Option<Vec<u8>> = if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
                             srtp.decrypt_rtp_payload(inner_rtp)
@@ -4665,6 +4804,19 @@ fn run_media_loop(
         last_iter = std::time::Instant::now();
         if gap > max_loop_gap {
             max_loop_gap = gap;
+        }
+        if slot_idx == 0 && last_participant_emit.elapsed() >= Duration::from_millis(500) {
+            last_participant_emit = std::time::Instant::now();
+            if let Some(tx) = &gui_tx_extra {
+                let snapshot = participant_snapshot();
+                if snapshot != last_participant_snapshot {
+                    last_participant_snapshot = snapshot.clone();
+                    let _ = tx.send(crate::gui::GuiEvent::CallParticipants(snapshot));
+                    if let Some(ctx) = &egui_ctx_extra {
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
         if last_txst.elapsed() >= Duration::from_secs(5) {
             last_txst = std::time::Instant::now();

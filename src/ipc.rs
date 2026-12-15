@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, SeenEvent, Thread, TypingEvent};
-use crate::gui::{GuiEvent, LocalHistoryRequest, WorkerCmd};
+use crate::gui::{CallParticipant, GuiEvent, LocalHistoryRequest, WorkerCmd};
 
 /// Wire protocol version spoken by this build.
 pub const PROTOCOL_V: u32 = 1;
@@ -451,6 +451,8 @@ pub enum WireEvent {
         /// RTP timestamp shared by the unit's packets.
         ts: u32,
     },
+    /// Live group-call roster with per-participant media flags, keyed by uid.
+    CallParticipants(Vec<CallParticipant>),
 }
 
 /// Encodes one call access unit for the wire, dropping oversize payloads at
@@ -719,6 +721,7 @@ impl WireEvent {
                 Some(wire) => wire,
                 None => return None,
             },
+            GuiEvent::CallParticipants(list) => WireEvent::CallParticipants(list.clone()),
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -1018,6 +1021,7 @@ impl WireEvent {
                 seq,
                 ts,
             }),
+            WireEvent::CallParticipants(list) => GuiEvent::CallParticipants(list),
         }
     }
 
@@ -1056,7 +1060,8 @@ impl WireEvent {
             | WireEvent::IncomingCall { .. }
             | WireEvent::CallStateChanged(_)
             | WireEvent::CallRejected { .. }
-            | WireEvent::CallVideoAu { .. } => None,
+            | WireEvent::CallVideoAu { .. }
+            | WireEvent::CallParticipants(_) => None,
         }
     }
 }
@@ -1935,6 +1940,21 @@ mod tests {
             "non-M1 events stay in-process"
         );
 
+        let participants = vec![CallParticipant {
+            uid: "u1".to_string(),
+            name: "Bình".to_string(),
+            speaking: false,
+            has_video: true,
+        }];
+        let wire = WireEvent::from_gui_event(&GuiEvent::CallParticipants(participants.clone()))
+            .expect("CallParticipants maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::CallParticipants(back) => {
+                assert_eq!(back, participants, "participant roster survives the roundtrip")
+            }
+            _ => panic!("expected CallParticipants back"),
+        }
+
         let worker_cmd = WorkerCmd::SendMessage {
             to_id: "t1".to_string(),
             text: "hi".to_string(),
@@ -2156,6 +2176,12 @@ mod tests {
                 seq: 7,
                 ts: 90_000,
             },
+            WireEvent::CallParticipants(vec![CallParticipant {
+                uid: "u1".to_string(),
+                name: "Bình".to_string(),
+                speaking: true,
+                has_video: false,
+            }]),
         ]
     }
 
@@ -2247,7 +2273,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 28, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }

@@ -130,6 +130,16 @@ pub(super) fn popup_layout_height(allow_interact: bool) -> f32 {
     }
 }
 
+/// One participant tile of the group-call stage, keyed by uid.
+#[derive(Clone, Default)]
+struct CallTile {
+    uid: String,
+    name: String,
+    avatar: Option<String>,
+    speaking: bool,
+    has_video: bool,
+}
+
 /// Compute optimal Zoom-style gallery tile rectangles so each tile (`aspect` width/height)
 /// has maximum area and the bottom row is horizontally centered.
 pub(crate) fn compute_call_gallery_tiles(
@@ -7997,15 +8007,12 @@ impl ZaloGuiApp {
 
         let has_err = call.error_reason.is_some();
         let is_video_stage = (call.is_video || call.is_group) && !has_err;
-        let default_w = if call.is_video || call.is_group {
-            860.0
+        let (default_w, default_h, min_w, min_h) = if call.mini_window {
+            (360.0, 300.0, 260.0, 200.0)
+        } else if call.is_video || call.is_group {
+            (860.0, 660.0, 520.0, 480.0)
         } else {
-            560.0
-        };
-        let default_h = if call.is_video || call.is_group {
-            660.0
-        } else {
-            520.0
+            (560.0, 520.0, 520.0, 480.0)
         };
         let win_title = if call.is_group {
             format!("Họp nhóm Zavi — {}", call.partner_name)
@@ -8032,94 +8039,225 @@ impl ZaloGuiApp {
                 });
             }
         }
-        // Extract participants for Zavi SFU group call multi-tile view (tile 0 = local user `(Bạn)`, followed by remote members)
-        let mut group_remotes: Vec<(String, Option<String>)> = Vec::new();
-        if call.is_group || self.sticker_textures.contains_key("call_remote_video_1") {
+        let mut group_remotes: Vec<CallTile> = Vec::new();
+        if call.is_group
+            || !call.participants.is_empty()
+            || self.sticker_textures.contains_key("call_remote_video_1")
+        {
             let self_disp = if self.user_name.trim().is_empty() {
                 "Tôi".to_string()
             } else {
                 self.user_name.trim().to_string()
             };
-            group_remotes.push((format!("{self_disp} (Bạn)"), self.user_avatar.clone()));
-            let my_low = self.user_name.trim().to_lowercase();
-            let my_tokens: Vec<&str> = my_low.split_whitespace().collect();
-            let is_me = |cand: &str| -> bool {
-                let c_low = cand.trim().to_lowercase();
-                if c_low.is_empty() || my_low.is_empty() {
-                    return false;
+            group_remotes.push(CallTile {
+                uid: self.user_uin.clone(),
+                name: format!("{self_disp} (Bạn)"),
+                avatar: self.user_avatar.clone(),
+                speaking: false,
+                has_video: call.cam_enabled,
+            });
+            for p in &call.participants {
+                if !self.user_uin.is_empty() && p.uid == self.user_uin {
+                    continue;
                 }
-                c_low == my_low
-                    || (c_low.split_whitespace().count() >= 2
-                        && c_low.split_whitespace().all(|t| my_tokens.contains(&t)))
-            };
-            for part in call
-                .partner_name
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !is_me(part) {
-                    let p_low = part.to_lowercase();
-                    let matched_ava = self
-                        .threads
+                if group_remotes.iter().any(|t| t.uid == p.uid) {
+                    continue;
+                }
+                let member = self
+                    .group_members_map
+                    .get(&call.partner_id)
+                    .and_then(|ms| ms.iter().find(|m| m.id == p.uid))
+                    .cloned();
+                let name = if !p.name.trim().is_empty() {
+                    p.name.clone()
+                } else {
+                    match &member {
+                        Some(m) if !m.name.trim().is_empty() => m.name.clone(),
+                        _ => format!("Thành viên {}", p.uid),
+                    }
+                };
+                let avatar = member.and_then(|m| m.avatar).or_else(|| {
+                    self.threads
                         .iter()
-                        .find(|t| !t.is_group && t.name.to_lowercase().contains(&p_low))
-                        .and_then(|t| t.avatar.clone());
-                    group_remotes.push((part.to_string(), matched_ava));
-                }
+                        .find(|t| !t.is_group && t.id == p.uid)
+                        .and_then(|t| t.avatar.clone())
+                });
+                group_remotes.push(CallTile {
+                    uid: p.uid.clone(),
+                    name,
+                    avatar,
+                    speaking: p.speaking,
+                    has_video: p.has_video,
+                });
             }
             if group_remotes.len() < 3 {
                 if let Some(members) = self.group_members_map.get(&call.partner_id) {
                     for m in members {
-                        if m.id != self.user_uin
-                            && !is_me(&m.name)
-                            && !group_remotes.iter().any(|(n, _)| n == &m.name)
-                        {
-                            group_remotes.push((m.name.clone(), m.avatar.clone()));
+                        if m.id != self.user_uin && !group_remotes.iter().any(|t| t.uid == m.id) {
+                            group_remotes.push(CallTile {
+                                uid: m.id.clone(),
+                                name: m.name.clone(),
+                                avatar: m.avatar.clone(),
+                                speaking: false,
+                                has_video: false,
+                            });
                         }
                     }
                 }
             }
-            if group_remotes.len() < 3 {
-                if let Some(rest) = call_ava.as_deref().and_then(|s| s.strip_prefix("multi:")) {
-                    for (idx, seg) in rest.split(';').enumerate() {
-                        if idx == 0 && !seg.contains('|') {
-                            continue;
-                        }
-                        if let Some((m_name, m_url)) = seg.split_once('|') {
-                            let mn = m_name.trim();
-                            if !mn.is_empty()
-                                && !is_me(mn)
-                                && !group_remotes.iter().any(|(n, _)| n == mn)
-                            {
-                                let url_opt = if m_url.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(m_url.trim().to_string())
-                                };
-                                group_remotes.push((mn.to_string(), url_opt));
-                            }
-                        }
-                    }
-                }
+            if group_remotes.len() < 2 && !call.is_group && !call.partner_name.trim().is_empty() {
+                group_remotes.push(CallTile {
+                    uid: call.partner_id.clone(),
+                    name: call.partner_name.clone(),
+                    avatar: call_ava.clone(),
+                    speaking: crate::media::is_remote_speaking(),
+                    has_video: self.sticker_textures.contains_key("call_remote_video"),
+                });
             }
             while group_remotes.len() < 2 {
                 let n = group_remotes.len();
-                group_remotes.push((format!("Thành viên {n}"), None));
+                group_remotes.push(CallTile {
+                    name: format!("Thành viên {n}"),
+                    ..Default::default()
+                });
             }
         }
         let viewport_id = egui::ViewportId::from_hash_of("zalo_dedicated_call_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(win_title)
             .with_inner_size([default_w, default_h])
-            .with_min_inner_size([520.0, 480.0]);
+            .with_min_inner_size([min_w, min_h])
+            .with_window_level(if call.mini_window {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            });
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
             if vp_ctx.input(|i| i.viewport().close_requested()) {
-                hangup_clicked = true;
+                if self.allow_quit {
+                    hangup_clicked = true;
+                } else {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    call.mini_window = true;
+                }
             }
             if vp_ctx.input(|i| i.key_pressed(Key::Escape)) && call.error_reason.is_some() {
                 hangup_clicked = true;
+            }
+            if call.mini_window {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(pal.bg_sidebar)
+                            .inner_margin(Margin::same(10.0)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(truncate_chars(&call.partner_name, 24))
+                                    .size(12.5)
+                                    .color(pal.text_primary)
+                                    .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("⤢")
+                                        .on_hover_text("Mở rộng cửa sổ cuộc gọi")
+                                        .clicked()
+                                    {
+                                        call.mini_window = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let preview_key = if self.sticker_textures.contains_key("call_remote_video") {
+                            "call_remote_video"
+                        } else {
+                            "call_local_video"
+                        };
+                        if let Some(tex) = self.sticker_textures.get(preview_key) {
+                            crate::gui::mark_texture_used(preview_key);
+                            let avail = ui.available_size();
+                            let tex_size = tex.size_vec2();
+                            let tex_aspect =
+                                (tex_size.x / tex_size.y.max(1.0)).clamp(0.2, 5.0);
+                            let mut size = Vec2::new(avail.x, avail.x / tex_aspect);
+                            if size.y > avail.y {
+                                size = Vec2::new(avail.y * tex_aspect, avail.y);
+                            }
+                            ui.image((tex.id(), size));
+                        } else {
+                            let (av_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+                            paint_user_avatar(
+                                ui.painter(),
+                                av_rect.center(),
+                                34.0,
+                                &call.partner_name,
+                                call.is_group,
+                                call_ava.as_deref(),
+                                &self.sticker_textures,
+                                &mut self.loading_stickers,
+                            );
+                        }
+                        ui.with_layout(
+                            egui::Layout::bottom_up(egui::Align::Center),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(if call.mic_muted {
+                                            "🎤 Bật mic"
+                                        } else {
+                                            "🔇 Tắt mic"
+                                        })
+                                        .clicked()
+                                    {
+                                        call.mic_muted = !call.mic_muted;
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::SetCallMediaState {
+                                                is_on_mic: !call.mic_muted,
+                                                is_on_cam: call.cam_enabled,
+                                            });
+                                        }
+                                    }
+                                    if call.is_video
+                                        && ui
+                                            .button(if call.cam_enabled {
+                                                "📷 Tắt cam"
+                                            } else {
+                                                "📷 Bật cam"
+                                            })
+                                            .clicked()
+                                    {
+                                        call.cam_enabled = !call.cam_enabled;
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::SetCallMediaState {
+                                                is_on_mic: !call.mic_muted,
+                                                is_on_cam: call.cam_enabled,
+                                            });
+                                        }
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("📞 Kết thúc")
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(pal.danger),
+                                        )
+                                        .clicked()
+                                    {
+                                        hangup_clicked = true;
+                                    }
+                                });
+                            },
+                        );
+                    });
+                return;
             }
 
             let vp_w = vp_ctx.screen_rect().width();
@@ -9505,7 +9643,7 @@ impl ZaloGuiApp {
                         .id_salt("group_call_in_call_scroll")
                         .max_height(130.0)
                         .show(ui, |ui| {
-                            for (p_name, p_ava) in &group_remotes {
+                            for tile in &group_remotes {
                                 ui.horizontal(|ui| {
                                     let (av_r, _) = ui.allocate_exact_size(
                                         Vec2::splat(26.0),
@@ -9515,14 +9653,14 @@ impl ZaloGuiApp {
                                         ui.painter(),
                                         av_r.center(),
                                         12.0,
-                                        p_name,
+                                        &tile.name,
                                         false,
-                                        p_ava.as_deref(),
+                                        tile.avatar.as_deref(),
                                         &self.sticker_textures,
                                         &mut self.loading_stickers,
                                     );
                                     ui.label(
-                                        RichText::new(p_name.as_str())
+                                        RichText::new(tile.name.as_str())
                                             .size(12.5)
                                             .color(pal.text_primary),
                                     );
@@ -9547,8 +9685,8 @@ impl ZaloGuiApp {
                     ui.add_space(4.0);
 
                     let q_fold = call.invite_search_query.trim().to_lowercase();
-                    let active_names: Vec<String> =
-                        group_remotes.iter().map(|(n, _)| n.clone()).collect();
+                    let active_uids: Vec<String> =
+                        group_remotes.iter().map(|t| t.uid.clone()).collect();
                     let members_list = self
                         .group_members_map
                         .get(&call.partner_id)
@@ -9562,7 +9700,7 @@ impl ZaloGuiApp {
                             let mut any_shown = false;
                             for m in &members_list {
                                 if m.id == self.user_uin
-                                    || active_names.iter().any(|n| n == &m.name)
+                                    || active_uids.iter().any(|u| u == &m.id)
                                 {
                                     continue;
                                 }
@@ -9626,11 +9764,16 @@ impl ZaloGuiApp {
                 if let Some((uid, uname)) = invited_member {
                     if let Some(tx) = WORKER_TX.get() {
                         let _ = tx.send(WorkerCmd::InviteGroupCallMembers {
-                            user_ids: vec![uid],
+                            user_ids: vec![uid.clone()],
                         });
                     }
-                    if !call.partner_name.contains(&uname) {
-                        call.partner_name = format!("{}, {}", call.partner_name, uname);
+                    if !call.participants.iter().any(|p| p.uid == uid) {
+                        call.participants.push(crate::gui::CallParticipant {
+                            uid,
+                            name: uname.clone(),
+                            speaking: false,
+                            has_video: false,
+                        });
                     }
                     self.show_toast(format!("Đã gửi lời mời gọi nhóm tới {uname}"));
                 }
@@ -9730,7 +9873,6 @@ impl ZaloGuiApp {
                                 } else {
                                     compute_call_gallery_tiles(n_tiles, inner, gap, 16.0 / 9.0)
                                 };
-                                let remote_speaking = crate::media::is_remote_speaking();
                                 let local_speaking =
                                     !call.mic_muted && crate::media::mic_level_permille() > 45;
 
@@ -9762,10 +9904,11 @@ impl ZaloGuiApp {
                                         Rounding::same(14.0),
                                         Color32::from_rgb(10, 14, 22),
                                     );
+                                    let peer = &page_remotes[idx];
                                     let is_active_speaker = if is_self_tile {
                                         local_speaking
                                     } else {
-                                        global_idx == 1 && remote_speaking
+                                        peer.speaking
                                     };
                                     painter.rect_stroke(
                                         tile_rect,
@@ -9787,7 +9930,8 @@ impl ZaloGuiApp {
                                     } else {
                                         format!("call_remote_video_{}", global_idx - 1)
                                     };
-                                    let (ref p_name, ref p_ava) = page_remotes[idx];
+                                    let p_name = &peer.name;
+                                    let p_ava = peer.avatar.as_deref();
                                     let show_tex = (!is_self_tile || call.cam_enabled)
                                         && self.sticker_textures.contains_key(&tex_key);
                                     let has_vid = if show_tex {
@@ -9852,7 +9996,7 @@ impl ZaloGuiApp {
                                             34.0,
                                             p_name,
                                             false,
-                                            p_ava.as_deref(),
+                                            p_ava,
                                             &self.sticker_textures,
                                             &mut self.loading_stickers,
                                         );
@@ -9900,7 +10044,7 @@ impl ZaloGuiApp {
                                     painter.circle_filled(
                                         Pos2::new(tag_rect.left() + 11.0, tag_rect.center().y),
                                         3.8,
-                                        if has_vid {
+                                        if has_vid || peer.has_video {
                                             pal.accent_online
                                         } else {
                                             pal.warning

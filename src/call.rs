@@ -44,6 +44,10 @@ pub const CALL_V2_AES_KEY: [u8; 16] = [
 
 const ZERO_IV: [u8; 16] = [0u8; 16];
 
+/// Cap sent in the group-call create request before the server reports its own
+/// `maxUsers`; every later group request uses the server value.
+const GROUP_CALL_MAX_USERS_FALLBACK: u64 = 8;
+
 /// Call type constants matching `[zcall-v2] call-helper::makeCall` (`r = n ? (t ? 6 : 5) : (t ? 3 : 1)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1387,6 +1391,8 @@ struct PureRustCallState {
     group_id_u32: u32,
     group_host_call: String,
     group_partners_str: String,
+    /// Server-reported member cap for this group call (0 = not reported yet).
+    group_max_users: u64,
     group_pending_uids: Vec<u32>,
     group_active_uids: Vec<u32>,
     server_tokens: BTreeMap<String, u32>,
@@ -1448,6 +1454,35 @@ fn can_upgrade_call_media(st: &PureRustCallState) -> bool {
 /// Convert a decimal 64-bit Zalo user ID string to the lower 32-bit `u32` ID used in ZRTP UDP headers (`std::stoull` cast to `uint32_t`).
 pub fn uid_str_to_u32(uid: &str) -> u32 {
     uid.trim().parse::<u64>().unwrap_or(0) as u32
+}
+
+/// Find a numeric field by key in a signaling payload whose JSON objects are
+/// nested inside JSON-encoded strings (`data`, `extendData`), up to `depth`
+/// levels deep. Returns the first match.
+fn find_json_u64(value: &Value, key: &str, depth: u8) -> Option<u64> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .or_else(|| map.values().find_map(|v| find_json_u64(v, key, depth + 1))),
+        Value::Array(items) => items.iter().find_map(|v| find_json_u64(v, key, depth + 1)),
+        Value::String(text) => {
+            let trimmed = text.trim_start();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return None;
+            }
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|v| find_json_u64(&v, key, depth + 1))
+        }
+        _ => None,
+    }
 }
 
 /// Build the binary 21-byte common ZRTP UDP request header (`0x00892F43` in `ZaloCall.exe`).
@@ -2500,6 +2535,9 @@ impl CallBridge {
                             egui_ctx.request_repaint();
                             continue;
                         }
+                        if !is_group {
+                            crate::media::clear_group_participants();
+                        }
 
                         let s_snap = {
                             let mut s_lock = session.lock().await;
@@ -2542,9 +2580,10 @@ impl CallBridge {
                                     .map(|l| l.uin.trim().to_string())
                                     .unwrap_or_default();
                                 let mut partners_vec: Vec<String> = Vec::new();
+                                let mut group_member_names: Vec<(String, String)> = Vec::new();
                                 let mut grp_name = partner_name.clone();
                                 let mut grp_avt = String::new();
-                                let mut max_users: u64 = 8;
+                                let mut max_users: u64 = GROUP_CALL_MAX_USERS_FALLBACK;
                                 if let Ok((info_map, _)) = crate::chat::fetch_group_profiles(
                                     &s_snap,
                                     std::slice::from_ref(&clean_gid),
@@ -2566,6 +2605,25 @@ impl CallBridge {
                                             .and_then(Value::as_str)
                                         {
                                             grp_avt = a.to_string();
+                                        }
+                                        if let Some(arr) =
+                                            info.get("topMember").and_then(Value::as_array)
+                                        {
+                                            for profile in arr {
+                                                let id = crate::chat::pick_str(
+                                                    profile,
+                                                    &["id", "userId", "uid"],
+                                                );
+                                                let name = crate::chat::pick_str(
+                                                    profile,
+                                                    &["displayName", "zaloName", "name"],
+                                                );
+                                                if let (Some(id), Some(name)) = (id, name) {
+                                                    if !name.trim().is_empty() {
+                                                        group_member_names.push((id, name));
+                                                    }
+                                                }
+                                            }
                                         }
                                         if let Some(arr) =
                                             info.get("memVerList").and_then(Value::as_array)
@@ -2657,6 +2715,18 @@ impl CallBridge {
                                         }
                                     }
                                 }
+                                let roster: Vec<(String, String)> = partners_vec
+                                    .iter()
+                                    .map(|uid| {
+                                        let name = group_member_names
+                                            .iter()
+                                            .find(|(id, _)| id == uid)
+                                            .map(|(_, n)| n.clone())
+                                            .unwrap_or_default();
+                                        (uid.clone(), name)
+                                    })
+                                    .collect();
+                                crate::media::set_group_participants(&roster);
                                 let status_12433 = resp_res
                                     .as_ref()
                                     .ok()
@@ -2906,6 +2976,7 @@ impl CallBridge {
                                             group_id_u32,
                                             group_host_call: host_call,
                                             group_partners_str: partners_str_updated,
+                                            group_max_users: max_users,
                                             group_pending_uids,
                                             group_active_uids: Vec::new(),
                                             server_tokens: zrtp_probe.server_tokens,
@@ -3181,6 +3252,7 @@ impl CallBridge {
                                 group_id_u32: 0,
                                 group_host_call: String::new(),
                                 group_partners_str: String::new(),
+                                group_max_users: 0,
                                 group_pending_uids: Vec::new(),
                                 group_active_uids: Vec::new(),
                                 server_tokens: std::mem::take(&mut primary.server_tokens),
@@ -3701,6 +3773,7 @@ impl CallBridge {
                             let rtcp_ip = st.rtcp_ip.clone();
                             let extend_str = st.extend_data.clone();
                             let host_call = st.group_host_call.clone();
+                            let group_max_users = st.group_max_users;
                             let mut existing_partners: Vec<String> =
                                 serde_json::from_str(&st.group_partners_str).unwrap_or_default();
                             for uid in &user_ids {
@@ -3733,12 +3806,17 @@ impl CallBridge {
                                     .parse::<u64>()
                                     .unwrap_or_else(|_| uid_str_to_u32(&host_call) as u64);
                                 let codec_str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n";
+                                let max_users = if group_max_users == 0 {
+                                    GROUP_CALL_MAX_USERS_FALLBACK
+                                } else {
+                                    group_max_users
+                                };
                                 let inner_meta = json!({
                                     "extraData": "",
                                     "groupAvatar": "",
                                     "groupName": grp_name,
                                     "hostCall": host_u64,
-                                    "maxUsers": 8,
+                                    "maxUsers": max_users,
                                     "noiseId": user_ids
                                 });
                                 let outer_data = json!({
@@ -3775,6 +3853,7 @@ impl CallBridge {
                     CallEngineCmd::EndCall => {
                         let s_snap = session.lock().await.clone();
                         let taken = active_call.lock().await.take();
+                        crate::media::clear_group_participants();
                         if let Some(mut st) = taken {
                             let duration_sec = if st.is_connected {
                                 st.started_at.elapsed().as_secs()
@@ -4834,6 +4913,23 @@ impl CallBridge {
                                 {
                                     let mut g = active_call.lock().await;
                                     if g.is_none() {
+                                        if is_group {
+                                            let mut uids: Vec<String> =
+                                                serde_json::from_str(&group_partners_str)
+                                                    .unwrap_or_default();
+                                            if !caller_id.is_empty()
+                                                && !uids.iter().any(|u| u == &caller_id)
+                                            {
+                                                uids.push(caller_id.clone());
+                                            }
+                                            let roster: Vec<(String, String)> = uids
+                                                .into_iter()
+                                                .map(|u| (u, String::new()))
+                                                .collect();
+                                            crate::media::set_group_participants(&roster);
+                                        } else {
+                                            crate::media::clear_group_participants();
+                                        }
                                         *g = Some(PureRustCallState {
                                             call_id,
                                             thread_id: effective_thread_id.clone(),
@@ -4855,6 +4951,9 @@ impl CallBridge {
                                             group_id_u32,
                                             group_host_call: group_host_call.clone(),
                                             group_partners_str: group_partners_str.clone(),
+                                            group_max_users: find_json_u64(&relay_source, "maxUsers", 0)
+                                                .or_else(|| find_json_u64(&data, "maxUsers", 0))
+                                                .unwrap_or(0),
                                             group_pending_uids: Vec::new(),
                                             group_active_uids: if is_group && partner_uid_u32 != 0 {
                                                 vec![partner_uid_u32]
@@ -5051,5 +5150,26 @@ mod rtcp_stats_tests {
         pkt.extend_from_slice(&2u32.to_be_bytes());
         assert_eq!(parse_rtcp_remb_bps(&pkt), Some((123u32) << 2));
     }
+}
 
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_json_u64_reads_nested_encoded_payloads() {
+        let payload = serde_json::json!({
+            "data": serde_json::to_string(&serde_json::json!({
+                "outer": "x",
+                "inner": serde_json::to_string(&serde_json::json!({ "maxUsers": 12 })).unwrap()
+            }))
+            .unwrap(),
+            "other": [ { "value": "9" } ]
+        });
+        assert_eq!(find_json_u64(&payload, "maxUsers", 0), Some(12));
+        assert_eq!(find_json_u64(&payload, "missing", 0), None);
+        assert_eq!(
+            find_json_u64(&serde_json::json!({ "a": [ { "b": "c" } ] }), "b", 0),
+            None
+        );
+    }
 }
