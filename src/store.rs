@@ -51,7 +51,14 @@ pub struct ThreadMediaRow {
     pub msg_id: String,
     pub kind: ThreadMediaKind,
     /// Open/download target; may be a `backup-media:` local reference.
+    /// Video rows prefer the remote `http` link so gallery playback works;
+    /// see [`ThreadMediaRow::backup_url`].
     pub url: String,
+    /// Local backup copy reference (`backup-media:<msg_id>`) when this row
+    /// was restored from backup; kept as the download fallback when `url`
+    /// is a remote link that may have expired. Empty when there is none.
+    #[serde(default)]
+    pub backup_url: String,
     /// Thumbnail source (photos); empty when the row has no thumbnail.
     pub thumb_url: String,
     /// Display name: file name, photo title or link title.
@@ -5872,12 +5879,22 @@ fn classify_thread_media_row(
     let is_photo =
         !is_sticker && !is_location && !is_file_like && (photo_marker || photo_thumb.is_some());
 
-    let row_url = backup_ref
-        .clone()
-        .or_else(|| link_url.clone())
-        .or_else(|| photo_original_url.clone())
-        .or_else(|| text_url.clone())
-        .unwrap_or_default();
+    let row_url = if is_video {
+        link_url
+            .as_deref()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .map(str::to_string)
+            .or_else(|| text_url.clone())
+            .or_else(|| backup_ref.clone())
+            .unwrap_or_default()
+    } else {
+        backup_ref
+            .clone()
+            .or_else(|| link_url.clone())
+            .or_else(|| photo_original_url.clone())
+            .or_else(|| text_url.clone())
+            .unwrap_or_default()
+    };
     let display_time = if c.ts > 0 {
         crate::clock::message_time(c.ts)
     } else {
@@ -5903,6 +5920,7 @@ fn classify_thread_media_row(
         msg_id: c.msg_id.clone(),
         kind: ThreadMediaKind::Other,
         url: row_url,
+        backup_url: backup_ref.clone().unwrap_or_default(),
         thumb_url: String::new(),
         name: String::new(),
         size_label,

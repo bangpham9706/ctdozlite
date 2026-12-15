@@ -35,6 +35,9 @@ struct GalleryCell {
     thumb_key: String,
     thumb_url: String,
     full_url: String,
+    /// Local backup copy of this row, used as the download fallback when the
+    /// remote `full_url` has expired; empty when the row has no backup copy.
+    backup_url: String,
     title: String,
     time: String,
     sender: String,
@@ -54,6 +57,7 @@ impl GalleryCell {
             thumb_key,
             thumb_url,
             full_url: row.url.clone(),
+            backup_url: row.backup_url.clone(),
             title: row.name.clone(),
             time: row.time_label.clone(),
             sender: row.sender.clone(),
@@ -70,6 +74,152 @@ static NEXT_MEDIA_REQUEST_SEQ: std::sync::atomic::AtomicU64 =
 
 fn next_media_request_seq() -> u64 {
     NEXT_MEDIA_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Terminal outcome of one background video-cache download. The writer
+/// thread reports through this shared slot keyed by source URL (the chosen
+/// H3 mechanism, instead of an `.err` marker file), so the video modal
+/// consumes completion with a mutex lookup only: no `md5_hex`, no
+/// `mkdirs`, no `stat` on the render path.
+#[derive(Clone)]
+pub(super) enum VideoCacheOutcome {
+    /// Cache file fully streamed and atomically renamed into place.
+    Ready(std::path::PathBuf),
+    /// Download failed; payload is a user-facing Vietnamese reason.
+    Failed(String),
+}
+
+static VIDEO_CACHE_OUTCOMES: std::sync::Mutex<
+    Option<std::collections::HashMap<String, VideoCacheOutcome>>,
+> = std::sync::Mutex::new(None);
+
+/// URL hashes with a cache download currently running; concurrent opens of
+/// the same video coalesce onto the single in-flight download.
+static VIDEO_CACHE_INFLIGHT: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Latest reported outcome for `url`, if its download already finished.
+pub(super) fn video_cache_outcome(url: &str) -> Option<VideoCacheOutcome> {
+    let slot = VIDEO_CACHE_OUTCOMES.lock().ok()?;
+    slot.as_ref().and_then(|outcomes| outcomes.get(url)).cloned()
+}
+
+/// User-facing failure reason for `url` when its cache download failed.
+pub(super) fn video_cache_failure(url: &str) -> Option<String> {
+    match video_cache_outcome(url) {
+        Some(VideoCacheOutcome::Failed(err)) => Some(err),
+        _ => None,
+    }
+}
+
+/// Record `outcome` for `url` and release its in-flight hash. The outcome
+/// map is cleared once it grows past a session-sized bound so repeated
+/// playback cannot accumulate stale entries.
+fn video_cache_finish(url: &str, hash: &str, outcome: VideoCacheOutcome) {
+    if let Ok(mut inflight) = VIDEO_CACHE_INFLIGHT.lock() {
+        let set = inflight.get_or_insert_with(std::collections::HashSet::new);
+        set.remove(hash);
+    }
+    if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
+        let outcomes = slot.get_or_insert_with(std::collections::HashMap::new);
+        if outcomes.len() >= 128 {
+            outcomes.clear();
+        }
+        outcomes.insert(url.to_string(), outcome);
+    }
+}
+
+/// Stream `url` into the playback cache at `target` on a background thread.
+/// Bytes land in a sibling `.part` file and are atomically renamed on
+/// completion, so a partial download is never mistaken for a playable
+/// cache entry, and the whole body is never buffered in RAM. Returns
+/// false when a download for this URL is already running.
+pub(super) fn spawn_video_cache_download(
+    url: String,
+    target: std::path::PathBuf,
+) -> bool {
+    let hash = crate::crypto::md5_hex(&url);
+    {
+        let Ok(mut inflight) = VIDEO_CACHE_INFLIGHT.lock() else {
+            return false;
+        };
+        let set = inflight.get_or_insert_with(std::collections::HashSet::new);
+        if !set.insert(hash.clone()) {
+            return false;
+        }
+    }
+    if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
+        if let Some(outcomes) = slot.as_mut() {
+            outcomes.remove(&url);
+        }
+    }
+    std::thread::spawn(move || {
+        let outcome = download_video_cache_blocking(&url, &target);
+        video_cache_finish(&url, &hash, outcome);
+    });
+    true
+}
+
+/// Clear the failure state for `url` and start a fresh cache download.
+pub(super) fn retry_video_cache_download(url: String, target: std::path::PathBuf) {
+    if let Ok(mut slot) = VIDEO_CACHE_OUTCOMES.lock() {
+        if let Some(outcomes) = slot.as_mut() {
+            outcomes.remove(&url);
+        }
+    }
+    let _ = spawn_video_cache_download(url, target);
+}
+
+/// Download `url` chunk by chunk into `<target>.part`, then rename it onto
+/// `target`. Any failure removes the partial file and reports the reason
+/// through [`VideoCacheOutcome::Failed`].
+fn download_video_cache_blocking(url: &str, target: &std::path::Path) -> VideoCacheOutcome {
+    const FAILED: &str = "Không tải được video từ máy chủ.";
+    let mut part = target.to_path_buf();
+    part.as_mut_os_string().push(".part");
+    let cleanup = |outcome: VideoCacheOutcome| {
+        if matches!(outcome, VideoCacheOutcome::Failed(_)) {
+            let _ = std::fs::remove_file(&part);
+        }
+        outcome
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return cleanup(VideoCacheOutcome::Failed(FAILED.to_string())),
+    };
+    let result: Result<(), String> = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .map_err(|_| FAILED.to_string())?;
+        let mut resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| FAILED.to_string())?;
+        if !resp.status().is_success() {
+            return Err(FAILED.to_string());
+        }
+        let mut file = std::fs::File::create(&part).map_err(|_| FAILED.to_string())?;
+        let mut total: u64 = 0;
+        while let Some(chunk) = resp.chunk().await.map_err(|_| FAILED.to_string())? {
+            use std::io::Write;
+            file.write_all(&chunk).map_err(|_| FAILED.to_string())?;
+            total += chunk.len() as u64;
+        }
+        drop(file);
+        if total == 0 {
+            return Err(FAILED.to_string());
+        }
+        std::fs::rename(&part, target).map_err(|_| FAILED.to_string())
+    });
+    match result {
+        Ok(()) => VideoCacheOutcome::Ready(target.to_path_buf()),
+        Err(err) => cleanup(VideoCacheOutcome::Failed(err)),
+    }
 }
 
 fn drawer_media_state_id(
@@ -101,10 +251,14 @@ fn send_drawer_media_request(
 }
 
 /// Start (or restart) one section's page window and drain the worker answer.
+/// `remote_blocked` is true in remote mode without an IPC connection: the
+/// page request is never issued and the section shows
+/// [`REMOTE_UNSUPPORTED_MSG`] instead of loading forever.
 fn drawer_media_sync(
     ui: &mut egui::Ui,
     thread_id: &str,
     category: crate::store::ThreadMediaCategory,
+    remote_blocked: bool,
 ) -> DrawerMediaView {
     let state_id = drawer_media_state_id(thread_id, category);
     let mut state: DrawerMediaState = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
@@ -119,7 +273,10 @@ fn drawer_media_sync(
             requested_at: now,
             ..DrawerMediaState::default()
         };
-        if !send_drawer_media_request(thread_id, category, None, request_seq) {
+        if remote_blocked {
+            state.loading = false;
+            state.error = Some(REMOTE_UNSUPPORTED_MSG.to_string());
+        } else if !send_drawer_media_request(thread_id, category, None, request_seq) {
             state.loading = false;
             state.error = Some("Không kết nối được tác vụ nền".to_string());
         }
@@ -137,15 +294,23 @@ fn drawer_media_sync(
     view
 }
 
-/// Fetch the next page of an already started section.
+/// Fetch the next page of an already started section. In remote mode
+/// without an IPC connection the section keeps
+/// [`REMOTE_UNSUPPORTED_MSG`] instead of issuing a page request.
 fn drawer_media_load_more(
     ui: &mut egui::Ui,
     thread_id: &str,
     category: crate::store::ThreadMediaCategory,
+    remote_blocked: bool,
 ) {
     let state_id = drawer_media_state_id(thread_id, category);
     let mut state: DrawerMediaState = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
     if state.thread_id != thread_id || state.loading || !state.has_more {
+        return;
+    }
+    if remote_blocked {
+        state.error = Some(REMOTE_UNSUPPORTED_MSG.to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
         return;
     }
     let request_seq = next_media_request_seq();
@@ -192,6 +357,23 @@ pub(super) fn apply_thread_media_page(
     ctx.data_mut(|d| d.insert_temp(state_id, state));
 }
 
+/// Gallery doc-preview request awaiting its worker answer, kept in egui
+/// temp data so drawer file rows can auto-open the viewer without new
+/// `ZaloGuiApp` fields. Lane C seam: the `GuiEvent::DocPreviewReady` /
+/// `DocPreviewFailed` handlers in `src/gui.rs` may later consume
+/// `pending_gallery_doc_preview` directly to open the viewer or surface
+/// the error; until then the drawer poll in the file section resolves it.
+#[derive(Clone, Default)]
+struct PendingGalleryDocPreview {
+    msg_id: String,
+    name: String,
+}
+
+/// Temp-data id of the pending gallery doc preview for one drawer thread.
+fn pending_gallery_doc_preview_id(thread_id: &str) -> Id {
+    Id::new(("pending_gallery_doc_preview", thread_id))
+}
+
 /// Loading spinner, error line or empty hint of a drawer media section.
 fn drawer_media_status(
     ui: &mut egui::Ui,
@@ -205,6 +387,16 @@ fn drawer_media_status(
                 .size(11.0)
                 .color(pal.text_muted),
         );
+    }
+    if view.loading && !view.rows.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new("Đang tải…")
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+        });
     }
     if view.rows.is_empty() {
         if view.loading {
@@ -295,6 +487,8 @@ fn drawer_link_domain(url: &str) -> String {
 }
 
 /// Expand / load-more / collapse button of one drawer media section.
+/// Disabled while a page load is in flight so repeated clicks cannot stack
+/// requests or look unresponsive.
 fn drawer_media_expand_button(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
@@ -303,14 +497,18 @@ fn drawer_media_expand_button(
     view: &DrawerMediaView,
     expanded: &mut bool,
     expanded_id: Id,
+    remote_blocked: bool,
 ) {
-    let label = if !*expanded {
+    let label = if view.loading {
+        "Đang tải…"
+    } else if !*expanded {
         "Xem tất cả"
     } else if view.has_more {
         "Tải thêm"
     } else {
         "Thu gọn"
     };
+    let width = ui.available_width().max(120.0);
     let button = egui::Button::new(
         RichText::new(label)
             .size(12.0)
@@ -319,17 +517,17 @@ fn drawer_media_expand_button(
     )
     .fill(pal.bg_hover)
     .stroke(Stroke::new(1.0_f32, pal.border))
-    .rounding(Rounding::same(8.0));
-    let width = ui.available_width().max(120.0);
+    .rounding(Rounding::same(8.0))
+    .min_size(Vec2::new(width, 30.0));
     if ui
-        .add_sized(Vec2::new(width, 30.0), button)
+        .add_enabled(!view.loading, button)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
     {
         if !*expanded {
             *expanded = true;
         } else if view.has_more {
-            drawer_media_load_more(ui, thread_id, category);
+            drawer_media_load_more(ui, thread_id, category, remote_blocked);
         } else {
             *expanded = false;
         }
@@ -348,7 +546,7 @@ fn save_all_thread_media_hook(
     rows: &[crate::store::ThreadMediaRow],
 ) {
     let _ = (category, rows);
-    app.show_toast("Lưu tất cả đang chờ tích hợp (PR #280)");
+    app.show_toast("Lưu tất cả chưa sẵn sàng — hãy tải từng mục");
 }
 
 /// Save-all button of one drawer media section.
@@ -685,6 +883,15 @@ impl ZaloGuiApp {
     }
 
     /// Open the in-app video player for a gallery row, downloading in the background.
+    ///
+    /// The cache path is computed exactly once here, when the modal opens,
+    /// and stored in [`VideoPlayerModal::cached_path`] even before the
+    /// download finishes, so the modal render path never recomputes the
+    /// hash, recreates directories or stats the file. Completion and
+    /// failure arrive through the shared [`VideoCacheOutcome`] slot.
+    /// A non-http `url` (for example a bare `backup-media:` reference)
+    /// toasts immediately instead of opening an eternally loading modal;
+    /// the backup copy remains reachable through the row download action.
     fn open_video_player_for(
         &mut self,
         url: String,
@@ -703,11 +910,13 @@ impl ZaloGuiApp {
             && std::fs::metadata(&temp_path)
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
-        let cached_path = if is_cached {
-            Some(temp_path.clone())
-        } else {
-            None
-        };
+        let is_http = url.starts_with("http://") || url.starts_with("https://");
+        if !is_cached && !is_http {
+            self.show_toast(
+                "Video này chưa có liên kết phát trực tiếp — hãy tải về máy bằng nút Lưu.",
+            );
+            return;
+        }
         let playback_title = title.clone();
         self.video_player = Some(VideoPlayerModal {
             url: url.clone(),
@@ -718,7 +927,7 @@ impl ZaloGuiApp {
             is_downloaded: is_cached,
             is_downloading: !is_cached,
             play_on_download: !is_cached,
-            cached_path,
+            cached_path: Some(temp_path.clone()),
         });
         if is_cached {
             if self.settings.in_app_video_player {
@@ -727,33 +936,9 @@ impl ZaloGuiApp {
                 let opened = open_external_url(temp_path.to_str().unwrap_or(&url));
                 self.show_toast(super::messages::external_video_open_toast(opened));
             }
-        } else if !url.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+        } else {
             self.show_toast("⏳ Đang tải video để phát…");
-            let url_clone = url.clone();
-            let target_path = temp_path;
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                if let Ok(rt) = rt {
-                    rt.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .timeout(std::time::Duration::from_secs(60))
-                            .build();
-                        if let Ok(client) = client {
-                            if let Ok(resp) = client.get(&url_clone).send().await {
-                                if resp.status().is_success() {
-                                    if let Ok(bytes) = resp.bytes().await {
-                                        if !bytes.is_empty() {
-                                            let _ = std::fs::write(&target_path, &bytes);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+            let _ = spawn_video_cache_download(url, temp_path);
         }
     }
 
@@ -5533,6 +5718,7 @@ impl ZaloGuiApp {
                                             ui,
                                             d_id,
                                             crate::store::ThreadMediaCategory::PhotosVideos,
+                                            self.remote && !super::ipc_client::is_connected(),
                                         );
                                         drawer_media_status(
                                             ui,
@@ -5701,6 +5887,15 @@ impl ZaloGuiApp {
                                                         let msg_id = cell.msg_id.clone();
                                                         let kind = cell.kind;
                                                         let url = cell.full_url.clone();
+                                                        let download_url =
+                                                            if kind
+                                                                == crate::store::ThreadMediaKind::Video
+                                                                && !cell.backup_url.is_empty()
+                                                            {
+                                                                cell.backup_url.clone()
+                                                            } else {
+                                                                url.clone()
+                                                            };
                                                         let title = cell.title.clone();
                                                         resp.context_menu(|ui| {
                                                             style_context_menu(ui, pal, 176.0);
@@ -5715,7 +5910,7 @@ impl ZaloGuiApp {
                                                             {
                                                                 download_request = Some((
                                                                     kind,
-                                                                    url.clone(),
+                                                                    download_url.clone(),
                                                                     title.clone(),
                                                                 ));
                                                                 ui.close_menu();
@@ -5828,6 +6023,8 @@ impl ZaloGuiApp {
                                                 &media_view,
                                                 &mut show_all_media,
                                                 all_media_id,
+                                                self.remote
+                                                    && !super::ipc_client::is_connected(),
                                             );
                                             drawer_media_save_all_button(
                                                 ui,
@@ -5897,6 +6094,7 @@ impl ZaloGuiApp {
                                             ui,
                                             d_id,
                                             crate::store::ThreadMediaCategory::Files,
+                                            self.remote && !super::ipc_client::is_connected(),
                                         );
                                         drawer_media_status(
                                             ui,
@@ -6016,10 +6214,19 @@ impl ZaloGuiApp {
                                                         );
                                                 })
                                                 .on_hover_text(format!("Tải tập tin: {}", row.name));
+                                                let row_download_url =
+                                                    if row.kind
+                                                        == crate::store::ThreadMediaKind::Video
+                                                        && !row.backup_url.is_empty()
+                                                    {
+                                                        row.backup_url.clone()
+                                                    } else {
+                                                        row.url.clone()
+                                                    };
                                                 if row_resp.clicked() {
                                                     download_request = Some((
                                                         row.kind,
-                                                        row.url.clone(),
+                                                        row_download_url.clone(),
                                                         row.name.clone(),
                                                     ));
                                                 }
@@ -6040,7 +6247,7 @@ impl ZaloGuiApp {
                                                     {
                                                         download_request = Some((
                                                             crate::store::ThreadMediaKind::File,
-                                                            url.clone(),
+                                                            row_download_url.clone(),
                                                             name.clone(),
                                                         ));
                                                         ui.close_menu();
@@ -6101,16 +6308,74 @@ impl ZaloGuiApp {
                                                     self.show_toast(format!(
                                                         "⏳ Đang trích nội dung \"{name}\"…"
                                                     ));
-                                                    if let Some(tx) = WORKER_TX.get() {
-                                                        let _ =
-                                                            tx.send(WorkerCmd::FetchDocPreview {
+                                                    let sent = match WORKER_TX.get() {
+                                                        Some(tx) => tx
+                                                            .send(WorkerCmd::FetchDocPreview {
                                                                 msg_id: msg_id.clone(),
                                                                 url,
-                                                                file_name: name,
-                                                            });
+                                                                file_name: name.clone(),
+                                                            })
+                                                            .is_ok(),
+                                                        None => false,
+                                                    };
+                                                    if sent {
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.insert_temp(
+                                                                pending_gallery_doc_preview_id(
+                                                                    d_id,
+                                                                ),
+                                                                PendingGalleryDocPreview {
+                                                                    msg_id: msg_id.clone(),
+                                                                    name,
+                                                                },
+                                                            )
+                                                        });
                                                     } else {
                                                         self.doc_preview_loading
                                                             .remove(&msg_id);
+                                                    }
+                                                }
+                                            }
+
+                                            {
+                                                let pending_id =
+                                                    pending_gallery_doc_preview_id(d_id);
+                                                let pending: Option<PendingGalleryDocPreview> =
+                                                    ui.ctx().data(|d| d.get_temp(pending_id));
+                                                if let Some(pending) = pending {
+                                                    let text = self
+                                                        .doc_previews
+                                                        .get_text(&pending.msg_id)
+                                                        .unwrap_or_default();
+                                                    if !text.is_empty()
+                                                        || self
+                                                            .doc_preview_blobs
+                                                            .contains_key(&pending.msg_id)
+                                                    {
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.remove_temp::<
+                                                                PendingGalleryDocPreview,
+                                                            >(pending_id)
+                                                        });
+                                                        self.doc_viewer = Some((
+                                                            pending.msg_id,
+                                                            pending.name,
+                                                            text,
+                                                        ));
+                                                    } else if let Some(err) = self
+                                                        .doc_preview_errors
+                                                        .get(&pending.msg_id)
+                                                        .cloned()
+                                                    {
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.remove_temp::<
+                                                                PendingGalleryDocPreview,
+                                                            >(pending_id)
+                                                        });
+                                                        self.show_toast(format!(
+                                                            "Không xem trước được \"{}\": {err}",
+                                                            pending.name
+                                                        ));
                                                     }
                                                 }
                                             }
@@ -6124,6 +6389,8 @@ impl ZaloGuiApp {
                                                 &file_view,
                                                 &mut show_all_files,
                                                 all_file_id,
+                                                self.remote
+                                                    && !super::ipc_client::is_connected(),
                                             );
                                             drawer_media_save_all_button(
                                                 ui,
@@ -6193,6 +6460,7 @@ impl ZaloGuiApp {
                                             ui,
                                             d_id,
                                             crate::store::ThreadMediaCategory::Links,
+                                            self.remote && !super::ipc_client::is_connected(),
                                         );
                                         drawer_media_status(
                                             ui,
@@ -6335,6 +6603,8 @@ impl ZaloGuiApp {
                                                 &link_view,
                                                 &mut show_all_links,
                                                 all_link_id,
+                                                self.remote
+                                                    && !super::ipc_client::is_connected(),
                                             );
                                         }
                                     }

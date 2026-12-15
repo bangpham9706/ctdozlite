@@ -7418,11 +7418,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     match result {
                                         Ok((_resp, mut cm)) => {
                                             if let Some((before, after)) = compressed {
-                                                cm.link_title = Some(format!(
-                                                    "{fname} · nén {} → {}",
-                                                    crate::chat::format_file_size(before),
-                                                    crate::chat::format_file_size(after)
-                                                ));
+                                                cm.link_title = Some(fname.clone());
+                                                if cm.link_desc.is_none() {
+                                                    cm.link_desc = Some(format!(
+                                                        "nén {} → {}",
+                                                        crate::chat::format_file_size(before),
+                                                        crate::chat::format_file_size(after)
+                                                    ));
+                                                }
                                             }
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id.clone(),
