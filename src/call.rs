@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU16;
 use std::sync::Arc;
 
 use aes::Aes128;
@@ -1633,6 +1634,9 @@ struct GroupMemberLeg {
     udp_rtcp_sock: Option<Arc<tokio::net::UdpSocket>>,
     keepalive_abort: Option<tokio::sync::watch::Sender<bool>>,
     media: Option<crate::media::MediaHandle>,
+    /// Media slot this leg runs as, shared with its keepalive task so inbox tags
+    /// follow the leg when the successful dials are ranked or a leg is promoted.
+    slot_cell: Arc<AtomicU16>,
 }
 
 impl Drop for GroupMemberLeg {
@@ -1665,6 +1669,8 @@ struct PureRustCallState {
     relay_token: u32,
     /// Shared with the media slot; updated when ZRTP returns a token after media start.
     relay_token_cell: Arc<std::sync::atomic::AtomicU32>,
+    /// Media slot this primary leg runs as, shared with its keepalive task.
+    slot_cell: Arc<AtomicU16>,
     group_id_u32: u32,
     group_host_call: String,
     group_partners_str: String,
@@ -1711,6 +1717,7 @@ impl PureRustCallState {
         std::mem::swap(&mut self.extend_data, &mut leg.extend_data);
         std::mem::swap(&mut self.relay_token, &mut leg.relay_token);
         std::mem::swap(&mut self.relay_token_cell, &mut leg.relay_token_cell);
+        std::mem::swap(&mut self.slot_cell, &mut leg.slot_cell);
         std::mem::swap(&mut self.server_tokens, &mut leg.server_tokens);
         std::mem::swap(&mut self.udp_rtp_sock, &mut leg.udp_rtp_sock);
         std::mem::swap(&mut self.udp_rtcp_sock, &mut leg.udp_rtcp_sock);
@@ -2101,22 +2108,31 @@ pub fn parse_zrtp_init_response(buf: &[u8]) -> Option<(i32, u32, u32, Option<(St
 
 /// Route a probe/keepalive datagram to the inbox owned by its media leg.
 ///
-/// A tagged entry is drained only by the media loop of `leg_slot`; `None`
+/// A tagged entry is drained only by the media loop of the cell's slot; `None`
 /// keeps the legacy untagged inbox, which the primary slot (0) drains.
-fn push_inbox_pkt(leg_slot: Option<u16>, pkt: &[u8]) {
+fn push_inbox_pkt(leg_slot: Option<&Arc<AtomicU16>>, pkt: &[u8]) {
     match leg_slot {
-        Some(slot) => crate::media::push_rtcp_inbox_for_slot(slot, pkt),
+        Some(cell) => crate::media::push_rtcp_inbox_for_slot_cell(cell, pkt),
         None => crate::media::push_rtcp_inbox(pkt),
+    }
+}
+
+/// Rank successful dials onto media slots: the first success is the primary leg (0), the
+/// rest are extra legs (`idx + 1`). Inbox tags resolve through these cells, so a failed
+/// earlier candidate never leaves a leg tagged for another loop's slot.
+fn assign_leg_slots(cells: &[&Arc<AtomicU16>]) {
+    for (slot, cell) in cells.iter().enumerate() {
+        cell.store(slot as u16, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// Bind RTP & RTCP UDP sockets, run the Echo (`cmd=5`) + ZRTP Init (`cmd=12`/`11`) handshake
 /// against the relay servers, collect public P2P & RTT measurements, and spawn the keepalive loop.
 ///
-/// `leg_slot` is the media slot that owns these sockets (0 for the primary
-/// leg, `idx + 1` for extra group legs); datagrams forwarded to the media
-/// inbox are tagged with it so group legs never drain each other's media.
-/// `None` is for callers with no leg context (single-leg probes).
+/// `leg_slot` is the cell naming the media slot that owns these sockets (0 for the
+/// primary leg, `idx + 1` for extra group legs); datagrams forwarded to the media
+/// inbox are tagged with its value at drain time so group legs never drain each
+/// other's media. `None` is for callers with no leg context (single-leg probes).
 #[allow(clippy::too_many_arguments)]
 pub async fn start_zrtp_udp_relay_session_with_probe(
     payload: &Value,
@@ -2126,7 +2142,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     is_caller: bool,
     sess_id: &str,
     group_id: Option<u32>,
-    leg_slot: Option<u16>,
+    leg_slot: Option<Arc<AtomicU16>>,
 ) -> (
     Option<Arc<tokio::net::UdpSocket>>,
     Option<Arc<tokio::net::UdpSocket>>,
@@ -2253,7 +2269,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 } else {
-                    push_inbox_pkt(leg_slot, &recv_buf[..n]);
+                    push_inbox_pkt(leg_slot.as_ref(), &recv_buf[..n]);
                 }
             }
             res = rtcp_sock.recv_from(&mut rtcp_buf) => {
@@ -2294,7 +2310,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 } else {
-                    push_inbox_pkt(leg_slot, &rtcp_buf[..n]);
+                    push_inbox_pkt(leg_slot.as_ref(), &rtcp_buf[..n]);
                 }
             }
         }
@@ -2310,6 +2326,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     let sess_owned = sess_id.to_string();
     let active_token = probe.token;
     let token_cell = probe.relay_token_cell.clone();
+    let leg_slot_loop = leg_slot.clone();
 
     tokio::spawn(async move {
         let mut seq: u32 = echo_seq;
@@ -2406,8 +2423,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
                     } else {
                         note_relay_token(cur_token, &buf_rtp[..n], &mut logged_relay_tokens);
-                        // Not a ZRTP init reply: hand it to the media loop so inbound RTP is never swallowed.
-                        push_inbox_pkt(leg_slot, &buf_rtp[..n]);
+                        push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtp[..n]);
                     }
                 }
                 Ok((n, peer)) = rtcp_loop.recv_from(&mut buf_rtcp) => {
@@ -2421,7 +2437,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                     } else {
                         note_relay_token(cur_token, &buf_rtcp[..n], &mut logged_relay_tokens);
                         // Not a ZRTP init reply: hand it to the media loop (PLI/FIR handling).
-                        push_inbox_pkt(leg_slot, &buf_rtcp[..n]);
+                        push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtcp[..n]);
                     }
                 }
             }
@@ -3482,6 +3498,7 @@ impl CallBridge {
                                                     .collect()
                                             })
                                             .unwrap_or_default();
+                                        let slot_cell = Arc::new(AtomicU16::new(0));
                                         let (
                                             udp_rtp_sock,
                                             udp_rtcp_sock,
@@ -3495,8 +3512,7 @@ impl CallBridge {
                                             true,
                                             &sess_id_raw,
                                             Some(group_id_u32),
-                                            // Primary leg of the group call: slot 0.
-                                            Some(0),
+                                            Some(slot_cell.clone()),
                                         )
                                         .await;
                                         let (rtp_ip, rtcp_ip, mut sess_id, codec_str, extend_str) =
@@ -3566,7 +3582,7 @@ impl CallBridge {
                                                 zrtp_probe.token,
                                                 udp_rtp_sock.clone(),
                                                 udp_rtcp_sock.clone(),
-                                                0,
+                                                slot_cell.load(std::sync::atomic::Ordering::Relaxed),
                                                 is_video,
                                                 Some(gui_tx_clone.clone()),
                                                 Some(ctx_clone.clone()),
@@ -3594,6 +3610,7 @@ impl CallBridge {
                                             partner_uid_u32,
                                             relay_token: zrtp_probe.token,
                                             relay_token_cell: zrtp_probe.relay_token_cell.clone(),
+                                            slot_cell,
                                             group_id_u32,
                                             group_host_call: host_call,
                                             group_partners_str: partners_str_updated,
@@ -3654,6 +3671,7 @@ impl CallBridge {
                                     let s_cl = s_snap.clone();
                                     let req_call_id = call_id + (c_idx as i64) * 10;
                                     let req_type = if is_video { 3_u8 } else { 1_u8 };
+                                    let slot_cell = Arc::new(AtomicU16::new(u16::MAX));
                                     async move {
                                         let req_401 = json!({
                                             "calleeId": cand_uid,
@@ -3741,10 +3759,7 @@ impl CallBridge {
                                             true,
                                             &sess_id_raw,
                                             None,
-                                            // Candidate order matches the leg slot: the first
-                                            // successful dial becomes primary (0), the rest are
-                                            // extra legs (idx + 1) as passed to start_with_sockets.
-                                            Some(c_idx as u16),
+                                            Some(slot_cell.clone()),
                                         )
                                         .await;
                                         let (rtp_ip, rtcp_ip, sess_id, codec_str, extend_str) =
@@ -3794,6 +3809,7 @@ impl CallBridge {
                                                         udp_rtcp_sock,
                                                         keepalive_abort,
                                                         media: None,
+                                                        slot_cell,
                                                     })
                                                 } else {
                                                     if let Some(tx) = keepalive_abort {
@@ -3860,6 +3876,11 @@ impl CallBridge {
 
                             let n_ringing = dialed_legs.len();
                             let mut primary = dialed_legs.remove(0);
+                            assign_leg_slots(
+                                &std::iter::once(&primary.slot_cell)
+                                    .chain(dialed_legs.iter().map(|leg| &leg.slot_cell))
+                                    .collect::<Vec<_>>(),
+                            );
                             let primary_cid = primary.call_id;
                             *active_clone.lock().await = Some(PureRustCallState {
                                 call_id: primary.call_id,
@@ -3881,6 +3902,7 @@ impl CallBridge {
                                 partner_uid_u32: primary.partner_uid_u32,
                                 relay_token: primary.relay_token,
                                 relay_token_cell: primary.relay_token_cell.clone(),
+                                slot_cell: primary.slot_cell.clone(),
                                 group_id_u32: 0,
                                 group_host_call: String::new(),
                                 group_partners_str: String::new(),
@@ -4188,6 +4210,7 @@ impl CallBridge {
                                             None => return,
                                         }
                                     };
+                                    let slot_cell = Arc::new(AtomicU16::new(0));
                                     let (udp_rtp_sock, udp_rtcp_sock, keepalive_abort, zrtp_probe) =
                                         start_zrtp_udp_relay_session_with_probe(
                                             &relay_src,
@@ -4201,8 +4224,7 @@ impl CallBridge {
                                             } else {
                                                 None
                                             },
-                                            // Incoming call: primary leg, slot 0.
-                                            Some(0),
+                                            Some(slot_cell.clone()),
                                         )
                                         .await;
                                     let (
@@ -4256,6 +4278,7 @@ impl CallBridge {
                                             st.udp_rtp_sock = udp_rtp_sock;
                                             st.udp_rtcp_sock = udp_rtcp_sock;
                                             st.keepalive_abort = keepalive_abort;
+                                            st.slot_cell = slot_cell;
                                             st.ringing_sent = true;
                                         }
                                     }
@@ -4379,7 +4402,7 @@ impl CallBridge {
                                             st.relay_token,
                                             st.udp_rtp_sock.clone(),
                                             st.udp_rtcp_sock.clone(),
-                                            0,
+                                            st.slot_cell.load(std::sync::atomic::Ordering::Relaxed),
                                             st.is_video,
                                             Some(gui_tx_clone.clone()),
                                             Some(ctx_clone.clone()),
@@ -4555,7 +4578,7 @@ impl CallBridge {
                                     st.relay_token,
                                     st.udp_rtp_sock.clone(),
                                     st.udp_rtcp_sock.clone(),
-                                    0,
+                                    st.slot_cell.load(std::sync::atomic::Ordering::Relaxed),
                                     true,
                                     Some(gui_tx.clone()),
                                     Some(egui_ctx.clone()),
@@ -5199,7 +5222,8 @@ impl CallBridge {
                                                         leg.relay_token,
                                                         leg.udp_rtp_sock.clone(),
                                                         leg.udp_rtcp_sock.clone(),
-                                                        (idx as u16) + 1,
+                                                        leg.slot_cell
+                                                            .load(std::sync::atomic::Ordering::Relaxed),
                                                         is_vid,
                                                         Some(gui_tx.clone()),
                                                         Some(egui_ctx.clone()),
@@ -5330,7 +5354,7 @@ impl CallBridge {
                                                 st.relay_token,
                                                 st.udp_rtp_sock.clone(),
                                                 st.udp_rtcp_sock.clone(),
-                                                0,
+                                                st.slot_cell.load(std::sync::atomic::Ordering::Relaxed),
                                                 st.is_video,
                                                 Some(gui_tx.clone()),
                                                 Some(egui_ctx.clone()),
@@ -5969,6 +5993,7 @@ impl CallBridge {
                                             partner_uid_u32,
                                             relay_token: 0,
                                             relay_token_cell: Default::default(),
+                                            slot_cell: Arc::new(AtomicU16::new(0)),
                                             group_id_u32,
                                             group_host_call: group_host_call.clone(),
                                             group_partners_str: group_partners_str.clone(),
@@ -6510,5 +6535,17 @@ mod tests {
         );
         assert_eq!(relay_token_decision(9, None), RelayTokenAction::Keep);
         assert_eq!(relay_token_decision(0, None), RelayTokenAction::Keep);
+    }
+
+    #[test]
+    fn successful_dials_are_ranked_onto_contiguous_slots() {
+        let legs: Vec<Arc<AtomicU16>> =
+            (0..2).map(|_| Arc::new(AtomicU16::new(u16::MAX))).collect();
+        assign_leg_slots(&legs.iter().collect::<Vec<_>>());
+        let slots: Vec<u16> = legs
+            .iter()
+            .map(|cell| cell.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert_eq!(slots, vec![0, 1]);
     }
 }
