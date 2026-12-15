@@ -16,8 +16,8 @@ use super::daemon::Notifier;
 use super::GuiEvent;
 use crate::chat::Thread;
 use crate::ipc::{
-    self, AccountInfo, ClientMsg, Envelope, ServerMsg, WireEvent, ERR_BUSY, ERR_UNKNOWN_MESSAGE,
-    ERR_UNSUPPORTED_PROTOCOL, PROTOCOL_V,
+    self, AccountInfo, ClientMsg, DaemonPrefs, Envelope, ServerMsg, WireEvent, ERR_BUSY,
+    ERR_UNKNOWN_MESSAGE, ERR_UNSUPPORTED_PROTOCOL, PROTOCOL_V,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -155,6 +155,95 @@ impl BridgeHandle {
     }
 }
 
+/// Live daemon-prefs cell shared by the attach reader threads (writers, via
+/// `SyncDaemonPrefs`), the bridge consumer's notifier (reader, via
+/// [`SharedDaemonPrefs::changed_since`]) and attach handling (epoch reset).
+///
+/// Epoch guard: the first sync after an attach always applies because
+/// `last_epoch` resets to `None` on attach (even epoch `0` is accepted); after
+/// that only a strictly greater epoch applies, an equal epoch is an
+/// idempotent no-op, and a smaller epoch is dropped as stale. A monotonic
+/// `revision` lets the notifier notice accepted changes even when a new
+/// viewer's epochs restart.
+pub(crate) struct SharedDaemonPrefs {
+    state: Mutex<DaemonPrefsState>,
+}
+
+struct DaemonPrefsState {
+    last_epoch: Option<u64>,
+    revision: u64,
+    applied: Option<DaemonPrefs>,
+}
+
+impl SharedDaemonPrefs {
+    /// Start from the daemon's settings baseline (revision 1, no epoch yet).
+    pub(crate) fn new(initial: DaemonPrefs) -> Self {
+        Self {
+            state: Mutex::new(DaemonPrefsState {
+                last_epoch: None,
+                revision: 1,
+                applied: Some(initial),
+            }),
+        }
+    }
+
+    /// Offer a synced snapshot. Returns `true` when accepted (stored, or an
+    /// exact repeat of the current epoch); a stale epoch returns `false` and
+    /// changes nothing. A stored snapshot applies its process-level effects
+    /// (the privacy statics) in this daemon process at once, before the
+    /// consumer thread next folds it into the notifier.
+    pub(crate) fn offer(&self, epoch: u64, prefs: DaemonPrefs) -> bool {
+        let stored = {
+            let mut state = lock(&self.state);
+            match state.last_epoch {
+                Some(last) if epoch < last => return false,
+                Some(last) if epoch == last => false,
+                _ => {
+                    state.last_epoch = Some(epoch);
+                    state.revision = state.revision.saturating_add(1);
+                    state.applied = Some(prefs.clone());
+                    true
+                }
+            }
+        };
+        if stored {
+            prefs.apply_process_state();
+            if !prefs.notifications_active() || !prefs.sound {
+                super::daemon::stop_ringing();
+            }
+        }
+        true
+    }
+
+    /// The applied prefs when their revision differs from `seen_revision`.
+    pub(crate) fn changed_since(&self, seen_revision: Option<u64>) -> Option<(u64, DaemonPrefs)> {
+        let state = lock(&self.state);
+        if seen_revision == Some(state.revision) {
+            None
+        } else {
+            state
+                .applied
+                .as_ref()
+                .map(|prefs| (state.revision, prefs.clone()))
+        }
+    }
+
+    /// Forget the epoch floor on a new attach: the next sync always applies.
+    /// The last applied prefs stay in force until it lands.
+    pub(crate) fn reset_epoch(&self) {
+        lock(&self.state).last_epoch = None;
+    }
+
+    /// Whether an incoming call may ring right now (notifications and sound
+    /// enabled, no do-not-disturb).
+    pub(crate) fn ring_enabled(&self) -> bool {
+        let state = lock(&self.state);
+        state.applied.as_ref().is_some_and(|prefs| {
+            prefs.sound && prefs.notifications_active()
+        })
+    }
+}
+
 /// Start the bridge: consumer thread over `rx`, plus (Unix) the accept loop
 /// bound after the caller already holds the instance lock. Binding failure is
 /// logged and the bridge keeps running without a listener (fail-open, like
@@ -164,17 +253,17 @@ pub(crate) fn start(
     rx: mpsc::Receiver<GuiEvent>,
     notifier: Notifier,
     initial_account: Option<AccountInfo>,
+    shared_prefs: Arc<SharedDaemonPrefs>,
 ) -> BridgeHandle {
     let epoch_floor = initial_account.as_ref().map_or(0, |a| a.epoch);
-    let ring_enabled = notifier.ring_enabled();
     let shared = Arc::new(BridgeShared {
+        shared_prefs,
         cache: Mutex::new(SnapshotCache {
             account: initial_account,
             epoch_floor,
             ..SnapshotCache::default()
         }),
         pending_show: Mutex::new(VecDeque::new()),
-        ring_enabled,
         client: Mutex::new(None),
         next_seq: Arc::new(AtomicU64::new(0)),
         daemon_session: daemon_session_id(),
@@ -210,6 +299,8 @@ fn daemon_session_id() -> u64 {
 
 /// Everything the accept loop, consumer thread and per-client threads share.
 struct BridgeShared {
+    /// Live daemon-owner prefs (see [`SharedDaemonPrefs`]).
+    shared_prefs: Arc<SharedDaemonPrefs>,
     cache: Mutex<SnapshotCache>,
     /// Shows requested by probe connections, consumed oldest-first by the
     /// daemon loop (which routes each through
@@ -217,10 +308,6 @@ struct BridgeShared {
     /// any. A FIFO, not a single slot: a second threaded probe must not
     /// overwrite the first one's intent.
     pending_show: Mutex<VecDeque<Option<String>>>,
-    /// Whether incoming calls ring audibly in the daemon (snapshotted from
-    /// the notifier at `start`): detach resumes the daemon ring mid-call
-    /// only when this is set.
-    ring_enabled: bool,
     /// The one attached viewer, if any (M1 is single-client).
     client: Mutex<Option<Arc<ClientHandle>>>,
     /// Daemon→GUI sequence source; the writer queue assigns from it.
@@ -718,7 +805,9 @@ fn consumer_loop(
         // A viewer may have detached between the notifier call and the cache
         // store above: if the call is now cached with nobody attached, ring.
         // `start_ringing` is generation-based, so a duplicate is harmless.
-        if matches!(event, GuiEvent::IncomingCall { .. }) && shared.ring_enabled && !gui_attached()
+        if matches!(event, GuiEvent::IncomingCall { .. })
+            && shared.shared_prefs.ring_enabled()
+            && !gui_attached()
         {
             super::daemon::start_ringing();
             if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
@@ -775,7 +864,7 @@ fn detach_client(shared: &BridgeShared, id: u64) {
         // call is still incoming. The recheck after starting also stops when
         // the call ended or a new viewer attached in between (it rings
         // in-app from then on), so no double ring survives the race.
-        if shared.ring_enabled && lock(&shared.cache).incoming_call.is_some() {
+        if shared.shared_prefs.ring_enabled() && lock(&shared.cache).incoming_call.is_some() {
             super::daemon::start_ringing();
             if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
                 super::daemon::stop_ringing();
@@ -1545,6 +1634,7 @@ fn attach_connection(
         // Stored under the slot lock (see `detach_client`).
         GUI_ATTACHED.store(true, Ordering::Release);
     }
+    shared.shared_prefs.reset_epoch();
     // From here every path out detaches through the guard.
     let _detach_guard = DetachGuard::new(shared.clone(), id);
     // The viewer rings in-app now; a ring started before it attached ends.
@@ -1658,7 +1748,15 @@ fn attach_connection(
                 activity.touch();
                 match envelope.body {
                     ClientMsg::Cmd(wire) => {
-                        let cmd = ipc::wire_cmd_to_worker(wire);
+                        if let Some((epoch, prefs)) = wire.sync_daemon_prefs() {
+                            if current_client(&shared).is_some_and(|client| client.id == id) {
+                                shared.shared_prefs.offer(epoch, prefs);
+                            }
+                            continue;
+                        }
+                        let Some(cmd) = ipc::wire_cmd_to_worker(wire) else {
+                            continue;
+                        };
                         match super::worker::WORKER_TX.get() {
                             Some(tx) => {
                                 let _ = tx.send(cmd);
@@ -1802,14 +1900,60 @@ mod tests {
 
     fn test_shared() -> BridgeShared {
         BridgeShared {
+            shared_prefs: Arc::new(SharedDaemonPrefs::new(sample_prefs())),
             cache: Mutex::new(SnapshotCache::default()),
             pending_show: Mutex::new(VecDeque::new()),
-            ring_enabled: false,
             client: Mutex::new(None),
             next_seq: Arc::new(AtomicU64::new(0)),
             daemon_session: 1,
             consumer_alive: AtomicBool::new(true),
         }
+    }
+
+    fn sample_prefs() -> DaemonPrefs {
+        DaemonPrefs {
+            enable_notifications: true,
+            sound: true,
+            tray_bubble_mode: super::super::TrayBubbleMode::Full,
+            muted_threads: std::collections::HashMap::new(),
+            hidden_threads: std::collections::BTreeSet::new(),
+            preview_hidden_threads: std::collections::BTreeSet::new(),
+            privacy_blockers: crate::ipc::PrivacyBlockers::default(),
+            app_locked: false,
+            hide_when_locked: false,
+            dnd_until: 0,
+        }
+    }
+
+    #[test]
+    fn prefs_epoch_guard_drops_stale_and_accepts_duplicate() {
+        let cell = SharedDaemonPrefs::new(sample_prefs());
+        assert!(cell.offer(0, sample_prefs()), "epoch 0 must not lock out");
+        let mut newer = sample_prefs();
+        newer.enable_notifications = false;
+        assert!(cell.offer(5, newer.clone()));
+        assert!(cell.offer(5, newer.clone()), "an exact repeat is idempotent");
+        assert!(!cell.offer(4, sample_prefs()), "stale epoch is dropped");
+        let (_, applied) = cell.changed_since(None).expect("applied prefs");
+        assert!(!applied.enable_notifications, "the newest prefs stay applied");
+        cell.reset_epoch();
+        assert!(
+            cell.offer(1, sample_prefs()),
+            "the first sync after attach always applies"
+        );
+    }
+
+    #[test]
+    fn prefs_revision_advances_only_on_accepted_syncs() {
+        let cell = SharedDaemonPrefs::new(sample_prefs());
+        let (revision, _) = cell.changed_since(None).expect("initial prefs");
+        assert!(cell.changed_since(Some(revision)).is_none());
+        assert!(cell.offer(3, sample_prefs()));
+        assert!(cell.offer(3, sample_prefs()));
+        let (next, _) = cell.changed_since(Some(revision)).expect("new revision");
+        assert_eq!(next, revision + 1, "a duplicate epoch must not bump it");
+        assert!(!cell.offer(2, sample_prefs()));
+        assert!(cell.changed_since(Some(next)).is_none());
     }
 
     #[test]

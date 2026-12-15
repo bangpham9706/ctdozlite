@@ -8,6 +8,7 @@
 //! running either way — it never exits to hand over.
 
 use super::{GuiEvent, GuiTx};
+use crate::ipc::DaemonPrefs;
 use crate::session::Session;
 use crate::single_instance::InstanceGuard;
 use eframe::egui;
@@ -39,20 +40,12 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     let _runtime = runtime.enter();
 
     let settings = super::AppSettings::load();
-    let notifier = Notifier {
-        enabled: settings.enable_notifications,
-        sound: settings.play_notification_sound,
-        muted: settings.muted_threads,
-        hidden: settings.hidden_threads,
-        seen: HashMap::new(),
-        primed: false,
-        baseline_ts: 0,
-        baselined: false,
-        since_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0),
-    };
+    let initial_prefs = initial_daemon_prefs(&settings);
+    initial_prefs.apply_process_state();
+    let shared_prefs = Arc::new(super::ipc_bridge::SharedDaemonPrefs::new(
+        initial_prefs.clone(),
+    ));
+    let notifier = Notifier::new(initial_prefs, shared_prefs.clone());
     let show_requested = Arc::new(AtomicBool::new(false));
     let open_thread: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -75,7 +68,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     // The bridge is the sole consumer of the event channel and binds IPC only
     // now that the instance lock is held, so a stale socket is a dead daemon's.
     let initial_account = initial_account_info(&session);
-    let bridge = super::ipc_bridge::start(rx, notifier, initial_account);
+    let bridge = super::ipc_bridge::start(rx, notifier, initial_account, shared_prefs);
     // Serve the legacy show socket only when IPC bound: otherwise a spawned
     // GUI cannot attach and would re-latch through `notify_running` forever.
     if bridge.listener_bound() {
@@ -196,6 +189,38 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     Ok(())
 }
 
+/// Daemon prefs as loaded from settings at daemon start: only the
+/// pre-attach baseline, replaced live by an attached GUI's
+/// `SyncDaemonPrefs`. The preview-hidden set starts as the hidden set (see
+/// [`crate::ipc::DaemonPrefs`] for the derivation the GUI uses live).
+fn initial_daemon_prefs(settings: &super::AppSettings) -> DaemonPrefs {
+    DaemonPrefs {
+        enable_notifications: settings.enable_notifications,
+        sound: settings.play_notification_sound,
+        tray_bubble_mode: settings.tray_bubble_mode,
+        muted_threads: settings.muted_threads.clone(),
+        hidden_threads: settings.hidden_threads.iter().cloned().collect(),
+        preview_hidden_threads: settings.hidden_threads.iter().cloned().collect(),
+        privacy_blockers: crate::ipc::PrivacyBlockers {
+            typing: settings.block_typing,
+            delivered: settings.block_delivered,
+            seen: settings.block_seen,
+        },
+        app_locked: false,
+        hide_when_locked: initial_hide_when_locked(),
+        dnd_until: 0,
+    }
+}
+
+/// Whether banners must be masked while the app lock is on, per the saved
+/// app-lock config (masking is the safe default when it cannot be read).
+fn initial_hide_when_locked() -> bool {
+    match crate::app_lock::AppLockConfig::load_default() {
+        Ok(Some(cfg)) => cfg.hide_notifications_when_locked,
+        _ => true,
+    }
+}
+
 /// Profile snapshot for the IPC `SnapshotBegin.account`, taken from the
 /// session the daemon starts with. Secrets in `LoginInfo` are not copied.
 fn initial_account_info(session: &Session) -> Option<crate::ipc::AccountInfo> {
@@ -277,14 +302,18 @@ pub(super) fn stop_ringing() {
 
 /// Turns worker events into desktop notifications. Owned by the IPC bridge
 /// consumer thread, which calls `handle` per event before caching/forwarding.
+///
+/// Its user-facing prefs come from [`crate::ipc::DaemonPrefs`]: the attached
+/// GUI replaces them live over `SyncDaemonPrefs` and the running notifier
+/// folds each accepted snapshot in, so no restart or startup re-snapshot is
+/// needed.
 pub(super) struct Notifier {
-    enabled: bool,
-    /// Whether a notification may play a sound.
-    sound: bool,
-    /// Thread mutes saved in the settings, by thread id, as an expiry time.
-    muted: HashMap<String, i64>,
-    /// Hidden conversations: their banners never show name or content.
-    hidden: std::collections::HashSet<String>,
+    /// Current daemon-owner prefs (settings baseline until the first sync).
+    prefs: DaemonPrefs,
+    /// Live prefs cell shared with the IPC bridge reader threads.
+    shared_prefs: Arc<super::ipc_bridge::SharedDaemonPrefs>,
+    /// Revision of the shared cell last folded into `prefs`.
+    prefs_revision_seen: Option<u64>,
     /// Last message timestamp seen per thread, to notify once per new message.
     ///
     /// A timestamp, not a message id: the same message can appear under a local
@@ -311,14 +340,50 @@ pub(super) struct Notifier {
 }
 
 impl Notifier {
-    /// Whether incoming calls should ring audibly (notifications and sound
-    /// both on). The IPC bridge snapshots this at startup to resume a daemon
-    /// ring when the last viewer detaches mid-call.
-    pub(super) fn ring_enabled(&self) -> bool {
-        self.enabled && self.sound
+    /// Build the notifier from the daemon's settings baseline.
+    fn new(prefs: DaemonPrefs, shared_prefs: Arc<super::ipc_bridge::SharedDaemonPrefs>) -> Self {
+        Self {
+            prefs,
+            shared_prefs,
+            prefs_revision_seen: None,
+            seen: HashMap::new(),
+            primed: false,
+            baseline_ts: 0,
+            baselined: false,
+            since_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Replace every user-facing preference from the latest GUI sync.
+    ///
+    /// Called by the consumer whenever the shared cell's revision advances,
+    /// so a settings toggle in the viewer takes effect on the running daemon
+    /// with no restart. Also re-applies the process-local privacy statics
+    /// (the daemon worker's outbound typing/delivered/seen paths consult
+    /// them) and stops an active ring when alerts are turned off.
+    pub(super) fn apply_prefs(&mut self, prefs: &DaemonPrefs) {
+        self.prefs = prefs.clone();
+        prefs.apply_process_state();
+        if !prefs.notifications_active() || !prefs.sound {
+            stop_ringing();
+        }
+    }
+
+    /// Fold any newer shared prefs in (cheap when current: one locked
+    /// revision check, no cloning).
+    fn refresh_shared_prefs(&mut self) {
+        if let Some((revision, prefs)) = self.shared_prefs.changed_since(self.prefs_revision_seen)
+        {
+            self.prefs_revision_seen = Some(revision);
+            self.apply_prefs(&prefs);
+        }
     }
 
     pub(super) fn handle(&mut self, event: &GuiEvent) {
+        self.refresh_shared_prefs();
         match event {
             GuiEvent::ThreadsUpdated { threads, .. }
             | GuiEvent::LiveThreadsUpdated { threads, .. }
@@ -329,18 +394,25 @@ impl Notifier {
                 is_video,
                 ..
             } => {
-                if self.enabled {
+                if self.prefs.notifications_active() {
                     // Ring unless a viewer is attached and rings in-app; the
                     // OS call banner still sends (ADR 0005, D7).
-                    if self.sound && !super::ipc_bridge::gui_attached() {
+                    if self.prefs.sound && !super::ipc_bridge::gui_attached() {
                         start_ringing();
                     }
                     let is_video = *is_video;
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
-                    crate::os_notify::notify(
-                        &format!("Cuộc {kind} đến từ {caller_name}"),
-                        &format!("Mở ctdozlite để trả lời cuộc {kind}."),
-                    );
+                    if self.prefs.masked_when_locked() {
+                        crate::os_notify::notify(
+                            "Cuộc gọi đến",
+                            &format!("Mở ctdozlite để trả lời cuộc {kind}."),
+                        );
+                    } else {
+                        crate::os_notify::notify(
+                            &format!("Cuộc {kind} đến từ {caller_name}"),
+                            &format!("Mở ctdozlite để trả lời cuộc {kind}."),
+                        );
+                    }
                 }
             }
             GuiEvent::SessionExpired(_) => crate::os_notify::notify(
@@ -350,6 +422,36 @@ impl Notifier {
             GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => stop_ringing(),
             _ => {}
         }
+    }
+
+    /// Banner `(title, body, click tag)` for one new message, honoring the
+    /// lock mask, hidden (name and content) and preview-hidden (content
+    /// only) sets.
+    fn banner_for(
+        &self,
+        thread: &crate::chat::Thread,
+        text: &str,
+    ) -> (String, String, Option<String>) {
+        if self.prefs.masked_when_locked() {
+            let (title, body) =
+                crate::app_lock::mask_notification_content(true, true, "", "", 0);
+            return (title, body, None);
+        }
+        if self.prefs.hidden_threads.contains(&thread.id) {
+            return (
+                "ctdozlite".to_owned(),
+                "Bạn có thông báo mới".to_owned(),
+                None,
+            );
+        }
+        let body = if self.prefs.preview_hidden_threads.contains(&thread.id)
+            || text.trim().is_empty()
+        {
+            "Tin nhắn mới".to_owned()
+        } else {
+            crate::os_notify::compact_text(text, 120)
+        };
+        (thread.name.clone(), body, Some(thread.id.clone()))
     }
 
     fn on_snapshot(&mut self, threads: &[crate::chat::Thread]) {
@@ -393,32 +495,122 @@ impl Notifier {
             {
                 continue;
             }
-            if crate::unread::is_thread_muted(&self.muted, thread, now) {
+            if crate::unread::is_thread_muted(&self.prefs.muted_threads, thread, now) {
                 continue;
             }
-            if self.hidden.contains(&thread.id) {
-                banners.push((
-                    "ctdozlite".to_owned(),
-                    "Bạn có thông báo mới".to_owned(),
-                    None,
-                ));
-                continue;
-            }
-            let body = if last.text.trim().is_empty() {
-                "Tin nhắn mới".to_owned()
-            } else {
-                crate::os_notify::compact_text(&last.text, 120)
-            };
-            banners.push((thread.name.clone(), body, Some(thread.id.clone())));
+            banners.push(self.banner_for(thread, &last.text));
         }
         if self.baselined {
             self.primed = true;
         }
-        if self.enabled && !banners.is_empty() {
-            if self.sound {
+        if self.prefs.notifications_active() && !banners.is_empty() {
+            if self.prefs.sound {
                 crate::media::play_notification_chime();
             }
             crate::os_notify::notify_chat_batch_tagged(&banners);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::PrivacyBlockers;
+    use std::collections::BTreeSet;
+
+    fn prefs() -> DaemonPrefs {
+        DaemonPrefs {
+            enable_notifications: true,
+            sound: true,
+            tray_bubble_mode: super::super::TrayBubbleMode::Full,
+            muted_threads: HashMap::new(),
+            hidden_threads: BTreeSet::new(),
+            preview_hidden_threads: BTreeSet::new(),
+            privacy_blockers: PrivacyBlockers::default(),
+            app_locked: false,
+            hide_when_locked: false,
+            dnd_until: 0,
+        }
+    }
+
+    fn notifier(prefs: DaemonPrefs) -> Notifier {
+        let shared = Arc::new(super::super::ipc_bridge::SharedDaemonPrefs::new(
+            prefs.clone(),
+        ));
+        Notifier::new(prefs, shared)
+    }
+
+    fn thread(id: &str) -> crate::chat::Thread {
+        crate::chat::Thread {
+            id: id.to_string(),
+            name: "An".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn banner_hides_content_per_hidden_sets() {
+        let n = notifier(prefs());
+        let t = thread("t1");
+        assert_eq!(
+            n.banner_for(&t, "xin chào"),
+            ("An".to_string(), "xin chào".to_string(), Some("t1".to_string()))
+        );
+        assert_eq!(
+            n.banner_for(&t, ""),
+            ("An".to_string(), "Tin nhắn mới".to_string(), Some("t1".to_string()))
+        );
+
+        let mut p = prefs();
+        p.preview_hidden_threads.insert("t1".to_string());
+        let n = notifier(p);
+        assert_eq!(
+            n.banner_for(&t, "xin chào"),
+            ("An".to_string(), "Tin nhắn mới".to_string(), Some("t1".to_string())),
+            "preview-hidden keeps the name but drops the text"
+        );
+
+        let mut p = prefs();
+        p.hidden_threads.insert("t1".to_string());
+        p.preview_hidden_threads.insert("t1".to_string());
+        let n = notifier(p);
+        assert_eq!(
+            n.banner_for(&t, "xin chào"),
+            ("ctdozlite".to_string(), "Bạn có thông báo mới".to_string(), None),
+            "hidden wins over preview-hidden"
+        );
+    }
+
+    #[test]
+    fn banner_masks_everything_while_locked() {
+        let mut p = prefs();
+        p.app_locked = true;
+        p.hide_when_locked = false;
+        let n = notifier(p);
+        assert_eq!(n.banner_for(&thread("t1"), "xin chào").1, "xin chào");
+
+        let mut p = prefs();
+        p.app_locked = true;
+        p.hide_when_locked = true;
+        let n = notifier(p);
+        assert_eq!(
+            n.banner_for(&thread("t1"), "xin chào"),
+            (
+                "ctdozlite".to_string(),
+                "Bạn có tin nhắn mới".to_string(),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn apply_prefs_updates_the_running_notifier() {
+        let mut n = notifier(prefs());
+        let mut p = prefs();
+        p.enable_notifications = false;
+        p.dnd_until = (crate::login::unix_now() as u64) + 600;
+        n.apply_prefs(&p);
+        assert!(!n.prefs.notifications_active(), "DND turns alerts off");
+        assert!(n.prefs.dnd_active());
     }
 }
