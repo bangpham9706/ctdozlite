@@ -2944,28 +2944,35 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
     call.is_some_and(|c| c.error_reason.is_none())
 }
 
-/// Build OS reaction notification `(title, body)` payloads, collapsing into one masked banner
-/// when lock-screen notification hiding is active.
+/// Build OS reaction notification `(title, body, tag)` payloads, collapsing
+/// into one masked banner when lock-screen notification hiding is active.
+/// Each payload keeps its thread id as the click tag.
 #[cfg(any(not(target_os = "windows"), test))]
 fn reaction_os_notify_payloads(
     mask_notifications: bool,
     masked_reactions: &[(String, String, Option<String>, bool, String)],
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<String>)> {
     if masked_reactions.is_empty() {
         return Vec::new();
     }
     if mask_notifications {
-        vec![crate::app_lock::mask_notification_content(
+        let (title, body) = crate::app_lock::mask_notification_content(
             true,
             true,
             "",
             "",
             masked_reactions.len(),
-        )]
+        );
+        let tag = masked_reactions
+            .first()
+            .map(|(tid, _, _, _, _)| tid.clone());
+        vec![(title, body, tag)]
     } else {
         masked_reactions
             .iter()
-            .map(|(_, title, _, _, body)| (title.clone(), body.clone()))
+            .map(|(tid, title, _, _, body)| {
+                (title.clone(), body.clone(), Some(tid.clone()))
+            })
             .collect()
     }
 }
@@ -5329,45 +5336,77 @@ impl ZaloGuiApp {
         self.sync_daemon_prefs();
     }
 
-    /// Conversations whose banner preview must be masked: the hidden threads
-    /// that this viewer session has not unlocked (no distinct GUI setting
-    /// exists yet; see [`crate::ipc::DaemonPrefs`]).
-    fn preview_hidden_threads(&self) -> std::collections::BTreeSet<String> {
-        self.settings
-            .hidden_threads
-            .iter()
-            .filter(|tid| !self.unlocked_hidden_threads.contains(*tid))
-            .cloned()
-            .collect()
+    /// Conversations whose banner preview must be masked for one snapshot:
+    /// the explicit preview-hidden setting unioned with the hidden threads
+    /// that this viewer session has not unlocked (see
+    /// [`crate::ipc::DaemonPrefs`]).
+    fn derived_preview_hidden_threads(
+        explicit: &HashSet<String>,
+        hidden: &HashSet<String>,
+        unlocked: &HashSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut derived: std::collections::BTreeSet<String> =
+            explicit.iter().cloned().collect();
+        derived.extend(
+            hidden
+                .iter()
+                .filter(|tid| !unlocked.contains(*tid))
+                .cloned(),
+        );
+        derived
     }
 
     /// Snapshot the daemon-owner prefs from live GUI state (see
     /// [`crate::ipc::DaemonPrefs`] for the frozen field semantics).
     pub(crate) fn build_daemon_prefs(&self) -> crate::ipc::DaemonPrefs {
+        Self::build_prefs_from(
+            &self.settings,
+            &self.unlocked_hidden_threads,
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+        )
+    }
+
+    /// Pure snapshot builder shared by the live app and its unit test.
+    fn build_prefs_from(
+        settings: &AppSettings,
+        unlocked_hidden_threads: &HashSet<String>,
+        app_locked: bool,
+        hide_when_locked: bool,
+    ) -> crate::ipc::DaemonPrefs {
         crate::ipc::DaemonPrefs {
-            enable_notifications: self.settings.enable_notifications,
-            sound: self.settings.play_notification_sound,
-            tray_bubble_mode: self.settings.tray_bubble_mode,
-            muted_threads: self.settings.muted_threads.clone(),
-            hidden_threads: self.settings.hidden_threads.iter().cloned().collect(),
-            preview_hidden_threads: self.preview_hidden_threads(),
+            enable_notifications: settings.enable_notifications,
+            sound: settings.play_notification_sound,
+            tray_bubble_mode: settings.tray_bubble_mode,
+            muted_threads: settings.muted_threads.clone(),
+            hidden_threads: settings.hidden_threads.iter().cloned().collect(),
+            preview_hidden_threads: Self::derived_preview_hidden_threads(
+                &settings.preview_hidden_threads,
+                &settings.hidden_threads,
+                unlocked_hidden_threads,
+            ),
             privacy_blockers: crate::ipc::PrivacyBlockers {
-                typing: self.settings.block_typing,
-                delivered: self.settings.block_delivered,
-                seen: self.settings.block_seen,
+                typing: settings.block_typing,
+                delivered: settings.block_delivered,
+                seen: settings.block_seen,
             },
-            app_locked: self.app_locked,
-            hide_when_locked: self.app_lock_config.hide_notifications_when_locked,
-            dnd_until: self.current_dnd_until(),
+            app_locked,
+            hide_when_locked,
+            dnd_until: Self::active_dnd_until(settings),
         }
     }
 
     /// The DND expiry to mirror to the daemon: `0` unless DND is still active
     /// at `now`, in unix seconds.
     fn current_dnd_until(&self) -> u64 {
+        Self::active_dnd_until(&self.settings)
+    }
+
+    /// Active DND expiry of `settings` in unix seconds, `0` when inactive.
+    fn active_dnd_until(settings: &AppSettings) -> u64 {
         let now = crate::login::unix_now();
-        if self.settings.dnd_active_at(now) {
-            self.settings.dnd_until.max(0) as u64
+        if settings.dnd_active_at(now) {
+            settings.dnd_until.max(0) as u64
         } else {
             0
         }
@@ -5395,7 +5434,20 @@ impl ZaloGuiApp {
             && last.app_locked == self.app_locked
             && last.hide_when_locked == self.app_lock_config.hide_notifications_when_locked
             && last.dnd_until == self.current_dnd_until()
-            && last.preview_hidden_threads == self.preview_hidden_threads()
+            && last.preview_hidden_threads.iter().all(|tid| {
+                self.settings.preview_hidden_threads.contains(tid)
+                    || (self.settings.hidden_threads.contains(tid)
+                        && !self.unlocked_hidden_threads.contains(tid))
+            })
+            && self
+                .settings
+                .preview_hidden_threads
+                .iter()
+                .all(|tid| last.preview_hidden_threads.contains(tid))
+            && self.settings.hidden_threads.iter().all(|tid| {
+                self.unlocked_hidden_threads.contains(tid)
+                    || last.preview_hidden_threads.contains(tid)
+            })
     }
 
     /// Push daemon-owner prefs when they changed (cheap diff; no-op
@@ -5505,13 +5557,15 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Whether previews for `tid` must be fully masked: hidden and not
+    /// unlocked in this viewer session, in both standalone and remote modes
+    /// (the app-lock mask still wins separately).
     pub(super) fn is_thread_hidden_locked(
         &self,
         tid: &str,
         presentation_hidden: bool,
     ) -> bool {
-        self.settings.has_hidden_chat_pin()
-            && self.is_thread_hidden(tid, presentation_hidden)
+        self.is_thread_hidden(tid, presentation_hidden)
             && !self.unlocked_hidden_threads.contains(tid)
     }
 
@@ -6618,11 +6672,7 @@ impl ZaloGuiApp {
                                                             .copied()
                                                             .unwrap_or(1);
                                                         let existing_hidden_locked =
-                                                            crate::app_lock::hidden_chat_requires_pin(
-                                                                self.settings.hidden_chat_pin_enabled,
-                                                                &self.settings.hidden_chat_pin_salt,
-                                                                &self.settings.hidden_chat_pin_hash,
-                                                            ) && (self.settings.hidden_threads.contains(&existing.id)
+                                                            (self.settings.hidden_threads.contains(&existing.id)
                                                                 || existing.presentation.hidden)
                                                                 && !self.unlocked_hidden_threads.contains(&existing.id);
                                                         push_thread_chat_notification(
@@ -6669,13 +6719,33 @@ impl ZaloGuiApp {
                                                 );
                                             if !hits.is_empty()
                                                 && !is_thread_muted
+                                                && !dnd_active
                                                 && self.settings.enable_notifications
                                             {
+                                                let watch_masked = self
+                                                    .settings
+                                                    .preview_hidden_threads
+                                                    .contains(&existing.id)
+                                                    || ((self
+                                                        .settings
+                                                        .hidden_threads
+                                                        .contains(&existing.id)
+                                                        || existing.presentation.hidden)
+                                                        && !self
+                                                            .unlocked_hidden_threads
+                                                            .contains(&existing.id));
                                                 for h in hits {
-                                                    watch_toasts.push(format!(
-                                                        "🔔 [{}] {}: {}",
-                                                        h.keyword, h.sender, h.preview
-                                                    ));
+                                                    if watch_masked {
+                                                        watch_toasts.push(format!(
+                                                            "🔔 [{}] {}",
+                                                            h.keyword, PREVIEW_HIDDEN_BODY
+                                                        ));
+                                                    } else {
+                                                        watch_toasts.push(format!(
+                                                            "🔔 [{}] {}: {}",
+                                                            h.keyword, h.sender, h.preview
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -7451,9 +7521,19 @@ impl ZaloGuiApp {
                             reaction_banners
                                 .into_iter()
                                 .map(|(tid, title, avt, is_grp, body)| {
-                                    let (m_title, mut m_body, m_avt) =
+                                    let (mut m_title, mut m_body, mut m_avt) =
                                         self.mask_notification_payload(&title, &body, avt, 1);
-                                    if self.settings.preview_hidden_threads.contains(&tid)
+                                    let presentation_hidden = self
+                                        .threads
+                                        .iter()
+                                        .find(|t| t.id == tid)
+                                        .map(|t| t.presentation.hidden)
+                                        .unwrap_or(false);
+                                    if self.is_thread_hidden_locked(&tid, presentation_hidden) {
+                                        m_title = "ctdozlite".to_owned();
+                                        m_body = PREVIEW_HIDDEN_BODY.to_owned();
+                                        m_avt = None;
+                                    } else if self.settings.preview_hidden_threads.contains(&tid)
                                         && !self.should_mask_notifications()
                                     {
                                         m_body = PREVIEW_HIDDEN_BODY.to_owned();
@@ -7492,12 +7572,12 @@ impl ZaloGuiApp {
                                     ctx.request_repaint();
                                 }
                                 #[cfg(not(target_os = "windows"))]
-                                for (title, body) in reaction_os_notify_payloads(
-                                    self.should_mask_notifications(),
-                                    &masked_reactions,
-                                ) {
-                                    crate::os_notify::notify(&title, &body);
-                                }
+                                crate::os_notify::notify_chat_batch_tagged(
+                                    &reaction_os_notify_payloads(
+                                        self.should_mask_notifications(),
+                                        &masked_reactions,
+                                    ),
+                                );
                             }
                         }
                         if reactions_sound_on {
@@ -8105,14 +8185,29 @@ impl ZaloGuiApp {
                 } => {
                     #[cfg(windows)]
                     self.restore_windows_tray(ctx);
-                    let resolved_name = self
-                        .threads
-                        .iter()
-                        .find(|t| t.id == caller_id)
-                        .map(|t| t.name.clone())
-                        .unwrap_or(caller_name);
-                    self.status_msg =
-                        incoming_call_status_text(self.app_locked, &resolved_name, is_video);
+                    let caller_hidden_locked = {
+                        let presentation_hidden = self
+                            .threads
+                            .iter()
+                            .find(|t| t.id == caller_id)
+                            .map(|t| t.presentation.hidden)
+                            .unwrap_or(false);
+                        self.is_thread_hidden_locked(&caller_id, presentation_hidden)
+                    };
+                    let resolved_name = if caller_hidden_locked {
+                        "ctdozlite".to_string()
+                    } else {
+                        self.threads
+                            .iter()
+                            .find(|t| t.id == caller_id)
+                            .map(|t| t.name.clone())
+                            .unwrap_or(caller_name)
+                    };
+                    self.status_msg = incoming_call_status_text(
+                        self.app_locked || caller_hidden_locked,
+                        &resolved_name,
+                        is_video,
+                    );
                     let cam_enabled = if is_video && crate::media::is_ffmpeg_available() {
                         let (_, cams, scanning) =
                             crate::media::list_media_devices_nonblocking(false);
@@ -8295,6 +8390,9 @@ impl ZaloGuiApp {
                         if !self.remote
                             && self.settings.enable_notifications
                             && self.settings.play_notification_sound
+                            && !self
+                                .settings
+                                .dnd_active_at(crate::login::unix_now())
                         {
                             crate::media::play_notification_chime();
                         }
@@ -8308,6 +8406,9 @@ impl ZaloGuiApp {
                     if !self.remote
                         && self.settings.enable_notifications
                         && self.settings.play_notification_sound
+                        && !self
+                            .settings
+                            .dnd_active_at(crate::login::unix_now())
                     {
                         crate::media::play_notification_chime();
                     }
@@ -9419,6 +9520,7 @@ impl ZaloGuiApp {
 
         #[cfg(windows)]
         if parked || self.allow_quit {
+            self.sync_daemon_prefs();
             return;
         }
 
@@ -9428,6 +9530,7 @@ impl ZaloGuiApp {
                 let pal = self.cached_palette.clone();
                 self.render_toast_overlay(ctx, &pal);
             }
+            self.sync_daemon_prefs();
             return;
         }
 
@@ -11756,9 +11859,27 @@ impl ZaloGuiApp {
             .banners
             .iter()
             .map(|b| {
+                let background_hidden = self
+                    .settings
+                    .hidden_threads_by_uin
+                    .get(&activity.uin)
+                    .is_some_and(|set| set.contains(&b.thread_id));
+                let background_preview_hidden = self
+                    .settings
+                    .preview_hidden_threads_by_uin
+                    .get(&activity.uin)
+                    .is_some_and(|set| set.contains(&b.thread_id));
+                if background_hidden {
+                    return ("ctdozlite".to_string(), PREVIEW_HIDDEN_BODY.to_string());
+                }
                 let raw_title = format!("{} → {}", b.title, activity.account_name);
+                let body = if background_preview_hidden {
+                    PREVIEW_HIDDEN_BODY
+                } else {
+                    b.body.as_str()
+                };
                 let (title, body, _) =
-                    self.mask_notification_payload(&raw_title, &b.body, None, unread);
+                    self.mask_notification_payload(&raw_title, body, None, unread);
                 (title, body)
             })
             .collect();
@@ -12692,6 +12813,34 @@ mod tray_bubble_tests {
     }
 
     #[test]
+    fn reaction_payloads_carry_thread_tags() {
+        let reactions: Vec<(String, String, Option<String>, bool, String)> = vec![
+            (
+                "t1".to_string(),
+                "Alice".to_string(),
+                None,
+                false,
+                "hi".to_string(),
+            ),
+            (
+                "t2".to_string(),
+                "Bob".to_string(),
+                None,
+                false,
+                "yo".to_string(),
+            ),
+        ];
+        let plain = reaction_os_notify_payloads(false, &reactions);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].2.as_deref(), Some("t1"));
+        assert_eq!(plain[1].2.as_deref(), Some("t2"));
+        let masked = reaction_os_notify_payloads(true, &reactions);
+        assert_eq!(masked.len(), 1);
+        assert_eq!(masked[0].2.as_deref(), Some("t1"));
+        assert!(!masked[0].1.contains("hi"));
+    }
+
+    #[test]
     fn dnd_presets_and_expiry() {
         let now = 1_800_000_000;
         assert_eq!(compute_dnd_until(DndPreset::None, now), 0);
@@ -12718,6 +12867,28 @@ mod tray_bubble_tests {
         assert!(!settings.normalize_dnd_at(now));
         assert!(settings.normalize_dnd_at(now + 60));
         assert_eq!(settings.dnd_until, 0);
+    }
+
+    #[test]
+    fn build_daemon_prefs_unions_explicit_preview_and_locked_hidden() {
+        let mut settings = AppSettings::default();
+        settings.preview_hidden_threads.insert("explicit-only".to_string());
+        settings.hidden_threads.insert("hidden-locked".to_string());
+        settings.hidden_threads.insert("hidden-unlocked".to_string());
+        let unlocked: HashSet<String> = HashSet::from(["hidden-unlocked".to_string()]);
+        let prefs = ZaloGuiApp::build_prefs_from(&settings, &unlocked, false, false);
+        assert!(
+            prefs
+                .preview_hidden_threads
+                .contains("explicit-only"),
+            "an explicit-only preview thread reaches the daemon preview set"
+        );
+        assert!(prefs.preview_hidden_threads.contains("hidden-locked"));
+        assert!(
+            !prefs.preview_hidden_threads.contains("hidden-unlocked"),
+            "an unlocked hidden thread leaves the preview set"
+        );
+        assert!(prefs.hidden_threads.contains("hidden-locked"));
     }
 
     #[test]

@@ -123,10 +123,15 @@ impl BridgeHandle {
     }
 
     /// Forward a show request to the attached client: `OpenThread` when a
-    /// conversation is named, plain `ShowWindow` otherwise. Returns `false`
-    /// when nobody is attached (the caller then spawns a GUI process).
-    pub(crate) fn request_show(&self, open_thread: Option<&str>) -> bool {
-        forward_show(&self.shared, open_thread.map(str::to_string))
+    /// conversation is named, plain `ShowWindow` otherwise. `reply_focus`
+    /// marks a banner Reply origin so the GUI focuses its composer. Returns
+    /// `false` when nobody is attached (the caller then spawns a GUI).
+    pub(crate) fn request_show(&self, open_thread: Option<&str>, reply_focus: bool) -> bool {
+        forward_show(
+            &self.shared,
+            open_thread.map(str::to_string),
+            reply_focus,
+        )
     }
 
     /// Whether the IPC listener bound at startup. The daemon loop registers
@@ -173,6 +178,17 @@ struct DaemonPrefsState {
     last_epoch: Option<u64>,
     revision: u64,
     applied: Option<DaemonPrefs>,
+    /// DND expiry last set by the daemon tray toggle, `0` when unset.
+    tray_dnd_until: i64,
+    /// Unix seconds when the tray set `tray_dnd_until`.
+    tray_set_at: i64,
+    /// GUI epoch in force when the tray last toggled (`None` before any sync
+    /// or after an attach reset, where epochs restart).
+    tray_epoch: Option<u64>,
+    /// Bumps on every tray toggle so provenance is monotonic within a run.
+    tray_seq: u64,
+    /// Unix seconds when the last accepted sync arrived in this process.
+    synced_at: i64,
 }
 
 impl SharedDaemonPrefs {
@@ -183,16 +199,27 @@ impl SharedDaemonPrefs {
                 last_epoch: None,
                 revision: 1,
                 applied: Some(initial),
+                tray_dnd_until: 0,
+                tray_set_at: 0,
+                tray_epoch: None,
+                tray_seq: 0,
+                synced_at: 0,
             }),
         }
     }
 
-    /// Offer a synced snapshot. Returns `true` when accepted (stored, or an
-    /// exact repeat of the current epoch); a stale epoch returns `false` and
-    /// changes nothing. A stored snapshot applies its process-level effects
-    /// (the privacy statics) in this daemon process at once, before the
-    /// consumer thread next folds it into the notifier.
+    /// Offer a synced snapshot at the current wall time.
     pub(crate) fn offer(&self, epoch: u64, prefs: DaemonPrefs) -> bool {
+        self.offer_at(epoch, prefs, crate::login::unix_now())
+    }
+
+    /// Offer a synced snapshot stamped `at_unix` (the arrival time the tray
+    /// provenance gate compares against). Returns `true` when accepted
+    /// (stored, or an exact repeat of the current epoch); a stale epoch
+    /// returns `false` and changes nothing. A stored snapshot applies its
+    /// process-level effects (the privacy statics) in this daemon process at
+    /// once, before the consumer thread next folds it into the notifier.
+    pub(crate) fn offer_at(&self, epoch: u64, prefs: DaemonPrefs, at_unix: i64) -> bool {
         let stored = {
             let mut state = lock(&self.state);
             match state.last_epoch {
@@ -202,6 +229,7 @@ impl SharedDaemonPrefs {
                     state.last_epoch = Some(epoch);
                     state.revision = state.revision.saturating_add(1);
                     state.applied = Some(prefs.clone());
+                    state.synced_at = at_unix;
                     true
                 }
             }
@@ -213,6 +241,42 @@ impl SharedDaemonPrefs {
             }
         }
         true
+    }
+
+    /// Record a tray-set DND expiry (`until`, unix seconds) with its set
+    /// time and the GUI epoch in force right now, bumping the tray sequence.
+    pub(crate) fn note_tray_dnd(&self, until: i64, set_at: i64) {
+        let mut state = lock(&self.state);
+        state.tray_dnd_until = until;
+        state.tray_set_at = set_at;
+        state.tray_epoch = state.last_epoch;
+        state.tray_seq = state.tray_seq.saturating_add(1);
+    }
+
+    /// Tray DND provenance: `(expiry, set_at_unix, gui_epoch_at_set, seq)`.
+    pub(crate) fn tray_provenance(&self) -> (i64, i64, Option<u64>, u64) {
+        let state = lock(&self.state);
+        (
+            state.tray_dnd_until,
+            state.tray_set_at,
+            state.tray_epoch,
+            state.tray_seq,
+        )
+    }
+
+    /// Last accepted sync provenance: `(gui_epoch, arrival_unix_seconds)`.
+    pub(crate) fn sync_provenance(&self) -> (Option<u64>, i64) {
+        let state = lock(&self.state);
+        (state.last_epoch, state.synced_at)
+    }
+
+    /// Whether the currently applied prefs allow notifications right now.
+    pub(crate) fn notifications_active(&self) -> bool {
+        let state = lock(&self.state);
+        state
+            .applied
+            .as_ref()
+            .is_some_and(|prefs| prefs.notifications_active())
     }
 
     /// The applied prefs when their revision differs from `seen_revision`.
@@ -229,9 +293,12 @@ impl SharedDaemonPrefs {
     }
 
     /// Forget the epoch floor on a new attach: the next sync always applies.
-    /// The last applied prefs stay in force until it lands.
+    /// The last applied prefs stay in force until it lands. The tray epoch
+    /// is forgotten too, since a fresh viewer's epochs restart.
     pub(crate) fn reset_epoch(&self) {
-        lock(&self.state).last_epoch = None;
+        let mut state = lock(&self.state);
+        state.last_epoch = None;
+        state.tray_epoch = None;
     }
 
     /// Whether an incoming call may ring right now (notifications and sound
@@ -909,7 +976,7 @@ fn enqueue_pending_show(shared: &BridgeShared, open_thread: Option<String>) {
 
 /// Send `ShowWindow` / `OpenThread` to the attached client, if any.
 /// Returns `true` when the request reached the client's queue.
-fn forward_show(shared: &BridgeShared, open_thread: Option<String>) -> bool {
+fn forward_show(shared: &BridgeShared, open_thread: Option<String>, reply_focus: bool) -> bool {
     if !shared.consumer_alive.load(Ordering::Acquire) {
         return false;
     }
@@ -917,7 +984,10 @@ fn forward_show(shared: &BridgeShared, open_thread: Option<String>) -> bool {
         return false;
     };
     let msg = match open_thread {
-        Some(thread_id) if valid_thread_id(&thread_id) => ServerMsg::OpenThread { thread_id },
+        Some(thread_id) if valid_thread_id(&thread_id) => ServerMsg::OpenThread {
+            thread_id,
+            reply_focus,
+        },
         _ => ServerMsg::ShowWindow,
     };
     match slot.enqueue(msg) {
@@ -1464,7 +1534,7 @@ fn handle_connection(stream: ipc::IpcStream, shared: Arc<BridgeShared>) {
         if want_show
             || open_thread.as_deref().is_some_and(valid_thread_id)
         {
-            forward_show(&shared, open_thread);
+            forward_show(&shared, open_thread, false);
         }
         let _ = handshake_reply(
             &mut writer,
@@ -1616,7 +1686,7 @@ fn attach_connection(
             if want_show
                 || open_thread.as_deref().is_some_and(valid_thread_id)
             {
-                forward_show(&shared, open_thread);
+                forward_show(&shared, open_thread, false);
             }
             let _ = ipc::write_envelope(
                 &mut writer,
@@ -1954,6 +2024,20 @@ mod tests {
         assert_eq!(next, revision + 1, "a duplicate epoch must not bump it");
         assert!(!cell.offer(2, sample_prefs()));
         assert!(cell.changed_since(Some(next)).is_none());
+    }
+
+    #[test]
+    fn tray_dnd_provenance_tracks_set_and_sync_times() {
+        let cell = SharedDaemonPrefs::new(sample_prefs());
+        assert!(cell.offer_at(5, sample_prefs(), 1_000));
+        cell.note_tray_dnd(4_600, 1_100);
+        assert_eq!(cell.tray_provenance(), (4_600, 1_100, Some(5), 1));
+        assert_eq!(cell.sync_provenance(), (Some(5), 1_000));
+        assert!(cell.offer_at(6, sample_prefs(), 1_200));
+        cell.note_tray_dnd(0, 1_300);
+        assert_eq!(cell.tray_provenance(), (0, 1_300, Some(6), 2));
+        cell.reset_epoch();
+        assert_eq!(cell.tray_provenance().2, None);
     }
 
     #[test]

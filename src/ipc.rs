@@ -95,6 +95,10 @@ pub enum ServerMsg {
     ShowWindow,
     OpenThread {
         thread_id: String,
+        /// True when the show came from a banner Reply action, so the GUI
+        /// focuses the composer once the thread is selected.
+        #[serde(default)]
+        reply_focus: bool,
     },
     Pong {
         nonce: u64,
@@ -151,19 +155,23 @@ impl std::fmt::Debug for RedactedProxyUrl {
 ///
 /// Frozen field semantics:
 /// - `hidden_threads`: banners show neither the thread name nor the message
-///   text and carry no click tag.
+///   text, use a generic body, keep the click tag, and still play sound. In
+///   the GUI a thread counts as hidden while it is in this set and not
+///   unlocked in the viewer session (no PIN gate); the daemon masks the
+///   full synced set. The app-lock mask below still wins over both modes.
 /// - `preview_hidden_threads`: the thread name may show, but the message
 ///   text is replaced by a generic line; `hidden_threads` wins when a thread
-///   is in both sets. No distinct GUI setting exists yet: the GUI derives
-///   this set as its hidden threads minus the threads unlocked in the viewer
-///   session.
+///   is in both sets. The GUI derives this set as its explicit
+///   preview-hidden setting unioned with its hidden threads minus the
+///   threads unlocked in the viewer session.
 /// - `app_locked` with `hide_when_locked`: while both hold, every chat or
 ///   call banner is masked to a generic title/body regardless of the sets
 ///   above.
 /// - `dnd_until`: Unix seconds; `0` means off, otherwise do-not-disturb is
 ///   active while `now < dnd_until` (no milliseconds, no other sentinel).
-/// - `tray_bubble_mode`: mirrored for daemon-side consumers; OS banners are
-///   not gated by it.
+/// - `tray_bubble_mode`: mirrored for daemon-side consumers; `Simple`
+///   collapses OS banners to a generic count body and `Off` sends no OS
+///   banner (sound stays governed by `sound`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonPrefs {
     pub enable_notifications: bool,
@@ -2334,6 +2342,7 @@ mod tests {
             ServerMsg::ShowWindow,
             ServerMsg::OpenThread {
                 thread_id: "t1".to_string(),
+                reply_focus: false,
             },
             ServerMsg::Pong { nonce: 9 },
             ServerMsg::Error {
