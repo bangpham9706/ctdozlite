@@ -351,16 +351,19 @@ pub fn compute_call_top_bar_layout(vp_w: f32, badge_w: f32) -> (f32, f32) {
 const CALL_DEVICES_FILE: &str = "call_devices.json";
 
 /// Last device tuple forwarded to the worker, so pushes happen on change or call start only.
-static LAST_PUSHED_CALL_DEVICES: std::sync::Mutex<Option<(String, String, String, u32)>> =
-    std::sync::Mutex::new(None);
+static LAST_PUSHED_CALL_DEVICES: std::sync::Mutex<
+    Option<(String, String, String, u32, bool, bool)>,
+> = std::sync::Mutex::new(None);
 
-/// Current `(mic, camera, speaker, gain)` tuple from GUI settings and media globals.
-fn call_devices_tuple(settings: &AppSettings) -> (String, String, String, u32) {
+/// Current `(mic, camera, speaker, gain, ns_enabled, adapt_enabled)` tuple from GUI settings and media globals.
+fn call_devices_tuple(settings: &AppSettings) -> (String, String, String, u32, bool, bool) {
     (
         settings.selected_mic_device.clone(),
         settings.selected_camera_device.clone(),
         crate::media::selected_speaker_device(),
         settings.mic_gain_percent,
+        settings.call_noise_suppression_enabled,
+        settings.call_adaptation_enabled,
     )
 }
 
@@ -390,6 +393,8 @@ fn push_call_devices(settings: &AppSettings) {
             camera: tuple.1,
             speaker: tuple.2,
             gain: tuple.3,
+            ns_enabled: tuple.4,
+            adapt_enabled: tuple.5,
         });
     }
 }
@@ -3121,6 +3126,7 @@ impl ZaloGuiApp {
                                                                     self.settings.selected_mic_device.clear();
                                                                     crate::media::set_selected_mic_device("");
                                                                     self.settings.save();
+                                                                    reset_pushed_call_devices();
                                                                     push_call_devices(&self.settings);
                                                                 }
                                                                 for m in &mics {
@@ -3128,6 +3134,7 @@ impl ZaloGuiApp {
                                                                         self.settings.selected_mic_device = m.clone();
                                                                         crate::media::set_selected_mic_device(m);
                                                                         self.settings.save();
+                                                                        reset_pushed_call_devices();
                                                                         push_call_devices(&self.settings);
                                                                     }
                                                                 }
@@ -3151,6 +3158,7 @@ impl ZaloGuiApp {
                                                                     self.settings.selected_camera_device.clear();
                                                                     crate::media::set_selected_camera_device("");
                                                                     self.settings.save();
+                                                                    reset_pushed_call_devices();
                                                                     push_call_devices(&self.settings);
                                                                 }
                                                                 for c in &cams {
@@ -3158,6 +3166,44 @@ impl ZaloGuiApp {
                                                                         self.settings.selected_camera_device = c.clone();
                                                                         crate::media::set_selected_camera_device(c);
                                                                         self.settings.save();
+                                                                        reset_pushed_call_devices();
+                                                                        push_call_devices(&self.settings);
+                                                                    }
+                                                                }
+                                                            });
+                                                    });
+                                                });
+                                                ui.add_space(8.0);
+                                                ensure_saved_speaker_loaded();
+                                                let (speakers, speakers_scanning) =
+                                                    crate::media::list_speaker_devices_nonblocking(false);
+                                                if devices_scanning || speakers_scanning {
+                                                    ctx.request_repaint_after(Duration::from_millis(120));
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("🔊 Loa:").color(pal.text_primary).size(13.0));
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        let cur_spk = crate::media::selected_speaker_device();
+                                                        let cur_spk_lbl = if cur_spk.is_empty() {
+                                                            speakers.first().map(String::as_str).unwrap_or("Mặc định hệ thống")
+                                                        } else {
+                                                            cur_spk.as_str()
+                                                        };
+                                                        egui::ComboBox::from_id_salt("setting_spk_device_combo")
+                                                            .selected_text(truncate_chars(cur_spk_lbl, 30))
+                                                            .width(230.0)
+                                                            .show_ui(ui, |ui| {
+                                                                if ui.selectable_label(cur_spk.is_empty(), "Mặc định hệ thống").clicked() {
+                                                                    crate::media::set_selected_speaker_device("");
+                                                                    save_speaker_device("");
+                                                                    reset_pushed_call_devices();
+                                                                    push_call_devices(&self.settings);
+                                                                }
+                                                                for s in &speakers {
+                                                                    if ui.selectable_label(cur_spk == *s, s).clicked() {
+                                                                        crate::media::set_selected_speaker_device(s);
+                                                                        save_speaker_device(s);
+                                                                        reset_pushed_call_devices();
                                                                         push_call_devices(&self.settings);
                                                                     }
                                                                 }
@@ -3182,23 +3228,29 @@ impl ZaloGuiApp {
                                                     }
                                                 });
                                                 ui.add_space(4.0);
-                                                let mut ns_on = crate::media::noise_suppression_enabled();
+                                                let mut ns_on = self.settings.call_noise_suppression_enabled;
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Khử ồn tiếng ồn xung quanh (Noise suppression)").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if render_toggle_switch(ui, &mut ns_on, pal).changed() {
+                                                            self.settings.call_noise_suppression_enabled = ns_on;
                                                             crate::media::set_noise_suppression_enabled(ns_on);
+                                                            self.settings.save();
+                                                            push_call_devices(&self.settings);
                                                         }
                                                     });
                                                 });
                                                 ui.label(RichText::new("Lọc nhiễu nền trước khi mã hoá giọng nói (RNNoise-style).").color(pal.text_secondary).size(11.8));
                                                 ui.add_space(4.0);
-                                                let mut adapt_on = crate::media::call_adaptation_enabled();
+                                                let mut adapt_on = self.settings.call_adaptation_enabled;
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Tự động thích ứng chất lượng khi mạng yếu").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if render_toggle_switch(ui, &mut adapt_on, pal).changed() {
+                                                            self.settings.call_adaptation_enabled = adapt_on;
                                                             crate::media::set_call_adaptation_enabled(adapt_on);
+                                                            self.settings.save();
+                                                            push_call_devices(&self.settings);
                                                         }
                                                     });
                                                 });
@@ -3244,6 +3296,7 @@ impl ZaloGuiApp {
                                                         };
                                                         if settings_btn_secondary(ui, scan_label, pal).clicked() {
                                                             let _ = crate::media::list_media_devices_nonblocking(true);
+                                                            let _ = crate::media::list_speaker_devices_nonblocking(true);
                                                             ctx.request_repaint_after(Duration::from_millis(120));
                                                         }
                                                     });
@@ -8066,7 +8119,15 @@ impl ZaloGuiApp {
                 let member = self
                     .group_members_map
                     .get(&call.partner_id)
-                    .and_then(|ms| ms.iter().find(|m| m.id == p.uid))
+                    .and_then(|ms| {
+                        ms.iter()
+                            .find(|m| m.id == p.uid)
+                            .or_else(|| {
+                                let ssrc = p.uid.parse::<u32>().ok()?;
+                                ms.iter()
+                                    .find(|m| crate::call::uid_str_to_u32(&m.id) == ssrc)
+                            })
+                    })
                     .cloned();
                 let name = if !p.name.trim().is_empty() {
                     p.name.clone()
@@ -8461,6 +8522,7 @@ impl ZaloGuiApp {
                                     self.settings.selected_mic_device.clear();
                                     crate::media::set_selected_mic_device("");
                                     self.settings.save();
+                                    reset_pushed_call_devices();
                                     push_call_devices(&self.settings);
                                 }
                                 for m in &mics {
@@ -8480,6 +8542,7 @@ impl ZaloGuiApp {
                                         self.settings.selected_mic_device = m.clone();
                                         crate::media::set_selected_mic_device(m);
                                         self.settings.save();
+                                        reset_pushed_call_devices();
                                         push_call_devices(&self.settings);
                                     }
                                 }
@@ -8564,6 +8627,7 @@ impl ZaloGuiApp {
                                     self.settings.selected_camera_device.clear();
                                     crate::media::set_selected_camera_device("");
                                     self.settings.save();
+                                    reset_pushed_call_devices();
                                     push_call_devices(&self.settings);
                                 }
                                 for c in &cams {
@@ -8583,6 +8647,7 @@ impl ZaloGuiApp {
                                         self.settings.selected_camera_device = c.clone();
                                         crate::media::set_selected_camera_device(c);
                                         self.settings.save();
+                                        reset_pushed_call_devices();
                                         push_call_devices(&self.settings);
                                     }
                                 }
@@ -8677,6 +8742,7 @@ impl ZaloGuiApp {
                                 {
                                     crate::media::set_selected_speaker_device("");
                                     save_speaker_device("");
+                                    reset_pushed_call_devices();
                                     push_call_devices(&self.settings);
                                 }
                                 for spk in &speakers {
@@ -8695,6 +8761,7 @@ impl ZaloGuiApp {
                                     {
                                         crate::media::set_selected_speaker_device(spk);
                                         save_speaker_device(spk);
+                                        reset_pushed_call_devices();
                                         push_call_devices(&self.settings);
                                     }
                                 }

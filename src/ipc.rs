@@ -46,6 +46,19 @@ fn record_call_au_drop(stream_key: &str, bytes: usize, reason: &str) {
     );
 }
 
+/// Records a batch of access-unit drops (bridge coalescing/mailbox overflow)
+/// in the same counter and log path as single drops, one log line per batch.
+pub(crate) fn record_call_au_drops(count: u64, reason: &str) {
+    if count == 0 {
+        return;
+    }
+    CALL_AU_DROPPED.fetch_add(count, Ordering::Relaxed);
+    crate::logger::log_error(
+        "call au",
+        &format!("drop_many count={count} reason={reason}"),
+    );
+}
+
 /// `Error.code` when a second viewer asks for the snapshot while one is attached.
 pub const ERR_BUSY: &str = "Busy";
 /// `Error.code` when the peer speaks another wire protocol version.
@@ -203,6 +216,12 @@ pub enum WireCmd {
         camera: String,
         speaker: String,
         gain: u32,
+        /// Noise suppression toggle pushed from the GUI viewer (absent = off).
+        #[serde(default)]
+        ns_enabled: bool,
+        /// Call adaptation ladder toggle pushed from the GUI viewer (absent = off).
+        #[serde(default)]
+        adapt_enabled: bool,
     },
 }
 
@@ -284,12 +303,16 @@ impl std::fmt::Debug for WireCmd {
                 camera,
                 speaker,
                 gain,
+                ns_enabled,
+                adapt_enabled,
             } => f
                 .debug_struct("SetCallDevices")
                 .field("mic", mic)
                 .field("camera", camera)
                 .field("speaker", speaker)
                 .field("gain", gain)
+                .field("ns_enabled", ns_enabled)
+                .field("adapt_enabled", adapt_enabled)
                 .finish(),
         }
     }
@@ -1142,11 +1165,15 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             camera,
             speaker,
             gain,
+            ns_enabled,
+            adapt_enabled,
         } => WireCmd::SetCallDevices {
             mic: mic.clone(),
             camera: camera.clone(),
             speaker: speaker.clone(),
             gain: *gain,
+            ns_enabled: *ns_enabled,
+            adapt_enabled: *adapt_enabled,
         },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
@@ -1297,11 +1324,15 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             camera,
             speaker,
             gain,
+            ns_enabled,
+            adapt_enabled,
         } => WorkerCmd::SetCallDevices {
             mic,
             camera,
             speaker,
             gain,
+            ns_enabled,
+            adapt_enabled,
         },
     }
 }
@@ -2229,6 +2260,8 @@ mod tests {
                 camera: "Camera 0".to_string(),
                 speaker: "Loa USB".to_string(),
                 gain: 120,
+                ns_enabled: true,
+                adapt_enabled: false,
             },
         ]
     }
@@ -2588,5 +2621,22 @@ mod tests {
         let result = probe_daemon(Duration::ZERO, None, false);
         assert!(start.elapsed() < Duration::from_secs(5), "probe hung");
         assert_eq!(result, ProbeResult::Absent);
+    }
+
+    /// Legacy `SetCallDevices` frames without the toggle fields decode as off.
+    #[test]
+    fn set_call_devices_toggles_default_off_when_absent() {
+        let legacy: WireCmd = serde_json::from_str(
+            r#"{"type":"set_call_devices","mic":"m","camera":"c","speaker":"s","gain":100}"#,
+        )
+        .expect("legacy frame decodes");
+        assert!(matches!(
+            legacy,
+            WireCmd::SetCallDevices {
+                ns_enabled: false,
+                adapt_enabled: false,
+                ..
+            }
+        ));
     }
 }

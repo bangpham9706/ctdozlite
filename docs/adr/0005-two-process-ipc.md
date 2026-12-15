@@ -355,3 +355,8 @@ unchanged.
   `CallVideoAu` payloads are capped at the IPC boundary
   (`MAX_CALL_AU_BYTES` before base64, `MAX_CALL_AU_B64_CHARS` on the
   wire); oversize units are dropped whole, never split or truncated.
+- **Errata — PR #240 fanout audit (skipped).** The call-fix audit item for
+  PR #240 was assessed and skipped with no files changed: the media-side
+  fanout API it expected does not exist in the merged tree (API mismatch),
+  so there was no callable seam to wire against. Any future fanout change
+  needs its own design and evidence rather than a drive-by edit here.

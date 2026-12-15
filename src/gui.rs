@@ -2037,6 +2037,12 @@ pub(crate) struct AppSettings {
     selected_mic_device: String,
     selected_camera_device: String,
     mic_gain_percent: u32,
+    /// Call noise-suppression toggle persisted GUI-side and pushed to the daemon worker (default off).
+    #[serde(default)]
+    pub(crate) call_noise_suppression_enabled: bool,
+    /// Call adaptation-ladder toggle persisted GUI-side and pushed to the daemon worker (default off).
+    #[serde(default)]
+    pub(crate) call_adaptation_enabled: bool,
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
@@ -2146,6 +2152,8 @@ impl Default for AppSettings {
             selected_mic_device: String::new(),
             selected_camera_device: String::new(),
             mic_gain_percent: 100,
+            call_noise_suppression_enabled: false,
+            call_adaptation_enabled: false,
             pinned_threads: Vec::new(),
             muted_threads: HashMap::new(),
             hidden_threads: HashSet::new(),
@@ -3874,12 +3882,43 @@ const CALL_VIDEO_DECODE_QUEUE: usize = 8;
 /// Maximum live decoders kept by the call-video worker (one per participant stream).
 const CALL_VIDEO_MAX_DECODERS: usize = 8;
 
+/// Idle receive ticks (each 100 ms of decoder receive timeout) past
+/// which a remote stream that stops sending access units
+/// (for example a peer turning its camera off in a two-process viewer,
+/// where the producer-side texture clear never crosses IPC) loses its
+/// stale texture via the existing local `StickerImageFailed` path.
+const CALL_VIDEO_AU_STARVATION_TICKS: u32 = 18;
+
+/// Returns the stream keys idle past `max_idle` ticks that were not already
+/// cleared, marking each returned key cleared exactly once per episode.
+fn starved_stream_keys(
+    idle_ticks: &HashMap<String, u32>,
+    cleared: &mut HashSet<String>,
+    max_idle: u32,
+) -> Vec<String> {
+    let mut starved = Vec::new();
+    for (key, idle) in idle_ticks {
+        if cleared.contains(key) {
+            continue;
+        }
+        if *idle > max_idle {
+            cleared.insert(key.clone());
+            starved.push(key.clone());
+        }
+    }
+    starved
+}
+
 /// Decodes encoded call-video units off the UI thread and feeds the existing
 /// `StickerImageReady` call-texture path.
 ///
 /// Units are only decoded once a stream is synchronized: the first unit and
 /// any unit after a sequence gap must be a keyframe, so a dropped backlog
-/// never feeds the decoder dangling references.
+/// never feeds the decoder dangling references. A stream silent past
+/// [`CALL_VIDEO_AU_STARVATION_TICKS`] idle ticks emits one local
+/// `StickerImageFailed` so its texture clears even though the
+/// producer-side clear stays in-process; the decoder only runs for remote
+/// viewers, so standalone rendering is unchanged.
 fn run_call_video_decoder(
     rx: std::sync::mpsc::Receiver<CallVideoAu>,
     event_tx: Sender<GuiEvent>,
@@ -3887,7 +3926,40 @@ fn run_call_video_decoder(
     let mut decoders: HashMap<String, ctdozlite_native_video_codec::VideoDecoder> = HashMap::new();
     let mut synced: HashMap<String, bool> = HashMap::new();
     let mut last_seq: HashMap<String, u32> = HashMap::new();
-    while let Ok(job) = rx.recv() {
+    let mut idle_ticks: HashMap<String, u32> = HashMap::new();
+    let mut starved_cleared: HashSet<String> = HashSet::new();
+    loop {
+        let job = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(job) => job,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                for idle in idle_ticks.values_mut() {
+                    *idle = idle.saturating_add(1);
+                }
+                let starved = starved_stream_keys(
+                    &idle_ticks,
+                    &mut starved_cleared,
+                    CALL_VIDEO_AU_STARVATION_TICKS,
+                );
+                let mut send_failed = false;
+                for key in starved {
+                    if event_tx
+                        .send(GuiEvent::StickerImageFailed {
+                            key,
+                            permanent: false,
+                        })
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed {
+                    break;
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let CallVideoAu {
             stream_key,
             au,
@@ -3895,6 +3967,8 @@ fn run_call_video_decoder(
             seq,
             ..
         } = job;
+        idle_ticks.insert(stream_key.clone(), 0);
+        starved_cleared.remove(&stream_key);
         if au.is_empty() {
             continue;
         }
@@ -4347,8 +4421,12 @@ impl ZaloGuiApp {
             self.show_toast(msg);
             return CameraReadiness::MissingFfmpeg;
         }
-        let (_, cams) = crate::media::list_media_devices(false);
-        let readiness = evaluate_camera_readiness(true, &cams);
+        let (_, cams, scanning) = crate::media::list_media_devices_nonblocking(false);
+        let readiness = if scanning && cams.is_empty() {
+            CameraReadiness::Ready
+        } else {
+            evaluate_camera_readiness(true, &cams)
+        };
         if readiness == CameraReadiness::NoCameraDevice {
             let _ = crate::media::list_media_devices_nonblocking(true);
             let msg = if call_start {
@@ -11995,5 +12073,40 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+}
+
+/// Call-video starvation and call-toggle settings defaults.
+#[cfg(test)]
+mod call_video_tests {
+    use super::*;
+
+    /// A silent stream is reported once, then deduped until a fresh unit arrives.
+    #[test]
+    fn starved_stream_reported_once_per_episode() {
+        let mut idle_ticks = HashMap::new();
+        idle_ticks.insert("call_remote_video".to_string(), CALL_VIDEO_AU_STARVATION_TICKS);
+        let mut cleared = HashSet::new();
+        assert!(starved_stream_keys(&idle_ticks, &mut cleared, CALL_VIDEO_AU_STARVATION_TICKS).is_empty());
+        idle_ticks.insert(
+            "call_remote_video".to_string(),
+            CALL_VIDEO_AU_STARVATION_TICKS + 1,
+        );
+        assert_eq!(
+            starved_stream_keys(&idle_ticks, &mut cleared, CALL_VIDEO_AU_STARVATION_TICKS),
+            vec!["call_remote_video".to_string()]
+        );
+        assert!(
+            starved_stream_keys(&idle_ticks, &mut cleared, CALL_VIDEO_AU_STARVATION_TICKS).is_empty(),
+            "second check dedupes by key presence"
+        );
+    }
+
+    /// Legacy settings without the call toggles keep both off.
+    #[test]
+    fn call_toggles_default_off_in_legacy_settings() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.call_noise_suppression_enabled);
+        assert!(!legacy.call_adaptation_enabled);
     }
 }
