@@ -16,7 +16,9 @@ Operating guide for AI agents and humans working in this repository.
 | :--- | :--- |
 | Build (debug) | `cargo build --locked` |
 | Build (release binary) | `cargo build --release --locked --bin ctdozlite` |
-| Test | `cargo test --locked` |
+| Test | `cargo nextest run --locked` |
+| Test (doctests) | `cargo test --locked --doc` |
+| Test (single test / filter) | `cargo test --locked <filter>` |
 | Format | `cargo fmt --all` |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Run GUI | `cargo run -- --gui` |
