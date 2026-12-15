@@ -17303,18 +17303,79 @@ fn render_image_print_settings_pane(
 ///
 /// Album members and poll events are composite messages; forwarding them one by
 /// one would break them apart, so they are skipped and reported to the user.
+/// Albums are detected with the renderer's grouping over the selection in
+/// thread order: members of a `media_group` album skip as before, and so does
+/// every member of a burst run (consecutive photos the renderer groups as one
+/// album even without a `media_group`), counted in the same album skip total.
 fn split_multi_forward_batch(msgs: Vec<ChatMessage>) -> (Vec<ChatMessage>, usize, usize) {
+    let refs: Vec<&ChatMessage> = msgs.iter().collect();
+    let album_runs = album_run_lengths(&refs);
     let mut sendable = Vec::with_capacity(msgs.len());
     let mut skipped_album = 0usize;
     let mut skipped_poll = 0usize;
-    for m in msgs {
+    for (idx, m) in msgs.into_iter().enumerate() {
         if crate::poll::poll_ref(&m).is_some() {
             skipped_poll += 1;
         } else if m.media_group.as_ref().is_some_and(|g| g.total >= 2) {
+            skipped_album += 1;
+        } else if m.media_group.is_none() && album_runs[idx] != 1 {
             skipped_album += 1;
         } else {
             sendable.push(m);
         }
     }
     (sendable, skipped_album, skipped_poll)
+}
+
+#[cfg(test)]
+mod split_multi_forward_batch_tests {
+    use super::*;
+
+    /// Photo bubble as the renderer sees it, overridable per case.
+    fn photo(id: &str, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            sender: "Sender".to_string(),
+            text: "[Hình ảnh]".to_string(),
+            ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn burst_without_media_group_skips_as_album() {
+        let batch = vec![photo("p1", 1_000), photo("p2", 2_000)];
+        let (sendable, skipped_album, skipped_poll) = split_multi_forward_batch(batch);
+        assert!(sendable.is_empty());
+        assert_eq!(skipped_album, 2);
+        assert_eq!(skipped_poll, 0);
+    }
+
+    #[test]
+    fn single_photo_and_spaced_photos_stay_sendable() {
+        let batch = vec![photo("p1", 1_000)];
+        let (sendable, skipped_album, _) = split_multi_forward_batch(batch);
+        assert_eq!(sendable.len(), 1);
+        assert_eq!(skipped_album, 0);
+
+        let batch = vec![photo("p1", 1_000), photo("p2", 60_000)];
+        let (sendable, skipped_album, _) = split_multi_forward_batch(batch);
+        assert_eq!(sendable.len(), 2);
+        assert_eq!(skipped_album, 0);
+    }
+
+    #[test]
+    fn text_between_photos_breaks_the_burst() {
+        let text = ChatMessage {
+            id: "t1".to_string(),
+            sender: "Sender".to_string(),
+            text: "hello".to_string(),
+            ts: 1_500,
+            ..Default::default()
+        };
+        let batch = vec![photo("p1", 1_000), text, photo("p2", 2_000)];
+        let (sendable, skipped_album, _) = split_multi_forward_batch(batch);
+        assert_eq!(sendable.len(), 3);
+        assert_eq!(skipped_album, 0);
+    }
 }

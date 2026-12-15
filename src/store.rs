@@ -2850,14 +2850,25 @@ impl MessageStore {
     /// Message IDs whose text (or sender name) matches `query` inside one
     /// thread, oldest first.
     ///
-    /// Bounded by `limit` and fully parameterized: the thread id and the
-    /// escaped `LIKE` pattern are bound, never interpolated, so a query
-    /// containing `%`, `_` or `\` matches literally. Matching mirrors the
+    /// Bounded by `limit` and thread-scoped with a bound parameter: only the
+    /// thread id reaches SQL, never interpolated, and rows are scanned oldest
+    /// first until `limit` matches are collected. Matching mirrors the
     /// in-chat filter (`text` or `sender_name`, like the global
-    /// [`Self::search_messages`]): the query is Unicode-lowercased in Rust
-    /// before binding, while stored text uses SQLite's ASCII-only `LOWER`, so
-    /// uppercase Vietnamese diacritics in *stored* text stay unmatched. An
-    /// empty thread id or query yields no ids without touching the table.
+    /// [`Self::search_messages`]) but runs in Rust on both sides: Unicode
+    /// lowercasing plus an accent fold equivalent to the GUI Vietnamese
+    /// search fold, so an accent-less query (`chao`) matches accented stored
+    /// text (`Chào bạn`) and an accented query (`chào`) matches stored text
+    /// whose diacritics are uppercase (`CHÀO`). This replaces the previous
+    /// SQLite `LOWER(...) LIKE` scan, whose ASCII-only lowering of stored
+    /// text left uppercase Vietnamese diacritics unmatched and could never
+    /// match accent-less queries; `sender_name` matching is unchanged. A
+    /// query containing `%`, `_` or `\` still matches literally, now by
+    /// plain substring containment instead of `LIKE` escaping. The scan
+    /// stops after `limit` matches, preserving the bounded oldest-first
+    /// result; a thread whose matches sit deep in its history scans more
+    /// rows than the old SQL filter did, so callers keep this on a blocking
+    /// worker path. An empty thread id or query yields no ids without
+    /// touching the table.
     ///
     /// # Errors
     /// Returns an error if the query cannot be prepared or executed.
@@ -2867,31 +2878,59 @@ impl MessageStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<String>> {
-        let q = query.trim().to_lowercase();
-        if thread_id.trim().is_empty() || q.is_empty() || limit == 0 {
+        /// Fold Vietnamese text to lowercase ASCII for diacritic-insensitive search.
+        fn fold_search_text(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for raw in s.chars() {
+                for c in raw.to_lowercase() {
+                    let mapped = match c {
+                        'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă'
+                        | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+                        'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+                        'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+                        'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ'
+                        | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
+                        'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+                        'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+                        'đ' => 'd',
+                        other => other,
+                    };
+                    out.push(mapped);
+                }
+            }
+            out
+        }
+
+        let q_lower = query.trim().to_lowercase();
+        if thread_id.trim().is_empty() || q_lower.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        // The backslash is the escape character itself, so it is escaped first.
-        let pattern = format!(
-            "%{}%",
-            q.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+        let q_folded = fold_search_text(&q_lower);
         let mut stmt = self.conn.prepare(
-            "SELECT msg_id FROM messages
+            "SELECT msg_id, text, sender_name FROM messages
              WHERE thread_id = ?1
-               AND (LOWER(text) LIKE ?2 ESCAPE '\\'
-                    OR LOWER(sender_name) LIKE ?2 ESCAPE '\\')
-             ORDER BY ts ASC, rowid ASC
-             LIMIT ?3",
+             ORDER BY ts ASC, rowid ASC",
         )?;
-        let rows = stmt.query_map(params![thread_id, pattern, limit as i64], |row| {
-            row.get::<_, String>(0)
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let (msg_id, text, sender_name) = r?;
+            let matches = |haystack: &str| {
+                haystack.to_lowercase().contains(&q_lower)
+                    || (!q_folded.is_empty() && fold_search_text(haystack).contains(&q_folded))
+            };
+            if matches(&text) || matches(&sender_name) {
+                out.push(msg_id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -5799,6 +5838,39 @@ mod tests {
         assert_eq!(
             store.search_thread_message_ids("t1", "chào", 10).unwrap(),
             vec!["m2".to_string(), "m1".to_string(), "m6".to_string()]
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chao", 10).unwrap(),
+            vec!["m2".to_string(), "m1".to_string(), "m6".to_string()],
+            "accent-less query matches accented text and sender_name"
+        );
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: "m7".into(),
+                thread_id: "t1".into(),
+                sender_id: "s7".into(),
+                sender_name: "Sender".into(),
+                text: "CHÀO BẠN".into(),
+                msg_type: "chat.text".into(),
+                ts: 7000,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chào", 10).unwrap(),
+            vec![
+                "m2".to_string(),
+                "m1".to_string(),
+                "m6".to_string(),
+                "m7".to_string()
+            ],
+            "accented query matches uppercase Vietnamese diacritics in stored text"
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chao", 2).unwrap(),
+            vec!["m2".to_string(), "m1".to_string()],
+            "limit keeps the oldest folded matches"
         );
     }
 }

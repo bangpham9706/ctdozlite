@@ -9,6 +9,52 @@ fn next_pinned_cursor(cursor: usize, pin_count: usize) -> usize {
     }
 }
 
+/// Last pinned-strip click jump: thread, shown cursor and shown reference.
+///
+/// Lives in thread-local storage because `ZaloGuiApp`'s fields are declared
+/// in `src/gui.rs`, outside this slice (the same reason the in-chat search
+/// session below is thread-local). The strip cursor alone cannot tell a
+/// first click on the currently shown pin from a later click that should
+/// advance to the next pin.
+struct PinnedStripClickState {
+    thread_id: String,
+    cursor: usize,
+    reference: String,
+}
+
+thread_local! {
+    static PINNED_STRIP_CLICK_STATE: std::cell::RefCell<PinnedStripClickState> =
+        std::cell::RefCell::new(PinnedStripClickState {
+            thread_id: String::new(),
+            cursor: 0,
+            reference: String::new(),
+        });
+}
+
+/// Whether a pinned-strip click should advance past the currently shown pin.
+///
+/// The first click on the shown pin jumps to that pin instead of advancing;
+/// only a click whose shown pin was already the target of the previous jump
+/// advances the cycle. A shown reference that changed (new pin, thread
+/// switch) counts as a first click again.
+fn pinned_strip_should_advance(thread_id: &str, cursor: usize, shown_reference: &str) -> bool {
+    PINNED_STRIP_CLICK_STATE.with(|cell| {
+        let st = cell.borrow();
+        st.thread_id == thread_id && st.cursor == cursor && st.reference == shown_reference
+    })
+}
+
+/// Record the pinned-strip jump a click just performed.
+fn record_pinned_strip_click(thread_id: &str, cursor: usize, reference: &str) {
+    PINNED_STRIP_CLICK_STATE.with(|cell| {
+        *cell.borrow_mut() = PinnedStripClickState {
+            thread_id: thread_id.to_string(),
+            cursor,
+            reference: reference.to_string(),
+        };
+    });
+}
+
 /// Computes the vertical height reserved for the central chat message ScrollArea
 /// so the composer toolbar and optional sticker picker remain visible on compact windows (e.g. 480x360).
 pub(crate) fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -> f32 {
@@ -74,8 +120,10 @@ fn sync_chat_scroll_bottom_pass(
 /// Minimum wait between two history pages requested for one search jump.
 const SEARCH_JUMP_PAGE_RETRY: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// Upper bound on history pages fetched for a single search jump.
-const SEARCH_JUMP_MAX_PAGES: u32 = 8;
+/// Upper bound on consecutive search-jump history requests that fail to grow
+/// the loaded window; a request that grows the window resets the count, so a
+/// jump far into history is not capped by total pages fetched.
+const SEARCH_JUMP_MAX_NO_GROWTH_PAGES: u32 = 8;
 
 /// Process-wide request id source, so a stale worker reply can never be
 /// adopted by a later search after a thread switch.
@@ -101,7 +149,7 @@ struct InChatSearchState {
     jump_target: Option<String>,
     jump_issued_len: Option<usize>,
     jump_issued_at: Option<f64>,
-    jump_pages: u32,
+    jump_no_growth_pages: u32,
 }
 
 thread_local! {
@@ -164,7 +212,7 @@ fn in_chat_search_sync(
             st.jump_target = None;
             st.jump_issued_len = None;
             st.jump_issued_at = None;
-            st.jump_pages = 0;
+            st.jump_no_growth_pages = 0;
             issue = Some((trimmed_q.to_string(), st.request_id));
         }
         if st.pending {
@@ -181,7 +229,7 @@ fn in_chat_search_sync(
                     st.jump_target = None;
                     st.jump_issued_len = None;
                     st.jump_issued_at = None;
-                    st.jump_pages = 0;
+                    st.jump_no_growth_pages = 0;
                 }
             }
         }
@@ -213,7 +261,7 @@ fn in_chat_search_step(thread_id: &str, backward: bool) {
         st.jump_target = pos.and_then(|p| st.match_ids.get(p).cloned());
         st.jump_issued_len = None;
         st.jump_issued_at = None;
-        st.jump_pages = 0;
+        st.jump_no_growth_pages = 0;
     });
 }
 
@@ -230,7 +278,8 @@ fn in_chat_search_jump_target(thread_id: &str) -> Option<String> {
 }
 
 /// Decide the next jump move: focus once the target is loaded, else page older
-/// history (throttled, capped), giving up when the thread start was reached.
+/// history (throttled, capped after consecutive requests that fail to grow
+/// the loaded window), giving up when the thread start was reached.
 fn in_chat_search_jump_step(
     thread_id: &str,
     target_in_memory: bool,
@@ -250,7 +299,7 @@ fn in_chat_search_jump_step(
             st.jump_target = None;
             st.jump_issued_len = None;
             st.jump_issued_at = None;
-            st.jump_pages = 0;
+            st.jump_no_growth_pages = 0;
             return InChatJumpAction::Focus { reference: target };
         }
         let unchanged = st.jump_issued_len == Some(msg_len);
@@ -258,22 +307,49 @@ fn in_chat_search_jump_step(
             .jump_issued_at
             .is_none_or(|at| now - at >= SEARCH_JUMP_PAGE_RETRY.as_secs_f64());
         let exhausted = reached_start && unchanged && cooled_down;
-        let capped = st.jump_pages >= SEARCH_JUMP_MAX_PAGES && cooled_down;
+        let capped = st.jump_no_growth_pages >= SEARCH_JUMP_MAX_NO_GROWTH_PAGES && cooled_down;
         if exhausted || capped {
             st.jump_target = None;
             st.jump_issued_len = None;
             st.jump_issued_at = None;
-            st.jump_pages = 0;
+            st.jump_no_growth_pages = 0;
             InChatJumpAction::GiveUp
         } else if !unchanged || cooled_down {
+            if unchanged {
+                st.jump_no_growth_pages += 1;
+            } else {
+                st.jump_no_growth_pages = 0;
+            }
             st.jump_issued_len = Some(msg_len);
             st.jump_issued_at = Some(now);
-            st.jump_pages += 1;
             InChatJumpAction::LoadOlder
         } else {
             InChatJumpAction::None
         }
     })
+}
+
+/// Widen the render window so a jump target is drawn in this frame's layout.
+///
+/// This records the assumption the quote/search jump path (#270) relies on:
+/// `target_index` is resolved against the full thread message list, while
+/// only the newest `chat_render_window.1` rows are laid out, anchored to the
+/// newest message. Background merges deliberately do not widen that window,
+/// so before the scroll area lays out, the window must be widened
+/// monotonically (`render_limit_for_target` never shrinks it) to include the
+/// target plus at least three preceding context rows. The widened window
+/// then composes with the anchored scrolling of the same frame:
+/// `render_quote_target` centers the laid-out target row via
+/// `scroll_to_rect`, and the bottom-resync that would otherwise snap back to
+/// the newest message is suppressed while a jump index is present. The
+/// window stays widened after the jump (it only resets on thread switch),
+/// so later anchored growth at the bottom does not fight the jump offset.
+fn widen_render_window_for_jump(
+    current_limit: usize,
+    message_count: usize,
+    target_index: usize,
+) -> usize {
+    crate::message_navigation::render_limit_for_target(current_limit, message_count, target_index)
 }
 
 /// Computes the overlay/panel width for the conversation Info Drawer at a given viewport width.
@@ -6380,6 +6456,9 @@ impl ZaloGuiApp {
                 {
                     voice_on_thread(&thread_id);
                     self.poll_voice_ui();
+                    if voice_encode_pending() {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
                     if selected_is_hidden_locked {
                         ui.vertical_centered(|ui| {
                             ui.add_space(110.0);
@@ -7341,13 +7420,10 @@ impl ZaloGuiApp {
                                         .on_hover_text("Nhảy tới tin nhắn đã ghim")
                                         .clicked()
                                     {
-                                        let next_cursor = next_pinned_cursor(cursor, pin_count);
-                                        self.pinned_strip_cursor.1 = next_cursor;
-                                        let next_idx = pinned_indices[pin_count - 1 - next_cursor];
-                                        let next_ref = self
+                                        let shown_ref = self
                                             .threads
                                             .get(self.selected_thread_index)
-                                            .and_then(|t| t.messages.get(next_idx))
+                                            .and_then(|t| t.messages.get(shown_idx))
                                             .map(|m| {
                                                 if m.id.is_empty() {
                                                     m.client_message_id.clone()
@@ -7356,8 +7432,40 @@ impl ZaloGuiApp {
                                                 }
                                             })
                                             .unwrap_or_default();
-                                        pinned_strip_jump =
-                                            Some((next_idx, BubbleAction::JumpToQuoted(next_ref)));
+                                        let target_cursor =
+                                            if pinned_strip_should_advance(
+                                                &thread_id,
+                                                cursor,
+                                                &shown_ref,
+                                            ) {
+                                                next_pinned_cursor(cursor, pin_count)
+                                            } else {
+                                                cursor
+                                            };
+                                        let target_idx =
+                                            pinned_indices[pin_count - 1 - target_cursor];
+                                        let target_ref = self
+                                            .threads
+                                            .get(self.selected_thread_index)
+                                            .and_then(|t| t.messages.get(target_idx))
+                                            .map(|m| {
+                                                if m.id.is_empty() {
+                                                    m.client_message_id.clone()
+                                                } else {
+                                                    m.id.clone()
+                                                }
+                                            })
+                                            .unwrap_or_default();
+                                        self.pinned_strip_cursor.1 = target_cursor;
+                                        record_pinned_strip_click(
+                                            &thread_id,
+                                            target_cursor,
+                                            &target_ref,
+                                        );
+                                        pinned_strip_jump = Some((
+                                            target_idx,
+                                            BubbleAction::JumpToQuoted(target_ref),
+                                        ));
                                     }
                                     if ui
                                         .small_button(format!("Bỏ ghim {}", lucide::X))
@@ -8029,11 +8137,8 @@ impl ZaloGuiApp {
                             .get(self.selected_thread_index)
                             .map(|thread| thread.messages.len())
                             .unwrap_or(0);
-                        self.chat_render_window.1 = crate::message_navigation::render_limit_for_target(
-                            self.chat_render_window.1,
-                            count,
-                            index,
-                        );
+                        self.chat_render_window.1 =
+                            widen_render_window_for_jump(self.chat_render_window.1, count, index);
                     }
                     let render_limit = self.chat_render_window.1;
                     let mut widen_window = false;
@@ -8246,7 +8351,9 @@ impl ZaloGuiApp {
                                             if visible_indices.is_empty() && !in_chat_q.is_empty() {
                                                 ui.vertical_centered(|ui| {
                                                     ui.add_space(56.0);
-                                                    let hint = if search_view.arrived
+                                                    let hint = if search_view.pending {
+                                                        "Đang tìm trong lịch sử đã lưu…".to_string()
+                                                    } else if search_view.arrived
                                                         && search_view.total > 0
                                                     {
                                                         format!(
@@ -8882,6 +8989,13 @@ impl ZaloGuiApp {
                                                 .filter(|v| *v > 0)
                                         });
                                     match crate::gui::messages::retry_send_kind(&m) {
+                                        _ if m.delivery
+                                            == crate::message_model::DeliveryState::Pending =>
+                                        {
+                                            self.show_toast(
+                                                "Tin nhắn vẫn đang gửi… Chờ gửi xong rồi thử lại.",
+                                            );
+                                        }
                                         Some(RetrySendKind::Attachment) => {
                                             self.show_toast(
                                                 "Không gửi lại được tệp đính kèm này vì tệp gốc không còn trong bộ nhớ. Vui lòng đính kèm lại tệp rồi gửi.",
@@ -8938,36 +9052,7 @@ impl ZaloGuiApp {
                                                                 == m.reply_to_id.as_deref()
                                                         })
                                                     })
-                                                    .cloned()
-                                                    .or_else(|| {
-                                                        let has_preview = m
-                                                            .reply_to_text
-                                                            .as_deref()
-                                                            .is_some_and(|t| !t.trim().is_empty())
-                                                            || m.reply_to_thumb
-                                                                .as_deref()
-                                                                .is_some_and(|t| !t.trim().is_empty());
-                                                        has_preview.then(|| {
-                                                            crate::chat::ChatMessage {
-                                                                id: m
-                                                                    .reply_to_id
-                                                                    .clone()
-                                                                    .unwrap_or_default(),
-                                                                sender: m
-                                                                    .reply_to_sender
-                                                                    .clone()
-                                                                    .unwrap_or_default(),
-                                                                text: m
-                                                                    .reply_to_text
-                                                                    .clone()
-                                                                    .unwrap_or_default(),
-                                                                link_thumb: m
-                                                                    .reply_to_thumb
-                                                                    .clone(),
-                                                                ..Default::default()
-                                                            }
-                                                        })
-                                                    });
+                                                    .cloned();
                                                 match quoted {
                                                     Some(quoted) => {
                                                         let id =
@@ -9019,13 +9104,12 @@ impl ZaloGuiApp {
                                                     self.set_bubble_client_id(&thread_id, idx, id);
                                                     id
                                                 });
-                                                if !self.remote {
-                                                    crate::chat::reserve_send_client_id(
-                                                        &thread_id,
-                                                        &crate::chat::send_reservation_key_text(&m.text),
-                                                        id,
-                                                    );
-                                                }
+                                                self.set_bubble_client_id(&thread_id, idx, id);
+                                                crate::chat::reserve_send_client_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_text(&m.text),
+                                                    id,
+                                                );
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
@@ -12528,7 +12612,13 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Stop recording, encode it and open the preview bar (Play / Delete / Send).
+    /// Stop recording and hand the captured samples to a background encode.
+    ///
+    /// Only taking the recorder and its samples happens here; the blocking
+    /// ffmpeg wait and MP3 encode run on a spawned thread, mirroring the
+    /// preview-decode hand-off in `on_voice_bubble_play`. The encoded
+    /// `VoiceRecord` returns through the pending-encode channel and
+    /// `poll_voice_ui` populates the preview state from it.
     pub(super) fn finish_voice_recording(&mut self, thread_id: &str) {
         // Remote: SendVoice is outside the M1 allowlist; drop the recording instead of encoding it into a drop.
         if self.remote {
@@ -12541,25 +12631,24 @@ impl ZaloGuiApp {
         let Some(rec) = self.voice_recorder.take() else {
             return;
         };
-        match rec.stop_and_encode() {
-            Ok(record) => {
-                let replaced = {
-                    let mut ui = voice_ui();
-                    ui.active = None;
-                    ui.preview.replace(PreviewVoice {
-                        record,
-                        thread_id: thread_id.to_string(),
-                    })
-                };
-                if let Some(old) = replaced {
-                    old.record.cleanup();
-                }
-                self.show_toast("Đã ghi xong — nghe lại, xoá hoặc gửi");
-            }
+        let samples = match rec.stop_and_take_samples() {
+            Ok(samples) => samples,
             Err(e) => {
                 self.show_toast(format!("Không ghi được thoại: {e}"));
+                return;
             }
-        }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::audio::encode_voice_samples(samples)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        voice_ui().pending_encodes.push(PendingVoiceEncode {
+            thread_id: thread_id.to_string(),
+            rx,
+        });
+        self.show_toast("⏳ Đang xử lý bản ghi…");
     }
 
     pub(super) fn render_mention_suggestion_popover(
@@ -13382,11 +13471,18 @@ struct PreviewVoice {
     thread_id: String,
 }
 
+/// A recording being encoded on a background thread for `thread_id`.
+struct PendingVoiceEncode {
+    thread_id: String,
+    rx: std::sync::mpsc::Receiver<Result<crate::audio::VoiceRecord, String>>,
+}
+
 #[derive(Default)]
 struct VoiceUi {
     thread_id: Option<String>,
     active: Option<ActiveVoice>,
     pending: Option<PendingVoice>,
+    pending_encodes: Vec<PendingVoiceEncode>,
     preview: Option<PreviewVoice>,
     seen: HashSet<String>,
 }
@@ -13471,6 +13567,10 @@ pub(crate) fn voice_prune_unseen() {
 }
 
 /// Stop playback and drop pending loads when the open thread changes.
+///
+/// Pending encodes deliberately survive a thread switch: dropping their
+/// receivers would strand the encoded temp file, and the finished preview
+/// is filtered to its origin thread by `voice_preview_view`.
 pub(crate) fn voice_on_thread(thread_id: &str) {
     let mut ui = voice_ui();
     if ui.thread_id.as_deref() == Some(thread_id) {
@@ -13547,6 +13647,11 @@ pub(crate) fn voice_preview_view(thread_id: &str) -> Option<VoicePreviewView> {
     })
 }
 
+/// Whether any recording is still being encoded in the background.
+pub(crate) fn voice_encode_pending() -> bool {
+    !voice_ui().pending_encodes.is_empty()
+}
+
 /// `mm:ss` label for a fractional seconds value.
 fn format_secs_short(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -13554,9 +13659,49 @@ fn format_secs_short(secs: f64) -> String {
 }
 
 impl ZaloGuiApp {
+    /// Drain finished background encodes into the preview bar.
+    ///
+    /// Each ready encode replaces any earlier preview, cleaning up the
+    /// replaced record's temp file exactly as the former synchronous finish
+    /// did; a failed encode surfaces the same Vietnamese error toast.
+    fn poll_pending_voice_encodes(&mut self) {
+        let mut ready: Vec<(String, Result<crate::audio::VoiceRecord, String>)> = Vec::new();
+        {
+            let mut ui = voice_ui();
+            let mut remaining: Vec<PendingVoiceEncode> = Vec::new();
+            for pending in ui.pending_encodes.drain(..) {
+                match pending.rx.try_recv() {
+                    Ok(result) => ready.push((pending.thread_id, result)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => remaining.push(pending),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
+            ui.pending_encodes = remaining;
+        }
+        for (thread_id, result) in ready {
+            match result {
+                Ok(record) => {
+                    let replaced = {
+                        let mut ui = voice_ui();
+                        ui.active = None;
+                        ui.preview.replace(PreviewVoice { record, thread_id })
+                    };
+                    if let Some(old) = replaced {
+                        old.record.cleanup();
+                    }
+                    self.show_toast("Đã ghi xong — nghe lại, xoá hoặc gửi");
+                }
+                Err(e) => {
+                    self.show_toast(format!("Không ghi được thoại: {e}"));
+                }
+            }
+        }
+    }
+
     /// Poll background voice loads once per frame: start playback when ready,
     /// fall back to the OS player when the codec cannot be decoded in-app.
     pub(super) fn poll_voice_ui(&mut self) {
+        self.poll_pending_voice_encodes();
         let outcome = {
             let mut ui = voice_ui();
             let received = ui.pending.as_ref().map(|p| p.rx.try_recv());
@@ -13881,7 +14026,9 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str) {
 
 #[cfg(test)]
 mod pinned_strip_tests {
-    use super::next_pinned_cursor;
+    use super::{
+        next_pinned_cursor, pinned_strip_should_advance, record_pinned_strip_click,
+    };
 
     #[test]
     fn next_pinned_cursor_wraps_and_handles_single() {
@@ -13890,6 +14037,15 @@ mod pinned_strip_tests {
         assert_eq!(next_pinned_cursor(0, 3), 1);
         assert_eq!(next_pinned_cursor(1, 3), 2);
         assert_eq!(next_pinned_cursor(2, 3), 0);
+    }
+
+    #[test]
+    fn first_click_on_shown_pin_does_not_advance() {
+        assert!(!pinned_strip_should_advance("pin-thread-a", 0, "latest-pin"));
+        record_pinned_strip_click("pin-thread-a", 0, "latest-pin");
+        assert!(pinned_strip_should_advance("pin-thread-a", 0, "latest-pin"));
+        assert!(!pinned_strip_should_advance("pin-thread-a", 0, "newer-pin"));
+        assert!(!pinned_strip_should_advance("pin-thread-b", 0, "latest-pin"));
     }
 }
 
@@ -13961,6 +14117,62 @@ mod in_chat_search_tests {
         let (_, view) = in_chat_search_sync("thread-a", "");
         assert!(!view.arrived);
         assert_eq!(view.total, 0);
+    }
+
+    #[test]
+    fn jump_cap_counts_consecutive_no_growth_not_total_pages() {
+        let (_, request_id) = in_chat_search_sync("thread-a", "chào")
+            .0
+            .expect("query dispatches");
+        record(request_id, &["m1"]);
+        let _ = in_chat_search_sync("thread-a", "chào");
+        in_chat_search_step("thread-a", false);
+
+        let retry = SEARCH_JUMP_PAGE_RETRY.as_secs_f64() + 0.05;
+        for i in 0..12_u32 {
+            assert!(
+                matches!(
+                    in_chat_search_jump_step(
+                        "thread-a",
+                        false,
+                        10 + i as usize,
+                        false,
+                        i as f64 * retry,
+                    ),
+                    InChatJumpAction::LoadOlder
+                ),
+                "growing window page {i} must not be capped by total pages"
+            );
+        }
+
+        let stalled_len = 21;
+        for k in 1..=SEARCH_JUMP_MAX_NO_GROWTH_PAGES {
+            assert!(
+                matches!(
+                    in_chat_search_jump_step(
+                        "thread-a",
+                        false,
+                        stalled_len,
+                        false,
+                        (11 + k) as f64 * retry,
+                    ),
+                    InChatJumpAction::LoadOlder
+                ),
+                "no-growth retry {k} is within the cap"
+            );
+        }
+        assert!(matches!(
+            in_chat_search_jump_step(
+                "thread-a",
+                false,
+                stalled_len,
+                false,
+                (12 + SEARCH_JUMP_MAX_NO_GROWTH_PAGES) as f64 * retry,
+            ),
+            InChatJumpAction::GiveUp
+        ));
+
+        let _ = in_chat_search_sync("thread-a", "");
     }
 }
 
