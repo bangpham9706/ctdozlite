@@ -639,6 +639,63 @@ pub(super) async fn handle_mobile_sync_controls(
     }
 }
 
+/// One-shot drain acknowledgement shared between the GUI exit path and the
+/// FIFO draft-writer thread ([`WorkerCmd::FlushDrafts`]).
+#[derive(Debug)]
+pub struct DraftFlushAck {
+    done: std::sync::Mutex<bool>,
+    drained: std::sync::Condvar,
+}
+
+impl DraftFlushAck {
+    /// Create a fresh, unsignalled acknowledgement.
+    pub fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(false),
+            drained: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Signal that the writer has drained everything queued before the flush.
+    pub fn signal(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        *done = true;
+        self.drained.notify_all();
+    }
+
+    /// Wait up to `timeout` for the drain signal; `true` when it arrived.
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        if *done {
+            return true;
+        }
+        let (guard, _outcome) = self
+            .drained
+            .wait_timeout(done, timeout)
+            .unwrap_or_else(|p| p.into_inner());
+        *guard
+    }
+}
+
+impl Default for DraftFlushAck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One item on the FIFO draft-writer channel.
+enum DraftWrite {
+    /// Persist (or delete, when blank) one draft row.
+    Draft {
+        uin: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+    },
+    /// Everything queued ahead of this marker has been written; signal `ack`.
+    Flush(std::sync::Arc<DraftFlushAck>),
+}
+
 pub enum WorkerCmd {
     /// Select a Desktop backup without blocking the GUI.
     PickDesktopBackup {
@@ -704,12 +761,19 @@ pub enum WorkerCmd {
         to_id: String,
         text: String,
         is_group: bool,
+        /// Optimistic bubble's client id, carried verbatim to the wire
+        /// `cliMsgId` when non-empty; empty keeps the reservation-or-mint
+        /// fallback. This is the only channel that crosses IPC, so remote
+        /// sends and retries must fill it.
+        client_message_id: String,
     },
     SendQuote {
         to_id: String,
         text: String,
         quoted: ChatMessage,
         is_group: bool,
+        /// Same carried-id contract as [`WorkerCmd::SendMessage`].
+        client_message_id: String,
     },
     Forward {
         target_id: String,
@@ -893,6 +957,19 @@ pub enum WorkerCmd {
         thread_id: String,
         text: String,
         reply_ref: String,
+    },
+    /// Read one thread's persisted draft off the UI thread and answer with
+    /// [`GuiEvent::DraftRestored`] (empty text when there is none or the read
+    /// fails, so the GUI's restore-inflight marker always clears).
+    LoadDraft {
+        uin: String,
+        thread_id: String,
+    },
+    /// Ask the FIFO draft writer to drain every write queued before this
+    /// command, then signal `ack`. Bounded-wait exit flush only; in remote
+    /// mode this variant is never forwarded (the daemon owns the writer).
+    FlushDrafts {
+        ack: std::sync::Arc<DraftFlushAck>,
     },
     CheckForUpdates {
         silent: bool,
@@ -2899,6 +2976,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         .unwrap_or(false);
                                                     // Drain outbox qua SendMessage có sẵn.
                                                     let _ = wtx.send(WorkerCmd::SendMessage {
+                                                        client_message_id: String::new(),
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
                                                         is_group,
@@ -3473,31 +3551,38 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                         }
                     });
-                let (draft_tx, draft_rx) = std::sync::mpsc::channel::<(
-                    String,
-                    String,
-                    String,
-                    String,
-                )>();
+                let (draft_tx, draft_rx) = std::sync::mpsc::channel::<DraftWrite>();
                 let _ = std::thread::Builder::new()
                     .name("draft-writer".into())
                     .spawn(move || {
-                        while let Ok((uin, thread_id, text, reply_ref)) = draft_rx.recv() {
-                            if !crate::account_manager::is_safe_uin(&uin) {
-                                continue;
-                            }
-                            let db = crate::store::db_path_for_account(&uin);
-                            if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                if let Err(err) = store.set_draft(
-                                    &thread_id,
-                                    &text,
-                                    &reply_ref,
-                                    crate::login::unix_now(),
-                                ) {
-                                    crate::logger::log_error(
-                                        "gui::worker::SaveDraft",
-                                        &err.to_string(),
-                                    );
+                        while let Ok(item) = draft_rx.recv() {
+                            match item {
+                                DraftWrite::Flush(ack) => ack.signal(),
+                                DraftWrite::Draft {
+                                    uin,
+                                    thread_id,
+                                    text,
+                                    reply_ref,
+                                } => {
+                                    if !crate::account_manager::is_safe_uin(&uin) {
+                                        continue;
+                                    }
+                                    let db = crate::store::db_path_for_account(&uin);
+                                    if let Ok(mut store) =
+                                        crate::store::MessageStore::open(&db)
+                                    {
+                                        if let Err(err) = store.set_draft(
+                                            &thread_id,
+                                            &text,
+                                            &reply_ref,
+                                            crate::login::unix_now(),
+                                        ) {
+                                            crate::logger::log_error(
+                                                "gui::worker::SaveDraft",
+                                                &err.to_string(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3624,8 +3709,48 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             reply_ref,
                         } => {
                             if crate::account_manager::is_safe_uin(&uin) {
-                                let _ = draft_tx.send((uin, thread_id, text, reply_ref));
+                                let _ = draft_tx.send(DraftWrite::Draft {
+                                    uin,
+                                    thread_id,
+                                    text,
+                                    reply_ref,
+                                });
                             }
+                        }
+                        WorkerCmd::FlushDrafts { ack } => {
+                            let _ = draft_tx.send(DraftWrite::Flush(ack));
+                        }
+                        WorkerCmd::LoadDraft { uin, thread_id } => {
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let mut text = String::new();
+                                let mut reply_ref = String::new();
+                                if crate::account_manager::is_safe_uin(&uin) {
+                                    let db = crate::store::db_path_for_account(&uin);
+                                    match crate::store::MessageStore::open(&db) {
+                                        Ok(store) => {
+                                            if let Some(draft) = store.get_draft(&thread_id) {
+                                                text = draft.text;
+                                                reply_ref = draft.reply_ref;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            crate::logger::log_error(
+                                                "gui::worker::LoadDraft",
+                                                &err.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                                let _ = tx.send(GuiEvent::DraftRestored {
+                                    account: uin,
+                                    thread_id,
+                                    text,
+                                    reply_ref,
+                                });
+                                ctx.request_repaint();
+                            });
                         }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
@@ -6218,17 +6343,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             to_id,
                             text,
                             is_group,
+                            client_message_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::take_send_client_id(
+                                let client_id = crate::chat::resolve_send_client_id(
+                                    &client_message_id,
                                     &to_id,
                                     &crate::chat::send_reservation_key_text(&text),
-                                )
-                                .unwrap_or_else(crate::chat::next_client_message_id);
+                                );
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
                                         .await
@@ -6369,17 +6495,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             text,
                             quoted,
                             is_group,
+                            client_message_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let client_id = crate::chat::take_send_client_id(
+                                let client_id = crate::chat::resolve_send_client_id(
+                                    &client_message_id,
                                     &to_id,
                                     &crate::chat::send_reservation_key_text(&text),
-                                )
-                                .unwrap_or_else(crate::chat::next_client_message_id);
+                                );
                                 match crate::chat::send_quote_message_with_client_id(
                                     &s, &to_id, &text, &quoted, is_group, client_id)
                                 .await
@@ -7652,6 +7779,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let fname = fname.clone();
                                             move |p: crate::chat::UploadChunkProgress| {
                                                 super::attachments::report_upload_chunk(idx, p);
+                                                if let Some(progress) =
+                                                    super::attachments::upload_progress()
+                                                {
+                                                    let _ = gui_tx.send(
+                                                        GuiEvent::UploadProgress { progress },
+                                                    );
+                                                }
                                                 let percent = (p.done_chunks * 100)
                                                     .checked_div(p.total_chunks)
                                                     .unwrap_or(0);
@@ -7681,6 +7815,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 idx,
                                                 super::attachments::UploadFileState::Sent,
                                             );
+                                            if let Some(progress) =
+                                                super::attachments::upload_progress()
+                                            {
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::UploadProgress { progress },
+                                                );
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id.clone(),
                                                 msg: cm,
@@ -7694,6 +7835,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     idx,
                                                     super::attachments::UploadFileState::Cancelled,
                                                 );
+                                                if let Some(progress) =
+                                                    super::attachments::upload_progress()
+                                                {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::UploadProgress { progress },
+                                                    );
+                                                }
                                                 let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
                                                     format!("⏹ Đã hủy gửi '{fname}'."),
                                                 ));
@@ -7703,6 +7851,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 idx,
                                                 super::attachments::UploadFileState::Failed,
                                             );
+                                            if let Some(progress) =
+                                                super::attachments::upload_progress()
+                                            {
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::UploadProgress { progress },
+                                                );
+                                            }
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
@@ -7717,6 +7872,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let cancelled =
                                     cancel.load(std::sync::atomic::Ordering::SeqCst);
                                 super::attachments::finish_upload_batch(cancelled);
+                                if let Some(progress) =
+                                    super::attachments::upload_progress()
+                                {
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::UploadProgress { progress });
+                                }
                                 if !cancelled && caption_idx.is_none() && !caption.trim().is_empty() {
                                     let s = session_clone.lock().await.clone();
                                     let client_id = crate::chat::next_client_message_id();

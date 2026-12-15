@@ -9072,6 +9072,7 @@ impl ZaloGuiApp {
                                                         );
                                                         if let Some(tx) = WORKER_TX.get() {
                                                             let _ = tx.send(WorkerCmd::SendQuote {
+                                                                client_message_id: String::new(),
                                                                 to_id: thread_id.clone(),
                                                                 text: m.text.clone(),
                                                                 quoted,
@@ -9112,6 +9113,7 @@ impl ZaloGuiApp {
                                                 );
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
+                                                        client_message_id: String::new(),
                                                         to_id: thread_id.clone(),
                                                         text: m.text.clone(),
                                                         is_group,
@@ -11194,6 +11196,7 @@ impl ZaloGuiApp {
                                                         },
                                                     );
                                                     let _ = tx.send(WorkerCmd::SendMessage {
+                                                        client_message_id: String::new(),
                                                         to_id: thread_id.clone(),
                                                         text,
                                                         is_group,
@@ -11235,6 +11238,7 @@ impl ZaloGuiApp {
                                                     },
                                                 );
                                                 let _ = tx.send(WorkerCmd::SendQuote {
+                                                    client_message_id: String::new(),
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     quoted,
@@ -11261,6 +11265,7 @@ impl ZaloGuiApp {
                                                     },
                                                 );
                                                 let _ = tx.send(WorkerCmd::SendMessage {
+                                                    client_message_id: String::new(),
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     is_group,
