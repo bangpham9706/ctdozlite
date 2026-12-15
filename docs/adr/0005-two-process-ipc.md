@@ -340,3 +340,18 @@ unchanged.
   as `UnexpectedEof` and is treated as a normal detach in both
   directions (`read_exact` cannot distinguish a clean frame-boundary
   EOF from a truncated frame).
+- **Call-wave wire extensions (`CallVideoAu`, `SetCallDevices`,
+  `CallParticipants`).** The call port adds three members to the frozen
+  protocol: `WireEvent::CallVideoAu` (one encoded Annex-B H.264 access
+  unit, base64 in `au_b64`, with `stream_key`, `keyframe`, `seq` and
+  `ts`), `WireCmd::SetCallDevices` (mic/camera/speaker device names plus
+  microphone gain percent) and `WireEvent::CallParticipants` (the
+  uid-keyed group-call roster with per-participant speaking/video flags).
+  `PROTOCOL_V` stays `1`: the daemon and the viewer are the same binary
+  (same-binary lockstep), so both peers always carry every variant, and
+  a mismatched pair is already refused at the `Hello`/probe handshake.
+  A wire change that is not lockstep-safe must never silently bump the
+  constant; it needs this ADR and the handshake revised first.
+  `CallVideoAu` payloads are capped at the IPC boundary
+  (`MAX_CALL_AU_BYTES` before base64, `MAX_CALL_AU_B64_CHARS` on the
+  wire); oversize units are dropped whole, never split or truncated.

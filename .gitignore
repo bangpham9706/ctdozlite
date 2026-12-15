@@ -16,6 +16,7 @@ accounts/*_threads.json
 threads_cache.json
 threads_cache*.json
 app_settings.json
+call_devices.json
 app_lock.json
 theme.json
 custom_stickers.json

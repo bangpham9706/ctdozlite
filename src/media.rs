@@ -18,6 +18,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use crate::gui::{CallParticipant, CallVideoAu, GuiEvent, GuiTx};
 
 pub const SAMPLE_RATE: u32 = 16000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
@@ -201,8 +202,8 @@ fn note_participant_video(ssrc: u32) {
 }
 
 /// Snapshot of the live group-call roster for the GUI, keyed by uid.
-fn participant_snapshot() -> Vec<crate::gui::CallParticipant> {
-    let mut observed: Vec<(u32, crate::gui::CallParticipant)> = Vec::new();
+fn participant_snapshot() -> Vec<CallParticipant> {
+    let mut observed: Vec<(u32, CallParticipant)> = Vec::new();
     match PARTICIPANTS.lock() {
         Ok(map) => {
             for (ssrc, a) in map.iter() {
@@ -215,7 +216,7 @@ fn participant_snapshot() -> Vec<crate::gui::CallParticipant> {
                 }
                 observed.push((
                     *ssrc,
-                    crate::gui::CallParticipant {
+                    CallParticipant {
                         uid: String::new(),
                         name: String::new(),
                         speaking: a
@@ -1018,7 +1019,7 @@ impl MediaHandle {
         udp_rtcp_sock: Option<Arc<tokio::net::UdpSocket>>,
         local_port: u16,
         is_video: bool,
-        gui_tx: Option<crate::gui::GuiTx>,
+        gui_tx: Option<GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -2699,7 +2700,7 @@ fn spawn_camera_capture_thread(
     cam_enabled: Arc<AtomicBool>,
     want_keyframe: Arc<AtomicBool>,
     cam_au_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     thread::spawn(move || {
@@ -2742,7 +2743,7 @@ fn spawn_camera_capture_thread(
                         "ffmpeg not found in PATH or standard install dirs; camera capture unavailable",
                     );
                     if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                        let _ = gtx.send(GuiEvent::StatusUpdate(
                             "⚠️ Không tìm thấy ffmpeg trong PATH để bật Camera (cài bằng: winget install Gyan.FFmpeg)".into(),
                         ));
                     }
@@ -2768,7 +2769,7 @@ fn spawn_camera_capture_thread(
                     warned_missing = true;
                     crate::voip_log::line("VCAM", "no available camera device found");
                     if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                        let _ = gtx.send(GuiEvent::StatusUpdate(
                             "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
                         ));
                     }
@@ -2922,7 +2923,7 @@ fn spawn_native_camera_capture_thread(
     cam_enabled: Arc<AtomicBool>,
     want_keyframe: Arc<AtomicBool>,
     cam_au_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     thread::spawn(move || {
@@ -2977,7 +2978,7 @@ fn spawn_native_camera_capture_thread(
                                     format!("native camera discovery failed: {error}"),
                                 );
                                 if let Some(ref gtx) = gui_tx {
-                                    let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                                    let _ = gtx.send(GuiEvent::StatusUpdate(
                                         "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
                                     ));
                                 }
@@ -3004,7 +3005,7 @@ fn spawn_native_camera_capture_thread(
                                 format!("native camera selection failed: {error}"),
                             );
                             if let Some(ref gtx) = gui_tx {
-                                let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                                let _ = gtx.send(GuiEvent::StatusUpdate(
                                     "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
                                 ));
                             }
@@ -3044,7 +3045,7 @@ fn spawn_native_camera_capture_thread(
                             format!("native webcam spawn failed ({device_id}): {error}"),
                         );
                         if let Some(ref gtx) = gui_tx {
-                            let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                            let _ = gtx.send(GuiEvent::StatusUpdate(
                                 "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
                             ));
                         }
@@ -3091,7 +3092,7 @@ fn spawn_native_camera_capture_thread(
             if let Some(error_text) = failure {
                 crate::voip_log::line("VCAM", format!("native camera failed: {error_text}"));
                 if let Some(ref gtx) = gui_tx {
-                    let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
+                    let _ = gtx.send(GuiEvent::StatusUpdate(
                         "⚠️ Camera không hoạt động; hãy kiểm tra quyền truy cập và kết nối.".into(),
                     ));
                 }
@@ -3355,7 +3356,7 @@ impl SrtpContext {
     }
 }
 
-pub(crate) type VideoFrameTx = crate::gui::GuiTx;
+pub(crate) type VideoFrameTx = GuiTx;
 
 fn emit_sticker_image_ready(
     gui_tx: &VideoFrameTx,
@@ -3363,13 +3364,13 @@ fn emit_sticker_image_ready(
     key: String,
     image: eframe::egui::ColorImage,
 ) {
-    let _ = gui_tx.send(crate::gui::GuiEvent::StickerImageReady { key, image });
+    let _ = gui_tx.send(GuiEvent::StickerImageReady { key, image });
     egui_ctx.request_repaint();
 }
 
 fn emit_sticker_image_failed(gui_tx: &Option<VideoFrameTx>, key: String) {
     if let Some(tx) = gui_tx {
-        let _ = tx.send(crate::gui::GuiEvent::StickerImageFailed {
+        let _ = tx.send(GuiEvent::StickerImageFailed {
             key,
             permanent: false,
         });
@@ -3486,12 +3487,12 @@ pub fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
 const CALL_VIDEO_FANOUT_CAPACITY: usize = 8;
 
 /// Forwards encoded call AUs to the GUI/IPC path, never blocking the media loop.
-fn forward_call_video_aus(stop: Arc<AtomicBool>, rx: VideoFanoutRx, gui_tx: crate::gui::GuiTx) {
+fn forward_call_video_aus(stop: Arc<AtomicBool>, rx: VideoFanoutRx, gui_tx: GuiTx) {
     while !stop.load(Ordering::Relaxed) {
         let Some(au) = rx.recv_timeout(Duration::from_millis(100)) else {
             continue;
         };
-        let event = crate::gui::GuiEvent::CallVideoAu(crate::gui::CallVideoAu {
+        let event = GuiEvent::CallVideoAu(CallVideoAu {
             stream_key: au.stream_key,
             au: (*au.data).clone(),
             keyframe: au.keyframe,
@@ -3595,12 +3596,12 @@ fn open_speaker_stream(
 
 /// Surface a Vietnamese call status/toast from the media thread without blocking it.
 fn notify_call_status(
-    gui_tx: &Option<crate::gui::GuiTx>,
+    gui_tx: &Option<GuiTx>,
     egui_ctx: &Option<eframe::egui::Context>,
     message: String,
 ) {
     if let Some(tx) = gui_tx {
-        let _ = tx.send(crate::gui::GuiEvent::StatusUpdate(message));
+        let _ = tx.send(GuiEvent::StatusUpdate(message));
     }
     if let Some(ctx) = egui_ctx {
         ctx.request_repaint();
@@ -3630,7 +3631,7 @@ fn run_media_loop(
     relay_token: u32,
     slot_idx: u16,
     is_video: bool,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
@@ -3795,7 +3796,7 @@ fn run_media_loop(
     // Send outcome counters + longest main-loop stall, reported as `TXST` every 5 s.
     let mut txs = TxStats::default();
     let mut last_txst = std::time::Instant::now();
-    let mut last_participant_snapshot: Vec<crate::gui::CallParticipant> = Vec::new();
+    let mut last_participant_snapshot: Vec<CallParticipant> = Vec::new();
     let mut last_participant_emit = std::time::Instant::now();
     let mut last_iter = std::time::Instant::now();
     let mut max_loop_gap = Duration::ZERO;
@@ -4811,7 +4812,7 @@ fn run_media_loop(
                 let snapshot = participant_snapshot();
                 if snapshot != last_participant_snapshot {
                     last_participant_snapshot = snapshot.clone();
-                    let _ = tx.send(crate::gui::GuiEvent::CallParticipants(snapshot));
+                    let _ = tx.send(GuiEvent::CallParticipants(snapshot));
                     if let Some(ctx) = &egui_ctx_extra {
                         ctx.request_repaint();
                     }
