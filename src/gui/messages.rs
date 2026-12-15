@@ -7027,16 +7027,15 @@ pub(super) enum RetrySendKind {
 /// reference, sticker ids or link metadata). Attachment bubbles qualify for
 /// display even though the original local file path is not retained on the
 /// message: the workspace handler shows a Vietnamese notice for those instead
-/// of inventing a send.
+/// of inventing a send. A bubble with no client id never qualifies, Pending
+/// or Failed: without the id the resend cannot be deduplicated against the
+/// original send, so it gets no menu entry. Classification order is sticker,
+/// then quote, then attachment, then plain text.
 pub(super) fn retry_send_kind(msg: &ChatMessage) -> Option<RetrySendKind> {
     if !crate::chat::is_unacked_local_send(msg) {
         return None;
     }
-    // A Pending bubble with no client id is an in-flight send we cannot
-    // deduplicate: retrying it could double-send, so it gets no menu entry.
-    if msg.delivery == crate::message_model::DeliveryState::Pending
-        && msg.client_message_id.trim().is_empty()
-    {
+    if msg.client_message_id.trim().is_empty() {
         return None;
     }
     if msg.sticker_id.is_some_and(|id| id > 0) {
@@ -8849,5 +8848,114 @@ mod preview_tests {
             !texts.iter().any(|t| t.contains("4 MB)")),
             "must not leak truncated size as extension, got {texts:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_send_kind_tests {
+    use super::*;
+
+    /// Outgoing failed bubble with a client id, overridable per case.
+    fn failed_msg() -> ChatMessage {
+        ChatMessage {
+            is_outgoing: true,
+            delivery: crate::message_model::DeliveryState::Failed,
+            client_message_id: "42".to_string(),
+            text: "xin chào".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sticker_wins_over_quote_and_attachment() {
+        let msg = ChatMessage {
+            sticker_id: Some(5),
+            reply_to_id: Some("quoted-1".to_string()),
+            kind: crate::message_model::MessageKind::Photo,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Sticker));
+    }
+
+    #[test]
+    fn quote_wins_over_attachment() {
+        let msg = ChatMessage {
+            reply_to_id: Some("quoted-1".to_string()),
+            kind: crate::message_model::MessageKind::Photo,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Quote));
+    }
+
+    #[test]
+    fn attachment_and_text_classification() {
+        let photo = ChatMessage {
+            kind: crate::message_model::MessageKind::Photo,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&photo), Some(RetrySendKind::Attachment));
+        assert_eq!(retry_send_kind(&failed_msg()), Some(RetrySendKind::Text));
+    }
+
+    #[test]
+    fn empty_client_id_excludes_pending_and_failed() {
+        let pending = ChatMessage {
+            delivery: crate::message_model::DeliveryState::Pending,
+            client_message_id: String::new(),
+            sticker_id: Some(5),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&pending), None);
+
+        let failed = ChatMessage {
+            client_message_id: String::new(),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&failed), None);
+
+        let failed_blank = ChatMessage {
+            client_message_id: "  ".to_string(),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&failed_blank), None);
+    }
+
+    #[test]
+    fn pending_with_client_id_still_classifies() {
+        let pending = ChatMessage {
+            delivery: crate::message_model::DeliveryState::Pending,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&pending), Some(RetrySendKind::Text));
+    }
+
+    #[test]
+    fn recalled_and_vanished_text_never_classifies() {
+        for text in [
+            "[Tin nhắn đã thu hồi]".to_string(),
+            "[Đã thu hồi] một tin nhắn".to_string(),
+            crate::chat::VANISH_EXPIRED_TEXT.to_string(),
+        ] {
+            let msg = ChatMessage {
+                text,
+                ..failed_msg()
+            };
+            assert_eq!(retry_send_kind(&msg), None);
+        }
+    }
+
+    #[test]
+    fn incoming_and_delivered_bubbles_never_classify() {
+        let incoming = ChatMessage {
+            is_outgoing: false,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&incoming), None);
+
+        let delivered = ChatMessage {
+            delivery: crate::message_model::DeliveryState::Delivered,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&delivered), None);
     }
 }
