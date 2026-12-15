@@ -4305,31 +4305,44 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Opens the shared image viewer on one avatar's original CDN url (thumb under the loading
-    /// state, `hd_` texture for full resolution). Composite/default/empty avatars open nothing.
-    pub(super) fn open_avatar_image_viewer(&mut self, name: &str, avatar_url: Option<&str>) {
-        let Some((tex_key, full_url)) = avatar_viewer_target(avatar_url) else {
-            return;
-        };
+    /// Shows the shared image viewer for one already-resolved texture key and full-resolution
+    /// url; the thumb loads under the loading state and the `hd_` texture is requested eagerly.
+    fn show_image_viewer(
+        &mut self,
+        tex_key: String,
+        full_url: String,
+        title: String,
+        sender: String,
+    ) {
         self.request_sticker_image(tex_key.clone(), full_url.clone());
         let hd_tex_key = self.request_hd_texture(&full_url);
-        let clean_name = name.trim();
         self.image_viewer = Some(ImageViewerModal {
             tex_key,
             hd_tex_key,
             full_url,
-            title: if clean_name.is_empty() {
-                "Ảnh đại diện".to_string()
-            } else {
-                format!("Ảnh đại diện của {clean_name}")
-            },
-            sender: clean_name.to_string(),
+            title,
+            sender,
             time: String::new(),
             zoom: 1.0,
             pan: Vec2::ZERO,
             gallery: Vec::new(),
             gallery_index: 0,
         });
+    }
+
+    /// Opens the shared image viewer on one avatar's original CDN url (thumb under the loading
+    /// state, `hd_` texture for full resolution). Composite/default/empty avatars open nothing.
+    pub(super) fn open_avatar_image_viewer(&mut self, name: &str, avatar_url: Option<&str>) {
+        let Some((tex_key, full_url)) = avatar_viewer_target(avatar_url) else {
+            return;
+        };
+        let clean_name = name.trim();
+        let title = if clean_name.is_empty() {
+            "Ảnh đại diện".to_string()
+        } else {
+            format!("Ảnh đại diện của {clean_name}")
+        };
+        self.show_image_viewer(tex_key, full_url, title, clean_name.to_string());
     }
 
     /// Opens the direct image print modal and starts loading the full-resolution photo off-thread.

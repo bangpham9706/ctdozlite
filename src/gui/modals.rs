@@ -689,48 +689,7 @@ fn profile_cover_url(prof: &crate::feed::SocialUserProfile) -> Option<&str> {
     Some(cover)
 }
 
-/// Texture key `paint_user_avatar` uses for an uncropped square avatar url.
-fn avatar_texture_key(url: &str) -> String {
-    let file_or_base = crate::chat::avatar_file_key(Some(url))
-        .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-    format!("avt_{}", crate::crypto::md5_hex(&file_or_base))
-}
-
 impl ZaloGuiApp {
-    /// Open the shared image viewer on one profile avatar or cover url at full resolution.
-    ///
-    /// Mirrors the avatar-zoom slice contract: only a single `http(s)` url that is not the
-    /// Zalo default placeholder opens; `tex_key` is the preview texture painted on the card
-    /// and the viewer upgrades it through `request_hd_texture`.
-    pub(super) fn open_profile_image_viewer(
-        &mut self,
-        url: &str,
-        tex_key: String,
-        title: String,
-        sender: String,
-    ) {
-        let url = url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://"))
-            || url.ends_with("/default")
-        {
-            return;
-        }
-        self.request_sticker_image(tex_key.clone(), url.to_string());
-        let hd = self.request_hd_texture(url);
-        self.image_viewer = Some(ImageViewerModal {
-            tex_key,
-            hd_tex_key: hd,
-            full_url: url.to_string(),
-            title,
-            sender,
-            time: String::new(),
-            zoom: 1.0,
-            pan: Vec2::ZERO,
-            gallery: Vec::new(),
-            gallery_index: 0,
-        });
-    }
-
     pub(super) fn render_profile_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.profile_menu_open {
             return;
@@ -817,12 +776,9 @@ impl ZaloGuiApp {
                             });
                         });
                         if open_avatar_viewer {
-                            if let Some(url) = own_avatar.map(str::to_string) {
-                                let title = format!("Ảnh đại diện của {display_user}");
-                                let sender = display_user.to_string();
-                                let key = avatar_texture_key(&url);
-                                self.open_profile_image_viewer(&url, key, title, sender);
-                            }
+                            let name = display_user.to_string();
+                            let avatar = own_avatar.map(str::to_string);
+                            self.open_avatar_image_viewer(&name, avatar.as_deref());
                         }
 
                         ui.add_space(6.0);
@@ -11774,7 +11730,8 @@ impl ZaloGuiApp {
         let mut action_call_free = false;
         let mut action_insert_mention = false;
         let mut action_retry_profile = false;
-        let mut avatar_view: Option<(String, String, String)> = None;
+        let mut avatar_view: Option<String> = None;
+        let mut cover_view: Option<(String, String, String)> = None;
         let card_w = 312.0_f32.min((screen.width() - 32.0).max(240.0));
         let is_self_account = !sheet.uid.is_empty() && sheet.uid == self.user_uin;
         let can_view_profile = !sheet.uid.is_empty();
@@ -11875,7 +11832,7 @@ impl ZaloGuiApp {
                                 .on_hover_text("Xem ảnh bìa")
                                 .clicked()
                             {
-                                avatar_view = Some((
+                                cover_view = Some((
                                     cover.to_string(),
                                     ckey,
                                     format!("Ảnh bìa của {}", sheet.name),
@@ -11916,11 +11873,7 @@ impl ZaloGuiApp {
                                 .clicked()
                             {
                                 if let Some(url) = avatar_url {
-                                    avatar_view = Some((
-                                        url.to_string(),
-                                        avatar_texture_key(url),
-                                        format!("Ảnh đại diện của {}", sheet.name),
-                                    ));
+                                    avatar_view = Some(url.to_string());
                                 }
                             }
                             ui.add_space(10.0);
@@ -12115,9 +12068,13 @@ impl ZaloGuiApp {
                     });
             });
 
-        if let Some((url, tex_key, title)) = avatar_view {
+        if let Some((url, tex_key, title)) = cover_view {
             let sender = sheet.name.clone();
-            self.open_profile_image_viewer(&url, tex_key, title, sender);
+            self.show_image_viewer(tex_key, url, title, sender);
+        }
+        if let Some(url) = avatar_view {
+            let name = sheet.name.clone();
+            self.open_avatar_image_viewer(&name, Some(&url));
         }
 
         if action_retry_profile {
@@ -15224,7 +15181,8 @@ impl ZaloGuiApp {
         let profile_loading = self.feed_loading_profile;
         let profile_error = self.feed_profile_error.clone();
         let mut retry_profile: Option<String> = None;
-        let mut open_profile_image: Option<(String, String, String, String)> = None;
+        let mut open_avatar_image: Option<(String, String)> = None;
+        let mut open_cover_image: Option<(String, String, String, String)> = None;
         if !target_uid.is_empty() || shown_profile.is_some() {
             let (prof_name, prof_ava) = match &shown_profile {
                 Some(prof) => resolve_feed_author_identity(
@@ -15283,7 +15241,7 @@ impl ZaloGuiApp {
                                 .on_hover_text("Xem ảnh bìa")
                                 .clicked()
                             {
-                                open_profile_image = Some((
+                                open_cover_image = Some((
                                     cover.to_string(),
                                     ckey.clone(),
                                     format!("Ảnh bìa của {display_prof_name}"),
@@ -15312,12 +15270,8 @@ impl ZaloGuiApp {
                             .clicked()
                             && !prof_ava.is_empty()
                         {
-                            open_profile_image = Some((
-                                prof_ava.clone(),
-                                avatar_texture_key(&prof_ava),
-                                format!("Ảnh đại diện của {display_prof_name}"),
-                                display_prof_name.to_string(),
-                            ));
+                            open_avatar_image =
+                                Some((display_prof_name.to_string(), prof_ava.clone()));
                         }
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
@@ -15452,8 +15406,11 @@ impl ZaloGuiApp {
                 });
             ui.add_space(14.0);
         }
-        if let Some((url, key, title, sender)) = open_profile_image {
-            self.open_profile_image_viewer(&url, key, title, sender);
+        if let Some((url, key, title, sender)) = open_cover_image {
+            self.show_image_viewer(key, url, title, sender);
+        }
+        if let Some((name, url)) = open_avatar_image {
+            self.open_avatar_image_viewer(&name, Some(&url));
         }
         if let Some(uid) = retry_profile {
             if self.remote {
