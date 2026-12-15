@@ -704,44 +704,37 @@ fn paint_single_circle_avatar(
     textures: &HashMap<String, TextureHandle>,
     loading: &mut HashSet<String>,
 ) {
-    if let Some(url) = avatar_url.map(str::trim).filter(|u| {
-        !u.is_empty()
-            && !u.ends_with("/default")
-            && !u.contains("default_avatar")
-            && !u.contains("avatar_default")
-            && (u.starts_with("http://") || u.starts_with("https://"))
-    }) {
-        let file_or_base = crate::chat::avatar_file_key(Some(url))
-            .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-        let hash = crate::crypto::md5_hex(&file_or_base);
+    if let Some(url) = avatar_url.map(str::trim).filter(|u| !u.is_empty()) {
         // Issue #131: Use `avt_` key prefix so `worker.rs` decodes the full uncropped square
         // avatar instead of applying the legacy `ava_` 160x160 center cutout crop (which zoomed
         // 240x240 / 480x480 Zalo avatars by 1.5x–3x).
-        let key = format!("avt_{hash}");
-        if let Some(tex) = textures.get(&key) {
-            crate::gui::mark_texture_used(&key);
-            paint_circular_image(painter, center, radius, tex);
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
-            );
-            return;
-        }
-        if loading.insert(key.clone()) {
-            if let Some(tx) = WORKER_TX.get() {
-                let cache_dir = crate::account_manager::media_cache_dir();
-                let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
-                let new_cache = cache_dir.join(format!("avt_{hash}.png"));
-                let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
-                    format!("local://{}", legacy_cache.display())
-                } else {
-                    url.to_string()
-                };
-                let _ = tx.send(WorkerCmd::FetchStickerImage {
-                    key,
-                    url: fetch_url,
-                });
+        if let Some(key) = crate::gui::avatar_texture_key(Some(url)) {
+            let hash = key.strip_prefix("avt_").unwrap_or(key.as_str()).to_string();
+            if let Some(tex) = textures.get(&key) {
+                crate::gui::mark_texture_used(&key);
+                paint_circular_image(painter, center, radius, tex);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                );
+                return;
+            }
+            if loading.insert(key.clone()) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let cache_dir = crate::account_manager::media_cache_dir();
+                    let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
+                    let new_cache = cache_dir.join(format!("avt_{hash}.png"));
+                    let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
+                        format!("local://{}", legacy_cache.display())
+                    } else {
+                        url.to_string()
+                    };
+                    let _ = tx.send(WorkerCmd::FetchStickerImage {
+                        key,
+                        url: fetch_url,
+                    });
+                }
             }
         }
     }
@@ -770,35 +763,33 @@ fn paint_single_circle_avatar(
 /// Avatar URL + existing `avt_` cache key the image viewer opens at full resolution, or `None`
 /// for composite (`multi:`), default, empty and non-`http(s)` avatars that must not open it.
 pub(super) fn avatar_viewer_target(avatar_url: Option<&str>) -> Option<(String, String)> {
-    let url = avatar_url.map(str::trim).filter(|u| {
-        !u.is_empty()
-            && !u.starts_with("multi:")
-            && !u.ends_with("/default")
-            && !u.contains("default_avatar")
-            && !u.contains("avatar_default")
-            && (u.starts_with("http://") || u.starts_with("https://"))
-    })?;
-    let file_or_base = crate::chat::avatar_file_key(Some(url))
-        .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-    let key = format!("avt_{}", crate::crypto::md5_hex(&file_or_base));
+    let url = avatar_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !u.starts_with("multi:"))?;
+    let key = crate::gui::avatar_texture_key(Some(url))?;
     Some((key, url.to_string()))
 }
 
 /// Invisible click target over a painted avatar; `paint_user_avatar` stays painter-only so every
 /// callsite keeps working and only the ones that want the image viewer add this overlay.
+/// Returns `None` (no overlay, no pointing hand, no tooltip) when the avatar cannot open a viewer.
 pub(super) fn avatar_click_overlay(
     ui: &egui::Ui,
     id: impl std::hash::Hash,
     center: Pos2,
     radius: f32,
-) -> egui::Response {
-    ui.interact(
-        Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
-        ui.id().with(("avatar_open", id)),
-        Sense::click(),
+    avatar_url: Option<&str>,
+) -> Option<egui::Response> {
+    avatar_viewer_target(avatar_url)?;
+    Some(
+        ui.interact(
+            Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+            ui.id().with(("avatar_open", id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Xem ảnh đại diện"),
     )
-    .on_hover_cursor(CursorIcon::PointingHand)
-    .on_hover_text("Xem ảnh đại diện")
 }
 
 /// Paint a circular user or group avatar:

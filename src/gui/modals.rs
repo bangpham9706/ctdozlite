@@ -626,6 +626,8 @@ fn render_labeled_progress_bar(ui: &mut egui::Ui, frac: f32, label: &str, pal: &
 ///
 /// Empty values are skipped instead of rendered as placeholders: a missing field means the
 /// server did not send it, and the profile card must not invent phone/address/bio rows.
+/// The numeric `gender` field is deliberately not rendered: Zalo's encoding (whether 1 means
+/// male or female) is unverified, and presenting a guess as fact would mislabel people.
 fn profile_detail_rows(
     prof: &crate::feed::SocialUserProfile,
     include_status: bool,
@@ -641,14 +643,6 @@ fn profile_detail_rows(
     let zalo_name = prof.zalo_name.trim();
     if !zalo_name.is_empty() && !zalo_name.eq_ignore_ascii_case(prof.display_name.trim()) {
         rows.push(("Tên Zalo".to_string(), zalo_name.to_string()));
-    }
-    let gender = match prof.gender {
-        1 => "Nam",
-        2 => "Nữ",
-        _ => "",
-    };
-    if !gender.is_empty() {
-        rows.push(("Giới tính".to_string(), gender.to_string()));
     }
     if !prof.sdob.trim().is_empty() {
         rows.push(("Ngày sinh".to_string(), prof.sdob.trim().to_string()));
@@ -675,7 +669,6 @@ fn profile_is_sparse(prof: &crate::feed::SocialUserProfile) -> bool {
         && prof.zalo_name.trim().is_empty()
         && prof.sdob.trim().is_empty()
         && prof.status.trim().is_empty()
-        && prof.gender == 0
         && prof.last_action_time.filter(|v| *v > 0).is_none()
         && profile_cover_url(prof).is_none()
 }
@@ -740,10 +733,11 @@ impl ZaloGuiApp {
                                 &self.sticker_textures,
                                 &mut self.loading_stickers,
                             );
-                            if av_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Xem ảnh đại diện")
-                                .clicked()
+                            if avatar_viewer_target(own_avatar).is_some()
+                                && av_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Xem ảnh đại diện")
+                                    .clicked()
                             {
                                 open_avatar_viewer = true;
                             }
@@ -11703,7 +11697,7 @@ impl ZaloGuiApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.image_viewer.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.mention_profile_sheet = None;
             return;
         }
@@ -11867,10 +11861,11 @@ impl ZaloGuiApp {
                                 ui.painter().circle_filled(badge_c, 11.0, Color32::from_rgb(71, 85, 105));
                                 draw_lucide_icon(ui.painter(), badge_c, lucide::SHIELD_CHECK, 12.0, badge_col);
                             }
-                            if av_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Xem ảnh đại diện")
-                                .clicked()
+                            if avatar_viewer_target(avatar_url).is_some()
+                                && av_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Xem ảnh đại diện")
+                                    .clicked()
                             {
                                 if let Some(url) = avatar_url {
                                     avatar_view = Some(url.to_string());
@@ -12284,10 +12279,9 @@ impl ZaloGuiApp {
         // across several frames and would apply it many times.
         let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
         let notch = ctx.options(|o| o.line_scroll_speed);
-        let accum_id = Id::new("image_viewer_wheel_zoom_accum");
-        let accum = ctx.data(|d| d.get_temp::<f32>(accum_id).unwrap_or(0.0));
-        let (new_zoom, accum) = image_viewer_wheel_zoom(viewer.zoom, accum, scroll_y, notch);
-        ctx.data_mut(|d| d.insert_temp(accum_id, accum));
+        let (new_zoom, accum) =
+            image_viewer_wheel_zoom(viewer.zoom, viewer.wheel_accum, scroll_y, notch);
+        viewer.wheel_accum = accum;
         if new_zoom != viewer.zoom {
             let old_zoom = viewer.zoom;
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
@@ -12378,6 +12372,7 @@ impl ZaloGuiApp {
                         } else {
                             viewer.zoom = 1.0;
                             viewer.pan = Vec2::ZERO;
+                            viewer.wheel_accum = 0.0;
                         }
                     } else if bg_resp.clicked() {
                         let ptr = bg_resp
@@ -12822,6 +12817,7 @@ impl ZaloGuiApp {
                                 {
                                     viewer.zoom = 1.0;
                                     viewer.pan = Vec2::ZERO;
+                                    viewer.wheel_accum = 0.0;
                                 }
 
                                 let zout_btn = egui::Button::new(
@@ -13224,6 +13220,7 @@ impl ZaloGuiApp {
         viewer.time = photo.time;
         viewer.zoom = 1.0;
         viewer.pan = Vec2::ZERO;
+        viewer.wheel_accum = 0.0;
         if !photo.thumb_url.is_empty() {
             self.request_sticker_image(photo.tex_key, photo.thumb_url);
         }
@@ -15178,8 +15175,11 @@ impl ZaloGuiApp {
                     .find(|p| crate::feed::clean_feed_uid(&p.uid) == target_uid)
                     .cloned()
             });
-        let profile_loading = self.feed_loading_profile;
+        let profile_loading = self.feed_loading_profile
+            && (target_uid.is_empty()
+                || crate::feed::clean_feed_uid(&self.feed_target_uid) == target_uid);
         let profile_error = self.feed_profile_error.clone();
+        let timeline_error = self.feed_timeline_error.clone();
         let mut retry_profile: Option<String> = None;
         let mut open_avatar_image: Option<(String, String)> = None;
         let mut open_cover_image: Option<(String, String, String, String)> = None;
@@ -15422,6 +15422,9 @@ impl ZaloGuiApp {
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
                 }
+                if self.feed_timeline_error.is_some() {
+                    self.trigger_feed_timeline_load();
+                }
             }
         }
 
@@ -15474,6 +15477,35 @@ impl ZaloGuiApp {
             });
 
         ui.add_space(14.0);
+
+        if let Some(err) = timeline_error {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Không tải được Nhật ký: {}",
+                        truncate_chars(&err, 120)
+                    ))
+                    .size(11.5)
+                    .color(pal.danger),
+                );
+                let retry = egui::Button::new(
+                    RichText::new(format!("{}  Thử lại", lucide::REFRESH))
+                        .size(11.5)
+                        .color(pal.text_primary),
+                )
+                .fill(pal.bg_input)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(8.0));
+                if ui
+                    .add_enabled(!self.feed_loading_timeline, retry)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.trigger_feed_timeline_load();
+                }
+            });
+            ui.add_space(8.0);
+        }
 
         if self.feed_loading_timeline && self.feed_items.is_empty() {
             ui.label(
@@ -15954,6 +15986,7 @@ impl ZaloGuiApp {
                 time: String::new(),
                 zoom: 1.0,
                 pan: Vec2::ZERO,
+                wheel_accum: 0.0,
                 gallery: Vec::new(),
                 gallery_index: 0,
             });
@@ -16027,7 +16060,9 @@ impl ZaloGuiApp {
                             let _ = tx.send(WorkerCmd::FetchMySocialAvatars { page: 1, count: 20 });
                         }
                     }
-                    return;
+                    if avatars_snap.is_empty() {
+                        return;
+                    }
                 }
                 if avatars_snap.is_empty() {
                     if self.feed_loading_avatars {
@@ -16096,6 +16131,7 @@ impl ZaloGuiApp {
                                 time: String::new(),
                                 zoom: 1.0,
                                 pan: Vec2::ZERO,
+                                wheel_accum: 0.0,
                                 gallery: Vec::new(),
                                 gallery_index: 0,
                             });
