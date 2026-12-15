@@ -20,6 +20,35 @@ pub struct StoredMessage {
     pub is_outgoing: bool,
     pub raw_json: String,
 }
+
+/// One thread's media URL set, as read from stored messages for storage accounting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadMediaUrls {
+    pub thread_id: String,
+    pub thread_name: String,
+    pub urls: Vec<String>,
+}
+
+/// Collect cacheable media URLs from one stored message payload.
+///
+/// Mirrors the fields the GUI derives its media cache keys from. `backup_media_ref`
+/// is deliberately excluded: backup media files are never cache-deletion targets.
+fn media_urls_from_raw_json(raw: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for key in ["link_url", "link_thumb", "photo_original_url", "reply_to_thumb"] {
+        let Some(url) = value.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let url = url.trim();
+        if !url.is_empty() && !url.starts_with("backup-media:") {
+            urls.push(url.to_string());
+        }
+    }
+    urls
+}
 /// 1 tin trong hộp "Đã lưu" toàn cục (WaveA2). `due_at` epoch giây, 0 = không hẹn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SavedItem {
@@ -3177,6 +3206,66 @@ impl MessageStore {
         Ok(list)
     }
 
+    /// Media URL set of every thread that has stored messages, plus the thread name.
+    ///
+    /// Read-only: the query only selects columns, so no message row, `backup_media`
+    /// entry or file reference is ever changed by the storage maintenance path.
+    pub fn media_urls_by_thread(&self) -> Result<Vec<ThreadMediaUrls>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.thread_id, COALESCE(t.name, ''), COALESCE(m.raw_json, '')
+             FROM messages m
+             LEFT JOIN threads t ON t.thread_id = m.thread_id
+             WHERE COALESCE(m.raw_json, '') != ''
+             ORDER BY m.thread_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1).unwrap_or_default(),
+                row.get::<_, String>(2).unwrap_or_default(),
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<
+            String,
+            (String, std::collections::BTreeSet<String>),
+        > = std::collections::BTreeMap::new();
+        for row in rows {
+            let (thread_id, thread_name, raw_json) = row?;
+            let entry = acc.entry(thread_id).or_default();
+            if !thread_name.is_empty() {
+                entry.0 = thread_name;
+            }
+            for url in media_urls_from_raw_json(&raw_json) {
+                entry.1.insert(url);
+            }
+        }
+        Ok(acc
+            .into_iter()
+            .map(|(thread_id, (thread_name, urls))| ThreadMediaUrls {
+                thread_id,
+                thread_name,
+                urls: urls.into_iter().collect(),
+            })
+            .collect())
+    }
+
+    /// Media URL set of one thread, read-only (see [`Self::media_urls_by_thread`]).
+    pub fn media_urls_for_thread(&self, thread_id: &str) -> Result<Vec<String>> {
+        if thread_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(raw_json, '') FROM messages
+             WHERE thread_id = ?1 AND COALESCE(raw_json, '') != ''",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| row.get::<_, String>(0))?;
+        let mut urls = std::collections::BTreeSet::new();
+        for raw in rows {
+            urls.extend(media_urls_from_raw_json(&raw?));
+        }
+        Ok(urls.into_iter().collect())
+    }
+
     /// Retrieve all persisted thread metadata ordered by `last_ts` descending.
     pub fn all_threads(&self) -> Result<Vec<StoredThread>> {
         Ok(self
@@ -5655,5 +5744,69 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    #[test]
+    fn media_url_sets_are_read_only_and_skip_backup_refs() {
+        let store = MessageStore::open(":memory:").unwrap();
+        let raw_a = serde_json::to_string(&ChatMessage {
+            id: "m1".into(),
+            link_url: Some("https://cdn.example/photo/a.jpg".into()),
+            link_thumb: Some("https://cdn.example/photo/a_thumb.jpg".into()),
+            photo_original_url: Some("https://cdn.example/photo/a_hd.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let raw_b = serde_json::to_string(&ChatMessage {
+            id: "m2".into(),
+            backup_media_ref: Some("backup-media:42".into()),
+            link_url: Some("https://cdn.example/other/b.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let raw_c = serde_json::to_string(&ChatMessage {
+            id: "m3".into(),
+            reply_to_thumb: Some("https://cdn.example/quote/c.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        for (msg_id, thread_id, raw) in [("m1", "t1", raw_a), ("m2", "t1", raw_b), ("m3", "t2", raw_c)] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json)
+                     VALUES (?1, ?2, 's', 'S', '', 'chat.photo', 0, 0, ?3)",
+                    params![msg_id, thread_id, raw],
+                )
+                .unwrap();
+        }
+
+        let before: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        let by_thread = store.media_urls_by_thread().unwrap();
+        let after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(by_thread.len(), 2);
+        assert_eq!(by_thread[0].thread_id, "t1");
+        assert_eq!(
+            by_thread[0].urls,
+            vec![
+                "https://cdn.example/other/b.jpg".to_string(),
+                "https://cdn.example/photo/a.jpg".to_string(),
+                "https://cdn.example/photo/a_hd.jpg".to_string(),
+                "https://cdn.example/photo/a_thumb.jpg".to_string(),
+            ]
+        );
+        assert!(by_thread[0].urls.iter().all(|u| !u.starts_with("backup-media:")));
+        assert_eq!(
+            store.media_urls_for_thread("t2").unwrap(),
+            vec!["https://cdn.example/quote/c.jpg".to_string()]
+        );
+        assert!(store.media_urls_for_thread("").unwrap().is_empty());
     }
 }
