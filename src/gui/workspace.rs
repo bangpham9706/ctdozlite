@@ -3956,7 +3956,7 @@ impl ZaloGuiApp {
                                             if draw_circle_action(
                                                 ui,
                                                 lucide::USERS,
-                                                "Thêm",
+                                                "Danh sách",
                                                 "thành viên",
                                                 false,
                                             )

@@ -175,7 +175,7 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
 /// Drop a command that cannot be forwarded, toasting `msg` unless silent.
 fn drop_cmd_msg(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str) {
     if !is_silent(cmd) {
-        let _ = gui_tx.send(GuiEvent::StatusUpdate(msg.to_string()));
+        let _ = gui_tx.send(GuiEvent::Toast(msg.to_string()));
     }
 }
 

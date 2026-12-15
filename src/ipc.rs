@@ -356,6 +356,8 @@ pub enum WireEvent {
     TypingEventsReceived(Vec<TypingEvent>),
     SeenEventsReceived(Vec<SeenEvent>),
     StatusUpdate(String),
+    /// Visible toast notice; paired with `GuiEvent::Toast`.
+    Toast(String),
     RefreshFinished {
         threads: usize,
         messages: usize,
@@ -562,6 +564,7 @@ impl WireEvent {
             }
             GuiEvent::SeenEventsReceived(events) => WireEvent::SeenEventsReceived(events.clone()),
             GuiEvent::StatusUpdate(text) => WireEvent::StatusUpdate(text.clone()),
+            GuiEvent::Toast(text) => WireEvent::Toast(text.clone()),
             GuiEvent::RefreshFinished {
                 threads,
                 messages,
@@ -852,6 +855,7 @@ impl WireEvent {
             WireEvent::TypingEventsReceived(events) => GuiEvent::TypingEventsReceived(events),
             WireEvent::SeenEventsReceived(events) => GuiEvent::SeenEventsReceived(events),
             WireEvent::StatusUpdate(text) => GuiEvent::StatusUpdate(text),
+            WireEvent::Toast(text) => GuiEvent::Toast(text),
             WireEvent::RefreshFinished {
                 threads,
                 messages,
@@ -928,6 +932,7 @@ impl WireEvent {
             | WireEvent::TypingEventsReceived(_)
             | WireEvent::SeenEventsReceived(_)
             | WireEvent::StatusUpdate(_)
+            | WireEvent::Toast(_)
             | WireEvent::RefreshFinished { .. }
             | WireEvent::HistoryReachedStart { .. }
             | WireEvent::HistoryLoadFinished { .. }

@@ -1096,6 +1096,8 @@ pub enum GuiEvent {
         reason: String,
     },
     StatusUpdate(String),
+    /// Visible toast notice; rendered via the toast overlay (`show_toast`).
+    Toast(String),
     RefreshFinished {
         threads: usize,
         messages: usize,
@@ -7583,6 +7585,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::StatusUpdate(msg) => {
                     self.status_msg = msg;
+                }
+                GuiEvent::Toast(msg) => {
+                    self.show_toast(msg);
                 }
                 GuiEvent::ScriptToast { message, .. } => {
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
