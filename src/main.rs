@@ -43,14 +43,14 @@ fn main() -> Result<()> {
     let standalone = args.iter().any(|a| a == "--standalone");
     // `--takeover`: the lock is being released; wait for it.
     let takeover = args.iter().any(|a| a == background::TAKEOVER_FLAG);
-    // `--open-thread <id>`: a notification asked for that conversation.
-    // A following flag is not an id, and empty/"0" name nothing.
+    // `--open-thread <id>` or `ctdozlite://open/<id>`: the conversation to
+    // open. A following flag is not an id, and empty/"0" name nothing.
     let open_thread = args
         .iter()
         .position(|a| a == "--open-thread")
         .and_then(|index| args.get(index + 1))
-        .filter(|value| !value.starts_with('-') && !value.is_empty() && value.as_str() != "0")
-        .cloned();
+        .and_then(|value| single_instance::open_target(value))
+        .or_else(|| args.iter().find_map(|arg| deeplink_open_thread(arg)));
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -340,7 +340,7 @@ fn main() -> Result<()> {
                         return Ok(());
                     }
                     // Exits right away: the in-memory log would lose this.
-                    match single_instance::notify_running(here) {
+                    match single_instance::notify_running_open(here, open_thread.as_deref()) {
                         Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
                         Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
                     }
@@ -553,7 +553,12 @@ fn main() -> Result<()> {
             Box::new(move |cc| {
                 if let Some(guard) = show_target {
                     let ctx = cc.egui_ctx.clone();
-                    guard.spawn_show_listener(move || single_instance::show_window(&ctx));
+                    guard.spawn_show_listener_with(move |thread| {
+                        if let Some(thread) = thread {
+                            gui::request_open_thread(thread);
+                        }
+                        single_instance::show_window(&ctx);
+                    });
                 }
                 Ok(Box::new(gui::ZaloGuiApp::new(
                     cc,
@@ -737,6 +742,14 @@ fn main() -> Result<()> {
 
     Ok(())
     })
+}
+
+/// Conversation named by a `ctdozlite://open/<tid>` link, if `arg` is one.
+fn deeplink_open_thread(arg: &str) -> Option<String> {
+    let rest = arg.strip_prefix("ctdozlite://")?;
+    let rest = rest.strip_prefix("open/")?;
+    let tid = rest.split(['?', '#']).next().unwrap_or_default();
+    single_instance::open_target(tid)
 }
 
 /// Command-line modes that decide whether this launch ends in the GUI.
