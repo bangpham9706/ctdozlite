@@ -3882,12 +3882,32 @@ const CALL_VIDEO_DECODE_QUEUE: usize = 8;
 /// Maximum live decoders kept by the call-video worker (one per participant stream).
 const CALL_VIDEO_MAX_DECODERS: usize = 8;
 
-/// Idle receive ticks (each 100 ms of decoder receive timeout) past
-/// which a remote stream that stops sending access units
-/// (for example a peer turning its camera off in a two-process viewer,
-/// where the producer-side texture clear never crosses IPC) loses its
-/// stale texture via the existing local `StickerImageFailed` path.
+/// Decoder-loop iteration ticks past which a remote stream that stops
+/// sending access units (for example a peer turning its camera off in a
+/// two-process viewer, where the producer-side texture clear never crosses
+/// IPC) loses its stale texture via the existing local
+/// `StickerImageFailed` path.
+///
+/// Every loop iteration advances every tracked stream by one tick and
+/// resets the receiving stream, whether the iteration woke on a unit or on
+/// the 100 ms receive timeout, so a silent stream still crosses this
+/// threshold while another stream keeps sending; counting iterations keeps
+/// this off wall-clock timers on the decoder thread.
 const CALL_VIDEO_AU_STARVATION_TICKS: u32 = 18;
+
+/// Advance every tracked stream by one decoder-loop iteration, resetting
+/// `received_key` to zero when a unit arrived on this iteration.
+///
+/// A stream key seen for the first time is inserted at zero by its first
+/// received unit, matching the previous insert-on-receipt behaviour.
+fn advance_stream_idle_ticks(idle_ticks: &mut HashMap<String, u32>, received_key: Option<&str>) {
+    for idle in idle_ticks.values_mut() {
+        *idle = idle.saturating_add(1);
+    }
+    if let Some(key) = received_key {
+        idle_ticks.insert(key.to_string(), 0);
+    }
+}
 
 /// Returns the stream keys idle past `max_idle` ticks that were not already
 /// cleared, marking each returned key cleared exactly once per episode.
@@ -3929,36 +3949,39 @@ fn run_call_video_decoder(
     let mut idle_ticks: HashMap<String, u32> = HashMap::new();
     let mut starved_cleared: HashSet<String> = HashSet::new();
     loop {
-        let job = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(job) => job,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                for idle in idle_ticks.values_mut() {
-                    *idle = idle.saturating_add(1);
-                }
-                let starved = starved_stream_keys(
-                    &idle_ticks,
-                    &mut starved_cleared,
-                    CALL_VIDEO_AU_STARVATION_TICKS,
-                );
-                let mut send_failed = false;
-                for key in starved {
-                    if event_tx
-                        .send(GuiEvent::StickerImageFailed {
-                            key,
-                            permanent: false,
-                        })
-                        .is_err()
-                    {
-                        send_failed = true;
-                        break;
-                    }
-                }
-                if send_failed {
-                    break;
-                }
-                continue;
-            }
+        let received = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(job) => Some(job),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let received_key = received.as_ref().map(|job| job.stream_key.clone());
+        advance_stream_idle_ticks(&mut idle_ticks, received_key.as_deref());
+        if let Some(key) = &received_key {
+            starved_cleared.remove(key);
+        }
+        let starved = starved_stream_keys(
+            &idle_ticks,
+            &mut starved_cleared,
+            CALL_VIDEO_AU_STARVATION_TICKS,
+        );
+        let mut send_failed = false;
+        for key in starved {
+            if event_tx
+                .send(GuiEvent::StickerImageFailed {
+                    key,
+                    permanent: false,
+                })
+                .is_err()
+            {
+                send_failed = true;
+                break;
+            }
+        }
+        if send_failed {
+            break;
+        }
+        let Some(job) = received else {
+            continue;
         };
         let CallVideoAu {
             stream_key,
@@ -3967,8 +3990,6 @@ fn run_call_video_decoder(
             seq,
             ..
         } = job;
-        idle_ticks.insert(stream_key.clone(), 0);
-        starved_cleared.remove(&stream_key);
         if au.is_empty() {
             continue;
         }
@@ -12099,6 +12120,24 @@ mod call_video_tests {
         assert!(
             starved_stream_keys(&idle_ticks, &mut cleared, CALL_VIDEO_AU_STARVATION_TICKS).is_empty(),
             "second check dedupes by key presence"
+        );
+    }
+
+    /// Units on one stream advance a silent peer on every iteration while
+    /// resetting only the receiving stream.
+    #[test]
+    fn silent_stream_advances_while_peer_receives() {
+        let mut idle_ticks: HashMap<String, u32> = HashMap::new();
+        idle_ticks.insert("call_remote_video_a".to_string(), 0);
+        idle_ticks.insert("call_remote_video_b".to_string(), 0);
+        for _ in 0..=CALL_VIDEO_AU_STARVATION_TICKS {
+            advance_stream_idle_ticks(&mut idle_ticks, Some("call_remote_video_a"));
+        }
+        assert_eq!(idle_ticks["call_remote_video_a"], 0);
+        let mut cleared = HashSet::new();
+        assert_eq!(
+            starved_stream_keys(&idle_ticks, &mut cleared, CALL_VIDEO_AU_STARVATION_TICKS),
+            vec!["call_remote_video_b".to_string()]
         );
     }
 

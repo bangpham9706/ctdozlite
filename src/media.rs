@@ -96,6 +96,21 @@ fn set_video_target_fps(fps: u32) {
     VIDEO_TARGET_FPS.store(fps.clamp(1, 30), Ordering::Relaxed);
 }
 
+/// Reset outbound video targets to the level-0 profile values at media-loop start.
+///
+/// A previous call on the ladder-on path may have stepped the process-wide
+/// atomics down (for example 300 kbit/s at 12 fps) while `applied_profile`
+/// for the new loop is freshly level 0; without this reset the encoder
+/// would keep the stale targets and the in-loop ladder-off branch, which is
+/// guarded on `applied_profile.level != 0`, would never correct them. In a
+/// fresh process the atomics already hold these level-0 values, so the
+/// reset is a no-op there and the ladder-off path stays unchanged.
+fn reset_video_targets_to_level0() {
+    let profile = SenderProfile::for_level(0);
+    set_video_target_fps(profile.video_fps);
+    set_video_target_bps(profile.video_bps);
+}
+
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).
 pub fn set_mic_gain_percent(pct: u32) {
     MIC_GAIN_PERCENT.store(pct.min(200), Ordering::Relaxed);
@@ -2989,11 +3004,13 @@ fn stop_native_camera(camera: &mut Option<ctdozlite_native_video_capture::Camera
 /// FFmpeg path. Nothing is queued until the encoder emits a live access
 /// unit; the first encoded frame is forced to IDR. The last device that
 /// produced a unit is remembered per thread and restored when a newly
-/// selected device fails to resolve or spawn, instead of disabling the
-/// camera. The encoder stays at its `VideoEncoder::new()` 260 kbit/s rate
-/// while the adaptation ladder is off (bit-identical to the unadapted
-/// path); with the ladder on it is recreated at the ladder bitrate target
-/// whenever that target changes.
+/// selected device fails to resolve or spawn, and likewise when a
+/// non-last-good device fails polling or encoding before its first unit,
+/// instead of disabling the camera; a failure of the last-good device
+/// itself still disables the camera. The encoder stays at its
+/// `VideoEncoder::new()` 260 kbit/s rate while the adaptation ladder is off
+/// (bit-identical to the unadapted path); with the ladder on it is recreated
+/// at the ladder bitrate target whenever that target changes.
 fn spawn_native_camera_capture_thread(
     stop: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
@@ -3269,16 +3286,62 @@ fn spawn_native_camera_capture_thread(
                 stop_native_camera(&mut camera);
                 encoder = None;
                 encoder_bps = 260_000;
-                selected.clear();
-                if current_device_id == last_good_id {
-                    last_good_id.clear();
-                    last_good_requested.clear();
+                let restored = if !last_good_id.is_empty() && last_good_id != current_device_id {
+                    let restore_started = (|| -> anyhow::Result<(
+                        ctdozlite_native_video_capture::CameraProcess,
+                        ctdozlite_native_video_codec::VideoEncoder,
+                    )> {
+                        Ok((
+                            ctdozlite_native_video_capture::CameraProcess::spawn(
+                                &last_good_id,
+                            )?,
+                            ctdozlite_native_video_codec::VideoEncoder::new()?,
+                        ))
+                    })();
+                    match restore_started {
+                        Ok(pair) => Some(pair),
+                        Err(restore_error) => {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!(
+                                    "native webcam restore failed ({last_good_id}): {restore_error}"
+                                ),
+                            );
+                            if !failed_ids.contains(&last_good_id) {
+                                failed_ids.push(last_good_id.clone());
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some((process, codec)) = restored {
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!("restored last good native webcam capture: {last_good_id}"),
+                    );
+                    camera = Some(process);
+                    encoder = Some(codec);
+                    encoder_bps = 260_000;
+                    current_device_id = last_good_id.clone();
+                    current_requested = last_good_requested.clone();
+                    selected = selected_camera_device();
+                    needs_first_idr = true;
+                    received_frame = false;
+                    last_frame_at = Instant::now();
+                } else {
+                    selected.clear();
+                    if current_device_id == last_good_id {
+                        last_good_id.clear();
+                        last_good_requested.clear();
+                    }
+                    current_device_id.clear();
+                    current_requested.clear();
+                    needs_first_idr = true;
+                    received_frame = false;
+                    cam_enabled.store(false, Ordering::Relaxed);
                 }
-                current_device_id.clear();
-                current_requested.clear();
-                needs_first_idr = true;
-                received_frame = false;
-                cam_enabled.store(false, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(250));
                 continue;
             }
@@ -3358,16 +3421,63 @@ fn spawn_native_camera_capture_thread(
                     stop_native_camera(&mut camera);
                     encoder = None;
                     encoder_bps = 260_000;
-                    selected.clear();
-                    if current_device_id == last_good_id {
-                        last_good_id.clear();
-                        last_good_requested.clear();
+                    let restored = if !last_good_id.is_empty() && last_good_id != current_device_id
+                    {
+                        let restore_started = (|| -> anyhow::Result<(
+                            ctdozlite_native_video_capture::CameraProcess,
+                            ctdozlite_native_video_codec::VideoEncoder,
+                        )> {
+                            Ok((
+                                ctdozlite_native_video_capture::CameraProcess::spawn(
+                                    &last_good_id,
+                                )?,
+                                ctdozlite_native_video_codec::VideoEncoder::new()?,
+                            ))
+                        })();
+                        match restore_started {
+                            Ok(pair) => Some(pair),
+                            Err(restore_error) => {
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!(
+                                        "native webcam restore failed ({last_good_id}): {restore_error}"
+                                    ),
+                                );
+                                if !failed_ids.contains(&last_good_id) {
+                                    failed_ids.push(last_good_id.clone());
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((process, codec)) = restored {
+                        crate::voip_log::line(
+                            "VCAM",
+                            format!("restored last good native webcam capture: {last_good_id}"),
+                        );
+                        camera = Some(process);
+                        encoder = Some(codec);
+                        encoder_bps = 260_000;
+                        current_device_id = last_good_id.clone();
+                        current_requested = last_good_requested.clone();
+                        selected = selected_camera_device();
+                        needs_first_idr = true;
+                        received_frame = false;
+                        last_frame_at = Instant::now();
+                    } else {
+                        selected.clear();
+                        if current_device_id == last_good_id {
+                            last_good_id.clear();
+                            last_good_requested.clear();
+                        }
+                        current_device_id.clear();
+                        current_requested.clear();
+                        needs_first_idr = true;
+                        received_frame = false;
+                        cam_enabled.store(false, Ordering::Relaxed);
                     }
-                    current_device_id.clear();
-                    current_requested.clear();
-                    needs_first_idr = true;
-                    received_frame = false;
-                    cam_enabled.store(false, Ordering::Relaxed);
                 }
                 None => {}
             }
@@ -4077,6 +4187,7 @@ fn run_media_loop(
     let mut tx_layer_byte: u8 = 0x00;
     let mut adaptation = SenderAdaptation::new();
     let mut applied_profile = adaptation.profile();
+    reset_video_targets_to_level0();
     let mut noise_suppressor = NoiseSuppressor::new();
     let mut last_adapt_sample = std::time::Instant::now();
     let mut adapt_have_rr = false;
@@ -5527,5 +5638,16 @@ mod capture_enhancement_tests {
         assert_eq!(SenderProfile::for_level(2).opus_bps, 8_000);
         assert_eq!(SenderProfile::for_level(3).opus_bps, 8_000);
         assert!(!SenderProfile::for_level(3).video_tx);
+    }
+
+    /// A stepped-down ladder target from a previous call must not leak into
+    /// the next media loop: resetting restores the level-0 fps and bitrate.
+    #[test]
+    fn video_targets_reset_to_level0() {
+        set_video_target_bps(SenderProfile::for_level(2).video_bps);
+        set_video_target_fps(SenderProfile::for_level(2).video_fps);
+        reset_video_targets_to_level0();
+        assert_eq!(video_target_bps(), SenderProfile::for_level(0).video_bps);
+        assert_eq!(video_target_fps(), SenderProfile::for_level(0).video_fps);
     }
 }

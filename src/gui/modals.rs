@@ -350,13 +350,16 @@ pub fn compute_call_top_bar_layout(vp_w: f32, badge_w: f32) -> (f32, f32) {
 /// GUI-side file for device choices that have no `AppSettings` field (speaker output).
 const CALL_DEVICES_FILE: &str = "call_devices.json";
 
+/// `(mic, camera, speaker, gain, ns_enabled, adapt_enabled)` device tuple
+/// shared by the last-pushed worker state and its producer below.
+type CallDevicesTuple = (String, String, String, u32, bool, bool);
+
 /// Last device tuple forwarded to the worker, so pushes happen on change or call start only.
-static LAST_PUSHED_CALL_DEVICES: std::sync::Mutex<
-    Option<(String, String, String, u32, bool, bool)>,
-> = std::sync::Mutex::new(None);
+static LAST_PUSHED_CALL_DEVICES: std::sync::Mutex<Option<CallDevicesTuple>> =
+    std::sync::Mutex::new(None);
 
 /// Current `(mic, camera, speaker, gain, ns_enabled, adapt_enabled)` tuple from GUI settings and media globals.
-fn call_devices_tuple(settings: &AppSettings) -> (String, String, String, u32, bool, bool) {
+fn call_devices_tuple(settings: &AppSettings) -> CallDevicesTuple {
     (
         settings.selected_mic_device.clone(),
         settings.selected_camera_device.clone(),
