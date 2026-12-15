@@ -73,6 +73,8 @@ Tải gói dựng sẵn mới nhất tại **[GitHub Releases](https://github.co
 | `ctdozlite --tui --qr` | Mở giao diện Terminal (TUI) kèm mã QR đăng nhập |
 | `ctdozlite --data-dir <PATH> --gui` | Chỉ định thư mục riêng lưu session, DB, media & cache |
 | `ctdozlite --gui --dev` | Bật thêm khay chẩn đoán mạng (Dev Inspector) |
+| `ctdozlite --mcp [--thread <ID>]` | Mở **MCP Server** (stdio JSON-RPC 2.0) cho Claude Desktop / Cursor / AI Agent |
+| `ctdozlite --api-port 17890 --api-only` | Chạy headless HTTP MCP/SSE & REST API cục bộ (cần `CTDOZLITE_API_TOKEN`) |
 | `ctdozlite --logout` | Đăng xuất và xóa phiên lưu cục bộ |
 
 <details>
@@ -111,6 +113,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | :--- | :--- |
 | [Tính năng & giới hạn](docs/TINH_NANG.md) | Trạng thái hoạt động thực tế của từng tính năng |
 | [Hướng dẫn cài đặt](docs/CAI_DAT.md) · [Sử dụng](docs/HUONG_DAN_SU_DUNG.md) | Cài đặt đa nền tảng, kiểm tra SHA-256, phím tắt & cờ CLI |
+| [MCP Server & REST API](docs/MCP_SERVER.md) | Cấu hình AI Agent (Claude Desktop / Cursor), MCP tools/resources, HTTP/SSE & REST, xác thực token |
 | [Kiến trúc hệ thống](docs/KIEN_TRUC_HE_THONG.md) · [Giao thức](docs/GIAO_THUC_ZALO.md) | Thiết kế UI/Worker, SQLite WAL, `ParamCipher v2` & `signkey` |
 | [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md) · [Cầu nối Telegram](docs/CAU_TELEGRAM_ZALO.md) | Bảng mã lỗi Zalo thường gặp & thiết lập đồng bộ Telegram |
 | [AGENTS.md](AGENTS.md) · [SESSION_SECURITY.md](SESSION_SECURITY.md) | Quy chuẩn bảo mật, đóng góp mã nguồn & cổng kiểm tra tự động |

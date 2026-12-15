@@ -3168,16 +3168,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     }
                 });
 
+                let call_bridge = std::sync::Arc::new(crate::call::CallBridge::spawn(
+                    session.clone(),
+                    gui_tx.clone(),
+                    egui_ctx.clone(),
+                ));
+
                 // Scheduled messages worker (#38) + optional HTTP REST API server (#35)
                 if let Ok(port_str) = std::env::var("CTDOZLITE_API_PORT") {
                     if let Ok(port) = port_str.parse::<u16>() {
                         if port > 0 {
                             let s_api = session.clone();
+                            let cb_api = call_bridge.clone();
                             tokio::spawn(async move {
-                                let _ = crate::api_mcp::run_local_http_server(
+                                let _ = crate::api_mcp::run_local_http_server_with_call_bridge(
                                     s_api,
                                     port,
                                     String::new(),
+                                    Some(cb_api),
                                 )
                                 .await;
                             });
@@ -3641,12 +3649,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                     });
                 }
-
-                let call_bridge = std::sync::Arc::new(crate::call::CallBridge::spawn(
-                    session.clone(),
-                    gui_tx.clone(),
-                    egui_ctx.clone(),
-                ));
 
                 // 1) Real-time `zpw_ws` WebSocket loop for instant chat messages + VoIP events
                 {
