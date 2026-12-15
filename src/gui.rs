@@ -2504,7 +2504,7 @@ impl AppSettings {
         settings.pinned_threads =
             crate::chat::sanitize_pinned_thread_ids(&settings.pinned_threads);
         settings.normalize_muted_threads_at(crate::login::unix_now() as i64);
-        settings.normalize_dnd_at(crate::login::unix_now() as i64);
+        settings.normalize_dnd_at(crate::login::unix_now());
         crate::storage_manager::set_storage_root(&settings.storage_root);
         settings
     }
@@ -5343,9 +5343,6 @@ impl ZaloGuiApp {
 
     /// Snapshot the daemon-owner prefs from live GUI state (see
     /// [`crate::ipc::DaemonPrefs`] for the frozen field semantics).
-    ///
-    /// `dnd_until` is `0` (off): no GUI do-not-disturb control exists yet,
-    /// while the daemon already honors a non-zero deadline.
     pub(crate) fn build_daemon_prefs(&self) -> crate::ipc::DaemonPrefs {
         crate::ipc::DaemonPrefs {
             enable_notifications: self.settings.enable_notifications,
@@ -5361,7 +5358,18 @@ impl ZaloGuiApp {
             },
             app_locked: self.app_locked,
             hide_when_locked: self.app_lock_config.hide_notifications_when_locked,
-            dnd_until: 0,
+            dnd_until: self.current_dnd_until(),
+        }
+    }
+
+    /// The DND expiry to mirror to the daemon: `0` unless DND is still active
+    /// at `now`, in unix seconds.
+    fn current_dnd_until(&self) -> u64 {
+        let now = crate::login::unix_now();
+        if self.settings.dnd_active_at(now) {
+            self.settings.dnd_until.max(0) as u64
+        } else {
+            0
         }
     }
 
@@ -5386,7 +5394,7 @@ impl ZaloGuiApp {
             && last.privacy_blockers.seen == self.settings.block_seen
             && last.app_locked == self.app_locked
             && last.hide_when_locked == self.app_lock_config.hide_notifications_when_locked
-            && last.dnd_until == 0
+            && last.dnd_until == self.current_dnd_until()
             && last.preview_hidden_threads == self.preview_hidden_threads()
     }
 
@@ -5603,42 +5611,9 @@ impl ZaloGuiApp {
         self.app_locked && self.app_lock_config.hide_notifications_when_locked
     }
 
-    /// Push the daemon-relevant prefs to the daemon as one `SyncDaemonPrefs`.
-    ///
-    /// SHELL-STUB: the daemon-prefs-sync slice owns `WorkerCmd::SyncDaemonPrefs`
-    /// in `src/gui/worker.rs`, its `worker_cmd_to_wire` mapping and the bridge
-    /// handling. Until that lands there is no worker command to send here, so
-    /// the payload is built and dropped: the integrator replaces the tail with
-    /// `tx.send(WorkerCmd::SyncDaemonPrefs { ..payload })`. Callers persist the
-    /// settings first, so a daemon restart still picks the values up.
-    pub(super) fn sync_daemon_prefs(&self) {
-        let now = crate::login::unix_now() as i64;
-        let _wire = crate::ipc::WireCmd::SyncDaemonPrefs {
-            epoch: crate::account_manager::account_epoch(),
-            enable_notifications: self.settings.enable_notifications,
-            sound: self.settings.play_notification_sound,
-            tray_bubble_mode: self.settings.tray_bubble_mode,
-            muted_threads: self.settings.muted_threads.clone(),
-            hidden_threads: self.settings.hidden_threads.clone(),
-            preview_hidden_threads: self.settings.preview_hidden_threads.clone(),
-            privacy_blockers: crate::ipc::PrivacyBlockers {
-                typing: self.settings.block_typing,
-                delivered: self.settings.block_delivered,
-                seen: self.settings.block_seen,
-            },
-            app_locked: self.app_locked,
-            hide_when_locked: self.app_lock_config.hide_notifications_when_locked,
-            dnd_until: if self.settings.dnd_active_at(now) {
-                self.settings.dnd_until
-            } else {
-                0
-            },
-        };
-    }
-
     /// Apply a DND preset, persist it like sibling settings, and sync it.
     pub(super) fn apply_dnd_preset(&mut self, preset: DndPreset) {
-        let now = crate::login::unix_now() as i64;
+        let now = crate::login::unix_now();
         self.settings.dnd_until = compute_dnd_until(preset, now);
         self.settings.save();
         self.sync_daemon_prefs();
@@ -5648,7 +5623,7 @@ impl ZaloGuiApp {
     pub(super) fn toggle_dnd_from_tray(&mut self) {
         let preset = if self
             .settings
-            .dnd_active_at(crate::login::unix_now() as i64)
+            .dnd_active_at(crate::login::unix_now())
         {
             DndPreset::None
         } else {
@@ -7462,7 +7437,7 @@ impl ZaloGuiApp {
                         && reactions_notify_on
                         && !self
                             .settings
-                            .dnd_active_at(crate::login::unix_now() as i64)
+                            .dnd_active_at(crate::login::unix_now())
                     {
                         #[cfg(windows)]
                         if self.is_parked_in_windows_tray() {
@@ -9337,7 +9312,7 @@ impl ZaloGuiApp {
         #[cfg(target_os = "linux")]
         {
             if tray::take_dnd_toggle_request() {
-                let now = crate::login::unix_now() as i64;
+                let now = crate::login::unix_now();
                 if self.settings.normalize_dnd_at(now) {
                     self.settings.save();
                     self.sync_daemon_prefs();
@@ -9349,7 +9324,7 @@ impl ZaloGuiApp {
                     self.unread_counts.values().sum(),
                     in_background_mode(),
                     self.settings
-                        .dnd_active_at(crate::login::unix_now() as i64),
+                        .dnd_active_at(crate::login::unix_now()),
                 );
             }
         }
@@ -11797,7 +11772,7 @@ impl ZaloGuiApp {
         if self.settings.enable_notifications
             && !self
                 .settings
-                .dnd_active_at(crate::login::unix_now() as i64)
+                .dnd_active_at(crate::login::unix_now())
         {
             if !self.remote && self.settings.play_notification_sound {
                 crate::media::play_notification_chime();

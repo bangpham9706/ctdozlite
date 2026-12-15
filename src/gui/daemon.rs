@@ -12,7 +12,7 @@ use crate::ipc::DaemonPrefs;
 use crate::session::Session;
 use crate::single_instance::InstanceGuard;
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -572,9 +572,10 @@ impl Notifier {
                 Some(thread.id.clone()),
             );
         }
-        let body = if self.prefs.preview_hidden_threads.contains(&thread.id)
-            || text.trim().is_empty()
-        {
+        if self.prefs.preview_hidden_threads.contains(&thread.id) {
+            return super::chat_banner_payload(&thread.name, text, &thread.id, false, true);
+        }
+        let body = if text.trim().is_empty() {
             "Tin nhắn mới".to_owned()
         } else {
             crate::os_notify::compact_text(text, 120)
@@ -732,7 +733,11 @@ mod tests {
         let n = notifier(p);
         assert_eq!(
             n.banner_for(&t, "xin chào"),
-            ("An".to_string(), "Tin nhắn mới".to_string(), Some("t1".to_string())),
+            (
+                "An".to_string(),
+                super::super::PREVIEW_HIDDEN_BODY.to_string(),
+                Some("t1".to_string())
+            ),
             "preview-hidden keeps the name but drops the text"
         );
 
@@ -815,15 +820,10 @@ mod tests {
         assert_eq!(tag, Some("t1".to_string()));
         assert!(n.dnd_active_at(now));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::os_notify::BannerAction;
 
     #[test]
     fn banner_call_actions_map_to_daemon_worker_commands() {
+        use crate::os_notify::BannerAction;
         match banner_call_command(&BannerAction::AnswerCall {
             call_id: 7,
             caller_id: "42".to_owned(),

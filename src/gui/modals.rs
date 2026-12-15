@@ -5402,7 +5402,7 @@ impl ZaloGuiApp {
                                             ui.label(RichText::new("Tắt mọi thông báo nổi, âm thanh và bong bóng chat cho đến khi hết hạn").color(pal.text_secondary).size(12.2));
                                             ui.add_space(6.0);
                                             {
-                                                let dnd_now = crate::login::unix_now() as i64;
+                                                let dnd_now = crate::login::unix_now();
                                                 let dnd_status = if self.settings.dnd_active_at(dnd_now) {
                                                     match crate::clock::local_datetime(self.settings.dnd_until * 1000) {
                                                         Some(until) => format!(

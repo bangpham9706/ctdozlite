@@ -302,28 +302,6 @@ impl ksni::Tray for AppTray {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dnd_state_is_reflected_in_title_and_status() {
-        let base = TrayState {
-            unread: 2,
-            hidden: false,
-            dnd_active: false,
-        };
-        let dnd = TrayState {
-            dnd_active: true,
-            ..base
-        };
-        assert!(!title(base).contains("DND"));
-        assert!(!status_line(base).contains("DND"));
-        assert!(title(dnd).contains("DND"));
-        assert!(status_line(dnd).contains("DND"));
-    }
-}
-
 fn render_icons() -> TrayIcons {
     let base = image::load_from_memory(crate::gui::theme::APP_ICON_PNG)
         .map(|img| img.into_rgba8())
@@ -403,5 +381,27 @@ fn to_ksni_icon(img: image::RgbaImage) -> ksni::Icon {
         width: width as i32,
         height: height as i32,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dnd_state_is_reflected_in_title_and_status() {
+        let base = TrayState {
+            unread: 2,
+            hidden: false,
+            dnd_active: false,
+        };
+        let dnd = TrayState {
+            dnd_active: true,
+            ..base
+        };
+        assert!(!title(base).contains("DND"));
+        assert!(!status_line(base).contains("DND"));
+        assert!(title(dnd).contains("DND"));
+        assert!(status_line(dnd).contains("DND"));
     }
 }
