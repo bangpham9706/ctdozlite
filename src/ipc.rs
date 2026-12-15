@@ -1930,6 +1930,7 @@ mod tests {
                 seen_ts: 7,
             }]),
             WireEvent::StatusUpdate("xin chào".to_string()),
+            WireEvent::Toast("thông báo".to_string()),
             WireEvent::RefreshFinished {
                 threads: 3,
                 messages: 42,
@@ -2046,7 +2047,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 26, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 27, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(wire));
         }
