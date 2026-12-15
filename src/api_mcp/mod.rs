@@ -73,6 +73,10 @@ pub async fn handle_mcp_request(
 
 /// Bound variant of [`handle_mcp_request`]: when `bound` is `Some(thread_id)`, thread-scoped
 /// tools and prompts are restricted to that thread.
+///
+/// Malformed CLI/env config falls back to `McpConfig::default()` (fail-open) via
+/// `unwrap_or_default`; production entry points use the fallible `from_cli_and_env` and
+/// fail closed.
 pub async fn handle_mcp_request_bound(
     session: &Arc<Mutex<Session>>,
     req: &Value,
@@ -89,6 +93,10 @@ pub async fn handle_mcp_request_bound(
 }
 
 /// Backwards-compatible wrapper dispatching a single local HTTP REST or MCP request.
+///
+/// Malformed CLI/env config falls back to `McpConfig::default()` (fail-open) via
+/// `unwrap_or_default`; production entry points use the fallible `from_cli_and_env` and
+/// fail closed.
 pub async fn handle_rest_request(
     session: &Arc<Mutex<Session>>,
     method: &str,

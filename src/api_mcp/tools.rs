@@ -1563,14 +1563,12 @@ async fn exec_send_message(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if let Err(e) = ctx.config.check_write_allowed("zalo_send_message") {
         return ToolResult::err(e);
     }
-    if let Some(reject) = check_thread_bound(
-        &ctx.config.bound_thread,
-        "zalo_send_message",
-        args.get("to_id").and_then(Value::as_str),
-    ) {
-        return reject;
+    let raw_to = str_arg(args, "to_id");
+    let is_group = resolve_is_group_arg(args, "is_group", raw_to);
+    if let Err(e) = check_bound_thread_typed(ctx, "zalo_send_message", raw_to, is_group).await {
+        return ToolResult::err(e);
     }
-    let Some(to_id) = args.get("to_id").and_then(Value::as_str) else {
+    let Some(to_id) = raw_to else {
         return ToolResult::err("Missing required argument: to_id");
     };
     let Some(text) = args.get("text").and_then(Value::as_str) else {
@@ -1579,10 +1577,6 @@ async fn exec_send_message(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if let Err(e) = ctx.config.check_thread_allowed(to_id) {
         return ToolResult::err(e);
     }
-    let is_group = args
-        .get("is_group")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let s = ctx.session.lock().await.clone();
     let res = if is_group {
         chat::send_group_message(&s, to_id, text).await
@@ -1603,14 +1597,13 @@ async fn exec_schedule_message(ctx: &ToolContext<'_>, args: &Value) -> ToolResul
     if let Err(e) = ctx.config.check_write_allowed("zalo_schedule_message") {
         return ToolResult::err(e);
     }
-    if let Some(reject) = check_thread_bound(
-        &ctx.config.bound_thread,
-        "zalo_schedule_message",
-        args.get("to_id").and_then(Value::as_str),
-    ) {
-        return reject;
+    let raw_to = str_arg(args, "to_id");
+    let is_group = resolve_is_group_arg(args, "is_group", raw_to);
+    if let Err(e) = check_bound_thread_typed(ctx, "zalo_schedule_message", raw_to, is_group).await
+    {
+        return ToolResult::err(e);
     }
-    let Some(to_id) = args.get("to_id").and_then(Value::as_str) else {
+    let Some(to_id) = raw_to else {
         return ToolResult::err("Missing required argument: to_id");
     };
     let Some(text) = args.get("text").and_then(Value::as_str) else {
@@ -1623,10 +1616,6 @@ async fn exec_schedule_message(ctx: &ToolContext<'_>, args: &Value) -> ToolResul
         .get("thread_name")
         .and_then(Value::as_str)
         .unwrap_or(to_id);
-    let is_group = args
-        .get("is_group")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if let Err(e) = ctx.config.check_thread_allowed(to_id) {
         return ToolResult::err(e);
     }
@@ -3550,6 +3539,13 @@ pub fn resolve_redirect_target(
     validate_download_url_static(next.as_str())
 }
 
+/// Download bytes by manually following up to five redirects, SSRF-validating every hop.
+///
+/// Residual risk: DNS answers are validated immediately before connecting, but the HTTP
+/// client re-resolves the host name at connect time, so a rebinding attacker with a short
+/// TTL can swap answers between validation and connection. IP pinning is not implemented;
+/// this residual is accepted for untrusted URLs in unbound mode, while trusted Zalo CDN
+/// hosts are mitigated by their trusted download path.
 async fn download_bytes_ssrf_safe(
     session: &Session,
     initial_url: &str,

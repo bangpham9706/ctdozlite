@@ -171,7 +171,7 @@ Ghi chú an toàn:
 - Upload mặc định bị khóa: mọi `file_path` bị từ chối cho tới khi cấu hình `--mcp-upload-dir`;
   các tệp nhạy cảm (`session.json`, `accounts/`, `*.db*`, `app_lock.json`, `*autoreply_rules*.json`)
   luôn bị chặn.
-- Tải tệp chỉ ghi vào thư mục sandbox đã cấu hình và không tự động theo redirect ra ngoài host Zalo tin cậy.
+- Tải tệp chỉ ghi vào thư mục sandbox đã cấu hình; chương trình tự theo dõi redirect tối đa 5 lần tới các host vượt qua kiểm tra SSRF, nhưng DNS chỉ được kiểm tra trước khi kết nối và sẽ được phân giải lại lúc kết nối (rủi ro rebinding còn lại, được chấp nhận với URL không tin cậy ở chế độ unbound; host CDN Zalo tin cậy được giảm thiểu rủi ro này).
 - Không đưa token, cookie, `zpw_sek`, `zpw_enk` hay nội dung `session.json` vào prompt, log hay kho mã nguồn.
 
 ---

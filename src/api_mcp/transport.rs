@@ -529,7 +529,18 @@ pub async fn handle_rest_request_with_runtime(
         ("GET", "/api/v1/attachments") => {
             let mut args = serde_json::Map::new();
             for (k, v) in &query_params {
-                args.insert(k.clone(), json!(v));
+                let typed = match k.as_str() {
+                    "is_group" => match parse_opt_bool(v) {
+                        Some(b) => json!(b),
+                        None => json!(v),
+                    },
+                    "limit" | "offset" => match v.trim().parse::<u64>() {
+                        Ok(n) => json!(n),
+                        Err(_) => json!(v),
+                    },
+                    _ => json!(v),
+                };
+                args.insert(k.clone(), typed);
             }
             tool_result_to_http(
                 tools::execute_tool(runtime, "zalo_list_attachments", &Value::Object(args)).await,
@@ -594,53 +605,57 @@ pub async fn handle_rest_request_with_runtime(
                 return (400, json!({ "ok": false, "error": "Invalid scheduled id" }));
             };
             let ctx = runtime.snapshot_session_context().await;
-            match runtime
-                .with_history_for_ctx(&ctx, HistoryAccess::ReadScheduled, |store, _| {
-                    scheduler::list_pending_scheduled_on(&store.conn, None)
-                })
-                .await
-            {
-                Err(error) if is_profile_access_denied_err(&error) => {
-                    return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
-                }
-                Err(error) => return (500, json!({ "ok": false, "error": error.to_string() })),
-                Ok(maybe_list) => {
-                    if let Some(item) = maybe_list
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|item| item.id == id)
-                    {
-                        if let Err(e) = runtime.config.check_thread_allowed(&item.thread_id) {
-                            return (403, json!({ "ok": false, "error": e }));
-                        }
-                        if runtime.config.bound_thread.is_some() {
-                            let bound_hint =
-                                match runtime.resolve_bound_thread_is_group_for_ctx(&ctx).await {
-                                    Ok(hint) => hint,
-                                    Err(e) if e == PROFILE_ACCESS_ERROR => {
-                                        return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
-                                    }
-                                    Err(e) => return (400, json!({ "ok": false, "error": e })),
-                                };
-                            if let Err(e) = runtime.config.check_thread_bound_typed_with_hint(
-                                "scheduled/cancel",
-                                Some(&item.thread_id),
-                                item.is_group,
-                                bound_hint,
-                            ) {
-                                return (403, json!({ "ok": false, "error": e }));
-                            }
-                        }
+            let bound_hint = if runtime.config.bound_thread.is_some() {
+                match runtime.resolve_bound_thread_is_group_for_ctx(&ctx).await {
+                    Ok(hint) => hint,
+                    Err(e) if e == PROFILE_ACCESS_ERROR => {
+                        return (403, json!({ "error": PROFILE_ACCESS_ERROR }))
                     }
+                    Err(e) => return (400, json!({ "ok": false, "error": e })),
                 }
+            } else {
+                None
+            };
+            enum ScheduledCancelOutcome {
+                Cancelled,
+                NotFoundOrDisallowed,
+                Sending,
             }
+            let cfg = runtime.config.clone();
             match runtime
                 .with_history_for_ctx(&ctx, HistoryAccess::WriteScheduled, move |store, _| {
-                    scheduler::cancel_scheduled_message_on(&store.conn, id)
+                    let items = scheduler::list_pending_scheduled_on(&store.conn, None)?;
+                    let Some(item) = items.into_iter().find(|item| item.id == id) else {
+                        return Ok(ScheduledCancelOutcome::NotFoundOrDisallowed);
+                    };
+                    if !cfg.is_thread_allowed_typed(&item.thread_id, item.is_group, bound_hint) {
+                        return Ok(ScheduledCancelOutcome::NotFoundOrDisallowed);
+                    }
+                    if item.status == "sending" {
+                        return Ok(ScheduledCancelOutcome::Sending);
+                    }
+                    let cancelled = scheduler::cancel_scheduled_message_on(&store.conn, id)?;
+                    Ok(if cancelled {
+                        ScheduledCancelOutcome::Cancelled
+                    } else {
+                        ScheduledCancelOutcome::NotFoundOrDisallowed
+                    })
                 })
                 .await
             {
-                Ok(Some(cancelled)) => (200, json!({ "ok": true, "cancelled": cancelled })),
+                Ok(Some(ScheduledCancelOutcome::Cancelled)) => {
+                    (200, json!({ "ok": true, "cancelled": true }))
+                }
+                Ok(Some(ScheduledCancelOutcome::NotFoundOrDisallowed)) => {
+                    (200, json!({ "ok": true, "cancelled": false }))
+                }
+                Ok(Some(ScheduledCancelOutcome::Sending)) => (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": "Tin nhắn hẹn giờ đang được gửi, không thể hủy"
+                    }),
+                ),
                 Ok(None) => (
                     400,
                     json!({ "ok": false, "error": "Chưa đăng nhập phiên Zalo" }),
