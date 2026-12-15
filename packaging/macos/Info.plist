@@ -22,6 +22,17 @@
          plutil -replace CFBundleShortVersionString -string "<version>" .../Info.plist -->
     <key>CFBundleShortVersionString</key>
     <string>0.0.0</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.ctdoteam1110.ctdozlite</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>ctdozlite</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleVersion</key>
     <string>0</string>
     <key>LSMinimumSystemVersion</key>

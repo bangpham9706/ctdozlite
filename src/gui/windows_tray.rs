@@ -8,7 +8,8 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{
-            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_INTERNALPAINT,
+            CreateDIBSection, CreateRectRgn, DeleteObject, GetDC, RedrawWindow, ReleaseDC,
+            SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RDW_INTERNALPAINT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
@@ -34,16 +35,32 @@ struct Callbacks {
     main_window: HWND,
     taskbar_created: u32,
     action: Cell<Option<Action>>,
+    /// Thread the balloon currently shown is tagged with, if any.
+    ///
+    /// A Windows balloon has exactly one clickable action (the balloon
+    /// itself), so the tag lives beside it instead of inside `Action`: the
+    /// window proc reads it when the click arrives, asks for that
+    /// conversation's composer focus and opens it. `Cell` like `action`: the
+    /// window proc and the GUI thread are the only, serialized, users.
+    balloon_thread: Cell<Option<String>>,
 }
 
 /// Owns the icon and the hidden window that receives its callbacks.
 pub(super) struct Tray {
     hwnd: HWND,
     icon: HICON,
+    /// Generated unread-badge icon (`null` while unread is zero), owned by
+    /// this tray and destroyed on swap/drop; the resource `icon` is never owned.
+    badge_icon: HICON,
+    /// Live unread total last applied to the tooltip and badge.
+    unread: usize,
     callbacks: Rc<Callbacks>,
     parked_window: ParkedWindow,
     parked_since_ms: i64,
     message_alerts: super::TrayMessageAlerts,
+    /// Thread of the newest eligible message alert, attached to the next
+    /// balloon so a click can open it.
+    alert_thread: Cell<Option<String>>,
 }
 
 /// The main window stays iconic for repaint events, with an empty region to hide its minimized bar.
@@ -165,6 +182,7 @@ impl Tray {
                 main_window: parked_window.hwnd,
                 taskbar_created,
                 action: Cell::new(None),
+                balloon_thread: Cell::new(None),
             });
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -188,10 +206,13 @@ impl Tray {
             let tray = Self {
                 hwnd,
                 icon,
+                badge_icon: null_mut(),
+                unread: 0,
                 callbacks,
                 parked_window,
                 parked_since_ms: crate::clock::normalize_ts_ms(crate::login::unix_now()),
                 message_alerts: Default::default(),
+                alert_thread: Cell::new(None),
             };
             if tray.register() {
                 tray.parked_window.park()?;
@@ -211,24 +232,91 @@ impl Tray {
     }
 
     /// Record eligible live delivery separately from the unread and message stores.
+    ///
+    /// A new alert also tags the next balloon with its conversation, so
+    /// clicking that balloon can open the thread (Windows offers no per-button
+    /// balloon actions). The tag is only set when `tag_alert` is true (the
+    /// caller's tray bubble mode is not Off); recording itself is unchanged.
     pub(super) fn record_message_alerts(
         &mut self,
         account: &str,
         thread: &str,
         messages: &[super::ChatMessage],
         seen: &str,
+        tag_alert: bool,
     ) -> bool {
-        self.message_alerts
-            .record(account, thread, messages, seen, self.parked_since_ms)
+        let alert = self
+            .message_alerts
+            .record(account, thread, messages, seen, self.parked_since_ms);
+        if alert && tag_alert {
+            self.alert_thread.set(Some(thread.to_owned()));
+        }
+        alert
+    }
+
+    /// Drop any pending balloon tag so a later balloon cannot open a stale
+    /// conversation (used when tray bubbles are turned Off).
+    pub(super) fn clear_alert_thread(&self) {
+        self.alert_thread.take();
+    }
+
+    /// The icon currently shown: the generated badge variant while unread,
+    /// else the resource icon loaded at construction.
+    fn current_icon(&self) -> HICON {
+        if self.badge_icon.is_null() {
+            self.icon
+        } else {
+            self.badge_icon
+        }
+    }
+
+    /// The tooltip for the live unread count.
+    fn current_tip(&self) -> String {
+        super::windows_tray_tip(self.unread)
+    }
+
+    /// Drive the tooltip and badge icon from the live unread total.
+    ///
+    /// No-ops when the count is unchanged, so per-frame calls stay free. The
+    /// badge reuses the shared count-badge renderer
+    /// (`theme::load_app_icon_with_badge`, the same one as the taskbar icon)
+    /// converted to an `HICON` below; on failure the previous icon stays and
+    /// only the tooltip updates.
+    pub(super) fn set_unread(&mut self, unread: usize) {
+        if unread == self.unread {
+            return;
+        }
+        self.unread = unread;
+        let mut replaced_icon: HICON = null_mut();
+        if unread > 0 {
+            let badge = super::theme::load_app_icon_with_badge(unread)
+                .and_then(|data| hicon_from_rgba(&data.rgba, data.width, data.height));
+            if let Some(badge) = badge {
+                replaced_icon = std::mem::replace(&mut self.badge_icon, badge);
+            }
+        } else {
+            replaced_icon = std::mem::replace(&mut self.badge_icon, null_mut());
+        }
+        let mut data = icon_data(self.hwnd);
+        data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.hIcon = self.current_icon();
+        data.szTip = wide_text(&self.current_tip());
+        // SAFETY: The callback window is live, and `data` outlives the call.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+            if !replaced_icon.is_null() {
+                DestroyIcon(replaced_icon);
+            }
+        }
     }
 
     /// Reinstall the icon after Explorer has discarded its notification area.
     pub(super) fn register(&self) -> bool {
         let mut add_data = icon_data(self.hwnd);
         add_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        add_data.hIcon = self.icon;
+        add_data.hIcon = self.current_icon();
         add_data.uCallbackMessage = TRAY_MESSAGE;
-        add_data.szTip = wide_text("ctdozlite");
+        add_data.szTip = wide_text(&self.current_tip());
         // SAFETY: The callback window is live, and structs are initialized for Shell_NotifyIconW.
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, &add_data) == 0 {
@@ -241,7 +329,7 @@ impl Tray {
             }
             let mut tip_data = icon_data(self.hwnd);
             tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
-            tip_data.szTip = wide_text("ctdozlite");
+            tip_data.szTip = wide_text(&self.current_tip());
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
             true
         }
@@ -252,8 +340,22 @@ impl Tray {
         self.callbacks.action.take()
     }
 
-    /// Ask Windows to show a private message alert under the tray icon.
+    /// Ask Windows to show a private message alert under the tray icon,
+    /// opening the alerting conversation when the balloon is clicked.
     pub(super) fn notify(&self, body: &str) -> bool {
+        let thread = self.alert_thread.take();
+        self.notify_tagged(body, thread.as_deref())
+    }
+
+    /// [`Tray::notify`] with an explicit conversation tag.
+    ///
+    /// An empty/`"0"` id names no thread and degrades to a plain balloon.
+    pub(super) fn notify_tagged(&self, body: &str, thread: Option<&str>) -> bool {
+        let thread = thread
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "0")
+            .map(str::to_owned);
+        self.callbacks.balloon_thread.set(thread);
         let mut data = icon_data(self.hwnd);
         data.uFlags = NIF_INFO;
         data.szInfoTitle = wide_text("ctdozlite");
@@ -275,11 +377,121 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // SAFETY: The GUI thread still owns the window, class, and callbacks.
+        // SAFETY: The GUI thread still owns the window, class, callbacks and badge icon.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd));
+            if !self.badge_icon.is_null() {
+                DestroyIcon(self.badge_icon);
+            }
             DestroyWindow(self.hwnd);
             UnregisterClassW(CLASS, GetModuleHandleW(std::ptr::null()));
+        }
+    }
+}
+
+/// Build an owned `HICON` from straight RGBA pixels through GDI DIB sections.
+///
+/// A top-down 32bpp BGRA color bitmap carries the converted pixels and a
+/// zeroed 1bpp mask (rows padded to 32-bit boundaries) marks them opaque;
+/// `CreateIconIndirect` combines both. Returns `None` on any GDI failure, and
+/// every handle created here is released before returning.
+fn hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<HICON> {
+    if width == 0 || height == 0 || width > 256 || height > 256 {
+        return None;
+    }
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let color_bytes = pixels.checked_mul(4)?;
+    if rgba.len() < color_bytes {
+        return None;
+    }
+    let mask_row_bytes = (width as usize).div_ceil(32).checked_mul(4)?;
+    let mask_bytes = mask_row_bytes.checked_mul(height as usize)?;
+    // SAFETY: Every handle is created and released on this GUI thread; DIB-section writes stay within their sections.
+    unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let color_info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut color_bits: *mut std::ffi::c_void = null_mut();
+        let color_bmp = CreateDIBSection(
+            dc,
+            &color_info,
+            DIB_RGB_COLORS,
+            &mut color_bits,
+            null_mut(),
+            0,
+        );
+        if color_bmp.is_null() || color_bits.is_null() {
+            if !color_bmp.is_null() {
+                DeleteObject(color_bmp);
+            }
+            ReleaseDC(null_mut(), dc);
+            return None;
+        }
+        let dst = std::slice::from_raw_parts_mut(color_bits as *mut u8, color_bytes);
+        for index in 0..pixels {
+            let src = index * 4;
+            dst[src] = rgba[src + 2];
+            dst[src + 1] = rgba[src + 1];
+            dst[src + 2] = rgba[src];
+            dst[src + 3] = rgba[src + 3];
+        }
+        let mask_info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: height as i32,
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut mask_bits: *mut std::ffi::c_void = null_mut();
+        let mask_bmp = CreateDIBSection(
+            dc,
+            &mask_info,
+            DIB_RGB_COLORS,
+            &mut mask_bits,
+            null_mut(),
+            0,
+        );
+        ReleaseDC(null_mut(), dc);
+        if mask_bmp.is_null() || mask_bits.is_null() {
+            if !mask_bmp.is_null() {
+                DeleteObject(mask_bmp);
+            }
+            DeleteObject(color_bmp);
+            return None;
+        }
+        std::slice::from_raw_parts_mut(mask_bits as *mut u8, mask_bytes).fill(0);
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(mask_bmp);
+        DeleteObject(color_bmp);
+        if icon.is_null() {
+            None
+        } else {
+            Some(icon)
         }
     }
 }
@@ -314,9 +526,19 @@ unsafe extern "system" fn window_proc(
             } else if message == TRAY_MESSAGE {
                 let event = (lparam as u32) & 0xffff;
                 match event {
-                    WM_LBUTTONUP | NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => {
+                    NIN_BALLOONUSERCLICK => {
+                        if let Some(thread) = callbacks.balloon_thread.take() {
+                            callbacks.ctx.memory_mut(|memory| {
+                                memory.request_focus(egui::Id::new((
+                                    "chat_composer_input",
+                                    thread.clone(),
+                                )))
+                            });
+                            super::request_open_thread(thread);
+                        }
                         Some(Action::Open)
                     }
+                    WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => Some(Action::Open),
                     WM_CONTEXTMENU => {
                         let ptr = callbacks as *const Callbacks;
                         Rc::increment_strong_count(ptr);

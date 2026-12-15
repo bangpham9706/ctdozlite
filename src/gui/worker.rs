@@ -696,6 +696,37 @@ pub enum WorkerCmd {
         key: zeroize::Zeroizing<String>,
         operation: std::sync::Arc<BackupOperation>,
     },
+    /// Pick the destination path for an own-format backup export.
+    PickOwnBackupDest {
+        operation: std::sync::Arc<BackupOperation>,
+    },
+    /// Export the active account store to an own password-protected
+    /// `.ctdozlite-backup` at `dest`. The password is memory-only.
+    ///
+    /// `GuiEvent` lives in `src/gui.rs`, outside this slice's files, and has no
+    /// export terminal variant yet, so completion reuses `BackupFileSelected`
+    /// (clears the operation) plus `ScriptToast` (shows the result text). The
+    /// integrator should add
+    /// `BackupExportFinished { operation, result: Result<OwnBackupExportReport, String> }`
+    /// plus its handler and replace that pair.
+    ExportOwnBackup {
+        dest: std::path::PathBuf,
+        password: zeroize::Zeroizing<String>,
+        operation: std::sync::Arc<BackupOperation>,
+    },
+    /// Pick an existing own-format backup file to restore.
+    PickOwnBackupSource {
+        operation: std::sync::Arc<BackupOperation>,
+    },
+    /// Restore an own password-protected `.ctdozlite-backup` at `path` into
+    /// the active account store. The password is memory-only and is never
+    /// logged; classified in-process only, exactly like
+    /// [`WorkerCmd::ExportOwnBackup`].
+    ImportOwnBackup {
+        path: std::path::PathBuf,
+        password: zeroize::Zeroizing<String>,
+        operation: std::sync::Arc<BackupOperation>,
+    },
     /// Read OS authorization without prompting.
     ReadNotificationAuthorization {
         request_id: u64,
@@ -4252,6 +4283,166 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 // Wipe must see the import's terminal event before publishing its own.
                                 let _ = tx.send(GuiEvent::BackupImportFinished { operation, result });
+                                BACKUP_RUNNING.store(false, Ordering::SeqCst);
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::PickOwnBackupDest { operation } => {
+                            backup_operation = Some(operation.clone());
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let path = if operation.is_cancelled() {
+                                    None
+                                } else {
+                                    pick_own_backup_dest()
+                                };
+                                let _ = tx.send(GuiEvent::BackupFileSelected { operation, path });
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::ExportOwnBackup { dest, password, operation } => {
+                            use std::sync::atomic::Ordering;
+                            if BACKUP_RUNNING.swap(true, Ordering::SeqCst) {
+                                let _ = gui_tx.send(GuiEvent::BackupFileSelected {
+                                    operation: operation.clone(),
+                                    path: None,
+                                });
+                                let _ = gui_tx.send(GuiEvent::ScriptToast {
+                                    thread_id: String::new(),
+                                    message: "Không thể xuất bản sao lưu: Đang có tác vụ sao lưu khác".into(),
+                                });
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                            backup_operation = Some(operation.clone());
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            let session_clone = session.clone();
+                            tokio::spawn(async move {
+                                let valid = session_clone.lock().await.login.as_ref()
+                                    .is_some_and(|login| login.uin == operation.account_id);
+                                let result = if !valid {
+                                    Err("Tài khoản đã thay đổi".into())
+                                } else {
+                                    let task = operation.clone();
+                                    let progress_tx = tx.clone();
+                                    let progress_ctx = ctx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if task.is_cancelled() {
+                                            return Err("Đã hủy xuất bản sao lưu".to_string());
+                                        }
+                                        let store = crate::store::MessageStore::open_for_backup_account(&task.account_id)
+                                            .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
+                                        let report = crate::backup::export_own_backup(
+                                            &store,
+                                            &task.account_id,
+                                            password.as_str(),
+                                            &dest,
+                                            &task.cancelled,
+                                            &|phase| {
+                                                let _ = progress_tx.send(GuiEvent::BackupProgress {
+                                                    operation: task.clone(),
+                                                    phase: phase.to_owned(),
+                                                });
+                                                progress_ctx.request_repaint();
+                                            },
+                                        ).map_err(|e| e.to_string())?;
+                                        Ok(report)
+                                    }).await.unwrap_or_else(|_| Err("Tác vụ xuất kết thúc ngoài dự kiến".into()))
+                                };
+                                let message = match result {
+                                    Ok(report) => format!(
+                                        "Đã xuất bản sao lưu: {} tin nhắn, {} hội thoại, {} tệp phương tiện ({}).",
+                                        report.messages,
+                                        report.threads,
+                                        report.media_files,
+                                        report.dest.display()
+                                    ),
+                                    Err(error) => format!("Không thể xuất bản sao lưu: {error}"),
+                                };
+                                let _ = tx.send(GuiEvent::BackupFileSelected {
+                                    operation: operation.clone(),
+                                    path: None,
+                                });
+                                let _ = tx.send(GuiEvent::ScriptToast {
+                                    thread_id: String::new(),
+                                    message,
+                                });
+                                BACKUP_RUNNING.store(false, Ordering::SeqCst);
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::PickOwnBackupSource { operation } => {
+                            backup_operation = Some(operation.clone());
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let path = if operation.is_cancelled() {
+                                    None
+                                } else {
+                                    super::attachments::pick_single_file()
+                                };
+                                let _ = tx.send(GuiEvent::BackupFileSelected { operation, path });
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::ImportOwnBackup { path, password, operation } => {
+                            use std::sync::atomic::Ordering;
+                            if BACKUP_RUNNING.swap(true, Ordering::SeqCst) {
+                                let _ = gui_tx.send(GuiEvent::OwnBackupImported {
+                                    operation,
+                                    result: Err("Đang có tác vụ sao lưu khác".into()),
+                                });
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                            backup_operation = Some(operation.clone());
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            let session_clone = session.clone();
+                            tokio::spawn(async move {
+                                let valid = session_clone.lock().await.login.as_ref()
+                                    .is_some_and(|login| login.uin == operation.account_id);
+                                let result = if !valid {
+                                    Err("Tài khoản đã thay đổi".into())
+                                } else {
+                                    let task = operation.clone();
+                                    let progress_tx = tx.clone();
+                                    let progress_ctx = ctx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if task.is_cancelled() {
+                                            return Err("Đã hủy khôi phục bản sao lưu".to_string());
+                                        }
+                                        let file = std::fs::File::open(&path).map_err(|_| "Không thể mở tệp sao lưu".to_string())?;
+                                        let input_len = file.metadata().map_err(|_| "Không thể mở tệp sao lưu".to_string())?.len();
+                                        let mut store = crate::store::MessageStore::open_for_backup_account(&task.account_id)
+                                            .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
+                                        let staging_dir = crate::storage_manager::storage_root();
+                                        let report = crate::backup::import_own_backup(
+                                            file,
+                                            input_len,
+                                            password.as_str(),
+                                            &mut store,
+                                            crate::backup::OwnBackupImportContext {
+                                                account_id: &task.account_id,
+                                                staging_dir: &staging_dir,
+                                                cancel: &task.cancelled,
+                                                progress: &|phase| {
+                                                    let _ = progress_tx.send(GuiEvent::BackupProgress {
+                                                        operation: task.clone(),
+                                                        phase: phase.to_owned(),
+                                                    });
+                                                    progress_ctx.request_repaint();
+                                                },
+                                            },
+                                        ).map_err(|e| e.to_string())?;
+                                        let mut threads = Vec::new();
+                                        let refreshed = store.hydrate_threads(&mut threads, crate::store::MessageStore::PRELOAD_MSGS).is_ok();
+                                        Ok((report, threads, refreshed))
+                                    }).await.unwrap_or_else(|_| Err("Tác vụ khôi phục kết thúc ngoài dự kiến".into()))
+                                };
+                                let _ = tx.send(GuiEvent::OwnBackupImported { operation, result });
                                 BACKUP_RUNNING.store(false, Ordering::SeqCst);
                                 ctx.request_repaint();
                             });
@@ -11435,6 +11626,104 @@ mod streaming_download_tests {
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Ensure a picked destination ends with [`crate::backup::OWN_BACKUP_EXTENSION`].
+fn normalize_own_backup_dest(path: std::path::PathBuf) -> std::path::PathBuf {
+    if path.extension().and_then(|ext| ext.to_str()) == Some(crate::backup::OWN_BACKUP_EXTENSION) {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(crate::backup::OWN_BACKUP_EXTENSION);
+    std::path::PathBuf::from(name)
+}
+
+/// Default own-backup filename suggested by the save dialog.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn own_backup_default_dest() -> std::path::PathBuf {
+    let name = format!(
+        "ctdozlite-backup.{}.{}",
+        crate::login::unix_now(),
+        crate::backup::OWN_BACKUP_EXTENSION
+    );
+    std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join(name)
+}
+
+/// Native save dialog for an own-backup destination. Blocking: call only
+/// from a worker thread. Returns `None` on cancel or when no helper exists.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn pick_own_backup_dest() -> Option<std::path::PathBuf> {
+    let suggested = own_backup_default_dest();
+    let suggested_text = suggested.display().to_string();
+    let attempts: Vec<(&str, Vec<String>)> = vec![
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_owned(),
+                "--save".to_owned(),
+                "--confirm-overwrite".to_owned(),
+                format!("--filename={suggested_text}"),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getsavefilename".to_owned(),
+                suggested_text.clone(),
+                format!("*.{}|Bản sao lưu ctdozlite", crate::backup::OWN_BACKUP_EXTENSION),
+            ],
+        ),
+    ];
+    for (prog, args) in &attempts {
+        match std::process::Command::new(prog).args(args).output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let picked = text.trim();
+                if picked.is_empty() {
+                    return None;
+                }
+                return Some(normalize_own_backup_dest(std::path::PathBuf::from(
+                    picked.lines().next().unwrap_or(picked),
+                )));
+            }
+            Ok(out) if out.status.code() == Some(1) => return None,
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
+/// Native save dialog for an own-backup destination (macOS). Blocking.
+#[cfg(target_os = "macos")]
+fn pick_own_backup_dest() -> Option<std::path::PathBuf> {
+    let script = format!(
+        "POSIX path of (choose file name default name \"ctdozlite-backup.{}\" prompt \"Chọn nơi lưu bản sao lưu\")",
+        crate::backup::OWN_BACKUP_EXTENSION
+    );
+    let out = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let picked = text.trim();
+    (!picked.is_empty()).then(|| normalize_own_backup_dest(std::path::PathBuf::from(picked)))
+}
+
+/// Destination picker for an own-backup export (Windows fallback). Blocking.
+///
+/// The shared single-file picker only returns existing files, so on Windows
+/// the user picks the target file to create/overwrite; the export then
+/// replaces it atomically. A native save dialog here is a follow-up.
+#[cfg(target_os = "windows")]
+fn pick_own_backup_dest() -> Option<std::path::PathBuf> {
+    super::attachments::pick_single_file().map(normalize_own_backup_dest)
 }
 
 fn load_backup_image(

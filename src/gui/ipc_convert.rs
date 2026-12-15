@@ -4,7 +4,7 @@
 //! are GUI types, so the mapping lives here in the GUI layer.
 
 use super::{GuiEvent, WorkerCmd};
-use crate::ipc::{SnapshotKind, WireCmd, WireEvent};
+use crate::ipc::{RedactedProxyUrl, SnapshotKind, WireCmd, WireEvent};
 use std::collections::HashSet;
 
 impl WireEvent {
@@ -261,6 +261,14 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
+            GuiEvent::ProxyUpdated(Ok(url)) => WireEvent::ProxyUpdated {
+                proxy_url: url.clone().map(RedactedProxyUrl),
+                error: None,
+            },
+            GuiEvent::ProxyUpdated(Err(error)) => WireEvent::ProxyUpdated {
+                proxy_url: None,
+                error: Some(error.clone()),
+            },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -268,6 +276,7 @@ impl WireEvent {
             | GuiEvent::BackupKeyRecovered { .. }
             | GuiEvent::BackupProgress { .. }
             | GuiEvent::BackupImportFinished { .. }
+            | GuiEvent::OwnBackupImported { .. }
             | GuiEvent::QrReady { .. }
             | GuiEvent::QrScanned { .. }
             | GuiEvent::QrFailed(_)
@@ -321,7 +330,6 @@ impl WireEvent {
             | GuiEvent::PollDetailLoaded { .. }
             | GuiEvent::PollVoted { .. }
             | GuiEvent::BoardPinsUpdated { .. }
-            | GuiEvent::ProxyUpdated(_)
             | GuiEvent::FileDownloaded(_)
             | GuiEvent::MediaSaved { .. }
             | GuiEvent::PrintImageReady { .. }
@@ -719,6 +727,10 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::ProxyUpdated { proxy_url, error } => match error {
+                Some(error) => GuiEvent::ProxyUpdated(Err(error)),
+                None => GuiEvent::ProxyUpdated(Ok(proxy_url.map(|url| url.0))),
+            },
         }
     }
 }
@@ -797,11 +809,18 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::SetProxy { proxy_url } => WireCmd::SetProxy {
+            proxy_url: proxy_url.clone(),
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
         | WorkerCmd::RecoverDesktopBackupKey { .. }
         | WorkerCmd::ImportDesktopBackup { .. }
+        | WorkerCmd::PickOwnBackupDest { .. }
+        | WorkerCmd::ExportOwnBackup { .. }
+        | WorkerCmd::PickOwnBackupSource { .. }
+        | WorkerCmd::ImportOwnBackup { .. }
         | WorkerCmd::ReadNotificationAuthorization { .. }
         | WorkerCmd::RequestNotificationAuthorization { .. }
         | WorkerCmd::RequestQr
@@ -863,7 +882,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::SyncPhoneMessages { .. }
         | WorkerCmd::ConfirmSyncMsg { .. }
         | WorkerCmd::ResendPhoneSyncRequest { .. }
-        | WorkerCmd::SetProxy { .. }
         | WorkerCmd::DownloadFile { .. }
         | WorkerCmd::SaveMedia { .. }
         | WorkerCmd::LoadPrintPreview { .. }
@@ -876,8 +894,11 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
 }
 
 /// Translate a wire command back into a worker command for the daemon.
-pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
-    match cmd {
+///
+/// Returns `None` for [`WireCmd::SyncDaemonPrefs`]: there is no worker command
+/// for it, so the bridge consumes that frame itself.
+pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
+    Some(match cmd {
         WireCmd::RefreshThreads { manual: true } => WorkerCmd::RefreshThreadsManual,
         WireCmd::RefreshThreads { manual: false } => WorkerCmd::RefreshThreads,
         WireCmd::LoadLocalHistory { request } => WorkerCmd::LoadLocalHistory(request),
@@ -947,5 +968,7 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             is_on_mic,
             is_on_cam,
         },
-    }
+        WireCmd::SetProxy { proxy_url } => WorkerCmd::SetProxy { proxy_url },
+        WireCmd::SyncDaemonPrefs { .. } => return None,
+    })
 }
