@@ -455,7 +455,7 @@ pub enum WireEvent {
         thumb: Option<(Vec<u8>, u32, u32)>,
         total_pages: usize,
         failed_pages: Vec<u32>,
-        pages: Vec<(usize, Vec<u8>, u32, u32, Vec<u8>)>,
+        pages: Vec<WireDocPreviewPage>,
     },
     DocPreviewFailed {
         msg_id: String,
@@ -467,6 +467,10 @@ pub enum WireEvent {
         height: u32,
     },
 }
+
+/// One decoded document page on the wire: index, raw RGBA bytes, width,
+/// height, and the page PNG bytes.
+pub type WireDocPreviewPage = (usize, Vec<u8>, u32, u32, Vec<u8>);
 
 /// Wire form of [`crate::gui::DownloadOutcome`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
