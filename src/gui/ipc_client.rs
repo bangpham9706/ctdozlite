@@ -151,6 +151,7 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
         cmd,
         WorkerCmd::PollMessages { .. }
             | WorkerCmd::PersistThreads { .. }
+            | WorkerCmd::SaveDraft { .. }
             | WorkerCmd::SendTyping { .. }
             | WorkerCmd::FetchStickerImage { .. }
             | WorkerCmd::FetchMapPreview { .. }

@@ -150,6 +150,12 @@ pub enum WireCmd {
         last_msg_id: String,
         is_group: bool,
     },
+    SaveDraft {
+        uin: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+    },
     Logout,
     StartCall {
         partner_id: String,
@@ -199,6 +205,10 @@ impl std::fmt::Debug for WireCmd {
                 .field("user_initiated", user_initiated)
                 .finish(),
             WireCmd::SendMessage { .. } => write!(f, "SendMessage{{..}}"),
+            WireCmd::SaveDraft { thread_id, .. } => f
+                .debug_struct("SaveDraft")
+                .field("thread_id", thread_id)
+                .finish(),
             WireCmd::SendSeen {
                 thread_id,
                 last_msg_id,
@@ -686,6 +696,7 @@ impl WireEvent {
             | GuiEvent::GroupStatsReady { .. }
             | GuiEvent::ReminderDue(_)
             | GuiEvent::ReminderListUpdated
+            | GuiEvent::DraftRestored { .. }
             | GuiEvent::ScriptToast { .. }
             | GuiEvent::GroupLeft { .. }
             | GuiEvent::ScriptLogsUpdated { .. }
@@ -981,6 +992,17 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             last_msg_id: last_msg_id.clone(),
             is_group: *is_group,
         },
+        WorkerCmd::SaveDraft {
+            uin,
+            thread_id,
+            text,
+            reply_ref,
+        } => WireCmd::SaveDraft {
+            uin: uin.clone(),
+            thread_id: thread_id.clone(),
+            text: text.clone(),
+            reply_ref: reply_ref.clone(),
+        },
         WorkerCmd::Logout => WireCmd::Logout,
         WorkerCmd::StartCall {
             partner_id,
@@ -1125,6 +1147,17 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             thread_id,
             is_group,
             last_msg_id,
+        },
+        WireCmd::SaveDraft {
+            uin,
+            thread_id,
+            text,
+            reply_ref,
+        } => WorkerCmd::SaveDraft {
+            uin,
+            thread_id,
+            text,
+            reply_ref,
         },
         WireCmd::Logout => WorkerCmd::Logout,
         WireCmd::StartCall {
@@ -1757,6 +1790,22 @@ mod tests {
         assert!(
             worker_cmd_to_wire(&WorkerCmd::RequestQr).is_none(),
             "non-allowlisted commands do not cross the wire"
+        );
+
+        let draft_cmd = WorkerCmd::SaveDraft {
+            uin: "123".to_string(),
+            thread_id: "t1".to_string(),
+            text: "nháp".to_string(),
+            reply_ref: "m9".to_string(),
+        };
+        let draft_wire = worker_cmd_to_wire(&draft_cmd).expect("SaveDraft is allowlisted");
+        assert!(
+            matches!(
+                wire_cmd_to_worker(draft_wire),
+                WorkerCmd::SaveDraft { ref uin, ref thread_id, ref text, ref reply_ref }
+                    if uin == "123" && thread_id == "t1" && text == "nháp" && reply_ref == "m9"
+            ),
+            "SaveDraft survives the worker/wire roundtrip"
         );
 
         // Refresh manual flag survives the roundtrip both ways.

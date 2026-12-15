@@ -1327,6 +1327,13 @@ pub enum GuiEvent {
     /// Danh sách reminder thay đổi (thêm/xoá) → refresh modal (WaveA1).
 
     ReminderListUpdated,
+    /// Background draft read finished for one thread (restore on thread open).
+    DraftRestored {
+        account: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+    },
     /// Script per-thread chạy xong → toast output (worker tick / on_message / chạy thử).
     ScriptToast { thread_id: String, message: String },
     /// Kết quả rời nhóm gửi từ worker thread
@@ -2708,6 +2715,45 @@ pub(super) struct GroupSenderMaps {
     names: std::sync::Arc<HashMap<String, String>>,
 }
 
+/// Debounce window for composer draft autosave: one store write per pause,
+/// never one per keystroke.
+const DRAFT_AUTOSAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Debounce state for the composer draft autosave.
+#[derive(Default)]
+struct DraftAutosaveState {
+    /// Account the watched composer belongs to.
+    account: String,
+    /// Thread the watched composer belongs to.
+    thread_id: String,
+    /// Text last observed in the composer (change detector).
+    observed_text: String,
+    /// Reply reference last observed in the composer.
+    observed_reply: String,
+    /// Text last handed to the worker.
+    saved_text: String,
+    /// Reply reference last handed to the worker.
+    saved_reply: String,
+    /// When the running debounce window expires; `None` while idle.
+    deadline: Option<std::time::Instant>,
+}
+
+impl DraftAutosaveState {
+    /// Start watching a thread's composer with its current content already
+    /// considered saved, so a thread switch never writes the loaded draft back.
+    fn watching(account: String, thread_id: String, text: String, reply: String) -> Self {
+        Self {
+            account,
+            thread_id,
+            observed_text: text.clone(),
+            observed_reply: reply.clone(),
+            saved_text: text,
+            saved_reply: reply,
+            deadline: None,
+        }
+    }
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -3006,6 +3052,10 @@ pub struct ZaloGuiApp {
     draft_reply_map: HashMap<String, String>,
     /// Thread đang có nháp (cache từ `list_draft_threads`, để vẽ badge "nháp") (WaveA1).
     draft_threads: HashSet<String>,
+    /// Debounce state for the composer draft autosave.
+    draft_autosave: DraftAutosaveState,
+    /// Thread whose background draft read is in flight.
+    draft_restore_inflight: Option<String>,
     /// Modal quản lý reminder + cache list (WaveA1).
     reminder_modal_open: bool,
     reminder_items: Vec<crate::store::ReminderItem>,
@@ -3608,6 +3658,8 @@ impl ZaloGuiApp {
             draft_map: HashMap::new(),
             draft_reply_map: HashMap::new(),
             draft_threads: HashSet::new(),
+            draft_autosave: DraftAutosaveState::default(),
+            draft_restore_inflight: None,
             reminder_modal_open: false,
             reminder_items: Vec::new(),
             reminder_due_pending: Vec::new(),
@@ -4525,30 +4577,174 @@ impl ZaloGuiApp {
             .as_ref()
             .map(|m| m.id.clone())
             .unwrap_or_default();
+        self.save_draft_async(old_tid, text, reply_ref);
+    }
+
+    /// Cache one thread's draft in RAM and persist it through the worker, so
+    /// SQLite is only ever written off the UI thread.
+    fn save_draft_async(&mut self, thread_id: String, text: String, reply_ref: String) {
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
-            self.draft_map.remove(&old_tid);
-            self.draft_reply_map.remove(&old_tid);
-            self.draft_threads.remove(&old_tid);
+            self.draft_map.remove(&thread_id);
+            self.draft_reply_map.remove(&thread_id);
+            self.draft_threads.remove(&thread_id);
         } else {
-            if !text.trim().is_empty() {
-                self.draft_map.insert(old_tid.clone(), text.clone());
+            if text.trim().is_empty() {
+                self.draft_map.remove(&thread_id);
             } else {
-                self.draft_map.remove(&old_tid);
+                self.draft_map.insert(thread_id.clone(), text.clone());
             }
-            if !reply_ref.trim().is_empty() {
-                self.draft_reply_map.insert(old_tid.clone(), reply_ref.clone());
+            if reply_ref.trim().is_empty() {
+                self.draft_reply_map.remove(&thread_id);
             } else {
-                self.draft_reply_map.remove(&old_tid);
+                self.draft_reply_map
+                    .insert(thread_id.clone(), reply_ref.clone());
             }
-            self.draft_threads.insert(old_tid.clone());
+            self.draft_threads.insert(thread_id.clone());
+        }
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::SaveDraft {
+                uin: self.user_uin.clone(),
+                thread_id,
+                text,
+                reply_ref,
+            });
+        }
+    }
+
+    /// Debounced composer draft autosave: after 800ms without edits, hand the
+    /// current text to the worker exactly once. Also starts the background
+    /// restore read when a thread opens without a cached draft.
+    fn tick_draft_autosave(&mut self, ctx: &egui::Context) {
+        if !self.is_logged_in || self.user_uin.is_empty() {
+            return;
+        }
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+        else {
+            return;
+        };
+        let text = self.input_message.clone();
+        let reply_ref = self
+            .replying_to
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        if self.draft_autosave.account != self.user_uin
+            || self.draft_autosave.thread_id != thread_id
+        {
+            self.draft_restore_inflight = None;
+            self.draft_autosave = DraftAutosaveState::watching(
+                self.user_uin.clone(),
+                thread_id.clone(),
+                text,
+                reply_ref,
+            );
+            if !self.draft_map.contains_key(&thread_id)
+                && !self.draft_reply_map.contains_key(&thread_id)
+            {
+                self.spawn_draft_restore(ctx, &thread_id);
+            }
+            return;
+        }
+        if text != self.draft_autosave.observed_text
+            || reply_ref != self.draft_autosave.observed_reply
+        {
+            self.draft_autosave.observed_text = text.clone();
+            self.draft_autosave.observed_reply = reply_ref.clone();
+            self.draft_autosave.deadline =
+                Some(std::time::Instant::now() + DRAFT_AUTOSAVE_DEBOUNCE);
+        }
+        let Some(deadline) = self.draft_autosave.deadline else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now < deadline {
+            ctx.request_repaint_after(deadline - now);
+            return;
+        }
+        self.draft_autosave.deadline = None;
+        if text == self.draft_autosave.saved_text
+            && reply_ref == self.draft_autosave.saved_reply
+        {
+            return;
+        }
+        if text.trim().is_empty()
+            && reply_ref.trim().is_empty()
+            && !self.draft_map.contains_key(&thread_id)
+            && !self.draft_reply_map.contains_key(&thread_id)
+        {
+            self.draft_autosave.saved_text = text;
+            self.draft_autosave.saved_reply = reply_ref;
+            return;
+        }
+        self.draft_autosave.saved_text = text.clone();
+        self.draft_autosave.saved_reply = reply_ref.clone();
+        self.save_draft_async(thread_id, text, reply_ref);
+    }
+
+    /// Read one thread's draft from SQLite on a background thread and feed it
+    /// back as [`GuiEvent::DraftRestored`] (the UI thread never opens the DB).
+    fn spawn_draft_restore(&mut self, ctx: &egui::Context, thread_id: &str) {
+        if self.draft_restore_inflight.as_deref() == Some(thread_id) {
+            return;
         }
         let db = crate::store::db_path_for_account(&self.user_uin);
-        let now = crate::login::unix_now() as i64;
-        std::thread::spawn(move || {
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
-            }
-        });
+        if !std::path::Path::new(&db).exists() {
+            return;
+        }
+        let account = self.user_uin.clone();
+        let tid = thread_id.to_string();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.draft_restore_inflight = Some(tid.clone());
+        let spawned = std::thread::Builder::new()
+            .name("draft-restore".into())
+            .spawn(move || {
+                if let Ok(store) = crate::store::MessageStore::open(&db) {
+                    if let Some(draft) = store.get_draft(&tid) {
+                        let _ = tx.send(GuiEvent::DraftRestored {
+                            account,
+                            thread_id: tid,
+                            text: draft.text,
+                            reply_ref: draft.reply_ref,
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.draft_restore_inflight = None;
+        }
+    }
+
+    /// Hand the composer's unsaved text to the worker before the app goes
+    /// away. The store write stays worker-side; the exit path has no join
+    /// point, so delivery is best effort (the close path flushes first).
+    fn flush_pending_draft(&mut self) {
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+        else {
+            return;
+        };
+        let text = self.input_message.clone();
+        let reply_ref = self
+            .replying_to
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        if text == self.draft_autosave.saved_text
+            && reply_ref == self.draft_autosave.saved_reply
+        {
+            return;
+        }
+        self.draft_autosave.deadline = None;
+        self.draft_autosave.saved_text = text.clone();
+        self.draft_autosave.saved_reply = reply_ref.clone();
+        self.save_draft_async(thread_id, text, reply_ref);
     }
 
     /// Nạp nháp của thread mới vào composer + reply banner (WaveA1).
@@ -7862,6 +8058,49 @@ impl ZaloGuiApp {
                 GuiEvent::ReminderListUpdated => {
                     self.refresh_draft_reminder_cache();
                 }
+                GuiEvent::DraftRestored {
+                    account,
+                    thread_id,
+                    text,
+                    reply_ref,
+                } => {
+                    if account != self.user_uin {
+                        continue;
+                    }
+                    if self.draft_restore_inflight.as_deref() == Some(thread_id.as_str()) {
+                        self.draft_restore_inflight = None;
+                    }
+                    if !text.trim().is_empty() {
+                        self.draft_map.insert(thread_id.clone(), text.clone());
+                    }
+                    if !reply_ref.trim().is_empty() {
+                        self.draft_reply_map
+                            .insert(thread_id.clone(), reply_ref.clone());
+                    }
+                    if !text.trim().is_empty() || !reply_ref.trim().is_empty() {
+                        self.draft_threads.insert(thread_id.clone());
+                    }
+                    let is_current = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .is_some_and(|t| t.id == thread_id);
+                    if !is_current || !self.input_message.is_empty() {
+                        continue;
+                    }
+                    self.input_message = text.clone();
+                    if !reply_ref.is_empty() {
+                        self.replying_to = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .and_then(|t| {
+                                t.messages.iter().find(|m| m.id == reply_ref).cloned()
+                            });
+                    }
+                    self.draft_autosave.observed_text = text.clone();
+                    self.draft_autosave.observed_reply = reply_ref.clone();
+                    self.draft_autosave.saved_text = text;
+                    self.draft_autosave.saved_reply = reply_ref;
+                }
                 GuiEvent::SyncFinished {
                     added,
                     errors,
@@ -8738,6 +8977,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_pending_draft();
         crate::os_theme::shutdown();
         // Stop the notifier too: it owns a D-Bus connection and a thread.
         crate::os_notify::shutdown();
@@ -8796,6 +9036,7 @@ impl ZaloGuiApp {
             }
             let close_requested = ctx.input(|i| i.viewport().close_requested());
             if close_requested && !self.allow_quit && self.hides_to_tray() {
+                self.flush_pending_draft();
                 self.try_trigger_lock(ctx);
                 // Hand the background work to the daemon and end this process. If it cannot start,
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -8810,6 +9051,7 @@ impl ZaloGuiApp {
                 }
             } else if quit_now || close_requested {
                 self.allow_quit = true;
+                self.flush_pending_draft();
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::EndCall);
                 }
@@ -8882,6 +9124,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        self.tick_draft_autosave(ctx);
         self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
         // Hidden: keep uploads queued (textures would be evicted by `trim_for_background`).

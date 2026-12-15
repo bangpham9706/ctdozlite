@@ -834,6 +834,17 @@ pub enum WorkerCmd {
         epoch: u64,
         threads: Vec<Thread>,
     },
+    /// Persist one composer draft row (text + reply reference) off the UI
+    /// thread. A FIFO writer keeps writes ordered so an older draft can never
+    /// overwrite a newer one; the row is deleted when both fields are blank.
+    /// `uin` is the account the draft belongs to (captured when it was typed),
+    /// so a later account switch neither loses nor misplaces it.
+    SaveDraft {
+        uin: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+    },
     CheckForUpdates {
         silent: bool,
     },
@@ -3413,6 +3424,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                         }
                     });
+                let (draft_tx, draft_rx) = std::sync::mpsc::channel::<(
+                    String,
+                    String,
+                    String,
+                    String,
+                )>();
+                let _ = std::thread::Builder::new()
+                    .name("draft-writer".into())
+                    .spawn(move || {
+                        while let Ok((uin, thread_id, text, reply_ref)) = draft_rx.recv() {
+                            if !crate::account_manager::is_safe_uin(&uin) {
+                                continue;
+                            }
+                            let db = crate::store::db_path_for_account(&uin);
+                            if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                if let Err(err) = store.set_draft(
+                                    &thread_id,
+                                    &text,
+                                    &reply_ref,
+                                    crate::login::unix_now() as i64,
+                                ) {
+                                    crate::logger::log_error(
+                                        "gui::worker::SaveDraft",
+                                        &err.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    });
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         WorkerCmd::PickDesktopBackup { operation } => {
@@ -3527,6 +3567,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let _ = persist_tx.send((uin, epoch, threads_snapshot));
+                        }
+                        WorkerCmd::SaveDraft {
+                            uin,
+                            thread_id,
+                            text,
+                            reply_ref,
+                        } => {
+                            if crate::account_manager::is_safe_uin(&uin) {
+                                let _ = draft_tx.send((uin, thread_id, text, reply_ref));
+                            }
                         }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
