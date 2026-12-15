@@ -10234,40 +10234,49 @@ impl ZaloGuiApp {
         let is_code = crate::doc_preview::is_code_ext(&ext);
         let is_archive = crate::doc_preview::is_archive_ext(&ext)
             && text.starts_with("=== [Archive:");
-        let needs_decode = self.doc_preview_blobs.contains_key(&msg_id)
-            && self
-                .doc_viewer_textures
-                .as_ref()
-                .is_none_or(|(id, _)| id != &msg_id);
-        if needs_decode {
-            if let Some(blobs) = self.doc_preview_blobs.get(&msg_id) {
-                let handles: Vec<TextureHandle> = blobs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, png)| {
-                        let rgba = image::load_from_memory(png).ok()?.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            size,
-                            rgba.as_flat_samples().as_slice(),
-                        );
-                        Some(ctx.load_texture(
-                            format!("docview_{msg_id}_{i}"),
-                            img,
-                            TextureOptions::LINEAR,
-                        ))
-                    })
-                    .collect();
-                self.doc_viewer_textures = Some((msg_id.clone(), handles));
-            }
+        let page_id = egui::Id::new("doc_viewer_page").with(&msg_id);
+        let mut page_index = ctx.data(|d| d.get_temp::<usize>(page_id)).unwrap_or(0);
+        let total_pages = self
+            .doc_preview_blobs
+            .get(&msg_id)
+            .map(|e| e.total)
+            .unwrap_or(0);
+        if total_pages > 0 {
+            page_index = page_index.min(total_pages - 1);
         }
-        let visual_pages: Vec<TextureHandle> = self
+        let current_png: Option<std::sync::Arc<Vec<u8>>> = self
+            .doc_preview_blobs
+            .get(&msg_id)
+            .and_then(|e| e.pages.get(page_index))
+            .and_then(|p| p.as_ref())
+            .map(|p| p.png.clone());
+        let stale = self
             .doc_viewer_textures
             .as_ref()
-            .filter(|(id, _)| id == &msg_id)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        let has_visual = !visual_pages.is_empty();
+            .is_none_or(|(id, idx, _)| id != &msg_id || *idx != page_index);
+        if stale {
+            let new_texture = self
+                .doc_preview_blobs
+                .get(&msg_id)
+                .and_then(|e| e.pages.get(page_index))
+                .and_then(|p| p.as_ref())
+                .map(|page| {
+                    ctx.load_texture(
+                        format!("docview_{msg_id}_{page_index}"),
+                        page.image.clone(),
+                        TextureOptions::LINEAR,
+                    )
+                });
+            if let Some(texture) = new_texture {
+                self.doc_viewer_textures = Some((msg_id.clone(), page_index, texture));
+            }
+        }
+        let current_texture: Option<TextureHandle> = self
+            .doc_viewer_textures
+            .as_ref()
+            .filter(|(id, idx, _)| id == &msg_id && *idx == page_index)
+            .map(|(_, _, texture)| texture.clone());
+        let has_visual = total_pages > 0;
         let search_id = egui::Id::new("doc_viewer_search").with(&msg_id);
         let sheet_id = egui::Id::new("doc_viewer_sheet").with(&msg_id);
         let mode_id = egui::Id::new("doc_viewer_text_mode").with(&msg_id);
@@ -10296,6 +10305,8 @@ impl ZaloGuiApp {
 
         let mut open = true;
         let mut close = false;
+        let mut print_page = false;
+        let mut download_doc = false;
         let title = format!("📄 {}", truncate_chars(&file_name, 52));
         egui::Window::new(title)
             .open(&mut open)
@@ -10316,7 +10327,7 @@ impl ZaloGuiApp {
                     if has_visual {
                         if settings_pill_btn(
                             ui,
-                            &format!("Xem trực quan ({} trang)", visual_pages.len()),
+                            &format!("Xem trực quan ({total_pages} trang)"),
                             !text_mode,
                             pal,
                         )
@@ -10344,6 +10355,20 @@ impl ZaloGuiApp {
                             }
                             if settings_btn_secondary(ui, "Vừa", pal).clicked() {
                                 zoom = 1.0;
+                            }
+                            ui.add_space(8.0);
+                            if settings_btn_secondary(ui, "◀", pal).clicked() {
+                                page_index = page_index.saturating_sub(1);
+                            }
+                            ui.label(
+                                RichText::new(format!("{}/{}", page_index + 1, total_pages))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            );
+                            if settings_btn_secondary(ui, "▶", pal).clicked()
+                                && page_index + 1 < total_pages
+                            {
+                                page_index += 1;
                             }
                         }
                     } else {
@@ -10422,7 +10447,7 @@ impl ZaloGuiApp {
                         .show(ui, |ui| {
                             let base_w = (ui.available_width() - 24.0).max(240.0);
                             ui.vertical_centered(|ui| {
-                                for (p_idx, tex) in visual_pages.iter().enumerate() {
+                                if let Some(tex) = &current_texture {
                                     let [tw, th] = tex.size();
                                     let aspect = (th.max(1) as f32) / (tw.max(1) as f32);
                                     let draw_w = (base_w * zoom).max(200.0);
@@ -10438,18 +10463,23 @@ impl ZaloGuiApp {
                                                     .rounding(Rounding::same(8.0)),
                                             );
                                         });
-                                    ui.add_space(4.0);
+                                } else {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Trang {} / {}",
-                                            p_idx + 1,
-                                            visual_pages.len()
-                                        ))
-                                        .size(11.5)
-                                        .color(pal.text_muted),
+                                        RichText::new("Đang chuẩn bị trang…")
+                                            .size(12.5)
+                                            .color(pal.text_muted),
                                     );
-                                    ui.add_space(12.0);
                                 }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Trang {} / {}",
+                                        page_index + 1,
+                                        total_pages
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                                );
                             });
                         });
                 } else if let Some(s) = &sheets {
@@ -10733,21 +10763,97 @@ impl ZaloGuiApp {
                         {
                             close = true;
                         }
+                        if ui
+                            .add_enabled(
+                                current_png.is_some(),
+                                egui::Button::new(
+                                    RichText::new("🖨 In trang")
+                                        .size(12.5)
+                                        .color(pal.text_secondary),
+                                )
+                                .min_size(Vec2::new(104.0, 30.0)),
+                            )
+                            .on_hover_text("In trang đang xem qua máy in hệ thống")
+                            .clicked()
+                        {
+                            print_page = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("⬇ Lưu tài liệu")
+                                        .size(12.5)
+                                        .color(pal.text_secondary),
+                                )
+                                .min_size(Vec2::new(124.0, 30.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Lưu tập tin gốc về máy tính")
+                            .clicked()
+                        {
+                            download_doc = true;
+                        }
                     });
                 });
             });
+
+        if print_page {
+            if let Some(png) = current_png.clone() {
+                self.print_doc_page(png, file_name.clone());
+            }
+        }
+        if download_doc {
+            match self.doc_source_url(&msg_id) {
+                Some(url) => self.save_media(url, file_name.clone()),
+                None => self.show_toast("Không tìm thấy đường dẫn tải tài liệu.".to_string()),
+            }
+        }
 
         ctx.data_mut(|d| {
             d.insert_temp(search_id, query);
             d.insert_temp(sheet_id, active_sheet);
             d.insert_temp(mode_id, text_mode);
             d.insert_temp(zoom_id, zoom);
+            d.insert_temp(page_id, page_index);
         });
         if !open || close {
             self.doc_viewer = None;
             self.doc_viewer_textures = None;
             crate::mem_compact::trim_process_memory(false);
         }
+    }
+
+    /// Send one decoded document page through the existing image print pipeline.
+    fn print_doc_page(&mut self, png: std::sync::Arc<Vec<u8>>, doc_name: String) {
+        self.next_print_request_id = self.next_print_request_id.wrapping_add(1).max(1);
+        let request_id = self.next_print_request_id;
+        let mut options = self.settings.print_options.clone();
+        options.copies = options.clamped_copies();
+        options.scale_percent = options.clamped_scale_percent();
+        let dispatched = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::ExecuteImagePrint {
+                request_id,
+                image_bytes: png,
+                doc_name,
+                options,
+            })
+            .is_ok()
+        });
+        if dispatched {
+            self.show_toast("Đang gửi lệnh in trang tài liệu…".to_string());
+        } else {
+            self.show_toast("Không thể gửi lệnh in.".to_string());
+        }
+    }
+
+    /// Attachment URL of the document behind `msg_id`, for the viewer's save action.
+    fn doc_source_url(&self, msg_id: &str) -> Option<String> {
+        self.threads
+            .iter()
+            .flat_map(|t| t.messages.iter())
+            .find(|m| m.id == msg_id)
+            .and_then(crate::gui::messages::attachment_download_target)
+            .map(str::to_string)
     }
 
     fn excel_col_label(mut idx: usize) -> String {
