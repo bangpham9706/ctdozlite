@@ -3591,7 +3591,7 @@ impl ZaloGuiApp {
                                     );
                                     ui.add_space(10.0);
 
-                                    // Name + Edit Alias Pencil button centered optically by measured text width
+                                    // Alias rename is local-only: it updates the in-memory thread and persists to the local store; no evidenced Zalo rename API exists, so the UI must never imply server sync. Pencil centered optically by measured text width.
                                     let rename_open_id = Id::new(("drw_rename_open", d_id.as_str()));
                                     let rename_buf_id = Id::new(("drw_rename_buf", d_id.as_str()));
                                     let mut is_renaming: bool =
@@ -3652,7 +3652,7 @@ impl ZaloGuiApp {
                                         );
                                         if edit_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text("Đổi tên gợi nhớ")
+                                            .on_hover_text("Đổi tên gợi nhớ (chỉ lưu trên máy)")
                                             .clicked()
                                         {
                                             is_renaming = !is_renaming;
@@ -3701,7 +3701,7 @@ impl ZaloGuiApp {
                                                     }
                                                     self.persist_threads_async();
                                                     self.show_toast(format!(
-                                                        "Đã cập nhật tên hội thoại: {trimmed}"
+                                                        "Đã đổi tên gợi nhớ trên máy: {trimmed} (không đồng bộ lên Zalo)"
                                                     ));
                                                 }
                                                 ui.ctx().data_mut(|d| d.insert_temp(rename_open_id, false));
