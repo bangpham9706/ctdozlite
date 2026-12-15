@@ -2448,6 +2448,52 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
     Ok(threads)
 }
 
+/// Fetch the roster membership ids through the existing roster calls.
+///
+/// `get_friends` already merges the joined-group list into its result, so one
+/// call yields both legs: non-group threads classified as friends and
+/// `is_group` threads as joined groups. Returns `(friends, groups)`.
+pub async fn fetch_roster_ids(
+    s: &Session,
+) -> Result<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
+    let threads = get_friends(s).await?;
+    let mut friends = std::collections::HashSet::new();
+    let mut groups = std::collections::HashSet::new();
+    for t in &threads {
+        if t.id.is_empty() {
+            continue;
+        }
+        if t.is_group {
+            groups.insert(t.id.clone());
+        } else if t.presentation.is_friend == Some(true) {
+            friends.insert(t.id.clone());
+        }
+    }
+    Ok((friends, groups))
+}
+
+/// Membership delta between a cached roster id set and a fetched one: `(added, removed)`.
+///
+/// Only membership ids are compared, never names or avatars - profile freshness
+/// belongs to the profile loop. An empty fetch is indistinguishable from a failed
+/// or partial fetch, so it proposes no removals and can never wipe the cached roster.
+pub fn roster_membership_delta(
+    cached: &std::collections::HashSet<String>,
+    fetched: &std::collections::HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    if fetched.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut added: Vec<String> = fetched.difference(cached).cloned().collect();
+    let mut removed: Vec<String> = cached.difference(fetched).cloned().collect();
+    added.sort();
+    removed.sort();
+    (added, removed)
+}
+
 /// Detect Official Account / System account status from Zalo wire profile (`type >= 1` or object `oaInfo`).
 pub fn profile_is_oa(v: &Value) -> Option<bool> {
     if let Some(ty) = v.get("type").and_then(|val| match val {

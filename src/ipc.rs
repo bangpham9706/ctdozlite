@@ -297,6 +297,17 @@ pub enum WireEvent {
         epoch: u64,
         ids: Vec<String>,
     },
+    /// Diff-only roster refresh from the daemon: membership ids that changed,
+    /// never a profile dump. Pending friend-request deltas are capture-gated (no
+    /// friend-request list shape exists yet), so they are not carried.
+    RosterUpdated {
+        account: String,
+        epoch: u64,
+        added_friends: Vec<String>,
+        removed_friends: Vec<String>,
+        added_groups: Vec<String>,
+        removed_groups: Vec<String>,
+    },
     MuteSnapshotSynced {
         account: String,
         epoch: u64,
@@ -468,6 +479,21 @@ impl WireEvent {
                 account: account.clone(),
                 epoch: *epoch,
                 ids: ids.iter().cloned().collect(),
+            },
+            GuiEvent::RosterUpdated {
+                account,
+                epoch,
+                added_friends,
+                removed_friends,
+                added_groups,
+                removed_groups,
+            } => WireEvent::RosterUpdated {
+                account: account.clone(),
+                epoch: *epoch,
+                added_friends: added_friends.clone(),
+                removed_friends: removed_friends.clone(),
+                added_groups: added_groups.clone(),
+                removed_groups: removed_groups.clone(),
             },
             GuiEvent::MuteSnapshotSynced {
                 account,
@@ -766,6 +792,21 @@ impl WireEvent {
                 epoch,
                 ids: ids.into_iter().collect::<HashSet<String>>(),
             },
+            WireEvent::RosterUpdated {
+                account,
+                epoch,
+                added_friends,
+                removed_friends,
+                added_groups,
+                removed_groups,
+            } => GuiEvent::RosterUpdated {
+                account,
+                epoch,
+                added_friends,
+                removed_friends,
+                added_groups,
+                removed_groups,
+            },
             WireEvent::MuteSnapshotSynced {
                 account,
                 epoch,
@@ -909,6 +950,7 @@ impl WireEvent {
         match self {
             WireEvent::Threads { account, epoch, .. } => Some((account.clone(), *epoch)),
             WireEvent::FriendsLoaded { account, epoch, .. } => Some((account.clone(), *epoch)),
+            WireEvent::RosterUpdated { account, epoch, .. } => Some((account.clone(), *epoch)),
             WireEvent::MuteSnapshotSynced { account, epoch, .. } => Some((account.clone(), *epoch)),
             WireEvent::HistoryThreadsLoaded {
                 account_uin, epoch, ..
@@ -1742,6 +1784,42 @@ mod tests {
             WireEvent::from_gui_event(&GuiEvent::QrFailed("boom".to_string())).is_none(),
             "non-M1 events stay in-process"
         );
+
+        let roster = GuiEvent::RosterUpdated {
+            account: "123".to_string(),
+            epoch: 4,
+            added_friends: vec!["f1".to_string()],
+            removed_friends: vec!["f0".to_string()],
+            added_groups: vec!["g1".to_string()],
+            removed_groups: vec![],
+        };
+        let wire = WireEvent::from_gui_event(&roster).expect("RosterUpdated maps to wire");
+        assert_eq!(
+            wire.account_epoch(),
+            Some(("123".to_string(), 4)),
+            "roster event reports its account and epoch"
+        );
+        let json = serde_json::to_value(&wire).expect("roster wire serializes");
+        assert_eq!(json["type"], serde_json::json!("roster_updated"));
+        assert!(
+            json["c"].get("added_friends").is_some() && json["c"].get("removed_groups").is_some(),
+            "roster payload carries only the membership delta fields"
+        );
+        match wire.into_gui_event() {
+            GuiEvent::RosterUpdated {
+                added_friends,
+                removed_friends,
+                added_groups,
+                removed_groups,
+                ..
+            } => {
+                assert_eq!(added_friends, vec!["f1".to_string()]);
+                assert_eq!(removed_friends, vec!["f0".to_string()]);
+                assert_eq!(added_groups, vec!["g1".to_string()]);
+                assert!(removed_groups.is_empty());
+            }
+            _ => panic!("wire RosterUpdated maps back to RosterUpdated"),
+        }
 
         let worker_cmd = WorkerCmd::SendMessage {
             to_id: "t1".to_string(),
