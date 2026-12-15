@@ -406,6 +406,9 @@ pub enum WireCmd {
     AnswerCall {
         accept: bool,
         cam_start_off: bool,
+        /// Call id the GUI overlay is answering; empty means unverified (legacy peer).
+        #[serde(default)]
+        call_id: String,
     },
     EndCall,
     InviteGroupCallMembers {
@@ -678,10 +681,12 @@ impl std::fmt::Debug for WireCmd {
             WireCmd::AnswerCall {
                 accept,
                 cam_start_off,
+                call_id,
             } => f
                 .debug_struct("AnswerCall")
                 .field("accept", accept)
                 .field("cam_start_off", cam_start_off)
+                .field("call_id", call_id)
                 .finish(),
             WireCmd::EndCall => write!(f, "EndCall"),
             WireCmd::InviteGroupCallMembers { user_ids } => f
@@ -2995,6 +3000,7 @@ mod tests {
             WireCmd::AnswerCall {
                 accept: true,
                 cam_start_off: false,
+                call_id: "123456789".to_string(),
             },
             WireCmd::EndCall,
             WireCmd::InviteGroupCallMembers {

@@ -1122,9 +1122,11 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         WorkerCmd::AnswerCall {
             accept,
             cam_start_off,
+            call_id,
         } => WireCmd::AnswerCall {
             accept: *accept,
             cam_start_off: *cam_start_off,
+            call_id: call_id.clone(),
         },
         WorkerCmd::EndCall => WireCmd::EndCall,
         WorkerCmd::InviteGroupCallMembers { user_ids } => WireCmd::InviteGroupCallMembers {
@@ -1355,9 +1357,11 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
         WireCmd::AnswerCall {
             accept,
             cam_start_off,
+            call_id,
         } => WorkerCmd::AnswerCall {
             accept,
             cam_start_off,
+            call_id,
         },
         WireCmd::EndCall => WorkerCmd::EndCall,
         WireCmd::InviteGroupCallMembers { user_ids } => {

@@ -11113,6 +11113,7 @@ impl ZaloGuiApp {
                                     let _ = tx.send(WorkerCmd::AnswerCall {
                                         accept: false,
                                         cam_start_off: false,
+                                        call_id: call.call_id.to_string(),
                                     });
                                 }
                                 self.active_call = None;
@@ -11173,6 +11174,7 @@ impl ZaloGuiApp {
                                     let _ = tx.send(WorkerCmd::AnswerCall {
                                         accept: true,
                                         cam_start_off: true,
+                                        call_id: call.call_id.to_string(),
                                     });
                                 }
                             }
@@ -11199,7 +11201,7 @@ impl ZaloGuiApp {
                                     lucide::PHONE_CALL
                                 },
                                 accept_fg,
-                                if call.is_video { "Bật cam" } else { "Nghe máy" },
+                                "Nghe máy",
                                 accept_label_col,
                                 "Nghe máy (Enter)",
                             ) || vp_ctx.input(|i| i.key_pressed(Key::Enter))
@@ -11207,19 +11209,12 @@ impl ZaloGuiApp {
                                 call.is_incoming_ringing = false;
                                 call.quick_reply_popover_open = false;
                                 call.state_label = "Đang kết nối cuộc gọi…".into();
-                                let cam_start_off = if call.is_video {
-                                    let can_cam = self.probe_local_camera_readiness(true)
-                                        == crate::gui::CameraReadiness::Ready;
-                                    call.cam_enabled = can_cam;
-                                    !can_cam
-                                } else {
-                                    call.cam_enabled = false;
-                                    false
-                                };
+                                call.cam_enabled = false;
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::AnswerCall {
                                         accept: true,
-                                        cam_start_off,
+                                        cam_start_off: call.is_video,
+                                        call_id: call.call_id.to_string(),
                                     });
                                 }
                             }
@@ -11726,6 +11721,7 @@ impl ZaloGuiApp {
                         let _ = tx.send(WorkerCmd::AnswerCall {
                             accept: false,
                             cam_start_off: false,
+                            call_id: call.call_id.to_string(),
                         });
                         let _ = tx.send(WorkerCmd::SendMessage {
                             client_message_id: String::new(),

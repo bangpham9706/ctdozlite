@@ -1038,6 +1038,8 @@ pub enum WorkerCmd {
     AnswerCall {
         accept: bool,
         cam_start_off: bool,
+        /// Call id of the overlay that initiated the answer ("" = unverified).
+        call_id: String,
     },
     SetCallMediaState {
         is_on_mic: bool,
@@ -3960,8 +3962,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .payload
                                                 .get("data")
                                                 .unwrap_or(&ev.payload);
+                                            let voip_now_ms =
+                                                (crate::login::unix_now() * 1000) as i64;
                                             for voip_ev in
                                                 crate::call::extract_voip_controls(data_node)
+                                                    .into_iter()
+                                                    .filter(|ev| {
+                                                        crate::call::voip_invite_is_fresh(
+                                                            ev,
+                                                            voip_now_ms,
+                                                        )
+                                                    })
                                             {
                                                 cb.handle_control_event(voip_ev);
                                             }
@@ -9686,8 +9697,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         WorkerCmd::AnswerCall {
                             accept,
                             cam_start_off,
+                            call_id,
                         } => {
-                            call_bridge.answer_call(accept, cam_start_off);
+                            call_bridge.answer_call(accept, cam_start_off, &call_id);
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::SetCallMediaState {

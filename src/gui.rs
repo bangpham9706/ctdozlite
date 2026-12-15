@@ -1880,6 +1880,8 @@ pub fn run_daemon(
 
 #[derive(Debug, Clone)]
 struct ActiveCallOverlay {
+    /// Engine call id this overlay represents (0 when unknown, e.g. outgoing dial).
+    call_id: i64,
     partner_id: String,
     partner_name: String,
     is_video: bool,
@@ -1917,6 +1919,7 @@ impl ActiveCallOverlay {
         is_incoming_ringing: bool,
     ) -> Self {
         Self {
+            call_id: 0,
             partner_id,
             partner_name,
             is_video,
@@ -10376,7 +10379,7 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::IncomingCall {
-                    call_id: _,
+                    call_id,
                     caller_id,
                     caller_name,
                     is_video,
@@ -10407,14 +10410,14 @@ impl ZaloGuiApp {
                         &resolved_name,
                         is_video,
                     );
-                    let cam_enabled = if is_video && crate::media::is_ffmpeg_available() {
+                    let cam_enabled = if is_video && crate::media::is_ffmpeg_available_cached() {
                         let (_, cams, scanning) =
                             crate::media::list_media_devices_nonblocking(false);
                         incoming_initial_cam_enabled(true, true, &cams, scanning)
                     } else {
                         false
                     };
-                    self.active_call = Some(ActiveCallOverlay::new(
+                    let mut incoming = ActiveCallOverlay::new(
                         caller_id,
                         resolved_name,
                         is_video,
@@ -10422,7 +10425,9 @@ impl ZaloGuiApp {
                         "Cuộc gọi đến đang đổ chuông…".into(),
                         cam_enabled,
                         true,
-                    ));
+                    );
+                    incoming.call_id = call_id;
+                    self.active_call = Some(incoming);
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Critical,
                     ));

@@ -36,11 +36,25 @@ impl AudioHandle {
     }
 }
 
+/// Signals the pass-through thread to stop without waiting for it.
+///
+/// The thread handle is handed to a detached reaper, so dropping the handle
+/// from the call engine (which may hold the active-call lock) never waits on
+/// cpal/ALSA teardown. When the handle was already taken this is a no-op
+/// beyond setting the stop flag.
 impl Drop for AudioHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let spawned = thread::Builder::new()
+            .name("audio-handle-reaper".into())
+            .spawn(move || {
+                let _ = thread.join();
+            });
+        if let Err(e) = spawned {
+            eprintln!("audio reaper spawn failed, thread detached: {e}");
         }
     }
 }
