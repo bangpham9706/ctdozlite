@@ -1826,6 +1826,196 @@ fn settings_default_true() -> bool {
     true
 }
 
+/// One global keyboard shortcut, shared by key handling and the Settings help list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutId {
+    Quit,
+    LockApp,
+    PrivacySettings,
+    Screenshot,
+    SearchInChat,
+}
+
+/// What a registered shortcut does when it fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutAction {
+    Quit,
+    LockApp,
+    OpenPrivacySettings,
+    TriggerScreenshot,
+    SearchInChat,
+}
+
+/// One key chord: a key plus the modifiers that must be held.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShortcutChord {
+    pub(crate) key: Key,
+    pub(crate) modifiers: egui::Modifiers,
+    pub(crate) match_mode: ShortcutMatch,
+}
+
+/// How a chord's modifiers are compared against the pressed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutMatch {
+    /// Require the chord's modifiers; extra Shift/Alt still match.
+    Logical,
+    /// Require exactly the chord's modifiers.
+    Exact,
+    /// Require the chord's modifiers to be held; ignore any extra ones.
+    Contains,
+}
+
+impl ShortcutChord {
+    /// Whether this chord is pressed in the given frame input.
+    pub(crate) fn pressed(&self, input: &egui::InputState) -> bool {
+        input.key_pressed(self.key)
+            && match self.match_mode {
+                ShortcutMatch::Logical => input.modifiers.matches_logically(self.modifiers),
+                ShortcutMatch::Exact => input.modifiers.matches_exact(self.modifiers),
+                ShortcutMatch::Contains => input.modifiers.contains(self.modifiers),
+            }
+    }
+
+    /// Human-readable chord for the Settings help list.
+    pub(crate) fn display(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.modifiers.command {
+            parts.push(if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" });
+        } else if self.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.modifiers.shift {
+            parts.push("Shift");
+        }
+        if self.modifiers.alt {
+            parts.push("Alt");
+        }
+        parts.push(self.key.name());
+        parts.join("+")
+    }
+}
+
+/// A registry entry: id → keys → action → label.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShortcutSpec {
+    pub(crate) id: ShortcutId,
+    pub(crate) chords: &'static [ShortcutChord],
+    pub(crate) action: ShortcutAction,
+    pub(crate) label: &'static str,
+}
+
+/// The single shortcut table: key handling looks ids up here and the Settings help list renders it.
+pub(crate) const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
+    ShortcutSpec {
+        id: ShortcutId::Quit,
+        chords: &[ShortcutChord {
+            key: Key::Q,
+            modifiers: egui::Modifiers::CTRL,
+            match_mode: ShortcutMatch::Logical,
+        }],
+        action: ShortcutAction::Quit,
+        label: "Thoát ứng dụng",
+    },
+    ShortcutSpec {
+        id: ShortcutId::LockApp,
+        chords: &[
+            ShortcutChord {
+                key: Key::L,
+                modifiers: egui::Modifiers::CTRL,
+                match_mode: ShortcutMatch::Exact,
+            },
+            ShortcutChord {
+                key: Key::L,
+                modifiers: egui::Modifiers::COMMAND,
+                match_mode: ShortcutMatch::Exact,
+            },
+        ],
+        action: ShortcutAction::LockApp,
+        label: "Khoá ứng dụng",
+    },
+    ShortcutSpec {
+        id: ShortcutId::PrivacySettings,
+        chords: &[
+            ShortcutChord {
+                key: Key::P,
+                modifiers: egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+            ShortcutChord {
+                key: Key::P,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+        ],
+        action: ShortcutAction::OpenPrivacySettings,
+        label: "Mở cài đặt quyền riêng tư",
+    },
+    ShortcutSpec {
+        id: ShortcutId::Screenshot,
+        chords: &[
+            ShortcutChord {
+                key: Key::A,
+                modifiers: egui::Modifiers::ALT,
+                match_mode: ShortcutMatch::Contains,
+            },
+            ShortcutChord {
+                key: Key::A,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+            ShortcutChord {
+                key: Key::X,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                match_mode: ShortcutMatch::Contains,
+            },
+        ],
+        action: ShortcutAction::TriggerScreenshot,
+        label: "Chụp màn hình",
+    },
+    ShortcutSpec {
+        id: ShortcutId::SearchInChat,
+        chords: &[ShortcutChord {
+            key: Key::F,
+            modifiers: egui::Modifiers::COMMAND,
+            match_mode: ShortcutMatch::Contains,
+        }],
+        action: ShortcutAction::SearchInChat,
+        label: "Tìm kiếm tin nhắn trong hội thoại",
+    },
+];
+
+/// Look up a registered shortcut by id.
+pub(crate) fn shortcut_spec(id: ShortcutId) -> Option<&'static ShortcutSpec> {
+    SHORTCUT_REGISTRY.iter().find(|spec| spec.id == id)
+}
+
+/// Whether the given shortcut is pressed this frame.
+pub(crate) fn shortcut_pressed(input: &egui::InputState, id: ShortcutId) -> bool {
+    shortcut_spec(id).is_some_and(|spec| spec.chords.iter().any(|chord| chord.pressed(input)))
+}
+
+/// The first shell-wide shortcut pressed this frame, in registry order.
+pub(crate) fn shell_shortcut_action(input: &egui::InputState) -> Option<ShortcutAction> {
+    SHORTCUT_REGISTRY
+        .iter()
+        .find(|spec| spec.chords.iter().any(|chord| chord.pressed(input)))
+        .map(|spec| spec.action)
+}
+
+/// Attach an accessible name to a custom-painted control.
+///
+/// Icon-only buttons draw no text, so the name repeats the Vietnamese tooltip/action wording.
+pub(crate) fn a11y_label(resp: &egui::Response, label: impl Into<String>) {
+    let label = label.into();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
+}
+
+/// Name a widget response and hand it back for further chaining.
+pub(crate) fn a11y_named(resp: egui::Response, label: impl Into<String>) -> egui::Response {
+    a11y_label(&resp, label);
+    resp
+}
+
 /// Rule lọc của 1 Chat Folder (WaveA3, Telegram-style).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1956,6 +2146,9 @@ pub(crate) struct AppSettings {
     pub(crate) scroll_speed: f32,
     #[serde(default = "settings_default_true")]
     pub(crate) animations_enabled: bool,
+    /// Set once the user changes the animation toggle, so the OS reduced-motion default stops applying.
+    #[serde(default)]
+    pub(crate) animations_user_override: bool,
     #[serde(default = "settings_default_animation_speed")]
     pub(crate) animation_speed: f32,
     pub(crate) custom_primary_color: Option<String>,
@@ -2073,6 +2266,7 @@ impl Default for AppSettings {
             font_scale: 1.0,
             scroll_speed: default_scroll_speed(),
             animations_enabled: true,
+            animations_user_override: false,
             animation_speed: 1.0,
             custom_primary_color: None,
             custom_accent_color: None,
@@ -2661,6 +2855,8 @@ pub(super) struct GroupSenderMaps {
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
+    /// Whether the OS reduced-motion preference currently suppresses animations.
+    os_reduced_motion_active: bool,
     cached_palette: ThemePalette,
 
     is_logged_in: bool,
@@ -3315,6 +3511,7 @@ impl ZaloGuiApp {
         let app = Self {
             dark_mode,
             theme_dirty: false,
+            os_reduced_motion_active: false,
             cached_palette: initial_palette,
             is_logged_in,
             user_name,
@@ -4388,13 +4585,18 @@ impl ZaloGuiApp {
         self.cached_palette
     }
 
+    /// Animations really run unless the OS asks for reduced motion and the user did not choose.
+    pub(super) fn animations_enabled(&self) -> bool {
+        self.settings.animations_enabled && !self.os_reduced_motion_active
+    }
+
     pub(super) fn anim_value(&self, ctx: &egui::Context, id: egui::Id, target: f32, base_secs: f32) -> f32 {
         crate::gui::theme::animate_value_scaled(
             ctx,
             id,
             target,
             base_secs,
-            self.settings.animations_enabled,
+            self.animations_enabled(),
             self.settings.normalized_animation_speed(),
         )
     }
@@ -4405,7 +4607,7 @@ impl ZaloGuiApp {
             id,
             value,
             base_secs,
-            self.settings.animations_enabled,
+            self.animations_enabled(),
             self.settings.normalized_animation_speed(),
         )
     }
@@ -8700,9 +8902,10 @@ impl ZaloGuiApp {
             }
         }
 
+        let shell_action = ctx.input(shell_shortcut_action);
         #[cfg(not(windows))]
         {
-            let quit_now = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q))
+            let quit_now = matches!(shell_action, Some(ShortcutAction::Quit))
                 || self.take_tray_quit_request();
             if quit_now {
                 self.allow_quit = true;
@@ -8735,24 +8938,19 @@ impl ZaloGuiApp {
         }
         if !self.app_locked
             && self.app_lock_config.enabled
-            && ctx.input(|i| {
-                (i.modifiers.ctrl || (cfg!(target_os = "macos") && i.modifiers.command))
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt
-                    && i.key_pressed(Key::L)
-            })
+            && matches!(shell_action, Some(ShortcutAction::LockApp))
         {
             self.try_trigger_lock(ctx);
         }
-        if !self.app_locked
-            && ctx.input(|i| {
-                (i.modifiers.ctrl || i.modifiers.command)
-                    && i.modifiers.shift
-                    && i.key_pressed(Key::P)
-            })
-        {
+        if !self.app_locked && matches!(shell_action, Some(ShortcutAction::OpenPrivacySettings)) {
             self.settings_modal_open = true;
             self.settings_tab = SettingsTab::Privacy;
+        }
+        let os_reduced_motion_active =
+            !self.settings.animations_user_override && os_reduced_motion() == Some(true);
+        if os_reduced_motion_active != self.os_reduced_motion_active {
+            self.os_reduced_motion_active = os_reduced_motion_active;
+            self.theme_dirty = true;
         }
         if self.settings.theme_mode == "system" {
             let os_dark = resolve_dark_mode("system", ctx);
@@ -8775,7 +8973,7 @@ impl ZaloGuiApp {
             self.refresh_cached_palette();
             self.cached_palette.apply_to_ctx_with_anim(
                 ctx,
-                self.settings.animations_enabled,
+                self.animations_enabled(),
                 self.settings.normalized_animation_speed(),
             );
             self.theme_dirty = false;
@@ -9445,11 +9643,13 @@ impl ZaloGuiApp {
                             Stroke::new(1.4_f32, close_fg),
                         );
                         let to_tray = self.hides_to_tray();
-                        let close_resp = close_resp.on_hover_text(if to_tray {
+                        let close_tip = if to_tray {
                             "Ẩn xuống khay hệ thống (thoát: menu icon khay hoặc Ctrl+Q)"
                         } else {
                             "Đóng ứng dụng (Ctrl+Q)"
-                        });
+                        };
+                        let close_resp = close_resp.on_hover_text(close_tip);
+                        a11y_label(&close_resp, close_tip);
                         if close_resp.clicked() {
                             #[cfg(windows)]
                             {
@@ -9511,14 +9711,14 @@ impl ZaloGuiApp {
                             ui.painter()
                                 .rect_stroke(sq, Rounding::same(1.2), Stroke::new(1.3_f32, max_fg));
                         }
-                        if max_resp
-                            .on_hover_text(if is_maximized {
-                                "Khôi phục kích thước"
-                            } else {
-                                "Phóng to toàn màn hình"
-                            })
-                            .clicked()
-                        {
+                        let max_tip = if is_maximized {
+                            "Khôi phục kích thước"
+                        } else {
+                            "Phóng to toàn màn hình"
+                        };
+                        let max_resp = max_resp.on_hover_text(max_tip);
+                        a11y_label(&max_resp, max_tip);
+                        if max_resp.clicked() {
                             toggle_max_requested = true;
                         }
 
@@ -9538,7 +9738,9 @@ impl ZaloGuiApp {
                             [Pos2::new(mnc.x - 5.0, mnc.y), Pos2::new(mnc.x + 5.0, mnc.y)],
                             Stroke::new(1.4_f32, min_fg),
                         );
-                        if min_resp.on_hover_text("Thu nhỏ").clicked() {
+                        let min_resp = min_resp.on_hover_text("Thu nhỏ");
+                        a11y_label(&min_resp, "Thu nhỏ");
+                        if min_resp.clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
 
@@ -9574,11 +9776,11 @@ impl ZaloGuiApp {
                                 pal.text_muted
                             },
                         );
-                        if th_resp
+                        let th_resp = th_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Chuyển đổi giao diện Sáng / Tối")
-                            .clicked()
-                        {
+                            .on_hover_text("Chuyển đổi giao diện Sáng / Tối");
+                        a11y_label(&th_resp, "Chuyển đổi giao diện Sáng / Tối");
+                        if th_resp.clicked() {
                             self.dark_mode = !self.dark_mode;
                             self.settings.theme_mode = if self.dark_mode {
                                 "dark".to_string()
@@ -9632,11 +9834,11 @@ impl ZaloGuiApp {
                                 FontId::proportional(13.5),
                                 lock_color,
                             );
-                            if lock_resp
+                            let lock_resp = lock_resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(lock_tip)
-                                .clicked()
-                            {
+                                .on_hover_text(lock_tip);
+                            a11y_label(&lock_resp, lock_tip);
+                            if lock_resp.clicked() {
                                 if self.app_lock_config.enabled {
                                     self.refresh_saved_credentials_cache();
                                     if self.is_logged_in || self.has_saved_credentials_cached {
@@ -11604,7 +11806,7 @@ impl ZaloGuiApp {
         let (close_requested, ctrl_q, now_ui) = ctx.input(|i| {
             (
                 i.viewport().close_requested(),
-                i.modifiers.ctrl && i.key_pressed(Key::Q),
+                shortcut_pressed(i, ShortcutId::Quit),
                 i.time,
             )
         });
@@ -11849,5 +12051,33 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_registry_tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_shortcut_has_keys_and_a_label() {
+        for spec in SHORTCUT_REGISTRY {
+            assert!(!spec.chords.is_empty(), "{:?}", spec.id);
+            assert!(!spec.label.is_empty(), "{:?}", spec.id);
+        }
+    }
+
+    #[test]
+    fn registry_ids_are_unique() {
+        for (i, a) in SHORTCUT_REGISTRY.iter().enumerate() {
+            for b in &SHORTCUT_REGISTRY[i + 1..] {
+                assert_ne!(a.id, b.id);
+            }
+        }
+    }
+
+    #[test]
+    fn quit_chord_displays_its_key() {
+        let quit = shortcut_spec(ShortcutId::Quit).expect("quit registered");
+        assert!(quit.chords[0].display().ends_with('Q'));
     }
 }
