@@ -3026,11 +3026,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 }
                                             }
                                             if !expired_ids.is_empty() {
+                                                let mut flipped_ids = Vec::new();
                                                 for msg_id in &expired_ids {
-                                                    let _ =
-                                                        store.mark_message_vanished(&tid, msg_id);
+                                                    if matches!(
+                                                        store.mark_message_vanished(&tid, msg_id),
+                                                        Ok(true)
+                                                    ) {
+                                                        flipped_ids.push(msg_id.clone());
+                                                    }
                                                 }
-                                                out.push((tid, expired_ids));
+                                                if !flipped_ids.is_empty() {
+                                                    out.push((tid, flipped_ids));
+                                                }
                                             }
                                         }
                                         out
@@ -3070,6 +3077,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let cur_epoch = crate::account_manager::account_epoch();
+                            let claim_scope =
+                                crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                    &cur_uin,
+                                );
                             let now_sec = crate::login::unix_now() as i64;
                             let due: Vec<crate::store::ReminderItem> =
                                 tokio::task::spawn_blocking(move || {
@@ -3080,18 +3091,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         return out;
                                     }
                                     let db = crate::store::db_path_for_account(&cur_uin);
-                                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                        if store.ensure_storage_owner(&cur_uin).is_err() {
-                                            return out;
+                                    crate::chat::with_account_storage_lock(|| {
+                                        if let Ok(mut store) =
+                                            crate::store::MessageStore::open(&db)
+                                        {
+                                            if store.ensure_storage_owner(&cur_uin).is_ok() {
+                                                out.extend(store.claim_due_reminders(now_sec));
+                                            }
                                         }
-                                        out.extend(store.claim_due_reminders(now_sec));
-                                    }
+                                    });
                                     out.sort_by_key(|r| r.due_at);
                                     out
                                 })
                                 .await
                                 .unwrap_or_default();
-                            if due.is_empty() {
+                            if due.is_empty() || !claim_scope.is_current() {
                                 continue;
                             }
                             let _ = gui_tx_rem.send(GuiEvent::ReminderDue(due));
@@ -4667,6 +4681,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             .map(|l| l.uin.clone())
                                                             .unwrap_or_default();
                                                         crate::account_manager::set_active_uin(&uin);
+                                                        if crate::account_manager::is_safe_uin(&uin) {
+                                                            let finalize_uin = uin.clone();
+                                                            let _ = tokio::task::spawn_blocking(move || {
+                                                                if let Err(error) =
+                                                                    crate::account_manager::finalize_interrupted_local_data_wipe(
+                                                                        &finalize_uin,
+                                                                    )
+                                                                {
+                                                                    crate::logger::log_error(
+                                                                        "gui::worker::finalize_local_data_wipe",
+                                                                        &error.to_string(),
+                                                                    );
+                                                                }
+                                                            })
+                                                            .await;
+                                                        }
                                                         let login_epoch =
                                                             crate::account_manager::account_epoch();
                                                         let login_scope =
@@ -8390,6 +8420,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     .map(|l| l.uin.clone())
                                                     .unwrap_or_default();
                                                 crate::account_manager::set_active_uin(&uin);
+                                                if crate::account_manager::is_safe_uin(&uin) {
+                                                    let finalize_uin = uin.clone();
+                                                    let _ = tokio::task::spawn_blocking(move || {
+                                                        if let Err(error) =
+                                                            crate::account_manager::finalize_interrupted_local_data_wipe(
+                                                                &finalize_uin,
+                                                            )
+                                                        {
+                                                            crate::logger::log_error(
+                                                                "gui::worker::finalize_local_data_wipe",
+                                                                &error.to_string(),
+                                                            );
+                                                        }
+                                                    })
+                                                    .await;
+                                                }
                                                 let login_epoch =
                                                     crate::account_manager::account_epoch();
                                                 let login_scope =

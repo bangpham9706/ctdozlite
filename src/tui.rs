@@ -492,6 +492,13 @@ impl<'a> TuiApp<'a> {
         if !uin.is_empty() {
             crate::account_manager::set_active_uin(&uin);
         }
+        if crate::account_manager::is_safe_uin(&uin) {
+            if let Err(error) =
+                crate::account_manager::finalize_interrupted_local_data_wipe(&uin)
+            {
+                logger::log_error("tui::finalize_local_data_wipe", &error.to_string());
+            }
+        }
         let db_path = crate::store::db_path_for_account(&uin);
         let store = crate::store::MessageStore::open(&db_path).ok();
         if let Some(ref st) = store {
@@ -978,9 +985,15 @@ impl<'a> TuiApp<'a> {
                 return;
             }
             let snapshot = self.threads.clone();
+            let data_scope =
+                crate::scheduler::ScheduledDispatchScope::capture_for_account(&uin);
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = crate::chat::persist_account_threads_and_summary(&uin, &snapshot, true);
+                    let _ = crate::thread_script::with_current_data_scope(&data_scope, || {
+                        let _ = crate::chat::persist_account_threads_and_summary(
+                            &uin, &snapshot, true,
+                        );
+                    });
                 })
                 .await;
             });
