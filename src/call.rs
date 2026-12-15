@@ -2126,6 +2126,29 @@ fn assign_leg_slots(cells: &[&Arc<AtomicU16>]) {
     }
 }
 
+/// Re-establish the slot invariant after a promotion or removal: the primary leg owns
+/// slot 0 and extra legs own 1..n-1 in list order.
+///
+/// The unassigned sentinel is written first so two legs never briefly share a live slot;
+/// inbox entries hold the cell and resolve its value at drain time, so a datagram queued
+/// before the renumber reaches the leg's final slot (the media loop ignores the sentinel).
+fn renumber_slot_cells(primary: &Arc<AtomicU16>, extras: &[&Arc<AtomicU16>]) {
+    primary.store(u16::MAX, std::sync::atomic::Ordering::Relaxed);
+    for cell in extras {
+        cell.store(u16::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+    for (idx, cell) in extras.iter().enumerate() {
+        cell.store((idx + 1) as u16, std::sync::atomic::Ordering::Relaxed);
+    }
+    primary.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`renumber_slot_cells`] over a call state's primary cell and extra legs.
+fn renumber_leg_slots(primary: &Arc<AtomicU16>, extras: &[GroupMemberLeg]) {
+    let cells: Vec<&Arc<AtomicU16>> = extras.iter().map(|leg| &leg.slot_cell).collect();
+    renumber_slot_cells(primary, &cells);
+}
+
 /// Bind RTP & RTCP UDP sockets, run the Echo (`cmd=5`) + ZRTP Init (`cmd=12`/`11`) handshake
 /// against the relay servers, collect public P2P & RTT measurements, and spawn the keepalive loop.
 ///
@@ -3583,6 +3606,7 @@ impl CallBridge {
                                                 udp_rtp_sock.clone(),
                                                 udp_rtcp_sock.clone(),
                                                 slot_cell.load(std::sync::atomic::Ordering::Relaxed),
+                                                Some(slot_cell.clone()),
                                                 is_video,
                                                 Some(gui_tx_clone.clone()),
                                                 Some(ctx_clone.clone()),
@@ -4403,6 +4427,7 @@ impl CallBridge {
                                             st.udp_rtp_sock.clone(),
                                             st.udp_rtcp_sock.clone(),
                                             st.slot_cell.load(std::sync::atomic::Ordering::Relaxed),
+                                            Some(st.slot_cell.clone()),
                                             st.is_video,
                                             Some(gui_tx_clone.clone()),
                                             Some(ctx_clone.clone()),
@@ -4579,6 +4604,7 @@ impl CallBridge {
                                     st.udp_rtp_sock.clone(),
                                     st.udp_rtcp_sock.clone(),
                                     st.slot_cell.load(std::sync::atomic::Ordering::Relaxed),
+                                    Some(st.slot_cell.clone()),
                                     true,
                                     Some(gui_tx.clone()),
                                     Some(egui_ctx.clone()),
@@ -5175,6 +5201,7 @@ impl CallBridge {
                                         if let Some(idx) = extra_leg_idx {
                                             if !st.is_connected {
                                                 st.swap_with_extra_leg(idx);
+                                                renumber_leg_slots(&st.slot_cell, &st.extra_legs);
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
@@ -5224,6 +5251,7 @@ impl CallBridge {
                                                         leg.udp_rtcp_sock.clone(),
                                                         leg.slot_cell
                                                             .load(std::sync::atomic::Ordering::Relaxed),
+                                                        Some(leg.slot_cell.clone()),
                                                         is_vid,
                                                         Some(gui_tx.clone()),
                                                         Some(egui_ctx.clone()),
@@ -5355,6 +5383,7 @@ impl CallBridge {
                                                 st.udp_rtp_sock.clone(),
                                                 st.udp_rtcp_sock.clone(),
                                                 st.slot_cell.load(std::sync::atomic::Ordering::Relaxed),
+                                                Some(st.slot_cell.clone()),
                                                 st.is_video,
                                                 Some(gui_tx.clone()),
                                                 Some(egui_ctx.clone()),
@@ -5447,6 +5476,7 @@ impl CallBridge {
                                     if let Some(idx) = extra_leg_idx {
                                         if let Some(st) = guard.as_mut() {
                                             st.extra_legs.remove(idx);
+                                            renumber_leg_slots(&st.slot_cell, &st.extra_legs);
                                         }
                                         continue;
                                     }
@@ -5454,6 +5484,7 @@ impl CallBridge {
                                         if !st.extra_legs.is_empty() {
                                             st.swap_with_extra_leg(0);
                                             st.extra_legs.remove(0);
+                                            renumber_leg_slots(&st.slot_cell, &st.extra_legs);
                                             continue;
                                         }
                                         if st.is_group {
@@ -5659,6 +5690,7 @@ impl CallBridge {
                                 if let Some(idx) = extra_leg_idx {
                                     if let Some(st) = guard.as_mut() {
                                         st.extra_legs.remove(idx);
+                                        renumber_leg_slots(&st.slot_cell, &st.extra_legs);
                                     }
                                     continue;
                                 }
@@ -5666,6 +5698,7 @@ impl CallBridge {
                                     if !st.extra_legs.is_empty() {
                                         st.swap_with_extra_leg(0);
                                         st.extra_legs.remove(0);
+                                        renumber_leg_slots(&st.slot_cell, &st.extra_legs);
                                         continue;
                                     }
                                     if st.is_group && act == "group_end_call" {
@@ -6547,5 +6580,45 @@ mod tests {
             .map(|cell| cell.load(std::sync::atomic::Ordering::Relaxed))
             .collect();
         assert_eq!(slots, vec![0, 1]);
+    }
+
+    #[test]
+    fn failed_candidate_never_claims_a_slot_before_the_survivor() {
+        let failed = Arc::new(AtomicU16::new(u16::MAX));
+        let survivor = Arc::new(AtomicU16::new(u16::MAX));
+        assign_leg_slots(&[&survivor]);
+        assert_eq!(
+            failed.load(std::sync::atomic::Ordering::Relaxed),
+            u16::MAX,
+            "a failed dial keeps the unassigned sentinel"
+        );
+        assert_eq!(
+            survivor.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the first survivor ranks as primary even after a failed earlier candidate"
+        );
+    }
+
+    #[test]
+    fn promotion_renumbers_the_primary_back_to_slot_zero() {
+        let mut primary = Arc::new(AtomicU16::new(0));
+        let mut extras = vec![
+            Arc::new(AtomicU16::new(1)),
+            Arc::new(AtomicU16::new(2)),
+        ];
+        std::mem::swap(&mut primary, &mut extras[0]);
+        assert_eq!(primary.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let cells: Vec<&Arc<AtomicU16>> = extras.iter().collect();
+        renumber_slot_cells(&primary, &cells);
+        assert_eq!(
+            primary.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the promoted leg owns slot 0, so it inherits the primary-only media resources"
+        );
+        let slots: Vec<u16> = extras
+            .iter()
+            .map(|cell| cell.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert_eq!(slots, vec![1, 2]);
     }
 }
