@@ -1,0 +1,10 @@
+[profile.default]
+# Report every failing test in one run instead of stopping at the first.
+fail-fast = false
+# Retry once so flaky timing/network tests do not fail the whole run; a test
+# that passes only on retry is still reported as flaky in the summary.
+retries = 1
+# Mark a test slow after 2 minutes and kill it after 4.
+slow-timeout = { period = "120s", terminate-after = 2 }
+status-level = "fail"
+final-status-level = "flaky"
