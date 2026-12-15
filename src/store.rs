@@ -2416,6 +2416,27 @@ impl MessageStore {
         Self::upsert_message_on_conn(&self.conn, msg)
     }
 
+    /// Overwrite one message row with its vanish tombstone.
+    ///
+    /// Mirrors [`crate::chat::apply_vanish_expiry`] on the stored row: the text
+    /// becomes `[Tin nhắn đã biến mất]` and `raw_json` becomes
+    /// [`VANISH_TOMBSTONE_JSON`], so hydration never restores expired metadata.
+    /// Returns whether a row matched.
+    pub fn mark_message_vanished(&mut self, thread_id: &str, msg_id: &str) -> Result<bool> {
+        let rows = self.conn.execute(
+            "UPDATE messages
+             SET text = ?1, msg_type = 'chat.text', raw_json = ?2, startup_snapshot_json = ''
+             WHERE msg_id = ?3 AND thread_id = ?4",
+            params![
+                crate::chat::VANISH_EXPIRED_TEXT,
+                VANISH_TOMBSTONE_JSON,
+                msg_id,
+                thread_id,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Upsert a single message directly on a `Connection` or `Transaction`.
     fn upsert_message_on_conn(conn: &Connection, msg: &StoredMessage) -> Result<bool> {
         use rusqlite::OptionalExtension;
