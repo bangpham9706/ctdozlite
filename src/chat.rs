@@ -1865,6 +1865,23 @@ mod send_state_tests {
     }
 
     #[test]
+    fn resolve_send_client_id_honors_carried_id_and_falls_back() {
+        let carried = 987_654_321_111u64;
+        assert_eq!(
+            resolve_send_client_id(&carried.to_string(), "thread-a", "text:x"),
+            carried
+        );
+        let reserved = 987_654_321_222u64;
+        reserve_send_client_id("thread-a", &send_reservation_key_text("chào"), reserved);
+        assert_eq!(
+            resolve_send_client_id("", "thread-a", &send_reservation_key_text("chào")),
+            reserved
+        );
+        assert_ne!(resolve_send_client_id("not-a-number", "thread-a", "text:y"), 0);
+        assert_ne!(resolve_send_client_id("0", "thread-a", "text:y"), 0);
+    }
+
+    #[test]
     fn pending_bubble_matches_failure_and_ack() {
         let mut thread = Thread::default();
         thread.messages.push(msg("gửi lỗi", DeliveryState::Pending, 10));
@@ -2737,12 +2754,15 @@ pub(crate) fn send_reservation_key_sticker(sticker_id: u64, cate_id: u64) -> Str
 /// Reserve `id` for the next matching send, so its wire `cliMsgId` equals the
 /// optimistic bubble's id and a late acknowledgement dedupes onto that bubble.
 ///
-/// The existing `WorkerCmd` send variants cannot carry a client id and
-/// `ipc.rs` is frozen, so the worker's send handlers take the reservation by
-/// matching `(thread_id, payload_key)`. Best effort by design: a reservation
-/// expires after [`RESERVED_SEND_TTL`] and an identical payload sent
-/// concurrently can consume it first. In-memory only, never persisted; in
-/// remote mode the daemon is another process and cannot see it.
+/// The preferred path is a carried `client_message_id` on the send command
+/// itself (see [`resolve_send_client_id`]), which also crosses IPC in remote
+/// mode. This reservation is the standalone fallback for senders that carry
+/// no id: the worker's send handlers take it by matching
+/// `(thread_id, payload_key)`. Best effort by design: a reservation expires
+/// after [`RESERVED_SEND_TTL`] and an identical payload sent concurrently
+/// can consume it first. In-memory only, never persisted; in remote mode
+/// the daemon is another process and cannot see it, so remote senders must
+/// carry the id explicitly.
 pub(crate) fn reserve_send_client_id(thread_id: &str, payload_key: &str, id: u64) {
     let Ok(mut reserved) = RESERVED_SEND_IDS.lock() else {
         return;
@@ -2758,6 +2778,30 @@ pub(crate) fn reserve_send_client_id(thread_id: &str, payload_key: &str, id: u64
         id,
         reserved_at: now,
     });
+}
+
+/// Resolve the `cliMsgId` for one text or quote send.
+///
+/// A non-empty `carried` id (the optimistic bubble's id, transported on the
+/// command itself) wins verbatim and skips the reservation-or-mint fallback,
+/// so a retry reuses the bubble's original id unchanged — including across
+/// IPC, where the daemon-side worker cannot see this process's reservations.
+/// An empty or unparseable carried id keeps the standalone behaviour: take
+/// a matching reservation, otherwise mint a fresh id.
+pub(crate) fn resolve_send_client_id(
+    carried: &str,
+    thread_id: &str,
+    payload_key: &str,
+) -> u64 {
+    if let Some(id) = carried
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0)
+    {
+        return id;
+    }
+    take_send_client_id(thread_id, payload_key).unwrap_or_else(next_client_message_id)
 }
 
 /// Take the oldest live reservation for this send, if the GUI made one.

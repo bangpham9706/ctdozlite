@@ -1069,7 +1069,7 @@ pub enum GuiEvent {
         /// Messages the batch tried to send to this target.
         total: usize,
     },
-    /// Kết quả một lượt tìm kiếm trong hội thoại (worker → workspace).
+    /// Result of one in-chat search round (worker → workspace).
     ThreadSearchResults {
         thread_id: String,
         query: String,
@@ -1078,8 +1078,8 @@ pub enum GuiEvent {
         truncated: bool,
         error: Option<String>,
     },
-    /// Tiến trình gửi tệp do phía giữ kết nối đẩy về; GUI áp dụng vào
-    /// registry của composer (không phải sự kiện giao thức mới).
+    /// Attachment upload progress pushed by the connection owner; the GUI
+    /// applies it to the composer registry (not a new protocol event).
     UploadProgress {
         progress: crate::gui::attachments::UploadBatchProgress,
     },
@@ -2591,9 +2591,7 @@ fn recall_failure_text(raw: &str) -> String {
     match server_error_code(raw) {
         Some(600 | -102) => "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into(),
         Some(429) => "thao tác quá nhanh, vui lòng thử lại sau ít giây".into(),
-        Some(code) => format!(
-            "máy chủ đã từ chối (mã {code}). Tin nhắn có thể đã quá thời gian cho phép thu hồi"
-        ),
+        Some(code) => format!("máy chủ đã từ chối (mã {code}), vui lòng thử lại sau"),
         None => "không thu hồi được tin nhắn này, vui lòng thử lại sau".into(),
     }
 }
@@ -4715,10 +4713,36 @@ impl ZaloGuiApp {
         self.save_draft_async(thread_id, text, reply_ref);
     }
 
-    /// Read one thread's draft from SQLite on a background thread and feed it
-    /// back as [`GuiEvent::DraftRestored`] (the UI thread never opens the DB).
+    /// Read one thread's draft and feed it back as [`GuiEvent::DraftRestored`]
+    /// (the UI thread never opens the DB). In remote mode the daemon owns the
+    /// store, so the read goes through [`WorkerCmd::LoadDraft`] on the normal
+    /// worker channel instead of a GUI-process SQLite open. Every path
+    /// answers (empty text when there is no draft or the read fails) so the
+    /// restore-inflight marker always clears.
     fn spawn_draft_restore(&mut self, ctx: &egui::Context, thread_id: &str) {
         if self.draft_restore_inflight.as_deref() == Some(thread_id) {
+            return;
+        }
+        if self.remote {
+            self.draft_restore_inflight = Some(thread_id.to_string());
+            if let Some(tx) = WORKER_TX.get() {
+                if tx
+                    .send(WorkerCmd::LoadDraft {
+                        uin: self.user_uin.clone(),
+                        thread_id: thread_id.to_string(),
+                    })
+                    .is_err()
+                {
+                    self.draft_restore_inflight = None;
+                    crate::logger::log_error(
+                        "gui::draft_restore",
+                        "LoadDraft gửi tới worker thất bại",
+                    );
+                    self.show_toast("Không tải được bản nháp đã lưu.");
+                }
+            } else {
+                self.draft_restore_inflight = None;
+            }
             return;
         }
         let db = crate::store::db_path_for_account(&self.user_uin);
@@ -4733,26 +4757,64 @@ impl ZaloGuiApp {
         let spawned = std::thread::Builder::new()
             .name("draft-restore".into())
             .spawn(move || {
-                if let Ok(store) = crate::store::MessageStore::open(&db) {
-                    if let Some(draft) = store.get_draft(&tid) {
-                        let _ = tx.send(GuiEvent::DraftRestored {
-                            account,
-                            thread_id: tid,
-                            text: draft.text,
-                            reply_ref: draft.reply_ref,
-                        });
-                        ctx.request_repaint();
+                let mut text = String::new();
+                let mut reply_ref = String::new();
+                match crate::store::MessageStore::open(&db) {
+                    Ok(store) => {
+                        if let Some(draft) = store.get_draft(&tid) {
+                            text = draft.text;
+                            reply_ref = draft.reply_ref;
+                        }
+                    }
+                    Err(err) => {
+                        crate::logger::log_error(
+                            "gui::draft_restore",
+                            &err.to_string(),
+                        );
                     }
                 }
+                let _ = tx.send(GuiEvent::DraftRestored {
+                    account,
+                    thread_id: tid,
+                    text,
+                    reply_ref,
+                });
+                ctx.request_repaint();
             });
-        if spawned.is_err() {
+        if let Err(err) = spawned {
             self.draft_restore_inflight = None;
+            crate::logger::log_error("gui::draft_restore", &err.to_string());
+            self.show_toast("Không tải được bản nháp đã lưu.");
+        }
+    }
+
+    /// Flush the composer's unsaved text and wait (bounded) for the FIFO
+    /// draft writer to drain before the process exits, so the last debounced
+    /// keystrokes are not lost. In remote mode the daemon owns the writer
+    /// and no drain ack crosses IPC, so delivery stays best effort there.
+    fn flush_pending_draft_and_wait(&mut self) {
+        self.flush_pending_draft();
+        if self.remote {
+            return;
+        }
+        let Some(tx) = WORKER_TX.get() else {
+            return;
+        };
+        let ack = std::sync::Arc::new(crate::gui::worker::DraftFlushAck::new());
+        if tx
+            .send(WorkerCmd::FlushDrafts {
+                ack: ack.clone(),
+            })
+            .is_ok()
+        {
+            ack.wait_timeout(std::time::Duration::from_millis(800));
         }
     }
 
     /// Hand the composer's unsaved text to the worker before the app goes
-    /// away. The store write stays worker-side; the exit path has no join
-    /// point, so delivery is best effort (the close path flushes first).
+    /// away. The store write stays worker-side; the close-to-tray path keeps
+    /// running, so delivery there is best effort (the exit path waits for
+    /// the drain ack via [`Self::flush_pending_draft_and_wait`]).
     fn flush_pending_draft(&mut self) {
         let Some(thread_id) = self
             .threads
@@ -5130,6 +5192,7 @@ impl ZaloGuiApp {
                                     .map(|t| t.is_group)
                                     .unwrap_or(false);
                                 let _ = wtx.send(WorkerCmd::SendMessage {
+                                    client_message_id: String::new(),
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
@@ -6866,12 +6929,7 @@ impl ZaloGuiApp {
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.delete_draft(&thread_id);
-                        }
-                    }
+                    self.save_draft_async(thread_id.clone(), String::new(), String::new());
                     self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
                 }
                 GuiEvent::StickerSent {
@@ -6976,12 +7034,7 @@ impl ZaloGuiApp {
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.delete_draft(&thread_id);
-                        }
-                    }
+                    self.save_draft_async(thread_id.clone(), String::new(), String::new());
                     self.status_msg = format!("Đã gửi trả lời lúc {}", crate::ui::clock());
                 }
                 GuiEvent::Reacted {
@@ -8890,6 +8943,7 @@ impl ZaloGuiApp {
                     for o in &outbox {
                         if let Some(wtx) = WORKER_TX.get() {
                             let _ = wtx.send(WorkerCmd::SendMessage {
+                                client_message_id: String::new(),
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
@@ -9058,7 +9112,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.flush_pending_draft();
+        self.flush_pending_draft_and_wait();
         crate::os_theme::shutdown();
         // Stop the notifier too: it owns a D-Bus connection and a thread.
         crate::os_notify::shutdown();
@@ -12260,5 +12314,67 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+
+    #[test]
+    fn server_error_code_parses_fixtures() {
+        assert_eq!(server_error_code("server error 600: gone"), Some(600));
+        assert_eq!(server_error_code("server error -102"), Some(-102));
+        assert_eq!(server_error_code("server error 429: chậm"), Some(429));
+        assert_eq!(server_error_code("server error 500"), Some(500));
+        assert_eq!(server_error_code("server error abc"), None);
+        assert_eq!(server_error_code("server error "), None);
+        assert_eq!(server_error_code("lỗi mạng"), None);
+        assert_eq!(server_error_code(""), None);
+    }
+
+    #[test]
+    fn recall_failure_text_known_and_unknown_codes() {
+        let expired = "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại";
+        assert_eq!(recall_failure_text("server error 600: gone"), expired);
+        assert_eq!(recall_failure_text("server error -102"), expired);
+        assert_eq!(
+            recall_failure_text("chưa đăng nhập"),
+            expired
+        );
+        assert_eq!(
+            recall_failure_text("server error 429: slow down"),
+            "thao tác quá nhanh, vui lòng thử lại sau ít giây"
+        );
+        assert_eq!(
+            recall_failure_text("server error 500: boom"),
+            "máy chủ đã từ chối (mã 500), vui lòng thử lại sau"
+        );
+        assert_eq!(
+            recall_failure_text("server error abc"),
+            "không thu hồi được tin nhắn này, vui lòng thử lại sau"
+        );
+        assert_eq!(
+            recall_failure_text("lỗi không xác định"),
+            "không thu hồi được tin nhắn này, vui lòng thử lại sau"
+        );
+    }
+
+    #[test]
+    fn forward_failure_text_known_and_unknown_codes() {
+        let expired = "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại";
+        assert_eq!(forward_failure_text("server error 600"), expired);
+        assert_eq!(forward_failure_text("server error -102: gone"), expired);
+        assert_eq!(
+            forward_failure_text("chưa đăng nhập"),
+            expired
+        );
+        assert_eq!(
+            forward_failure_text("server error 429"),
+            "thao tác quá nhanh, vui lòng thử lại sau ít giây"
+        );
+        assert_eq!(
+            forward_failure_text("server error 403"),
+            "máy chủ đã từ chối (mã 403), vui lòng thử lại sau"
+        );
+        assert_eq!(
+            forward_failure_text("không xác định"),
+            "không chuyển tiếp được tin nhắn này, vui lòng thử lại sau"
+        );
     }
 }
