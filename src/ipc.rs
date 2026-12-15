@@ -1774,6 +1774,31 @@ mod tests {
             "non-M1 events stay in-process"
         );
 
+        for window_edge_ts in [Some(1_700_000_000_000), None] {
+            let gui_event = GuiEvent::HistoryThreadsLoaded {
+                threads: vec![Thread::default()],
+                account_uin: "123".to_string(),
+                epoch: 4,
+                window_edge_ts,
+            };
+            let wire =
+                WireEvent::from_gui_event(&gui_event).expect("HistoryThreadsLoaded maps to wire");
+            match wire.into_gui_event() {
+                GuiEvent::HistoryThreadsLoaded {
+                    threads,
+                    account_uin,
+                    epoch,
+                    window_edge_ts: back,
+                } => {
+                    assert_eq!(threads.len(), 1);
+                    assert_eq!(account_uin, "123");
+                    assert_eq!(epoch, 4);
+                    assert_eq!(back, window_edge_ts, "window edge survives both ways");
+                }
+                _ => panic!("expected HistoryThreadsLoaded back"),
+            }
+        }
+
         let worker_cmd = WorkerCmd::SendMessage {
             to_id: "t1".to_string(),
             text: "hi".to_string(),

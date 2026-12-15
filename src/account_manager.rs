@@ -820,6 +820,9 @@ fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
 ///
 /// Account deletion is a local-data lifecycle boundary: the per-account process lock is
 /// held and the wipe generation is bumped so delayed work captured earlier is invalidated.
+///
+/// Callers must run this off the UI thread: it takes the credential-wipe mutex and the
+/// account process lock (`GuiApp::spawn_saved_account_delete` owns the GUI path).
 pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());

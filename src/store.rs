@@ -558,6 +558,10 @@ fn should_upgrade_oa_card(
             && existing.is_some_and(|e| e.description != incoming.description))
 }
 
+/// Merge a later raw-json save into the stored one, keeping the richer of the two:
+/// the OA card with the highest richness, media/link metadata the incoming save
+/// lacks, and the highest `local_delivery` acknowledgement (a save that carries no
+/// or an older delivery state never erases a stored Read/Delivered state).
 fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> String {
     let Ok(mut incoming_obj) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(incoming_raw.trim())
@@ -584,6 +588,22 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
                 incoming_obj.insert(key.into(), val.clone());
             }
         }
+    }
+    let stored_delivery = |obj: &serde_json::Map<String, serde_json::Value>| {
+        obj.get("local_delivery")
+            .and_then(|v| {
+                serde_json::from_value::<crate::message_model::DeliveryState>(v.clone()).ok()
+            })
+            .filter(|state| *state != crate::message_model::DeliveryState::Unknown)
+    };
+    match (stored_delivery(&existing_obj), stored_delivery(&incoming_obj)) {
+        (Some(existing), incoming) => {
+            let merged = incoming.map_or(existing, |incoming| existing.merge(incoming));
+            if incoming != Some(merged) {
+                incoming_obj.insert("local_delivery".into(), serde_json::json!(merged));
+            }
+        }
+        (None, _) => {}
     }
     if let Some(existing_oa_val) = existing_obj.get("oa_card") {
         if let Ok(existing_card) =
@@ -5689,5 +5709,70 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    /// A later raw save merges into the stored delivery acknowledgement instead of
+    /// replacing it: an absent or older state never downgrades the stored one, and
+    /// forward progress still lands.
+    #[test]
+    fn raw_merge_keeps_the_highest_local_delivery_state() {
+        use crate::message_model::DeliveryState;
+        let raw = |state: DeliveryState| {
+            serde_json::json!({ "local_delivery": state, "text": "x" }).to_string()
+        };
+        let merged_delivery = |existing: &str, incoming: &str| {
+            let merged = merge_raw_json_preserving_oa_card(existing, incoming);
+            let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+            serde_json::from_value::<DeliveryState>(val["local_delivery"].clone()).unwrap()
+        };
+        assert_eq!(
+            merged_delivery(&raw(DeliveryState::Read), "{\"text\":\"new\"}"),
+            DeliveryState::Read,
+            "an incoming save without local_delivery keeps the stored acknowledgement"
+        );
+        assert_eq!(
+            merged_delivery(&raw(DeliveryState::Read), &raw(DeliveryState::Pending)),
+            DeliveryState::Read,
+            "an out-of-order save never downgrades the stored acknowledgement"
+        );
+        assert_eq!(
+            merged_delivery(&raw(DeliveryState::Pending), &raw(DeliveryState::Delivered)),
+            DeliveryState::Delivered,
+            "forward progress still lands"
+        );
+    }
+
+    /// A later raw save without local_delivery must not drop the stored
+    /// acknowledgement when the message is read back from SQLite.
+    #[test]
+    fn later_raw_save_does_not_drop_local_delivery_on_hydrate() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let base = StoredMessage {
+            msg_id: "out_1".into(),
+            thread_id: "t1".into(),
+            sender_id: "0".into(),
+            sender_name: "Tôi".into(),
+            text: "hi".into(),
+            msg_type: "chat.text".into(),
+            ts: 1000,
+            is_outgoing: true,
+            raw_json: serde_json::json!({ "local_delivery": "read" }).to_string(),
+        };
+        store.upsert_message(&base).unwrap();
+        store
+            .upsert_message(&StoredMessage {
+                raw_json: "{\"text\":\"hi\"}".into(),
+                ..base
+            })
+            .unwrap();
+        let mut thread = crate::chat::Thread {
+            id: "t1".into(),
+            ..Default::default()
+        };
+        store.hydrate_single_thread(&mut thread, 10).unwrap();
+        assert_eq!(
+            thread.messages[0].delivery,
+            crate::message_model::DeliveryState::Read
+        );
     }
 }

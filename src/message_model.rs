@@ -272,10 +272,19 @@ pub enum DeliveryState {
     DeliveryUnknown,
 }
 impl DeliveryState {
-    /// Acknowledged progress never regresses; uncertainty and errors do not imply delivery.
-    pub fn merge(self, incoming: Self) -> Self {
+    /// Monotonic rank shared by every delivery merge path (RAM thread merges and
+    /// SQLite raw-json merges alike), so two observations of the same message can
+    /// never be ordered differently depending on where they were merged.
+    ///
+    /// Ordering rationale: acknowledged server progress always wins, and an
+    /// explicit failure outranks the optimistic in-flight states because a retry
+    /// that really succeeds arrives as `ServerAccepted`, never as `Pending`.
+    /// `DeliveryUnknown` sits above `Pending` because it comes from a server
+    /// answer whose delivery outcome is merely opaque. `Delivered`/`Read` are the
+    /// top acknowledged states and never regress.
+    pub fn rank(self) -> u8 {
         use DeliveryState::*;
-        let rank = |s| match s {
+        match self {
             Unknown => 0,
             Pending => 1,
             DeliveryUnknown => 2,
@@ -283,8 +292,12 @@ impl DeliveryState {
             ServerAccepted => 4,
             Delivered => 5,
             Read => 6,
-        };
-        if rank(incoming) > rank(self) {
+        }
+    }
+
+    /// Acknowledged progress never regresses; uncertainty and errors do not imply delivery.
+    pub fn merge(self, incoming: Self) -> Self {
+        if incoming.rank() > self.rank() {
             incoming
         } else {
             self

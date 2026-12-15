@@ -1791,6 +1791,25 @@ mod tests {
         };
         let chunks = chunk_wire_event_with_budget(hist, 2048);
         assert!(chunks.len() > 1);
+        let mut total = 0;
+        for chunk in &chunks {
+            match chunk {
+                WireEvent::HistoryThreadsLoaded {
+                    threads,
+                    window_edge_ts,
+                    ..
+                } => {
+                    assert_eq!(
+                        *window_edge_ts,
+                        Some(1_700_000_000_000),
+                        "every chunk must carry the window edge"
+                    );
+                    total += threads.len();
+                }
+                other => panic!("expected HistoryThreadsLoaded chunk, got {other:?}"),
+            }
+        }
+        assert_eq!(total, 5, "no thread may be lost across chunks");
     }
 
     fn threads_msg(kind: SnapshotKind, account: &str, epoch: u64, ids: &[&str]) -> ServerMsg {
