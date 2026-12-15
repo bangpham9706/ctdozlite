@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, Thread};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct StoredMessage {
     pub msg_id: String,
     pub thread_id: String,
@@ -160,7 +160,7 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
     q
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
 pub struct StoredThread {
     pub thread_id: String,
     pub name: String,
@@ -189,6 +189,10 @@ struct ImportedSnapshotMessage {
 pub struct MessageStore {
     pub conn: Connection,
     pub(crate) backup_account: Option<String>,
+    /// Stable identity of the database behind `conn` for the persist delta-skip
+    /// cache: the file path for on-disk databases, a unique token per connection
+    /// for in-memory ones, which have no identity across connections.
+    db_identity: String,
 }
 /// Returns the database path scoped to the active account UIN.
 /// If `uin` is a safe UIN: `accounts/<uin>_history.db`.
@@ -632,9 +636,20 @@ impl MessageStore {
         check(&conn)?;
         Self::supported_schema_version(&conn)?;
         Self::configure_connection(&conn);
+        let db_identity = if path == ":memory:" {
+            static NEXT_IN_MEMORY_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            format!(
+                ":memory:#{}",
+                NEXT_IN_MEMORY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )
+        } else {
+            path.to_string()
+        };
         Ok(Self {
             conn,
             backup_account: None,
+            db_identity,
         })
     }
 
@@ -4502,6 +4517,129 @@ pub fn persist_received_messages(store: &mut MessageStore, threads: &[Thread]) -
     persist_threads_in_transaction(store, threads, false)
 }
 
+/// Hash of everything a persist pass writes for one thread: the thread row,
+/// the vanish row, the contact-name flag and every normalized message row,
+/// plus the user-state mode that decides which of them are written.
+type PersistFingerprint = u64;
+
+std::thread_local! {
+    /// Fingerprints of the last successful persist, keyed by database identity,
+    /// user-state mode and thread id. Thread-local on purpose: the long-lived
+    /// persist thread of the worker owns its cache without a lock, while every
+    /// other caller (polling, history sync, tests) gets an isolated cache
+    /// instead of sharing entries across unrelated databases.
+    static PERSIST_FINGERPRINTS: std::cell::RefCell<
+        std::collections::HashMap<(String, bool, String), PersistFingerprint>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Upper bound on cached fingerprints per thread before entries of other
+/// databases are dropped; a dropped entry only costs one rewrite.
+const PERSIST_FINGERPRINT_CAP: usize = 100_000;
+
+fn persist_fingerprint(
+    with_user_state: bool,
+    thread: &StoredThread,
+    contact_name: bool,
+    messages: &[StoredMessage],
+) -> PersistFingerprint {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    with_user_state.hash(&mut hasher);
+    thread.hash(&mut hasher);
+    contact_name.hash(&mut hasher);
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        message.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Whether the rows a cached fingerprint stands for still exist in this
+/// database; a database wiped, deleted or recreated at the same path must never
+/// be skipped.
+fn cached_thread_rows_present(
+    store: &MessageStore,
+    thread_id: &str,
+    messages: &[StoredMessage],
+) -> Result<bool> {
+    let thread_present: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    if !thread_present {
+        return Ok(false);
+    }
+    let Some(message) = messages.last() else {
+        return Ok(true);
+    };
+    let message_present: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = ?1 AND thread_id = ?2)",
+        params![message.msg_id, thread_id],
+        |row| row.get(0),
+    )?;
+    Ok(message_present)
+}
+
+/// One thread normalized into exactly the rows a persist pass writes.
+struct PreparedThreadPersist {
+    thread: StoredThread,
+    contact_name: bool,
+    messages: Vec<StoredMessage>,
+}
+
+fn prepare_thread_persist(t: &Thread, with_user_state: bool) -> PreparedThreadPersist {
+    let last_ts = t
+        .messages
+        .iter()
+        .map(|m| m.ts)
+        .max()
+        .unwrap_or(0)
+        .max(t.presentation.last_message_ts);
+    let thread = StoredThread {
+        thread_id: t.id.clone(),
+        name: t.name.clone(),
+        is_group: t.is_group,
+        last_ts,
+        vanish_duration_sec: t.vanish.as_ref().map(|v| v.duration_sec).unwrap_or(0),
+        vanish_started_at_sec: t.vanish.as_ref().map(|v| v.started_at_sec).unwrap_or(0),
+        last_read_msg_id: if with_user_state {
+            t.unread.last_seen_id.clone().unwrap_or_default()
+        } else {
+            String::new()
+        },
+    };
+    let mut messages = Vec::new();
+    for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+        let mut sm = StoredMessage::from(m);
+        sm.thread_id = t.id.clone();
+        if sm.msg_id.is_empty() {
+            sm.msg_id = format!("{}_{}", t.id, sm.ts);
+        }
+        if !t.is_group
+            && !sm.is_outgoing
+            && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
+        {
+            sm.sender_id = t.id.clone();
+        }
+        if !t.is_group
+            && sm.is_outgoing
+            && !t.name.contains("Cloud của tôi")
+            && !t.name.trim().is_empty()
+            && sm.sender_name.trim() == t.name.trim()
+        {
+            sm.sender_name = "Tôi".to_string();
+        }
+        messages.push(sm);
+    }
+    PreparedThreadPersist {
+        thread,
+        contact_name: t.presentation.contact_name,
+        messages,
+    }
+}
+
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
@@ -4513,65 +4651,61 @@ fn persist_threads_in_transaction(
     store
         .conn
         .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    res
+    let (new_count, fingerprints) = res?;
+    if !fingerprints.is_empty() {
+        let db_identity = store.db_identity.clone();
+        PERSIST_FINGERPRINTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for (thread_id, fingerprint) in fingerprints {
+                if cache.len() >= PERSIST_FINGERPRINT_CAP {
+                    cache.retain(|(db, _, _), _| db == &db_identity);
+                }
+                cache.insert((db_identity.clone(), with_user_state, thread_id), fingerprint);
+            }
+        });
+    }
+    Ok(new_count)
 }
+
 fn persist_threads_inner(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
-) -> Result<usize> {
+) -> Result<(usize, Vec<(String, PersistFingerprint)>)> {
+    let db_identity = store.db_identity.clone();
     let mut new_count = 0;
+    let mut fingerprints = Vec::new();
     for t in threads {
         if t.id.is_empty() || t.id == "0" {
             continue;
         }
-        let last_ts = t
-            .messages
-            .iter()
-            .map(|m| m.ts)
-            .max()
-            .unwrap_or(0)
-            .max(t.presentation.last_message_ts);
-        let st = StoredThread {
-            thread_id: t.id.clone(),
-            name: t.name.clone(),
-            is_group: t.is_group,
-            last_ts,
-            vanish_duration_sec: t.vanish.as_ref().map(|v| v.duration_sec).unwrap_or(0),
-            vanish_started_at_sec: t.vanish.as_ref().map(|v| v.started_at_sec).unwrap_or(0),
-            last_read_msg_id: if with_user_state {
-                t.unread.last_seen_id.clone().unwrap_or_default()
-            } else {
-                String::new()
-            },
-        };
-        store.upsert_thread_inner(&st, with_user_state, t.presentation.contact_name)?;
-        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-            let mut sm = StoredMessage::from(m);
-            sm.thread_id = t.id.clone();
-            if sm.msg_id.is_empty() {
-                sm.msg_id = format!("{}_{}", t.id, sm.ts);
-            }
-            if !t.is_group
-                && !sm.is_outgoing
-                && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
-            {
-                sm.sender_id = t.id.clone();
-            }
-            if !t.is_group
-                && sm.is_outgoing
-                && !t.name.contains("Cloud của tôi")
-                && !t.name.trim().is_empty()
-                && sm.sender_name.trim() == t.name.trim()
-            {
-                sm.sender_name = "Tôi".to_string();
-            }
-            if store.upsert_message(&sm)? {
+        let prepared = prepare_thread_persist(t, with_user_state);
+        let fingerprint = persist_fingerprint(
+            with_user_state,
+            &prepared.thread,
+            prepared.contact_name,
+            &prepared.messages,
+        );
+        let cached = PERSIST_FINGERPRINTS.with(|cache| {
+            cache
+                .borrow()
+                .get(&(db_identity.clone(), with_user_state, t.id.clone()))
+                .copied()
+        });
+        if cached == Some(fingerprint)
+            && cached_thread_rows_present(store, &t.id, &prepared.messages)?
+        {
+            continue;
+        }
+        store.upsert_thread_inner(&prepared.thread, with_user_state, prepared.contact_name)?;
+        for message in &prepared.messages {
+            if store.upsert_message(message)? {
                 new_count += 1;
             }
         }
+        fingerprints.push((t.id.clone(), fingerprint));
     }
-    Ok(new_count)
+    Ok((new_count, fingerprints))
 }
 
 /// Convenience helper: open `zalo_history.db` (or `path`) and hydrate `threads` with saved history.
@@ -5655,5 +5789,194 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    type ThreadRow = (String, String, i64, String, i64, i64);
+
+    fn persist_thread(id: &str) -> Thread {
+        Thread {
+            id: id.to_string(),
+            name: format!("Hội thoại {id}"),
+            messages: vec![chat(
+                &format!("{id}-msg-1"),
+                "xin chào",
+                1_760_000_000_000,
+                false,
+                &format!("cli-{id}"),
+            )],
+            ..Default::default()
+        }
+    }
+
+    fn thread_rows(store: &MessageStore) -> Vec<ThreadRow> {
+        let mut statement = store
+            .conn
+            .prepare(
+                "SELECT thread_id, COALESCE(name, ''), COALESCE(last_ts, 0),
+                        COALESCE(last_read_msg_id, ''), COALESCE(vanish_duration_sec, 0),
+                        COALESCE(contact_name, 0)
+                 FROM threads ORDER BY thread_id",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .unwrap();
+        rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn row_of(rows: &[ThreadRow], id: &str) -> Option<ThreadRow> {
+        rows.iter().find(|entry| entry.0 == id).cloned()
+    }
+
+    /// Persisting an unchanged snapshot a second time must not touch SQLite:
+    /// every thread's fingerprint matches and the whole pass is skipped.
+    #[test]
+    fn identical_snapshot_second_pass_writes_nothing() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
+        persist_threads(&mut store, &threads).unwrap();
+        let rows_after_first = thread_rows(&store);
+        let changes_after_first = store.conn.total_changes();
+        assert!(changes_after_first > 0);
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes(), changes_after_first);
+        assert_eq!(thread_rows(&store), rows_after_first);
+    }
+
+    /// The cache is keyed by database identity, not by connection: a reopened
+    /// connection on the same file still skips the unchanged pass.
+    #[test]
+    fn unchanged_snapshot_after_reopen_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let path = path.to_str().unwrap();
+        let threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
+        {
+            let mut store = MessageStore::open(path).unwrap();
+            persist_threads(&mut store, &threads).unwrap();
+        }
+        let mut store = MessageStore::open(path).unwrap();
+        let baseline = store.conn.total_changes();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes(), baseline);
+    }
+
+    /// Adding a message to one thread rewrites only that thread: one message
+    /// insert plus one threads upsert (thread_vanish only writes when the
+    /// thread has a vanish setting), while the other thread stays identical.
+    #[test]
+    fn one_changed_thread_persists_alone() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let mut threads = vec![persist_thread("thread-a"), persist_thread("thread-b")];
+        persist_threads(&mut store, &threads).unwrap();
+        let baseline = store.conn.total_changes();
+        let rows_before = thread_rows(&store);
+        let messages_before = store.messages_for("thread-b", 10).unwrap();
+        threads[0].messages.push(chat(
+            "thread-a-msg-2",
+            "tin mới",
+            1_760_000_500_000,
+            false,
+            "cli-a2",
+        ));
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes() - baseline, 2);
+        let rows_after = thread_rows(&store);
+        assert_ne!(row_of(&rows_after, "thread-a"), row_of(&rows_before, "thread-a"));
+        assert_eq!(row_of(&rows_after, "thread-b"), row_of(&rows_before, "thread-b"));
+        assert_eq!(store.messages_for("thread-b", 10).unwrap(), messages_before);
+        assert_eq!(store.messages_for("thread-a", 10).unwrap().len(), 2);
+    }
+
+    /// Each fingerprint input busts the cache on its own: name, read point and
+    /// a new message each rewrite the single thread exactly once.
+    #[test]
+    fn fingerprint_covers_name_read_point_and_messages() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let mut threads = vec![persist_thread("thread-a")];
+        persist_threads(&mut store, &threads).unwrap();
+
+        let mut baseline = store.conn.total_changes();
+        threads[0].name = "Tên khác".to_string();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(
+            store.conn.total_changes() - baseline,
+            1,
+            "name change: threads upsert"
+        );
+
+        baseline = store.conn.total_changes();
+        threads[0].unread.last_seen_id = Some("thread-a-msg-1".to_string());
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(
+            store.conn.total_changes() - baseline,
+            1,
+            "read-point change: threads upsert"
+        );
+
+        baseline = store.conn.total_changes();
+        threads[0].messages.push(chat(
+            "thread-a-msg-2",
+            "tin mới",
+            1_760_000_001_000,
+            false,
+            "cli-2",
+        ));
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(
+            store.conn.total_changes() - baseline,
+            2,
+            "new message: message insert + threads upsert"
+        );
+
+        baseline = store.conn.total_changes();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes(), baseline);
+    }
+
+    /// A thread whose rows were deleted is rewritten instead of being skipped:
+    /// a cached fingerprint is only trusted while its rows still exist.
+    #[test]
+    fn deleted_thread_rows_are_rewritten() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let threads = vec![persist_thread("thread-a")];
+        persist_threads(&mut store, &threads).unwrap();
+        store.delete_thread("thread-a").unwrap();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.messages_for("thread-a", 10).unwrap().len(), 1);
+        let thread_present: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = 'thread-a')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(thread_present);
+    }
+
+    /// A failed pass never caches its fingerprints: once the failure is gone
+    /// the same snapshot is written again.
+    #[test]
+    fn failed_persist_keeps_the_previous_fingerprint() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let mut threads = vec![persist_thread("thread-a")];
+        persist_threads(&mut store, &threads).unwrap();
+        threads[0].name = "Tên mới".to_string();
+        store.conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(persist_threads(&mut store, &threads).is_err());
+        store.conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+        let baseline = store.conn.total_changes();
+        persist_threads(&mut store, &threads).unwrap();
+        assert_eq!(store.conn.total_changes() - baseline, 1);
     }
 }
