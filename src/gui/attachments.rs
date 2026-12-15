@@ -2,8 +2,12 @@
 //! thumbnail preparation for the pending-attachment strip above the composer.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use eframe::egui;
+
+use crate::chat::{SendAttachmentItem, SendKind};
 
 /// Upper bound on queued attachments, matching the official Zalo PC composer limit.
 pub const MAX_PENDING_ATTACHMENTS: usize = 50;
@@ -67,19 +71,82 @@ fn is_album_photo(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
 }
 
+/// Resolve the upload kind for `path`: an explicit override wins, otherwise the
+/// extension decides exactly as the historical send path did.
+pub fn effective_send_kind(path: &Path, kind: SendKind) -> SendKind {
+    match kind {
+        SendKind::Auto if is_image_path(path) => SendKind::Photo,
+        SendKind::Auto if is_video_path(path) => SendKind::Video,
+        SendKind::Auto => SendKind::File,
+        explicit => explicit,
+    }
+}
+
+/// Whether `path` joins a photo album: a still-photo extension sent as a photo.
+fn is_album_member(path: &Path, kind: SendKind) -> bool {
+    is_album_photo(path) && effective_send_kind(path, kind) == SendKind::Photo
+}
+
+/// Index order that moves album members together to the first member's position.
+fn album_index_order(members: &[bool]) -> Vec<usize> {
+    let order: Vec<usize> = (0..members.len()).collect();
+    if members.iter().filter(|&&m| m).count() < 2 {
+        return order;
+    }
+    let Some(first) = members.iter().position(|&m| m) else {
+        return order;
+    };
+    let (photos, others): (Vec<usize>, Vec<usize>) =
+        order.into_iter().partition(|&idx| members[idx]);
+    let mut others = others.into_iter();
+    let mut out: Vec<usize> = others.by_ref().take(first).collect();
+    out.extend(photos);
+    out.extend(others);
+    out
+}
+
+/// Reorder `items` so that position `i` receives `items[order[i]]`; `order` must be a
+/// permutation, anything else only shortens the result.
+fn reorder_by_indices<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    let mut out: Vec<T> = Vec::with_capacity(slots.len());
+    for &idx in order {
+        match slots.get_mut(idx).and_then(|slot| slot.take()) {
+            Some(item) => out.push(item),
+            None => return out,
+        }
+    }
+    out
+}
+
 /// For each path, its `(index, total)` slot in the album, or `None` when it is sent
 /// standalone. An album forms only when at least two still photos are queued.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_album_slots(paths: &[PathBuf]) -> Vec<Option<(u32, u32)>> {
-    let total = paths.iter().filter(|p| is_album_photo(p)).count();
+    let members: Vec<bool> = paths.iter().map(|p| is_album_photo(p)).collect();
+    album_slots(&members)
+}
+
+/// [`plan_album_slots`] honouring each item's send-kind override.
+pub fn plan_album_slots_for(items: &[SendAttachmentItem]) -> Vec<Option<(u32, u32)>> {
+    let members: Vec<bool> = items
+        .iter()
+        .map(|it| is_album_member(&it.path, it.kind))
+        .collect();
+    album_slots(&members)
+}
+
+fn album_slots(members: &[bool]) -> Vec<Option<(u32, u32)>> {
+    let total = members.iter().filter(|&&m| m).count();
     if total < 2 {
-        return vec![None; paths.len()];
+        return vec![None; members.len()];
     }
     let total = total as u32;
     let mut next = 0u32;
-    paths
+    members
         .iter()
-        .map(|p| {
-            is_album_photo(p).then(|| {
+        .map(|&member| {
+            member.then(|| {
                 let slot = next;
                 next += 1;
                 (slot, total)
@@ -92,20 +159,126 @@ pub fn plan_album_slots(paths: &[PathBuf]) -> Vec<Option<(u32, u32)>> {
 /// was queued; everything else keeps its relative order. Album members must be consecutive
 /// in the conversation to render as one grid, so a document or GIF queued between two photos
 /// is sent right after the album instead of splitting it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn album_send_order(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    if paths.iter().filter(|p| is_album_photo(p)).count() < 2 {
-        return paths;
+    let members: Vec<bool> = paths.iter().map(|p| is_album_photo(p)).collect();
+    let order = album_index_order(&members);
+    reorder_by_indices(paths, &order)
+}
+
+/// [`album_send_order`] honouring each item's send-kind override.
+pub fn album_send_order_for(items: Vec<SendAttachmentItem>) -> Vec<SendAttachmentItem> {
+    let members: Vec<bool> = items
+        .iter()
+        .map(|it| is_album_member(&it.path, it.kind))
+        .collect();
+    let order = album_index_order(&members);
+    reorder_by_indices(items, &order)
+}
+
+/// Send-kind overrides picked on the pending-attachment tiles, keyed by queued path.
+///
+/// `PendingAttachment` lives in gui.rs, outside this slice's exclusive files, so the
+/// override cannot be a field of the queued item yet. Entries are pruned whenever the
+/// composer queue is drained, cleared or an item is removed.
+static PENDING_SEND_KINDS: LazyLock<Mutex<std::collections::HashMap<PathBuf, SendKind>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Monotonic id source for send items; the progress seam keys on it.
+static NEXT_ATTACHMENT_ITEM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Fresh composer-local id for one send item.
+pub fn next_attachment_item_id() -> u64 {
+    NEXT_ATTACHMENT_ITEM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn pending_kinds() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, SendKind>>
+{
+    PENDING_SEND_KINDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Override chosen for `path`; [`SendKind::Auto`] when none was picked.
+pub fn pending_send_kind(path: &Path) -> SendKind {
+    pending_kinds().get(path).copied().unwrap_or_default()
+}
+
+/// Set or clear ([`SendKind::Auto`]) the override for `path`.
+pub fn set_pending_send_kind(path: &Path, kind: SendKind) {
+    let mut kinds = pending_kinds();
+    if kind == SendKind::Auto {
+        kinds.remove(path);
+    } else {
+        kinds.insert(path.to_path_buf(), kind);
     }
-    let Some(first) = paths.iter().position(|p| is_album_photo(p)) else {
-        return paths;
+}
+
+/// Drop the override of one removed or sent item.
+pub fn forget_pending_send_kind(path: &Path) {
+    pending_kinds().remove(path);
+}
+
+/// Drop every override not in `live`, the paths still queued.
+pub fn retain_pending_send_kinds(live: &[PathBuf]) {
+    pending_kinds().retain(|path, _| live.contains(path));
+}
+
+/// Long edge (px) kept when a photo is recompressed for a non-HD send.
+const NON_HD_MAX_EDGE: u32 = 1920;
+
+/// JPEG quality of the non-HD recompressed photo.
+const NON_HD_JPEG_QUALITY: u8 = 82;
+
+/// Recompress a photo for a non-HD send into a temporary JPEG.
+///
+/// Returns the temp path plus the before/after byte sizes, or `None` when the file is
+/// not a recompressible still photo, decoding fails, or the result would not be smaller.
+/// Blocking: call from a worker thread, and remove the temp file after the upload.
+pub fn recompress_non_hd(path: &Path, item_id: u64) -> Option<(PathBuf, u64, u64)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+        return None;
+    }
+    let before = std::fs::metadata(path).ok()?.len();
+    let image = image::open(path).ok()?;
+    let (width, height) = (image.width(), image.height());
+    let long_edge = width.max(height);
+    let image = if long_edge > NON_HD_MAX_EDGE {
+        let scale = f64::from(NON_HD_MAX_EDGE) / f64::from(long_edge);
+        image.resize(
+            (f64::from(width) * scale).round().max(1.0) as u32,
+            (f64::from(height) * scale).round().max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        image
     };
-    let (photos, others): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|p| is_album_photo(p));
-    let mut others = others.into_iter();
-    let mut out: Vec<PathBuf> = others.by_ref().take(first).collect();
-    out.extend(photos);
-    out.extend(others);
-    out
+    let rgb = image.to_rgb8();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+    let out = std::env::temp_dir().join(format!(
+        "{stem}_nonhd_{}_{item_id}_{stamp}.jpg",
+        std::process::id()
+    ));
+    let file = std::fs::File::create(&out).ok()?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+        std::io::BufWriter::new(file),
+        NON_HD_JPEG_QUALITY,
+    );
+    if encoder.encode_image(&rgb).is_err() {
+        let _ = std::fs::remove_file(&out);
+        return None;
+    }
+    let after = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if after == 0 || after >= before {
+        let _ = std::fs::remove_file(&out);
+        return None;
+    }
+    Some((out, before, after))
 }
 
 /// Split a Win32 `GetOpenFileNameW` multi-select buffer into absolute paths.
@@ -755,5 +928,112 @@ pub(super) mod win {
             CloseClipboard();
             paths
         }
+    }
+}
+
+#[cfg(test)]
+mod send_kind_tests {
+    use super::*;
+
+    fn item(path: &str, kind: SendKind) -> SendAttachmentItem {
+        SendAttachmentItem {
+            id: next_attachment_item_id(),
+            path: PathBuf::from(path),
+            kind,
+        }
+    }
+
+    #[test]
+    fn effective_kind_follows_extension_until_overridden() {
+        assert_eq!(
+            effective_send_kind(Path::new("a.png"), SendKind::Auto),
+            SendKind::Photo
+        );
+        assert_eq!(
+            effective_send_kind(Path::new("a.mp4"), SendKind::Auto),
+            SendKind::Video
+        );
+        assert_eq!(
+            effective_send_kind(Path::new("a.pdf"), SendKind::Auto),
+            SendKind::File
+        );
+        assert_eq!(
+            effective_send_kind(Path::new("a.png"), SendKind::File),
+            SendKind::File
+        );
+        assert_eq!(
+            effective_send_kind(Path::new("a.pdf"), SendKind::Photo),
+            SendKind::Photo
+        );
+    }
+
+    #[test]
+    fn auto_kind_keeps_the_historical_album_planning() {
+        let paths = vec![
+            PathBuf::from("a.pdf"),
+            PathBuf::from("b.png"),
+            PathBuf::from("c.mp4"),
+            PathBuf::from("d.jpg"),
+        ];
+        let auto: Vec<SendAttachmentItem> = paths
+            .iter()
+            .map(|p| item(p.to_str().unwrap(), SendKind::Auto))
+            .collect();
+        let ordered: Vec<PathBuf> = album_send_order_for(auto.clone())
+            .into_iter()
+            .map(|it| it.path)
+            .collect();
+        assert_eq!(ordered, album_send_order(paths.clone()));
+        assert_eq!(plan_album_slots_for(&auto), plan_album_slots(&paths));
+    }
+
+    #[test]
+    fn file_override_leaves_the_album() {
+        let items = vec![
+            item("a.png", SendKind::Auto),
+            item("b.png", SendKind::File),
+            item("c.png", SendKind::Auto),
+        ];
+        let slots = plan_album_slots_for(&items);
+        assert_eq!(slots[0], Some((0, 2)));
+        assert_eq!(slots[1], None);
+        assert_eq!(slots[2], Some((1, 2)));
+    }
+
+    #[test]
+    fn pending_kind_table_sticks_per_path_and_resets() {
+        let path = PathBuf::from("/tmp/ctdozlite_sendkind_table_test.png");
+        assert_eq!(pending_send_kind(&path), SendKind::Auto);
+        set_pending_send_kind(&path, SendKind::Video);
+        assert_eq!(pending_send_kind(&path), SendKind::Video);
+        set_pending_send_kind(&path, SendKind::Auto);
+        assert_eq!(pending_send_kind(&path), SendKind::Auto);
+        set_pending_send_kind(&path, SendKind::File);
+        forget_pending_send_kind(&path);
+        assert_eq!(pending_send_kind(&path), SendKind::Auto);
+    }
+
+    #[test]
+    fn non_hd_recompress_shrinks_and_caps_a_large_photo() {
+        let src = std::env::temp_dir().join(format!(
+            "ctdozlite_sendkind_src_{}.png",
+            std::process::id()
+        ));
+        let mut img = image::RgbImage::new(2000, 1000);
+        let mut state: u32 = 0x1234_5678;
+        for px in img.pixels_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *px = image::Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8]);
+        }
+        image::DynamicImage::ImageRgb8(img).save(&src).unwrap();
+        let result = recompress_non_hd(&src, 7);
+        let _ = std::fs::remove_file(&src);
+        let (out, before, after) = result.expect("noisy png should recompress smaller");
+        let dims = image::image_dimensions(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(dims, (1920, 960));
+        assert!(after < before);
     }
 }

@@ -2999,6 +2999,42 @@ pub async fn send_attachment(
     send_attachment_ext(s, to_id, is_group, file_path, caption, true).await
 }
 
+/// How one queued attachment is sent: the composer's per-item override or the
+/// extension-based default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SendKind {
+    /// Classify by file extension, as the send path always did.
+    #[default]
+    Auto,
+    /// Upload through the photo path.
+    Photo,
+    /// Upload through the file/document path, never as a video.
+    File,
+    /// Upload through the video path.
+    Video,
+}
+
+/// One queued attachment travelling from the composer to the send path.
+#[derive(Debug, Clone)]
+pub struct SendAttachmentItem {
+    /// Composer-local id for this send; the progress seam keys on it.
+    pub id: u64,
+    /// File to upload, already recompressed when the composer asked for it.
+    pub path: std::path::PathBuf,
+    /// Send-kind override chosen on the pending tile.
+    pub kind: SendKind,
+}
+
+/// Per-chunk upload progress seam.
+///
+/// The chat-loop workstream owns the upload progress loop, cancellation and send
+/// preflight; the send path only reports acknowledged chunk bytes here so that work
+/// can attach without reshaping the send signatures again.
+pub trait UploadProgress: Send + Sync {
+    /// Bytes of `item_id` acknowledged by the server after a chunk upload.
+    fn on_chunk(&self, item_id: u64, uploaded: u64, total: u64);
+}
+
 /// Album ("group layout") membership for one photo in a multi-photo send.
 ///
 /// Field names follow zca-js `sendMessage.ts` (Zalo Web); see
@@ -3461,6 +3497,42 @@ pub async fn send_attachment_in_layout(
     is_original_hd: bool,
     layout: Option<&MediaGroupLayout>,
 ) -> Result<(Value, ChatMessage)> {
+    let item = SendAttachmentItem {
+        id: 0,
+        path: file_path.to_path_buf(),
+        kind: SendKind::Auto,
+    };
+    send_attachment_item(s, to_id, is_group, &item, caption, is_original_hd, layout, None).await
+}
+
+/// Resolve `(photo_branch, video_branch)` for a send-kind override and a lowercased
+/// extension. [`SendKind::Auto`] keeps the historical extension split.
+fn resolve_send_branch(kind: SendKind, ext: &str) -> (bool, bool) {
+    let ext_image = matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+    let ext_video = matches!(ext, "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
+    match kind {
+        SendKind::Auto => (ext_image, ext_video),
+        SendKind::Photo => (true, false),
+        SendKind::File => (false, false),
+        SendKind::Video => (false, true),
+    }
+}
+
+/// Send one queued attachment with its send-kind override and progress seam.
+///
+/// # Errors
+/// Same as [`send_attachment_in_layout`].
+pub async fn send_attachment_item(
+    s: &Session,
+    to_id: &str,
+    is_group: bool,
+    item: &SendAttachmentItem,
+    caption: &str,
+    is_original_hd: bool,
+    layout: Option<&MediaGroupLayout>,
+    progress: Option<&dyn UploadProgress>,
+) -> Result<(Value, ChatMessage)> {
+    let file_path = item.path.as_path();
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -3480,11 +3552,7 @@ pub async fn send_attachment_in_layout(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let is_image = matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-    );
-    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
+    let (is_image, is_video) = resolve_send_branch(item.kind, &ext);
 
     let file_host = if s.domains.file.is_empty() {
         "https://tt-files-wpa.zaloapp.com"
@@ -3502,6 +3570,7 @@ pub async fn send_attachment_in_layout(
     let client_id = next_client_message_id();
     let chunk_size: usize = 1_048_576;
     let total_chunks = total_size.div_ceil(chunk_size as u64).max(1);
+    let mut uploaded: u64 = 0;
     let target_type = if is_group { 11 } else { 2 };
 
     if is_image {
@@ -3549,6 +3618,10 @@ pub async fn send_attachment_in_layout(
                 .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
                 .await?;
             last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+            uploaded += read_len as u64;
+            if let Some(hook) = progress {
+                hook.on_chunk(item.id, uploaded, total_size);
+            }
         }
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
@@ -3742,6 +3815,11 @@ pub async fn send_attachment_in_layout(
         "mkv" => "video/x-matroska",
         "webm" => "video/webm",
         "avi" => "video/x-msvideo",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "pdf" => "application/pdf",
@@ -3794,6 +3872,10 @@ pub async fn send_attachment_in_layout(
                     .unwrap_or("unknown");
                 return Err(crate::session::SessionError::new(code, msg).into());
             }
+        }
+        uploaded += read_len as u64;
+        if let Some(hook) = progress {
+            hook.on_chunk(item.id, uploaded, total_size);
         }
     }
 
@@ -15432,5 +15514,15 @@ mod attachment_tests {
         assert_eq!(attachment_file_extension("README"), "");
         assert_eq!(attachment_file_extension(".gitignore"), "");
         assert_eq!(attachment_file_extension("file."), "");
+    }
+
+    #[test]
+    fn send_kind_resolves_upload_branch() {
+        assert_eq!(resolve_send_branch(SendKind::Auto, "png"), (true, false));
+        assert_eq!(resolve_send_branch(SendKind::Auto, "mp4"), (false, true));
+        assert_eq!(resolve_send_branch(SendKind::Auto, "pdf"), (false, false));
+        assert_eq!(resolve_send_branch(SendKind::File, "png"), (false, false));
+        assert_eq!(resolve_send_branch(SendKind::Photo, "pdf"), (true, false));
+        assert_eq!(resolve_send_branch(SendKind::Video, "png"), (false, true));
     }
 }
