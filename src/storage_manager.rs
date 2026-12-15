@@ -210,6 +210,12 @@ pub fn sanitize_media_file_name(hint: &str, url: &str, content_type: &str, ts: i
     format!("zalo_{ts}.{ext}")
 }
 
+/// User-facing message used when a download or copy is cancelled.
+pub const DOWNLOAD_CANCELLED_MSG: &str = "Đã huỷ tải xuống";
+
+/// Chunk size for cancellable copies into the download directory.
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Copy an existing local file (such as a cached video) into the configured user download
 /// directory using atomic unique naming without overwriting existing files.
 ///
@@ -221,18 +227,108 @@ pub fn copy_file_to_user_download_dir(
     configured_download_dir: &str,
     file_name: &str,
 ) -> Result<(String, String), String> {
-    use std::io::Write;
+    copy_file_to_user_download_dir_cancellable(
+        src_path,
+        configured_download_dir,
+        file_name,
+        &crate::media_resources::RequestGeneration::default(),
+        0,
+        |_, _| {},
+    )
+}
 
+/// Copy `src_path` into the configured download directory while reporting bytes written and
+/// stopping at the next chunk boundary once `generation` says `ticket` is stale.
+///
+/// `on_progress` runs on the calling (blocking) thread with `(copied, total)`; callers are
+/// expected to hand it to `spawn_blocking` from an async context.
+///
+/// # Errors
+/// Returns a Vietnamese message when the directory is invalid, a file cannot be read or
+/// written, or the copy was cancelled (the destination file is removed then).
+pub fn copy_file_to_user_download_dir_cancellable(
+    src_path: &Path,
+    configured_download_dir: &str,
+    file_name: &str,
+    generation: &crate::media_resources::RequestGeneration,
+    ticket: u64,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(String, String), String> {
+    use std::io::{Read, Write};
+
+    generation
+        .check(ticket)
+        .map_err(|_| DOWNLOAD_CANCELLED_MSG.to_string())?;
     let target_dir = ensure_writable_download_dir(configured_download_dir)?;
     let mut src = std::fs::File::open(src_path)
         .map_err(|e| format!("Không thể đọc tập tin nguồn: {e}"))?;
+    let total = src.metadata().map(|meta| meta.len()).unwrap_or(0);
     let (mut dest, final_name, dest_path) = create_unique_file_atomic(&target_dir, file_name)?;
-    if let Err(e) = std::io::copy(&mut src, &mut dest).and_then(|_| dest.flush()) {
-        drop(dest);
-        let _ = std::fs::remove_file(&dest_path);
-        return Err(format!("Không thể lưu tập tin: {e}"));
+    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+    let mut copied = 0u64;
+    let result = loop {
+        if generation.check(ticket).is_err() {
+            break Err(DOWNLOAD_CANCELLED_MSG.to_string());
+        }
+        let read = match src.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(read) => read,
+            Err(e) => break Err(format!("Không thể đọc tập tin nguồn: {e}")),
+        };
+        if let Err(e) = dest.write_all(&buf[..read]) {
+            break Err(format!("Không thể lưu tập tin: {e}"));
+        }
+        copied += read as u64;
+        on_progress(copied, total);
+    };
+    match result.and_then(|()| dest.flush().map_err(|e| format!("Không thể lưu tập tin: {e}"))) {
+        Ok(()) => Ok((final_name, dest_path.display().to_string())),
+        Err(e) => {
+            drop(dest);
+            let _ = std::fs::remove_file(&dest_path);
+            Err(e)
+        }
     }
-    Ok((final_name, dest_path.display().to_string()))
+}
+
+/// Renames a completed `.part` file into `target_dir` under the first free unique name derived
+/// from `name` (`name`, `name (1)`, …), returning the final name and full path.
+///
+/// # Errors
+/// Returns a Vietnamese message when `name` is unsafe, `target_dir` cannot be created, or the
+/// rename fails for a reason other than a name collision.
+pub fn finalize_part_file(
+    target_dir: &Path,
+    name: &str,
+    part_path: &Path,
+) -> Result<(String, String), String> {
+    validate_atomic_file_name(name)?;
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => (&name[..dot], Some(&name[dot + 1..])),
+        _ => (name, None),
+    };
+    for suffix_idx in 0_u32..=10_000 {
+        let final_name = if suffix_idx == 0 {
+            name.to_string()
+        } else {
+            match ext {
+                Some(e) => format!("{stem} ({suffix_idx}).{e}"),
+                None => format!("{stem} ({suffix_idx})"),
+            }
+        };
+        let dest_path = target_dir.join(&final_name);
+        if dest_path.exists() {
+            continue;
+        }
+        match std::fs::rename(part_path, &dest_path) {
+            Ok(()) => return Ok((final_name, dest_path.display().to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Không thể hoàn tất tập tin: {e}")),
+        }
+    }
+    Err("Không thể tạo tên tập tin duy nhất sau 10000 lần thử".to_string())
 }
 
 /// Configure the custom storage root from `AppSettings`. Empty string = current data directory.
@@ -920,4 +1016,64 @@ pub fn try_open_in_file_manager(path: &Path) -> Result<(), String> {
 
 pub fn open_in_file_manager(path: &Path) {
     let _ = try_open_in_file_manager(path);
+}
+
+#[cfg(test)]
+mod part_file_tests {
+    use super::*;
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_part_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            crate::login::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finalize_part_file_renames_to_the_first_free_name() {
+        let dir = unique_dir("finalize");
+        std::fs::write(dir.join("report.pdf"), b"old").unwrap();
+        let part = dir.join("zalo-download-1.part");
+        std::fs::write(&part, b"new").unwrap();
+
+        let (name, path) = finalize_part_file(&dir, "report.pdf", &part).unwrap();
+        assert_eq!(name, "report (1).pdf");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(dir.join("report.pdf")).unwrap(), b"old");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellable_copy_removes_the_destination_when_cancelled() {
+        let dir = unique_dir("copy-cancel");
+        let src = dir.join("source.bin");
+        std::fs::write(&src, vec![7u8; 256 * 1024]).unwrap();
+        let target = dir.join("target");
+        let target_str = target.to_str().unwrap().to_string();
+        let generation = crate::media_resources::RequestGeneration::default();
+        generation.cancel();
+
+        let res = copy_file_to_user_download_dir_cancellable(
+            &src,
+            &target_str,
+            "copy.bin",
+            &generation,
+            0,
+            |_, _| {},
+        );
+        assert_eq!(res.unwrap_err(), DOWNLOAD_CANCELLED_MSG);
+        let leftovers: Vec<_> = std::fs::read_dir(&target)
+            .map(|entries| entries.flatten().collect())
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "cancelled copy must not leave files");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

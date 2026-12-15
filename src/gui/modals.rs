@@ -2182,6 +2182,235 @@ impl ZaloGuiApp {
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 
+    /// Small downloads panel fed by the download manager's progress events: per-row progress,
+    /// cancel for active rows, reveal-in-file-manager for saved ones.
+    pub(super) fn render_downloads_panel(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if self.downloads.is_empty() {
+            return;
+        }
+        let mut rows: Vec<DownloadRow> = self.downloads.values().cloned().collect();
+        rows.sort_by(|a, b| {
+            b.is_active()
+                .cmp(&a.is_active())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        rows.truncate(8);
+        let has_finished = rows.iter().any(|row| !row.is_active());
+        let mut cancel_id: Option<u64> = None;
+        let mut reveal_path: Option<String> = None;
+        let mut dismiss_id: Option<u64> = None;
+        let mut clear_finished = false;
+        egui::Area::new(Id::new("downloads_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -96.0))
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(Rounding::same(12.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 3.0),
+                        blur: 10.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 90 } else { 28 }),
+                    })
+                    .inner_margin(Margin {
+                        left: 12.0,
+                        right: 10.0,
+                        top: 10.0,
+                        bottom: 10.0,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(300.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}  Tải xuống", lucide::DOWNLOAD))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if has_finished
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lucide::TRASH_2)
+                                                    .size(12.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Xoá các mục đã xong")
+                                        .clicked()
+                                {
+                                    clear_finished = true;
+                                }
+                            });
+                        });
+                        for row in &rows {
+                            ui.add_space(4.0);
+                            ui.horizontal_top(|ui| {
+                                let (icon, tone) = match &row.state {
+                                    DownloadRowState::Active => {
+                                        (lucide::DOWNLOAD, pal.primary_hover)
+                                    }
+                                    DownloadRowState::Saved { .. } => {
+                                        (lucide::CHECK, pal.accent_online)
+                                    }
+                                    DownloadRowState::Failed { .. } => {
+                                        (lucide::BAN, pal.danger_text)
+                                    }
+                                    DownloadRowState::Cancelled => (lucide::X, pal.text_muted),
+                                };
+                                ui.label(RichText::new(icon).size(13.0).color(tone));
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(210.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&row.name)
+                                                .size(11.8)
+                                                .color(pal.text_primary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&row.name);
+                                    match &row.state {
+                                        DownloadRowState::Active => {
+                                            let fraction = row.fraction().unwrap_or(0.0);
+                                            ui.add(
+                                                egui::ProgressBar::new(fraction)
+                                                    .desired_width(200.0)
+                                                    .desired_height(4.0)
+                                                    .fill(tone)
+                                                    .animate(true),
+                                            );
+                                            let detail = match (row.percent, row.total) {
+                                                (Some(percent), Some(total)) => format!(
+                                                    "{} / {} • {percent}%",
+                                                    crate::storage_manager::format_bytes(
+                                                        row.downloaded
+                                                    ),
+                                                    crate::storage_manager::format_bytes(total),
+                                                ),
+                                                _ => format!(
+                                                    "{}",
+                                                    crate::storage_manager::format_bytes(
+                                                        row.downloaded
+                                                    ),
+                                                ),
+                                            };
+                                            ui.label(
+                                                RichText::new(detail)
+                                                    .size(10.5)
+                                                    .color(pal.text_secondary),
+                                            );
+                                        }
+                                        DownloadRowState::Saved { .. } => {
+                                            ui.label(
+                                                RichText::new("Đã lưu")
+                                                    .size(10.5)
+                                                    .color(pal.text_secondary),
+                                            );
+                                        }
+                                        DownloadRowState::Failed { error } => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(error)
+                                                        .size(10.5)
+                                                        .color(pal.danger_text),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(error);
+                                        }
+                                        DownloadRowState::Cancelled => {
+                                            ui.label(
+                                                RichText::new("Đã huỷ")
+                                                    .size(10.5)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                    match &row.state {
+                                        DownloadRowState::Active => {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lucide::X)
+                                                            .size(12.0)
+                                                            .color(pal.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Huỷ tải xuống")
+                                                .clicked()
+                                            {
+                                                cancel_id = Some(row.id);
+                                            }
+                                        }
+                                        DownloadRowState::Saved { path } => {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lucide::FOLDER_OPEN)
+                                                            .size(12.0)
+                                                            .color(pal.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Mở thư mục chứa tập tin")
+                                                .clicked()
+                                            {
+                                                reveal_path = Some(path.clone());
+                                            }
+                                        }
+                                        DownloadRowState::Failed { .. }
+                                        | DownloadRowState::Cancelled => {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lucide::X)
+                                                            .size(12.0)
+                                                            .color(pal.text_muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Bỏ mục này")
+                                                .clicked()
+                                            {
+                                                dismiss_id = Some(row.id);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+            });
+        if let Some(id) = cancel_id {
+            if let Some(tx) = worker::WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::CancelDownload { id });
+            }
+        }
+        if let Some(path) = reveal_path {
+            super::reveal_in_file_manager(&path);
+        }
+        if let Some(id) = dismiss_id {
+            self.downloads.remove(&id);
+        }
+        if clear_finished {
+            self.downloads.retain(|_, row| row.is_active());
+        }
+    }
+
     pub(super) fn render_phone_lookup_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.phone_modal_open {
             return;

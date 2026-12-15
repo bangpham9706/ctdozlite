@@ -1234,6 +1234,20 @@ pub enum GuiEvent {
         url: String,
         result: Result<(String, String), String>,
     },
+    /// Throttled byte counter for one download-manager transfer; `id` is stable per row and
+    /// `percent` is present only when the total size is known.
+    DownloadProgress {
+        id: u64,
+        name: String,
+        downloaded: u64,
+        total: Option<u64>,
+        percent: Option<u8>,
+    },
+    /// Terminal event for one download-manager transfer.
+    DownloadFinished {
+        id: u64,
+        outcome: DownloadOutcome,
+    },
     /// Decoded preview texture + original image payload + OS printer list for print dialog.
     PrintImageReady {
         request_id: u64,
@@ -1366,6 +1380,52 @@ pub enum GuiEvent {
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
     ForgotLockSignedOut,
+}
+
+/// Terminal state of one download-manager transfer, mirrored to every coalesced row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    /// Saved to disk: the final file name and its full path.
+    Saved { file_name: String, path: String },
+    /// The user cancelled it; its partial file was removed.
+    Cancelled,
+    /// The transfer failed; `error` is a user-facing Vietnamese message.
+    Failed(String),
+}
+
+/// Where one downloads-panel row stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadRowState {
+    Active,
+    Saved { path: String },
+    Failed { error: String },
+    Cancelled,
+}
+
+/// One row of the downloads panel, fed by [`GuiEvent::DownloadProgress`] and
+/// [`GuiEvent::DownloadFinished`].
+#[derive(Clone, Debug)]
+pub struct DownloadRow {
+    pub id: u64,
+    pub name: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub percent: Option<u8>,
+    pub state: DownloadRowState,
+    pub updated_at: std::time::Instant,
+}
+
+impl DownloadRow {
+    /// True while the transfer behind this row still runs.
+    pub fn is_active(&self) -> bool {
+        self.state == DownloadRowState::Active
+    }
+
+    /// Fraction 0..=1 for a progress bar; `None` when the total size is unknown.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.filter(|t| *t > 0)?;
+        Some((self.downloaded as f32 / total as f32).clamp(0.0, 1.0))
+    }
 }
 
 /// Returns `(has_error, has_warning)` from the latest completed phone sync report.
@@ -2874,6 +2934,8 @@ pub struct ZaloGuiApp {
     doc_preview_loading: HashSet<String>,
     /// Media URLs being saved to Downloads, so repeated clicks do not save duplicates.
     saving_media: HashSet<String>,
+    /// Downloads-panel rows keyed by the download-manager id.
+    pub(crate) downloads: HashMap<u64, DownloadRow>,
     /// msg_id xem trước lỗi (msg_id → message): hiện lỗi + cho thử lại.
     doc_preview_errors: HashMap<String, String>,
     /// Popup xem đầy đủ text tài liệu (msg_id, file_name, text).
@@ -3480,6 +3542,7 @@ impl ZaloGuiApp {
             doc_viewer_textures: None,
             doc_preview_loading: HashSet::new(),
             saving_media: HashSet::new(),
+            downloads: HashMap::new(),
             doc_preview_errors: HashMap::new(),
             doc_viewer: None,
             user_online_map: HashMap::new(),
@@ -4359,6 +4422,27 @@ impl ZaloGuiApp {
             self.show_toast("Đang lưu tập tin về máy…");
         } else {
             self.show_toast("Không thể khởi động tác vụ lưu tập tin");
+        }
+    }
+
+    /// Caps the downloads panel: the oldest completed rows are dropped first, active rows never.
+    fn prune_download_rows(&mut self) {
+        const MAX_DOWNLOAD_ROWS: usize = 12;
+        if self.downloads.len() <= MAX_DOWNLOAD_ROWS {
+            return;
+        }
+        let mut terminal: Vec<(u64, std::time::Instant)> = self
+            .downloads
+            .values()
+            .filter(|row| !row.is_active())
+            .map(|row| (row.id, row.updated_at))
+            .collect();
+        terminal.sort_by_key(|(_, at)| *at);
+        for (id, _) in terminal
+            .into_iter()
+            .take(self.downloads.len() - MAX_DOWNLOAD_ROWS)
+        {
+            self.downloads.remove(&id);
         }
     }
 
@@ -8320,6 +8404,43 @@ impl ZaloGuiApp {
                         Err(e) => self.show_toast(format!("Lỗi tải về: {e}")),
                     }
                 }
+                GuiEvent::DownloadProgress {
+                    id,
+                    name,
+                    downloaded,
+                    total,
+                    percent,
+                } => {
+                    let now = std::time::Instant::now();
+                    let row = self.downloads.entry(id).or_insert_with(|| DownloadRow {
+                        id,
+                        name: name.clone(),
+                        downloaded: 0,
+                        total: None,
+                        percent: None,
+                        state: DownloadRowState::Active,
+                        updated_at: now,
+                    });
+                    row.name = name;
+                    row.downloaded = downloaded;
+                    row.total = total;
+                    row.percent = percent;
+                    row.updated_at = now;
+                    self.prune_download_rows();
+                }
+                GuiEvent::DownloadFinished { id, outcome } => {
+                    if let Some(row) = self.downloads.get_mut(&id) {
+                        row.state = match outcome {
+                            DownloadOutcome::Saved { path, .. } => {
+                                row.percent = Some(100);
+                                DownloadRowState::Saved { path }
+                            }
+                            DownloadOutcome::Cancelled => DownloadRowState::Cancelled,
+                            DownloadOutcome::Failed(error) => DownloadRowState::Failed { error },
+                        };
+                        row.updated_at = std::time::Instant::now();
+                    }
+                }
                 GuiEvent::PrintImageReady {
                     request_id,
                     printers,
@@ -9024,6 +9145,7 @@ impl ZaloGuiApp {
             self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ctx, &pal);
+            self.render_downloads_panel(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
