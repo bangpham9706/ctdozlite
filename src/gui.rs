@@ -1258,12 +1258,16 @@ pub enum GuiEvent {
         request_id: u64,
         result: Result<(String, String), String>,
     },
-    /// Worker đã tải + trích text xem trước tài liệu (session-only).
+    /// Worker finished downloading and extracting the document preview (session-only).
     DocPreviewReady {
         msg_id: String,
+        /// Extracted text; empty on a page update.
         text: String,
         thumb: Option<egui::ColorImage>,
-        pages_png: Vec<Box<[u8]>>,
+        /// Total visual pages rendered for this document (bounded by `MAX_PREVIEW_PAGES`).
+        total_pages: usize,
+        /// One visual page decoded off the UI thread as `(index, RGBA image, source PNG)`.
+        page: Option<(usize, egui::ColorImage, std::sync::Arc<Vec<u8>>)>,
     },
     /// Worker báo lỗi xem trước tài liệu (quá lớn / định dạng cũ / lỗi mạng).
     DocPreviewFailed {
@@ -1729,6 +1733,48 @@ struct ImageViewerModal {
     gallery: Vec<GalleryPhoto>,
     /// Position of the shown photo in `gallery`.
     gallery_index: usize,
+}
+
+/// One visual document page decoded on the worker thread.
+///
+/// `image` is ready for texture upload and `png` is kept so Print can reuse
+/// `ExecuteImagePrint` without re-encoding pixels on the UI thread.
+pub(super) struct DocPreviewPageImage {
+    pub image: egui::ColorImage,
+    pub png: std::sync::Arc<Vec<u8>>,
+}
+
+impl DocPreviewPageImage {
+    /// Heap bytes of the decoded pixels plus the encoded PNG.
+    fn heap_bytes(&self) -> usize {
+        self.image
+            .size
+            .iter()
+            .fold(4usize, |acc, side| acc.saturating_mul(*side))
+            .saturating_add(self.png.len())
+    }
+}
+
+/// Visual pages of one document preview: the total page count plus the pages
+/// the worker has decoded so far, indexed by page number.
+pub(super) struct DocPreviewPages {
+    pub total: usize,
+    pub pages: Vec<Option<DocPreviewPageImage>>,
+}
+
+impl DocPreviewPages {
+    fn heap_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .flatten()
+            .map(DocPreviewPageImage::heap_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                self.pages
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<DocPreviewPageImage>>()),
+            )
+    }
 }
 
 struct ImagePrintModal {
@@ -2867,9 +2913,11 @@ pub struct ZaloGuiApp {
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
     doc_previews: crate::mem_compact::CompressedTextCache,
     memory_compact_ticks: u32,
-    doc_preview_blobs: crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
+    /// Visual pages per document (`msg_id` → decoded pages); the worker decodes PNGs.
+    doc_preview_blobs: crate::mem_compact::BoundedCache<String, DocPreviewPages>,
     doc_preview_thumbs: crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
-    doc_viewer_textures: Option<(String, Vec<TextureHandle>)>,
+    /// Texture of the page shown in the document viewer: `(msg_id, page index, texture)`.
+    doc_viewer_textures: Option<(String, usize, TextureHandle)>,
     /// msg_id đang tải xem trước (tránh gửi trùng mỗi frame).
     doc_preview_loading: HashSet<String>,
     /// Media URLs being saved to Downloads, so repeated clicks do not save duplicates.
@@ -3475,7 +3523,7 @@ impl ZaloGuiApp {
             polls: HashMap::new(),
             doc_previews: crate::mem_compact::CompressedTextCache::new(32, 1024 * 1024),
             memory_compact_ticks: 0,
-            doc_preview_blobs: crate::mem_compact::BoundedCache::new(4, 4 * 1024 * 1024),
+            doc_preview_blobs: crate::mem_compact::BoundedCache::new(2, 32 * 1024 * 1024),
             doc_preview_thumbs: crate::mem_compact::BoundedCache::new(6, 3 * 1024 * 1024),
             doc_viewer_textures: None,
             doc_preview_loading: HashSet::new(),
@@ -8383,6 +8431,13 @@ impl ZaloGuiApp {
                                 self.show_toast(format!("Lỗi in ảnh: {err}"));
                             }
                         }
+                    } else {
+                        match result {
+                            Ok(printer) => {
+                                self.show_toast(format!("Đã gửi lệnh in tới {printer}"))
+                            }
+                            Err(err) => self.show_toast(format!("Lỗi in ảnh: {err}")),
+                        }
                     }
                 }
                 GuiEvent::PrintPageExported { request_id, result } => {
@@ -8408,33 +8463,55 @@ impl ZaloGuiApp {
                     msg_id,
                     text,
                     thumb,
-                    pages_png,
+                    total_pages,
+                    page,
                 } => {
                     self.doc_preview_loading.remove(&msg_id);
                     self.doc_preview_errors.remove(&msg_id);
-                    let page_count = pages_png.len();
-                    if !pages_png.is_empty() {
-                        let total_png_bytes: usize =
-                            pages_png.iter().map(|b| b.len()).sum();
-                        self.doc_preview_blobs
-                            .insert(msg_id.clone(), pages_png, total_png_bytes);
+                    if let Some((index, image, png)) = page {
+                        let mut pages =
+                            self.doc_preview_blobs
+                                .remove(&msg_id)
+                                .unwrap_or(DocPreviewPages {
+                                    total: total_pages,
+                                    pages: Vec::new(),
+                                });
+                        pages.total = pages.total.max(total_pages);
+                        if pages.pages.len() < pages.total {
+                            pages.pages.resize_with(pages.total, || None);
+                        }
+                        if let Some(slot) = pages.pages.get_mut(index) {
+                            *slot = Some(DocPreviewPageImage { image, png });
+                        }
+                        let bytes = pages.heap_bytes();
+                        self.doc_preview_blobs.insert(msg_id, pages, bytes);
+                    } else {
+                        if total_pages > 0 {
+                            let mut pages = DocPreviewPages {
+                                total: total_pages,
+                                pages: Vec::new(),
+                            };
+                            pages.pages.resize_with(total_pages, || None);
+                            let bytes = pages.heap_bytes();
+                            self.doc_preview_blobs.insert(msg_id.clone(), pages, bytes);
+                        }
+                        if let Some(img) = thumb {
+                            let thumb_bytes = img.size[0]
+                                .saturating_mul(img.size[1])
+                                .saturating_mul(4);
+                            let handle = ctx.load_texture(
+                                format!("docthumb_{msg_id}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            );
+                            self.doc_preview_thumbs.insert(
+                                msg_id.clone(),
+                                (handle, total_pages.max(1)),
+                                thumb_bytes,
+                            );
+                        }
+                        self.doc_previews.insert(msg_id, &text);
                     }
-                    if let Some(img) = thumb {
-                        let thumb_bytes = img.size[0]
-                            .saturating_mul(img.size[1])
-                            .saturating_mul(4);
-                        let handle = ctx.load_texture(
-                            format!("docthumb_{msg_id}"),
-                            img,
-                            TextureOptions::LINEAR,
-                        );
-                        self.doc_preview_thumbs.insert(
-                            msg_id.clone(),
-                            (handle, page_count.max(1)),
-                            thumb_bytes,
-                        );
-                    }
-                    self.doc_previews.insert(msg_id, &text);
                 }
                 GuiEvent::DocPreviewFailed { msg_id, err } => {
                     self.doc_preview_loading.remove(&msg_id);
@@ -11849,5 +11926,37 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod doc_preview_pages_tests {
+    use super::*;
+
+    #[test]
+    fn heap_bytes_counts_pixels_png_and_slots() {
+        let pages = DocPreviewPages {
+            total: 2,
+            pages: vec![
+                Some(DocPreviewPageImage {
+                    image: egui::ColorImage::new([4, 2], egui::Color32::WHITE),
+                    png: std::sync::Arc::new(vec![0u8; 10]),
+                }),
+                None,
+            ],
+        };
+        let expected = 4 * 2 * 4
+            + 10
+            + pages.pages.capacity() * std::mem::size_of::<Option<DocPreviewPageImage>>();
+        assert_eq!(pages.heap_bytes(), expected);
+    }
+
+    #[test]
+    fn heap_bytes_is_zero_for_an_empty_page_list() {
+        let pages = DocPreviewPages {
+            total: 0,
+            pages: Vec::new(),
+        };
+        assert_eq!(pages.heap_bytes(), 0);
     }
 }

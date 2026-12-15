@@ -3273,6 +3273,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 ));
                 let media_fetch_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
                 let video_thumb_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+                let doc_preview_bytes: std::sync::Arc<DocPreviewByteCache> =
+                    std::sync::Arc::new(std::sync::Mutex::new(
+                        crate::mem_compact::BoundedCache::new(
+                            DOC_PREVIEW_CACHE_ENTRIES,
+                            DOC_PREVIEW_CACHE_MAX_BYTES,
+                        ),
+                    ));
                 #[derive(Clone, Copy)]
                 struct HistoryLoadRequest {
                     is_group: bool,
@@ -8580,76 +8587,112 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
+                            let byte_cache = doc_preview_bytes.clone();
                             tokio::spawn(async move {
-                                let client = { session_clone.lock().await.clone().http };
-                                let res = download_preview_bytes(&client, &url).await;
-                                match res {
-                                    Ok(bytes) => {
-                                        let ext = crate::chat::attachment_file_extension(&file_name);
-                                        let extracted = tokio::task::spawn_blocking(move || {
-                                            let text_res =
-                                                crate::doc_preview::extract_text(&bytes, &ext);
-                                            let page_pngs = crate::doc_preview::render_visual_pages(
-                                                &bytes,
-                                                &ext,
-                                                crate::doc_preview::MAX_PREVIEW_PAGES,
-                                            );
-                                            let thumb = page_pngs.first().and_then(|png| {
-                                                let dyn_img = image::load_from_memory(png).ok()?;
-                                                let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
-                                                    dyn_img.thumbnail(360, 480)
-                                                } else {
-                                                    dyn_img
-                                                };
-                                                let rgba = small.to_rgba8();
-                                                let size = [
-                                                    rgba.width() as usize,
-                                                    rgba.height() as usize,
-                                                ];
-                                                Some(egui::ColorImage::from_rgba_unmultiplied(
-                                                    size,
-                                                    rgba.as_flat_samples().as_slice(),
-                                                ))
-                                            });
-                                            let pages_png: Vec<Box<[u8]>> = page_pngs
-                                                .into_iter()
-                                                .map(Vec::into_boxed_slice)
-                                                .collect();
-                                            match text_res {
-                                                Ok(text) => Ok((text, thumb, pages_png)),
-                                                Err(_) if !pages_png.is_empty() => {
-                                                    Ok((String::new(), thumb, pages_png))
+                                let cached = byte_cache.lock().ok().and_then(|mut cache| {
+                                    let (cached_url, bytes) = cache.remove(&msg_id)?;
+                                    if cached_url != url {
+                                        return None;
+                                    }
+                                    let bytes_len = msg_id
+                                        .len()
+                                        .saturating_add(cached_url.len())
+                                        .saturating_add(bytes.len());
+                                    cache.insert(
+                                        msg_id.clone(),
+                                        (cached_url, bytes.clone()),
+                                        bytes_len,
+                                    );
+                                    Some(bytes)
+                                });
+                                let bytes = match cached {
+                                    Some(bytes) => bytes,
+                                    None => {
+                                        let client = { session_clone.lock().await.clone().http };
+                                        match download_preview_bytes(&client, &url).await {
+                                            Ok(raw) => {
+                                                let bytes = std::sync::Arc::new(raw);
+                                                if let Ok(mut cache) = byte_cache.lock() {
+                                                    let bytes_len = msg_id
+                                                        .len()
+                                                        .saturating_add(url.len())
+                                                        .saturating_add(bytes.len());
+                                                    cache.insert(
+                                                        msg_id.clone(),
+                                                        (url.clone(), bytes.clone()),
+                                                        bytes_len,
+                                                    );
                                                 }
-                                                Err(e) => Err(e),
-                                            }
-                                        })
-                                        .await
-                                        .map_err(|e| format!("Lỗi tác vụ: {e}"))
-                                        .and_then(|r| r);
-                                        match extracted {
-                                            Ok((text, thumb, pages_png)) => {
-                                                let _ = gui_tx_clone.send(
-                                                    GuiEvent::DocPreviewReady {
-                                                        msg_id,
-                                                        text,
-                                                        thumb,
-                                                        pages_png,
-                                                    },
-                                                );
+                                                bytes
                                             }
                                             Err(err) => {
-                                                let _ = gui_tx_clone.send(
-                                                    GuiEvent::DocPreviewFailed { msg_id, err },
-                                                );
+                                                let _ = gui_tx_clone
+                                                    .send(GuiEvent::DocPreviewFailed { msg_id, err });
+                                                ctx_clone.request_repaint();
+                                                return;
                                             }
                                         }
                                     }
+                                };
+                                let ext = crate::chat::attachment_file_extension(&file_name);
+                                let rendered = tokio::task::spawn_blocking(move || {
+                                    let text = crate::doc_preview::extract_text(&bytes, &ext);
+                                    let pages = crate::doc_preview::render_visual_pages(
+                                        &bytes,
+                                        &ext,
+                                        crate::doc_preview::MAX_PREVIEW_PAGES,
+                                    );
+                                    let thumb = pages.first().and_then(|png| decode_doc_thumb(png));
+                                    (text, pages, thumb)
+                                })
+                                .await;
+                                let Ok((text, pages, thumb)) = rendered else {
+                                    let _ = gui_tx_clone.send(GuiEvent::DocPreviewFailed {
+                                        msg_id,
+                                        err: "Lỗi tác vụ xem trước tài liệu".to_string(),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
+                                let total = pages.len();
+                                let text = match text {
+                                    Ok(text) => text,
+                                    Err(_) if total > 0 => String::new(),
                                     Err(err) => {
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::DocPreviewFailed { msg_id, err });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                    msg_id: msg_id.clone(),
+                                    text,
+                                    thumb,
+                                    total_pages: total,
+                                    page: None,
+                                });
+                                ctx_clone.request_repaint();
+                                for (index, png) in pages.into_iter().enumerate() {
+                                    let png = std::sync::Arc::new(png);
+                                    let decode_input = png.clone();
+                                    let image = tokio::task::spawn_blocking(move || {
+                                        decode_doc_page(&decode_input)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some(image) = image {
+                                        let _ = gui_tx_clone.send(GuiEvent::DocPreviewReady {
+                                            msg_id: msg_id.clone(),
+                                            text: String::new(),
+                                            thumb: None,
+                                            total_pages: total,
+                                            page: Some((index, image, png)),
+                                        });
+                                        ctx_clone.request_repaint();
                                     }
                                 }
-                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::FetchVideoThumbnail { key, url } => {
@@ -9293,6 +9336,52 @@ async fn fetch_and_parse_zinstant_card(
     }
     let html = String::from_utf8_lossy(&buf);
     crate::chat::parse_zinstant_html(&html, base)
+}
+
+/// Worker-side LRU of downloaded document-preview bytes keyed by message id.
+///
+/// Each entry keeps its source URL so a stale URL (or another account reusing
+/// the id) is never served from cache. At most [`DOC_PREVIEW_CACHE_ENTRIES`]
+/// entries live under a hard byte budget and whole entries are evicted, so
+/// reopening a document reuses its bytes without re-downloading while memory
+/// stays bounded.
+type DocPreviewByteCache = std::sync::Mutex<
+    crate::mem_compact::BoundedCache<String, (String, std::sync::Arc<Vec<u8>>)>,
+>;
+
+/// Entries kept in the worker document-preview byte cache.
+const DOC_PREVIEW_CACHE_ENTRIES: usize = 2;
+/// Byte budget of the worker document-preview cache: two max-size documents plus keys.
+const DOC_PREVIEW_CACHE_MAX_BYTES: usize = 2 * crate::doc_preview::MAX_PREVIEW_BYTES + 64 * 1024;
+
+/// Downscaled RGBA thumbnail for the document bubble card.
+fn decode_doc_thumb(png: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(png).ok()?;
+    let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
+        dyn_img.thumbnail(360, 480)
+    } else {
+        dyn_img
+    };
+    let rgba = small.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_flat_samples().as_slice(),
+    ))
+}
+
+/// Decode one rendered page PNG into RGBA pixels.
+///
+/// Runs on a blocking thread: the egui update path only uploads the result as
+/// a texture and never decodes a PNG itself.
+fn decode_doc_page(png: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(png).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_flat_samples().as_slice(),
+    ))
 }
 
 async fn download_preview_bytes(
