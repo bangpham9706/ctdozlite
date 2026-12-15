@@ -25,6 +25,8 @@ const KEY_BUF_BYTES: usize = 64;
 
 struct EmojiIndex {
     images: HashMap<&'static str, &'static [u8]>,
+    /// All keys in pack order (codepoint-sorted by the pack builder).
+    order: Vec<&'static str>,
     /// First characters of all keys, to skip plain text quickly.
     starts: HashSet<char>,
     /// Longest key, in characters (U+FE0F excluded).
@@ -36,6 +38,7 @@ fn index() -> &'static EmojiIndex {
     INDEX.get_or_init(|| {
         parse_pack(PACK).unwrap_or_else(|| EmojiIndex {
             images: HashMap::new(),
+            order: Vec::new(),
             starts: HashSet::new(),
             max_chars: 0,
         })
@@ -62,6 +65,7 @@ fn parse_pack(pack: &'static [u8]) -> Option<EmojiIndex> {
     let data = rest.get(at..)?;
     let mut index = EmojiIndex {
         images: HashMap::with_capacity(count),
+        order: Vec::with_capacity(count),
         starts: HashSet::new(),
         max_chars: 0,
     };
@@ -69,6 +73,7 @@ fn parse_pack(pack: &'static [u8]) -> Option<EmojiIndex> {
         let png = data.get(offset..offset + size)?;
         index.starts.extend(key.chars().next());
         index.max_chars = index.max_chars.max(key.chars().count());
+        index.order.push(key);
         index.images.insert(key, png);
     }
     Some(index)

@@ -1014,6 +1014,10 @@ impl MessageStore {
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
 
+    /// Cap on match ids returned for one in-chat search. Callers fetch one
+    /// extra row to detect truncation instead of silently under-counting.
+    pub const THREAD_SEARCH_MAX_MATCHES: usize = 500;
+
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
     /// bảng → các hàm đọc trả rỗng thay vì chờ `ALTER TABLE`.
@@ -4614,6 +4618,94 @@ impl MessageStore {
                 let mut rows = stmt.query(params![expr, pattern, 25i64])?;
                 while let Some(row) = rows.next()? {
                     out.push(row.get::<_, String>(3)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Message IDs whose text (or sender name) matches `query` inside one
+    /// thread, oldest first.
+    ///
+    /// Bounded by `limit` and thread-scoped with a bound parameter: only the
+    /// thread id reaches SQL, never interpolated, and rows are scanned oldest
+    /// first until `limit` matches are collected. Matching mirrors the
+    /// in-chat filter (`text` or `sender_name`, like the global
+    /// [`Self::search_messages`]) but runs in Rust on both sides: Unicode
+    /// lowercasing plus an accent fold equivalent to the GUI Vietnamese
+    /// search fold, so an accent-less query (`chao`) matches accented stored
+    /// text (`Chào bạn`) and an accented query (`chào`) matches stored text
+    /// whose diacritics are uppercase (`CHÀO`). This replaces the previous
+    /// SQLite `LOWER(...) LIKE` scan, whose ASCII-only lowering of stored
+    /// text left uppercase Vietnamese diacritics unmatched and could never
+    /// match accent-less queries; `sender_name` matching is unchanged. A
+    /// query containing `%`, `_` or `\` still matches literally, now by
+    /// plain substring containment instead of `LIKE` escaping. The scan
+    /// stops after `limit` matches, preserving the bounded oldest-first
+    /// result; a thread whose matches sit deep in its history scans more
+    /// rows than the old SQL filter did, so callers keep this on a blocking
+    /// worker path. An empty thread id or query yields no ids without
+    /// touching the table.
+    ///
+    /// # Errors
+    /// Returns an error if the query cannot be prepared or executed.
+    pub fn search_thread_message_ids(
+        &self,
+        thread_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        /// Fold Vietnamese text to lowercase ASCII for diacritic-insensitive search.
+        fn fold_search_text(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for raw in s.chars() {
+                for c in raw.to_lowercase() {
+                    let mapped = match c {
+                        'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă'
+                        | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+                        'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+                        'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+                        'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ'
+                        | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
+                        'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+                        'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+                        'đ' => 'd',
+                        other => other,
+                    };
+                    out.push(mapped);
+                }
+            }
+            out
+        }
+
+        let q_lower = query.trim().to_lowercase();
+        if thread_id.trim().is_empty() || q_lower.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let q_folded = fold_search_text(&q_lower);
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, text, sender_name FROM messages
+             WHERE thread_id = ?1
+             ORDER BY ts ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (msg_id, text, sender_name) = r?;
+            let matches = |haystack: &str| {
+                haystack.to_lowercase().contains(&q_lower)
+                    || (!q_folded.is_empty() && fold_search_text(haystack).contains(&q_folded))
+            };
+            if matches(&text) || matches(&sender_name) {
+                out.push(msg_id);
+                if out.len() >= limit {
+                    break;
                 }
             }
         }
@@ -9343,5 +9435,130 @@ mod tests {
             vec!["https://cdn.example/quote/c.jpg".to_string()]
         );
         assert!(store.media_urls_for_thread("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn draft_roundtrip_and_clear_semantics() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        assert!(store.get_draft("t1").is_none());
+        store.set_draft("t1", "xin chào", "m1", 10).unwrap();
+        let saved = store.get_draft("t1").expect("draft row");
+        assert_eq!(saved.text, "xin chào");
+        assert_eq!(saved.reply_ref, "m1");
+        assert_eq!(saved.updated_at, 10);
+        assert_eq!(store.list_draft_threads(), vec!["t1".to_string()]);
+        store.set_draft("t1", "xin chào", "", 20).unwrap();
+        let updated = store.get_draft("t1").expect("draft row");
+        assert_eq!(updated.reply_ref, "");
+        assert_eq!(updated.updated_at, 20);
+        store.set_draft("t1", "   ", "", 30).unwrap();
+        assert!(store.get_draft("t1").is_none());
+        assert!(store.list_draft_threads().is_empty());
+        store.set_draft("t2", "", "m2", 40).unwrap();
+        assert!(store.get_draft("t2").is_some());
+        store.delete_draft("t2").unwrap();
+        assert!(store.get_draft("t2").is_none());
+        store.set_draft("", "ignored", "", 50).unwrap();
+        assert!(store.list_draft_threads().is_empty());
+    }
+
+    #[test]
+    fn thread_search_is_scoped_case_insensitive_and_escaped() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        for (msg_id, thread_id, text, ts) in [
+            ("m1", "t1", "Chào buổi sáng", 3000),
+            ("m2", "t1", "chào bạn 100% chắc", 1000),
+            ("m3", "t2", "chào thread khác", 2000),
+            ("m4", "t1", "không khớp", 4000),
+            ("m5", "t1", "số 1000 không phải phần trăm", 5000),
+        ] {
+            store
+                .upsert_message(&StoredMessage {
+                    msg_id: msg_id.into(),
+                    thread_id: thread_id.into(),
+                    sender_id: "s1".into(),
+                    sender_name: "Sender".into(),
+                    text: text.into(),
+                    msg_type: "chat.text".into(),
+                    ts,
+                    is_outgoing: false,
+                    raw_json: "{}".into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.search_thread_message_ids("t1", "CHÀO", 10).unwrap(),
+            vec!["m2".to_string(), "m1".to_string()]
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "100%", 10).unwrap(),
+            vec!["m2".to_string()]
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "100_", 10).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(store
+            .search_thread_message_ids("t1", "  ", 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_thread_message_ids("", "chào", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chào", 1).unwrap(),
+            vec!["m2".to_string()]
+        );
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: "m6".into(),
+                thread_id: "t1".into(),
+                sender_id: "s6".into(),
+                sender_name: "Chào".into(),
+                text: "không liên quan".into(),
+                msg_type: "chat.text".into(),
+                ts: 6000,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chào", 10).unwrap(),
+            vec!["m2".to_string(), "m1".to_string(), "m6".to_string()]
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chao", 10).unwrap(),
+            vec!["m2".to_string(), "m1".to_string(), "m6".to_string()],
+            "accent-less query matches accented text and sender_name"
+        );
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: "m7".into(),
+                thread_id: "t1".into(),
+                sender_id: "s7".into(),
+                sender_name: "Sender".into(),
+                text: "CHÀO BẠN".into(),
+                msg_type: "chat.text".into(),
+                ts: 7000,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chào", 10).unwrap(),
+            vec![
+                "m2".to_string(),
+                "m1".to_string(),
+                "m6".to_string(),
+                "m7".to_string()
+            ],
+            "accented query matches uppercase Vietnamese diacritics in stored text"
+        );
+        assert_eq!(
+            store.search_thread_message_ids("t1", "chao", 2).unwrap(),
+            vec!["m2".to_string(), "m1".to_string()],
+            "limit keeps the oldest folded matches"
+        );
     }
 }

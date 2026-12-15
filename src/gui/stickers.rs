@@ -7,11 +7,11 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StickerTab {
     Popular,
+    Emoji,
     Onion,
     Pack(u64),
     Search,
     Store,
-    Emoji,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1819,8 +1819,7 @@ impl ZaloGuiApp {
             });
 
         if let Some(emoji) = picked_emoji {
-            self.input_message.push_str(emoji);
-            self.composer_focus_pending = true;
+            self.pending_emoji_insert = Some(emoji.to_string());
         }
     }
 
@@ -2525,10 +2524,10 @@ impl ZaloGuiApp {
     pub(super) fn sticker_tab_salt(&self) -> u64 {
         match self.sticker_tab {
             StickerTab::Popular => 1,
+            StickerTab::Emoji => 5,
             StickerTab::Onion => 2,
             StickerTab::Search => 3,
             StickerTab::Store => 4,
-            StickerTab::Emoji => 5,
             StickerTab::Pack(cid) => 1000 + cid,
         }
     }

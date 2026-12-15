@@ -2735,6 +2735,7 @@ pub(super) struct MessageBodyMedia<'a, 'b> {
     pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
     pub emoji_textures: &'a HashMap<String, TextureHandle>,
     pub album: &'a [(usize, &'a ChatMessage)],
+    pub selected_msgs: &'a [ChatMessage],
 }
 
 pub(super) fn render_message_body(
@@ -2760,6 +2761,7 @@ pub(super) fn render_message_body(
     let failed_stickers = media.failed_stickers;
     let emoji_textures = media.emoji_textures;
     let album = media.album;
+    let selected_msgs = media.selected_msgs;
     let mut body_action = None;
     let (text_col, meta_col) = if outgoing {
         (pal.bubble_out_text, pal.bubble_out_meta)
@@ -2855,6 +2857,7 @@ pub(super) fn render_message_body(
             loading_stickers,
             failed_stickers,
             emoji_textures,
+            selected_msgs,
         );
     }
     if is_zalo_photo {
@@ -5274,8 +5277,8 @@ fn render_video_fallback_card(
     None
 }
 
-/// Voice bubble: play button + duration. Playback downloads bytes on the worker
-/// then opens them in the OS default player (no new audio dep).
+/// Voice bubble: playback controls (play/pause, seek, speed) plus time labels.
+/// Playback itself runs on the audio thread; this only renders shared state.
 fn render_voice_card(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -5286,7 +5289,9 @@ fn render_voice_card(
     max_text_width: f32,
 ) -> Option<BubbleAction> {
     let (icon, kind_label) = attachment_kind_label(kind);
-    let duration = voice_duration_secs(msg);
+    let fallback_duration = voice_duration_secs(msg);
+    let view = crate::gui::workspace::voice_bubble_view(&msg.id);
+    crate::gui::workspace::voice_mark_visible(&msg.id);
     let mut action = None;
     ui.horizontal(|ui| {
         let play_resp = ui
@@ -5297,13 +5302,21 @@ fn render_voice_card(
                     .fill(pal.primary),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Bấm để nghe tin nhắn thoại");
-        draw_icon_play(
-            ui.painter(),
-            play_resp.rect.center() + Vec2::new(1.5, 0.0),
-            15.0,
-            pal.primary_fg,
-        );
+            .on_hover_text(match view {
+                Some(v) if v.playing => "Tạm dừng",
+                Some(_) => "Tiếp tục phát",
+                None => "Bấm để nghe tin nhắn thoại",
+            });
+        if view.is_some_and(|v| v.playing) {
+            draw_icon_pause(ui.painter(), play_resp.rect.center(), 13.0, pal.primary_fg);
+        } else {
+            draw_icon_play(
+                ui.painter(),
+                play_resp.rect.center() + Vec2::new(1.5, 0.0),
+                15.0,
+                pal.primary_fg,
+            );
+        }
         if play_resp.clicked() {
             if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
                 action = Some(BubbleAction::PlayVoice {
@@ -5314,20 +5327,42 @@ fn render_voice_card(
             }
         }
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new(format!("{icon}  {kind_label}"))
-                    .size(12.8)
-                    .color(text_col)
-                    .strong(),
-            );
-            // Vector waveform bars deterministically seeded by message id
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{icon}  {kind_label}"))
+                        .size(12.8)
+                        .color(text_col)
+                        .strong(),
+                );
+                if let Some(v) = view.filter(|v| v.duration_secs > 0.0) {
+                    if ui
+                        .small_button(crate::gui::workspace::voice_speed_label(v.speed_x100))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Tốc độ phát")
+                        .clicked()
+                    {
+                        crate::gui::workspace::voice_cycle_speed(&msg.id);
+                    }
+                }
+            });
             let wave_w = (max_text_width - 52.0).clamp(56.0, 148.0);
             let bar_count = ((wave_w / 5.0) as usize).clamp(8, 24);
-            let (wave_rect, _) = ui.allocate_exact_size(Vec2::new(wave_w, 16.0), Sense::hover());
+            let (wave_rect, wave_resp) =
+                ui.allocate_exact_size(Vec2::new(wave_w, 16.0), Sense::click_and_drag());
+            let progress = view
+                .map(|v| {
+                    if v.duration_secs > 0.0 {
+                        (v.position_secs / v.duration_secs).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
             let mut seed = msg
                 .id
                 .bytes()
                 .fold(0x9E37_79B9_7F4A_7C15_u64, |acc, b| acc.rotate_left(5) ^ (b as u64));
+            let idle_col = pal.primary.linear_multiply(0.35);
             for i in 0..bar_count {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 let amp = 0.25 + ((seed >> 48) as f32 / 65535.0) * 0.72;
@@ -5338,17 +5373,58 @@ fn render_voice_card(
                         Pos2::new(bx, wave_rect.center().y),
                         Vec2::new(2.5, bh),
                     );
-                    ui.painter().rect_filled(bar_r, Rounding::same(1.2), pal.primary);
+                    let frac = (i as f32 + 0.5) / bar_count as f32;
+                    ui.painter().rect_filled(
+                        bar_r,
+                        Rounding::same(1.2),
+                        if frac <= progress {
+                            pal.primary
+                        } else {
+                            idle_col
+                        },
+                    );
                 }
             }
+            if view.is_some_and(|v| v.duration_secs > 0.0)
+                && (wave_resp.clicked() || wave_resp.dragged())
+            {
+                if let Some(pos) = wave_resp.interact_pointer_pos() {
+                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    crate::gui::workspace::voice_seek(&msg.id, frac);
+                }
+            }
+            let time_label = match view {
+                Some(v) if v.loading => "Đang tải…".to_string(),
+                Some(v) if v.duration_secs > 0.0 => format!(
+                    "{} / {}",
+                    format_duration_mmss(Some(v.position_secs.min(v.duration_secs) as u64)),
+                    format_duration_mmss(Some(v.duration_secs as u64))
+                ),
+                _ => format_duration_mmss(fallback_duration),
+            };
             ui.label(
-                RichText::new(format_duration_mmss(duration))
+                RichText::new(time_label)
                     .size(11.5)
                     .color(text_col.linear_multiply(0.75)),
             );
         });
     });
+    if view.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     action
+}
+
+/// Draw a crisp pause icon (two rounded bars) for the voice play button.
+fn draw_icon_pause(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.85;
+    let w = (size * 0.28).max(2.0);
+    for dx in [-w * 0.75, w * 0.75] {
+        let rect = Rect::from_center_size(Pos2::new(center.x + dx, center.y), Vec2::new(w, h));
+        painter.rect_filled(rect, Rounding::same(1.0), color);
+    }
 }
 
 /// Extensions supported by the in-app universal previewer (`doc_preview::is_previewable_ext`).
@@ -6075,6 +6151,7 @@ fn render_photo_album_grid(
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     emoji_textures: &HashMap<String, TextureHandle>,
+    selected_msgs: &[ChatMessage],
 ) -> Option<BubbleAction> {
     let mut action = None;
     let mut members: Vec<(usize, &ChatMessage)> = album.to_vec();
@@ -6091,6 +6168,7 @@ fn render_photo_album_grid(
                 let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {
                     continue;
                 };
+                let tile_selected = selected_msgs.iter().any(|s| s.id == m.id);
                 let key = crate::gui::thumb_cache_key(thumb_url);
                 crate::gui::queue_sticker_fetch(
                     sticker_textures,
@@ -6147,7 +6225,7 @@ fn render_photo_album_grid(
                         resp
                     }
                 };
-                if resp.hovered() {
+                if resp.hovered() || tile_selected {
                     ui.painter().rect_stroke(
                         resp.rect,
                         Rounding::same(6.0),
@@ -6167,6 +6245,7 @@ fn render_photo_album_grid(
                     emoji_textures,
                     true,
                     sender_label,
+                    tile_selected,
                     false,
                 ) {
                     action = Some(BubbleAction::AlbumMember {
@@ -6378,6 +6457,7 @@ pub(super) fn render_chat_bubble(
     prev_same_sender: bool,
     next_same_sender: bool,
     is_latest_outgoing: bool,
+    selected_msgs: &[ChatMessage],
     is_group: bool,
     thread_name: &str,
     sender_avatar: Option<&str>,
@@ -6398,6 +6478,7 @@ pub(super) fn render_chat_bubble(
     preview_error: Option<&str>,
     md: MdOptions,
 ) -> Option<BubbleAction> {
+    let is_selected = selected_msgs.iter().any(|s| s.id == msg.id);
     let avail_w = (ui.available_width() - 8.0).max(140.0);
     let max_bubble_width = (avail_w * 0.72).clamp(140.0, 520.0).min(avail_w);
     let max_text_width = (max_bubble_width - 24.0).max(90.0);
@@ -6841,6 +6922,7 @@ pub(super) fn render_chat_bubble(
                                     failed_stickers,
                                     emoji_textures,
                                     album,
+                                    selected_msgs,
                                 };
                                 card_action = render_message_body(
                                     ui,
@@ -6933,6 +7015,13 @@ pub(super) fn render_chat_bubble(
                             }
                         });
                     });
+                if is_selected {
+                    ui.painter().rect_stroke(
+                        fr.response.rect.expand(2.0),
+                        Rounding::same(14.0),
+                        Stroke::new(1.6_f32, pal.primary),
+                    );
+                }
                 if check_bubble_double_click_reply(
                     ui,
                     fr.response.rect,
@@ -6970,6 +7059,7 @@ pub(super) fn render_chat_bubble(
                             emoji_textures,
                             has_interactive_card,
                             "Bạn",
+                            is_selected,
                             pending_translate,
                         )
                     })
@@ -7112,6 +7202,7 @@ pub(super) fn render_chat_bubble(
                                     failed_stickers,
                                     emoji_textures,
                                     album,
+                                    selected_msgs,
                                 };
                                 card_action = render_message_body(
                                     ui,
@@ -7150,6 +7241,13 @@ pub(super) fn render_chat_bubble(
                             }
                         });
                     });
+                if is_selected {
+                    ui.painter().rect_stroke(
+                        fr.response.rect.expand(2.0),
+                        Rounding::same(14.0),
+                        Stroke::new(1.6_f32, pal.primary),
+                    );
+                }
                 if check_bubble_double_click_reply(
                     ui,
                     fr.response.rect,
@@ -7187,6 +7285,7 @@ pub(super) fn render_chat_bubble(
                             emoji_textures,
                             has_interactive_card,
                             display_sender,
+                            is_selected,
                             pending_translate,
                         )
                     })
@@ -7234,6 +7333,8 @@ pub(super) enum BubbleAction {
     Reply,
     JumpToQuoted(String),
     Forward,
+    /// Add or remove this message from the multi-forward selection.
+    ToggleSelect,
     /// Open the "who reacted" dialog for this message.
     ShowReactions,
     React(&'static str),
@@ -7248,6 +7349,7 @@ pub(super) enum BubbleAction {
     RemindMessage,
     DeleteForMe,
     RecallForEveryone,
+    /// Re-send a Pending/Failed local bubble, keyed by its client_message_id.
     CallAgain {
         is_video: bool,
     },
@@ -7402,6 +7504,71 @@ struct ContextMenuMetrics {
     outer_h: f32,
 }
 
+/// Original payload kind a Pending/Failed outgoing bubble can be re-sent from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetrySendKind {
+    Text,
+    Quote,
+    Sticker,
+    Attachment,
+}
+
+/// Classify a local-send bubble for the "Gửi lại" menu entry.
+///
+/// Only outgoing bubbles still `Pending` or `Failed` qualify; the payload must
+/// be recoverable from the in-memory `ChatMessage` fields (text, quote
+/// reference, sticker ids or link metadata). Attachment bubbles qualify for
+/// display even though the original local file path is not retained on the
+/// message: the workspace handler shows a Vietnamese notice for those instead
+/// of inventing a send. A bubble with no client id never qualifies, Pending
+/// or Failed: without the id the resend cannot be deduplicated against the
+/// original send, so it gets no menu entry. Classification order is sticker,
+/// then quote, then attachment, then plain text.
+pub(super) fn retry_send_kind(msg: &ChatMessage) -> Option<RetrySendKind> {
+    if !crate::chat::is_unacked_local_send(msg) {
+        return None;
+    }
+    if msg.client_message_id.trim().is_empty() {
+        return None;
+    }
+    if msg.sticker_id.is_some_and(|id| id > 0) {
+        return Some(RetrySendKind::Sticker);
+    }
+    if msg
+        .reply_to_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Some(RetrySendKind::Quote);
+    }
+    let has_link = msg
+        .link_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty());
+    if matches!(
+        msg.kind,
+        crate::message_model::MessageKind::Photo
+            | crate::message_model::MessageKind::Video
+            | crate::message_model::MessageKind::Voice
+            | crate::message_model::MessageKind::File
+            | crate::message_model::MessageKind::Gif
+    ) {
+        return Some(RetrySendKind::Attachment);
+    }
+    if has_link && (is_zalo_photo_message(msg) || is_zalo_file_or_video_message(msg)) {
+        return Some(RetrySendKind::Attachment);
+    }
+    let text = msg.text.trim();
+    if text.is_empty()
+        || text == "[Tin nhắn đã thu hồi]"
+        || text.starts_with("[Đã thu hồi]")
+        || text == crate::chat::VANISH_EXPIRED_TEXT
+    {
+        return None;
+    }
+    Some(RetrySendKind::Text)
+}
+
 /// Compute context menu dimensions from rendered rows alone so hover flyouts never shift size.
 fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMetrics {
     let vanished = msg.text.trim() == crate::chat::VANISH_EXPIRED_TEXT;
@@ -7412,7 +7579,7 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
         rows += 1;
     }
     if !vanished {
-        rows += 3;
+        rows += 4;
     }
     if !vanished && !msg.text.trim().is_empty() {
         rows += 1;
@@ -7439,11 +7606,10 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     if msg.is_outgoing && msg.edited {
         rows += 1;
     }
-    if !vanished
-        && msg.is_outgoing
-        && msg.text.trim() != "[Tin nhắn đã thu hồi]"
-        && !msg.text.starts_with("[Đã thu hồi]")
-    {
+    if crate::chat::can_recall_message(msg, now_ms) {
+        rows += 1;
+    }
+    if retry_send_kind(msg).is_some() {
         rows += 1;
     }
     rows += 1;
@@ -7606,6 +7772,7 @@ pub(super) fn bubble_context_menu(
     emoji_textures: &HashMap<String, TextureHandle>,
     _has_interactive_card: bool,
     _display_sender: &str,
+    is_selected: bool,
     pending_translate: bool,
 ) -> Option<BubbleAction> {
     let ctx_menu_key = Id::new(BUBBLE_CTX_MENU_KEY);
@@ -7739,6 +7906,23 @@ pub(super) fn bubble_context_menu(
                         && menu_item(ui, lucide::FORWARD, "Chia sẻ", pal.text_primary).clicked()
                     {
                         action = Some(BubbleAction::Forward);
+                        close_menu = true;
+                    }
+
+                    if !vanished
+                        && menu_item(
+                            ui,
+                            lucide::CHECK,
+                            if is_selected {
+                                "Bỏ chọn tin nhắn"
+                            } else {
+                                "Chọn tin nhắn"
+                            },
+                            pal.text_primary,
+                        )
+                        .clicked()
+                    {
+                        action = Some(BubbleAction::ToggleSelect);
                         close_menu = true;
                     }
 
@@ -8026,17 +8210,21 @@ pub(super) fn bubble_context_menu(
                     }
 
                     ui.separator();
-                    if !vanished
-                        && msg.is_outgoing
-                        && msg.text.trim() != "[Tin nhắn đã thu hồi]"
-                        && !msg.text.starts_with("[Đã thu hồi]")
-                    {
-                        if menu_item(ui, lucide::BAN, "Thu hồi", Color32::from_rgb(249, 115, 22))
+                    if crate::chat::can_recall_message(msg, now_ms)
+                        && menu_item(ui, lucide::BAN, "Thu hồi", Color32::from_rgb(249, 115, 22))
                             .clicked()
-                        {
-                            action = Some(BubbleAction::RecallForEveryone);
-                            close_menu = true;
-                        }
+                    {
+                        action = Some(BubbleAction::RecallForEveryone);
+                        close_menu = true;
+                    }
+                    if retry_send_kind(msg).is_some()
+                        && menu_item(ui, lucide::REFRESH, "Gửi lại", pal.text_primary).clicked()
+                    {
+                        action = Some(BubbleAction::RetrySend {
+                            text: msg.text.clone(),
+                            bubble_id: retry_bubble_id(msg),
+                        });
+                        close_menu = true;
                     }
 
                     if menu_item(
@@ -9297,5 +9485,114 @@ mod media_format_tests {
         assert_eq!(anim_frame_index(&delays, 150), (1, 50));
         assert_eq!(anim_frame_index(&delays, 320), (0, 80));
         assert_eq!(anim_frame_index(&[], 999).0, 0);
+    }
+}
+
+#[cfg(test)]
+mod retry_send_kind_tests {
+    use super::*;
+
+    /// Outgoing failed bubble with a client id, overridable per case.
+    fn failed_msg() -> ChatMessage {
+        ChatMessage {
+            is_outgoing: true,
+            delivery: crate::message_model::DeliveryState::Failed,
+            client_message_id: "42".to_string(),
+            text: "xin chào".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sticker_wins_over_quote_and_attachment() {
+        let msg = ChatMessage {
+            sticker_id: Some(5),
+            reply_to_id: Some("quoted-1".to_string()),
+            kind: crate::message_model::MessageKind::Photo,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Sticker));
+    }
+
+    #[test]
+    fn quote_wins_over_attachment() {
+        let msg = ChatMessage {
+            reply_to_id: Some("quoted-1".to_string()),
+            kind: crate::message_model::MessageKind::Photo,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Quote));
+    }
+
+    #[test]
+    fn attachment_and_text_classification() {
+        let photo = ChatMessage {
+            kind: crate::message_model::MessageKind::Photo,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&photo), Some(RetrySendKind::Attachment));
+        assert_eq!(retry_send_kind(&failed_msg()), Some(RetrySendKind::Text));
+    }
+
+    #[test]
+    fn empty_client_id_excludes_pending_and_failed() {
+        let pending = ChatMessage {
+            delivery: crate::message_model::DeliveryState::Pending,
+            client_message_id: String::new(),
+            sticker_id: Some(5),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&pending), None);
+
+        let failed = ChatMessage {
+            client_message_id: String::new(),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&failed), None);
+
+        let failed_blank = ChatMessage {
+            client_message_id: "  ".to_string(),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&failed_blank), None);
+    }
+
+    #[test]
+    fn pending_with_client_id_still_classifies() {
+        let pending = ChatMessage {
+            delivery: crate::message_model::DeliveryState::Pending,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&pending), Some(RetrySendKind::Text));
+    }
+
+    #[test]
+    fn recalled_and_vanished_text_never_classifies() {
+        for text in [
+            "[Tin nhắn đã thu hồi]".to_string(),
+            "[Đã thu hồi] một tin nhắn".to_string(),
+            crate::chat::VANISH_EXPIRED_TEXT.to_string(),
+        ] {
+            let msg = ChatMessage {
+                text,
+                ..failed_msg()
+            };
+            assert_eq!(retry_send_kind(&msg), None);
+        }
+    }
+
+    #[test]
+    fn incoming_and_delivered_bubbles_never_classify() {
+        let incoming = ChatMessage {
+            is_outgoing: false,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&incoming), None);
+
+        let delivered = ChatMessage {
+            delivery: crate::message_model::DeliveryState::Delivered,
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&delivered), None);
     }
 }

@@ -1117,6 +1117,24 @@ pub enum GuiEvent {
     ForwardFinished {
         target_name: String,
         error: Option<String>,
+        /// Messages the server accepted in this target's batch.
+        sent: usize,
+        /// Messages the batch tried to send to this target.
+        total: usize,
+    },
+    /// Result of one in-chat search round (worker → workspace).
+    ThreadSearchResults {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+        match_ids: Vec<String>,
+        truncated: bool,
+        error: Option<String>,
+    },
+    /// Attachment upload progress pushed by the connection owner; the GUI
+    /// applies it to the composer registry (not a new protocol event).
+    UploadProgress {
+        progress: crate::gui::attachments::UploadBatchProgress,
     },
     ScreenshotCaptured {
         path: std::path::PathBuf,
@@ -1457,6 +1475,13 @@ pub enum GuiEvent {
     /// Danh sách reminder thay đổi (thêm/xoá) → refresh modal (WaveA1).
 
     ReminderListUpdated,
+    /// Background draft read finished for one thread (restore on thread open).
+    DraftRestored {
+        account: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+    },
     /// Script per-thread chạy xong → toast output (worker tick / on_message / chạy thử).
     /// Toast from a background task. An empty `thread_id` marks a task-level
     /// completion (saved-account deletion): its files are gone by then, so the
@@ -3136,13 +3161,19 @@ pub fn switch_account_settings_json(
 struct QuoteJump {
     thread_id: String,
     reference: String,
-    highlight_until: std::time::Instant,
+    /// Egui time (seconds) at which the highlight expires.
+    highlight_until: f64,
     scroll_pending: bool,
 }
 
 impl QuoteJump {
-    fn target_index(&self, thread_id: &str, messages: &[ChatMessage]) -> Option<usize> {
-        if self.thread_id != thread_id || std::time::Instant::now() >= self.highlight_until {
+    fn target_index(
+        &self,
+        thread_id: &str,
+        messages: &[ChatMessage],
+        now: f64,
+    ) -> Option<usize> {
+        if self.thread_id != thread_id || now >= self.highlight_until {
             return None;
         }
         crate::message_navigation::unique_reference_index(messages, &self.reference)
@@ -3151,6 +3182,12 @@ impl QuoteJump {
 
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
+
+/// Minimum interval between two pinned-board refresh attempts for the same thread.
+///
+/// The server pinned-list API is parked (see `maybe_refresh_board_pins`), so this currently
+/// bounds only throttle bookkeeping; the pinned strip renders local `is_pinned` state.
+const BOARD_PINS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
@@ -3356,6 +3393,50 @@ fn incoming_call_status_text(app_locked: bool, resolved_name: &str, is_video: bo
     }
 }
 
+/// Parse the numeric code from a worker error string the existing paths already
+/// surface (`"server error 429: …"` from `SessionError`, or `"server error 429"`
+/// from the forward/recall arms).
+fn server_error_code(raw: &str) -> Option<i64> {
+    let rest = raw.trim().strip_prefix("server error ")?;
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
+/// Explain a recall failure already surfaced by the worker, in Vietnamese.
+///
+/// Known codes follow `docs/standards/api-design-and-error-handling.md`
+/// (`600`/`-102` session gone, `429` rate limited). An unknown code keeps the
+/// raw code (the existing path already surfaced it) behind a generic clause;
+/// the server stays the ultimate gate on whether a recall is still allowed.
+fn recall_failure_text(raw: &str) -> String {
+    if raw.contains("chưa đăng nhập") {
+        return "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into();
+    }
+    match server_error_code(raw) {
+        Some(600 | -102) => "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into(),
+        Some(429) => "thao tác quá nhanh, vui lòng thử lại sau ít giây".into(),
+        Some(code) => format!("máy chủ đã từ chối (mã {code}), vui lòng thử lại sau"),
+        None => "không thu hồi được tin nhắn này, vui lòng thử lại sau".into(),
+    }
+}
+
+/// Explain a forward failure already surfaced by the worker, in Vietnamese
+/// (same code meanings as [`recall_failure_text`]).
+fn forward_failure_text(raw: &str) -> String {
+    if raw.contains("chưa đăng nhập") {
+        return "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into();
+    }
+    match server_error_code(raw) {
+        Some(600 | -102) => "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại".into(),
+        Some(429) => "thao tác quá nhanh, vui lòng thử lại sau ít giây".into(),
+        Some(code) => format!("máy chủ đã từ chối (mã {code}), vui lòng thử lại sau"),
+        None => "không chuyển tiếp được tin nhắn này, vui lòng thử lại sau".into(),
+    }
+}
+
 /// Decide whether the signed-in display name may appear in the custom title bar.
 fn title_bar_shows_user_name(
     compact_title_bar: bool,
@@ -3481,6 +3562,45 @@ pub(super) struct GroupSenderMaps {
     names: std::sync::Arc<HashMap<String, String>>,
 }
 
+/// Debounce window for composer draft autosave: one store write per pause,
+/// never one per keystroke.
+const DRAFT_AUTOSAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Debounce state for the composer draft autosave.
+#[derive(Default)]
+struct DraftAutosaveState {
+    /// Account the watched composer belongs to.
+    account: String,
+    /// Thread the watched composer belongs to.
+    thread_id: String,
+    /// Text last observed in the composer (change detector).
+    observed_text: String,
+    /// Reply reference last observed in the composer.
+    observed_reply: String,
+    /// Text last handed to the worker.
+    saved_text: String,
+    /// Reply reference last handed to the worker.
+    saved_reply: String,
+    /// Egui time (seconds) when the running debounce window expires; `None` while idle.
+    deadline: Option<f64>,
+}
+
+impl DraftAutosaveState {
+    /// Start watching a thread's composer with its current content already
+    /// considered saved, so a thread switch never writes the loaded draft back.
+    fn watching(account: String, thread_id: String, text: String, reply: String) -> Self {
+        Self {
+            account,
+            thread_id,
+            observed_text: text.clone(),
+            observed_reply: reply.clone(),
+            saved_text: text,
+            saved_reply: reply,
+            deadline: None,
+        }
+    }
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -3548,6 +3668,12 @@ pub struct ZaloGuiApp {
 
     replying_to: Option<ChatMessage>,
     forward_msg: Option<ChatMessage>,
+    /// Multi-forward selection, kept in thread order (oldest first).
+    multi_forward_selection: Vec<ChatMessage>,
+    /// Thread the selection belongs to; a switch clears the selection.
+    multi_forward_thread_id: String,
+    /// Snapshot of the selection the forward modal acts on (empty = single forward).
+    forward_batch: Vec<ChatMessage>,
     forward_filter: String,
     forward_tab: u8,
     forward_category: Option<String>,
@@ -3642,6 +3768,8 @@ pub struct ZaloGuiApp {
     composer_mention_selected: usize,
     dismissed_mention_suggest_for: String,
     composer_focus_pending: bool,
+    /// Emoji picked from the sticker picker's Emoji tab, inserted at the composer cursor.
+    pending_emoji_insert: Option<String>,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
     pending_attachments: Vec<attachments::PendingAttachment>,
@@ -3818,6 +3946,10 @@ pub struct ZaloGuiApp {
     draft_reply_map: HashMap<String, String>,
     /// Thread đang có nháp (cache từ `list_draft_threads`, để vẽ badge "nháp") (WaveA1).
     draft_threads: HashSet<String>,
+    /// Debounce state for the composer draft autosave.
+    draft_autosave: DraftAutosaveState,
+    /// Thread whose background draft read is in flight.
+    draft_restore_inflight: Option<String>,
     /// Modal quản lý reminder + cache list (WaveA1).
     reminder_modal_open: bool,
     reminder_items: Vec<crate::store::ReminderItem>,
@@ -3861,6 +3993,11 @@ pub struct ZaloGuiApp {
     local_history_sequence: u64,
     local_history_failed: bool,
     quote_jump: Option<QuoteJump>,
+    /// Pinned-strip cycle for the open thread: `(thread id, offset from the newest pin)`.
+    pinned_strip_cursor: (String, usize),
+    /// Last pinned-board refresh attempt per thread (egui seconds), bounded by
+    /// `BOARD_PINS_REFRESH_INTERVAL`.
+    last_board_pins_refresh: Option<(String, f64)>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
     ime_active: bool,
@@ -4236,6 +4373,9 @@ impl ZaloGuiApp {
             voice_recorder: None,
             replying_to: None,
             forward_msg: None,
+            multi_forward_selection: Vec::new(),
+            multi_forward_thread_id: String::new(),
+            forward_batch: Vec::new(),
             forward_filter: String::new(),
             forward_tab: 0,
             forward_category: None,
@@ -4283,6 +4423,7 @@ impl ZaloGuiApp {
             sticker_emoji_category: 0,
             sticker_dock_scroll_delta: 0.0,
             sticker_picker_last_rect: None,
+            pending_emoji_insert: None,
             sticker_textures: HashMap::new(),
             texture_lru: crate::media_resources::ResourceLru::new(24 * 1024 * 1024),
             last_frame_textures: HashSet::new(),
@@ -4447,6 +4588,8 @@ impl ZaloGuiApp {
             draft_map: HashMap::new(),
             draft_reply_map: HashMap::new(),
             draft_threads: HashSet::new(),
+            draft_autosave: DraftAutosaveState::default(),
+            draft_restore_inflight: None,
             reminder_modal_open: false,
             reminder_items: Vec::new(),
             reminder_due_pending: Vec::new(),
@@ -4478,6 +4621,8 @@ impl ZaloGuiApp {
             local_history_sequence: 0,
             local_history_failed: false,
             quote_jump: None,
+            pinned_strip_cursor: (String::new(), 0),
+            last_board_pins_refresh: None,
             color_emoji: Default::default(),
             ime_active: false,
             ime_just_committed: false,
@@ -5654,30 +5799,237 @@ impl ZaloGuiApp {
             .as_ref()
             .map(|m| m.id.clone())
             .unwrap_or_default();
+        self.save_draft_async(old_tid, text, reply_ref);
+    }
+
+    /// Cache one thread's draft in RAM and persist it through the worker, so
+    /// SQLite is only ever written off the UI thread.
+    fn save_draft_async(&mut self, thread_id: String, text: String, reply_ref: String) {
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
-            self.draft_map.remove(&old_tid);
-            self.draft_reply_map.remove(&old_tid);
-            self.draft_threads.remove(&old_tid);
+            self.draft_map.remove(&thread_id);
+            self.draft_reply_map.remove(&thread_id);
+            self.draft_threads.remove(&thread_id);
         } else {
-            if !text.trim().is_empty() {
-                self.draft_map.insert(old_tid.clone(), text.clone());
+            if text.trim().is_empty() {
+                self.draft_map.remove(&thread_id);
             } else {
-                self.draft_map.remove(&old_tid);
+                self.draft_map.insert(thread_id.clone(), text.clone());
             }
-            if !reply_ref.trim().is_empty() {
-                self.draft_reply_map.insert(old_tid.clone(), reply_ref.clone());
+            if reply_ref.trim().is_empty() {
+                self.draft_reply_map.remove(&thread_id);
             } else {
-                self.draft_reply_map.remove(&old_tid);
+                self.draft_reply_map
+                    .insert(thread_id.clone(), reply_ref.clone());
             }
-            self.draft_threads.insert(old_tid.clone());
+            self.draft_threads.insert(thread_id.clone());
+        }
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::SaveDraft {
+                uin: self.user_uin.clone(),
+                thread_id,
+                text,
+                reply_ref,
+            });
+        }
+    }
+
+    /// Debounced composer draft autosave: after 800ms without edits, hand the
+    /// current text to the worker exactly once. Also starts the background
+    /// restore read when a thread opens without a cached draft.
+    fn tick_draft_autosave(&mut self, ctx: &egui::Context) {
+        if !self.is_logged_in || self.user_uin.is_empty() {
+            return;
+        }
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+        else {
+            return;
+        };
+        let text = self.input_message.clone();
+        let reply_ref = self
+            .replying_to
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        if self.draft_autosave.account != self.user_uin
+            || self.draft_autosave.thread_id != thread_id
+        {
+            self.draft_restore_inflight = None;
+            self.draft_autosave = DraftAutosaveState::watching(
+                self.user_uin.clone(),
+                thread_id.clone(),
+                text,
+                reply_ref,
+            );
+            if !self.draft_map.contains_key(&thread_id)
+                && !self.draft_reply_map.contains_key(&thread_id)
+            {
+                self.spawn_draft_restore(ctx, &thread_id);
+            }
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if text != self.draft_autosave.observed_text
+            || reply_ref != self.draft_autosave.observed_reply
+        {
+            self.draft_autosave.observed_text = text.clone();
+            self.draft_autosave.observed_reply = reply_ref.clone();
+            self.draft_autosave.deadline = Some(now + DRAFT_AUTOSAVE_DEBOUNCE.as_secs_f64());
+        }
+        let Some(deadline) = self.draft_autosave.deadline else {
+            return;
+        };
+        if now < deadline {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+            return;
+        }
+        self.draft_autosave.deadline = None;
+        if text == self.draft_autosave.saved_text
+            && reply_ref == self.draft_autosave.saved_reply
+        {
+            return;
+        }
+        if text.trim().is_empty()
+            && reply_ref.trim().is_empty()
+            && !self.draft_map.contains_key(&thread_id)
+            && !self.draft_reply_map.contains_key(&thread_id)
+        {
+            self.draft_autosave.saved_text = text;
+            self.draft_autosave.saved_reply = reply_ref;
+            return;
+        }
+        self.draft_autosave.saved_text = text.clone();
+        self.draft_autosave.saved_reply = reply_ref.clone();
+        self.save_draft_async(thread_id, text, reply_ref);
+    }
+
+    /// Read one thread's draft and feed it back as [`GuiEvent::DraftRestored`]
+    /// (the UI thread never opens the DB). In remote mode the daemon owns the
+    /// store, so the read goes through [`WorkerCmd::LoadDraft`] on the normal
+    /// worker channel instead of a GUI-process SQLite open. Every path
+    /// answers (empty text when there is no draft or the read fails) so the
+    /// restore-inflight marker always clears.
+    fn spawn_draft_restore(&mut self, ctx: &egui::Context, thread_id: &str) {
+        if self.draft_restore_inflight.as_deref() == Some(thread_id) {
+            return;
+        }
+        if self.remote {
+            self.draft_restore_inflight = Some(thread_id.to_string());
+            if let Some(tx) = WORKER_TX.get() {
+                if tx
+                    .send(WorkerCmd::LoadDraft {
+                        uin: self.user_uin.clone(),
+                        thread_id: thread_id.to_string(),
+                    })
+                    .is_err()
+                {
+                    self.draft_restore_inflight = None;
+                    crate::logger::log_error(
+                        "gui::draft_restore",
+                        "LoadDraft gửi tới worker thất bại",
+                    );
+                    self.show_toast("Không tải được bản nháp đã lưu.");
+                }
+            } else {
+                self.draft_restore_inflight = None;
+            }
+            return;
         }
         let db = crate::store::db_path_for_account(&self.user_uin);
-        let now = crate::login::unix_now() as i64;
-        std::thread::spawn(move || {
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
-            }
-        });
+        if !std::path::Path::new(&db).exists() {
+            return;
+        }
+        let account = self.user_uin.clone();
+        let tid = thread_id.to_string();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.draft_restore_inflight = Some(tid.clone());
+        let spawned = std::thread::Builder::new()
+            .name("draft-restore".into())
+            .spawn(move || {
+                let mut text = String::new();
+                let mut reply_ref = String::new();
+                match crate::store::MessageStore::open(&db) {
+                    Ok(store) => {
+                        if let Some(draft) = store.get_draft(&tid) {
+                            text = draft.text;
+                            reply_ref = draft.reply_ref;
+                        }
+                    }
+                    Err(err) => {
+                        crate::logger::log_error(
+                            "gui::draft_restore",
+                            &err.to_string(),
+                        );
+                    }
+                }
+                let _ = tx.send(GuiEvent::DraftRestored {
+                    account,
+                    thread_id: tid,
+                    text,
+                    reply_ref,
+                });
+                ctx.request_repaint();
+            });
+        if let Err(err) = spawned {
+            self.draft_restore_inflight = None;
+            crate::logger::log_error("gui::draft_restore", &err.to_string());
+            self.show_toast("Không tải được bản nháp đã lưu.");
+        }
+    }
+
+    /// Flush the composer's unsaved text and wait (bounded) for the FIFO
+    /// draft writer to drain before the process exits, so the last debounced
+    /// keystrokes are not lost. In remote mode the daemon owns the writer
+    /// and no drain ack crosses IPC, so delivery stays best effort there.
+    fn flush_pending_draft_and_wait(&mut self) {
+        self.flush_pending_draft();
+        if self.remote {
+            return;
+        }
+        let Some(tx) = WORKER_TX.get() else {
+            return;
+        };
+        let ack = std::sync::Arc::new(crate::gui::worker::DraftFlushAck::new());
+        if tx
+            .send(WorkerCmd::FlushDrafts {
+                ack: ack.clone(),
+            })
+            .is_ok()
+        {
+            ack.wait_timeout(std::time::Duration::from_millis(800));
+        }
+    }
+
+    /// Hand the composer's unsaved text to the worker before the app goes
+    /// away. The store write stays worker-side; the close-to-tray path keeps
+    /// running, so delivery there is best effort (the exit path waits for
+    /// the drain ack via [`Self::flush_pending_draft_and_wait`]).
+    fn flush_pending_draft(&mut self) {
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+        else {
+            return;
+        };
+        let text = self.input_message.clone();
+        let reply_ref = self
+            .replying_to
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        if text == self.draft_autosave.saved_text
+            && reply_ref == self.draft_autosave.saved_reply
+        {
+            return;
+        }
+        self.draft_autosave.deadline = None;
+        self.draft_autosave.saved_text = text.clone();
+        self.draft_autosave.saved_reply = reply_ref.clone();
+        self.save_draft_async(thread_id, text, reply_ref);
     }
 
     /// Nạp nháp của thread mới vào composer + reply banner (WaveA1).
@@ -5758,6 +6110,9 @@ impl ZaloGuiApp {
             return;
         }
         self.local_history_request = None;
+        self.multi_forward_selection.clear();
+        self.multi_forward_thread_id.clear();
+        self.forward_batch.clear();
         if let Some(em) = self.editing_message.take() {
             self.input_message = em.draft;
         }
@@ -5915,7 +6270,7 @@ impl ZaloGuiApp {
     }
 
     /// Nhảy tới tin của reminder (đổi thread giữ nháp + QuoteJump highlight) (WaveA1).
-    pub(super) fn jump_to_reminder(&mut self, thread_id: &str, msg_id: &str) {
+    pub(super) fn jump_to_reminder(&mut self, thread_id: &str, msg_id: &str, now: f64) {
         let idx = match self.threads.iter().position(|t| t.id == thread_id) {
             Some(i) => i,
             None => {
@@ -5938,7 +6293,7 @@ impl ZaloGuiApp {
             self.quote_jump = Some(QuoteJump {
                 thread_id: thread_id.to_string(),
                 reference,
-                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                highlight_until: now + 5.0,
                 scroll_pending: true,
             });
         } else {
@@ -5977,12 +6332,37 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Re-read the pinned board of the open thread, throttled.
+    /// Re-read the pinned board of the open thread, throttled to one attempt per
+    /// `BOARD_PINS_REFRESH_INTERVAL` per thread.
     ///
-    /// Parked for now: `friendboard/list` rejects the request shapes we can build (error 114), so
-    /// polling only produced a toast on every thread switch. The read-back will come from the
-    /// socket control events (`pin_message` / `unpin_topic`) instead.
-    fn maybe_refresh_board_pins(&mut self) {}
+    /// Parked: no verified server list path exists. `friendboard/list` rejects the request shapes
+    /// we can build (error 114), so this only advances the throttle timer and sends nothing. The
+    /// pinned strip therefore renders local `is_pinned` state only and makes no server-sync
+    /// claim. Once a capture verifies a list shape, send the existing
+    /// `WorkerCmd::RefreshBoardPins { thread_id, is_group }` here (its
+    /// `GuiEvent::BoardPinsUpdated` handler already stays silent on error); the read-back may
+    /// also arrive from socket control events (`pin_message` / `unpin_topic`).
+    fn maybe_refresh_board_pins(&mut self, now: f64) {
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let throttled = self
+            .last_board_pins_refresh
+            .as_ref()
+            .is_some_and(|(last_thread, last_at)| {
+                *last_thread == thread_id
+                    && now - *last_at < BOARD_PINS_REFRESH_INTERVAL.as_secs_f64()
+            });
+        if throttled {
+            return;
+        }
+        self.last_board_pins_refresh = Some((thread_id, now));
+    }
 
     fn persist_threads_async(&self) {
         self.publish_known_threads();
@@ -5994,12 +6374,13 @@ impl ZaloGuiApp {
         // them, so a restart never resurrects a stuck fake message from the messages table.
         for t in &mut snapshot {
             t.messages.retain(|m| {
-                !(m.is_outgoing
-                    && matches!(
-                        m.delivery,
-                        crate::message_model::DeliveryState::Pending
-                            | crate::message_model::DeliveryState::Failed
-                    ))
+                !crate::chat::is_unacked_local_send(m)
+                    && !(m.is_outgoing
+                        && matches!(
+                            m.delivery,
+                            crate::message_model::DeliveryState::Pending
+                                | crate::message_model::DeliveryState::Failed
+                        ))
             });
         }
         if let Some(wtx) = WORKER_TX.get() {
@@ -6045,10 +6426,10 @@ impl ZaloGuiApp {
                                     .map(|t| t.is_group)
                                     .unwrap_or(false);
                                 let _ = wtx.send(WorkerCmd::SendMessage {
+                                    client_message_id: String::new(),
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
-                                    client_message_id: None,
                                 });
                             }
                         }
@@ -6136,6 +6517,9 @@ impl ZaloGuiApp {
         self.forward_msg = None;
         self.forward_selected_ids.clear();
         self.forward_note.clear();
+        self.multi_forward_selection.clear();
+        self.multi_forward_thread_id.clear();
+        self.forward_batch.clear();
         self.reactions_dialog = None;
         self.pending_delete_thread = None;
         self.pending_leave_group = None;
@@ -8086,7 +8470,7 @@ impl ZaloGuiApp {
                             }
                         }
                         // A pin/unpin from another device arrives only as an event, so re-read the board.
-                        self.maybe_refresh_board_pins();
+                        self.maybe_refresh_board_pins(ctx.input(|i| i.time));
                     }
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
@@ -8291,12 +8675,7 @@ impl ZaloGuiApp {
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.delete_draft(&thread_id);
-                        }
-                    }
+                    self.save_draft_async(thread_id.clone(), String::new(), String::new());
                     self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
                 }
                 GuiEvent::StickerSent {
@@ -8407,12 +8786,7 @@ impl ZaloGuiApp {
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.delete_draft(&thread_id);
-                        }
-                    }
+                    self.save_draft_async(thread_id.clone(), String::new(), String::new());
                     self.status_msg = format!("Đã gửi trả lời lúc {}", crate::ui::clock());
                 }
                 GuiEvent::Reacted {
@@ -8839,16 +9213,53 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                GuiEvent::ForwardFinished { target_name, error } => match error {
-                    None => {
-                        self.show_toast(format!("Đã chuyển tiếp tới {target_name}"));
-                        self.status_msg = format!("Đã chuyển tiếp tới {target_name}");
-                    }
-                    Some(err) => {
-                        self.show_toast(format!("Chuyển tiếp tới {target_name} thất bại: {err}"));
-                        self.status_msg = format!("Chuyển tiếp thất bại: {err}");
-                    }
-                },
+                GuiEvent::ForwardFinished {
+                    target_name,
+                    error,
+                    sent,
+                    total,
+                } => {
+                    let summary = match error {
+                        None => format!("Đã chuyển tiếp tới {target_name}"),
+                        Some(err) => {
+                            let explained = forward_failure_text(&err);
+                            if sent > 0 {
+                                format!(
+                                    "Đã chuyển tiếp {sent}/{total} tin tới {target_name}: {explained}"
+                                )
+                            } else {
+                                format!("Chuyển tiếp tới {target_name} thất bại: {explained}")
+                            }
+                        }
+                    };
+                    self.show_toast(summary.clone());
+                    self.status_msg = summary;
+                }
+                GuiEvent::ThreadSearchResults {
+                    thread_id,
+                    query,
+                    request_id,
+                    match_ids,
+                    truncated,
+                    error,
+                } => {
+                    // The workspace polls the slot each frame and dedupes by
+                    // request_id, so a late reply for an older query is inert.
+                    crate::gui::worker::record_thread_search_result(
+                        crate::gui::worker::ThreadSearchResult {
+                            thread_id,
+                            query,
+                            request_id,
+                            match_ids,
+                            truncated,
+                            error,
+                        },
+                    );
+                }
+                GuiEvent::UploadProgress { progress } => {
+                    self.status_msg = progress.summary_vi();
+                    crate::gui::attachments::apply_remote_upload_progress(progress);
+                }
                 GuiEvent::ScreenshotCaptured {
                     path,
                     width,
@@ -9274,9 +9685,10 @@ impl ZaloGuiApp {
                         self.input_message = match worker::parse_outbox_retry_key(&text) {
                             Some(worker::OutboxRetryKey::Quote { body, .. })
                             | Some(worker::OutboxRetryKey::Forward { body, .. }) => body,
-                            None => text,
+                            None => text.clone(),
                         };
                     }
+                    self.mark_send_failed(&thread_id, &text, &error);
                     self.status_msg = format!("Không gửi được: {error}");
                 }
                 GuiEvent::CallStateChanged(state) => {
@@ -9384,7 +9796,11 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::StatusUpdate(msg) => {
-                    self.status_msg = msg;
+                    self.status_msg = match msg.strip_prefix("Thu hồi thất bại trên máy chủ: ")
+                    {
+                        Some(raw) => format!("Thu hồi thất bại: {}", recall_failure_text(raw)),
+                        None => msg,
+                    };
                 }
                 GuiEvent::Toast(msg) => {
                     self.show_toast(msg);
@@ -9589,6 +10005,49 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::ReminderListUpdated => {
                     self.refresh_draft_reminder_cache();
+                }
+                GuiEvent::DraftRestored {
+                    account,
+                    thread_id,
+                    text,
+                    reply_ref,
+                } => {
+                    if account != self.user_uin {
+                        continue;
+                    }
+                    if self.draft_restore_inflight.as_deref() == Some(thread_id.as_str()) {
+                        self.draft_restore_inflight = None;
+                    }
+                    if !text.trim().is_empty() {
+                        self.draft_map.insert(thread_id.clone(), text.clone());
+                    }
+                    if !reply_ref.trim().is_empty() {
+                        self.draft_reply_map
+                            .insert(thread_id.clone(), reply_ref.clone());
+                    }
+                    if !text.trim().is_empty() || !reply_ref.trim().is_empty() {
+                        self.draft_threads.insert(thread_id.clone());
+                    }
+                    let is_current = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .is_some_and(|t| t.id == thread_id);
+                    if !is_current || !self.input_message.is_empty() {
+                        continue;
+                    }
+                    self.input_message = text.clone();
+                    if !reply_ref.is_empty() {
+                        self.replying_to = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .and_then(|t| {
+                                t.messages.iter().find(|m| m.id == reply_ref).cloned()
+                            });
+                    }
+                    self.draft_autosave.observed_text = text.clone();
+                    self.draft_autosave.observed_reply = reply_ref.clone();
+                    self.draft_autosave.saved_text = text;
+                    self.draft_autosave.saved_reply = reply_ref;
                 }
                 GuiEvent::SyncFinished {
                     added,
@@ -10536,10 +10995,10 @@ impl ZaloGuiApp {
                     for o in &outbox {
                         if let Some(wtx) = WORKER_TX.get() {
                             let _ = wtx.send(WorkerCmd::SendMessage {
+                                client_message_id: String::new(),
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
-                                client_message_id: None,
                             });
                         }
                     }
@@ -10705,6 +11164,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_pending_draft_and_wait();
         crate::os_theme::shutdown();
         // Stop the notifier too: it owns a D-Bus connection and a thread.
         crate::os_notify::shutdown();
@@ -10765,6 +11225,7 @@ impl ZaloGuiApp {
         thread_id: &str,
         text: &str,
         quoted: &ChatMessage,
+        client_id: u64,
     ) {
         if text.trim().is_empty() {
             return;
@@ -10787,14 +11248,16 @@ impl ZaloGuiApp {
                 Some(preview)
             }
         };
+        let (ts, time) = Self::local_bubble_time();
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             t.messages.push(ChatMessage {
-                id: format!("out_pending_{}", crate::chat::next_client_message_id()),
+                id: format!("out_{client_id}"),
+                client_message_id: client_id.to_string(),
                 sender: "Tôi".into(),
                 text: text.to_string(),
-                time: crate::ui::clock(),
+                time,
                 is_outgoing: true,
-                ts: crate::login::unix_now() * 1000,
+                ts,
                 delivery: crate::message_model::DeliveryState::Pending,
                 reply_to_id: Some(quoted.id.clone()),
                 reply_to_sender: Some(quoted.sender.clone()),
@@ -10947,6 +11410,7 @@ impl ZaloGuiApp {
             }
             let close_requested = ctx.input(|i| i.viewport().close_requested());
             if close_requested && !self.allow_quit && self.hides_to_tray() {
+                self.flush_pending_draft();
                 self.try_trigger_lock(ctx);
                 // Hand the background work to the daemon and end this process. If it cannot start,
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -10961,6 +11425,7 @@ impl ZaloGuiApp {
                 }
             } else if quit_now || close_requested {
                 self.allow_quit = true;
+                self.flush_pending_draft();
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::EndCall);
                 }
@@ -11033,6 +11498,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        self.tick_draft_autosave(ctx);
         self.open_pending_thread(ctx);
         let parked = self.is_parked_in_windows_tray();
         // Hidden: keep uploads queued (textures would be evicted by `trim_for_background`).
@@ -14216,6 +14682,68 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+
+    #[test]
+    fn server_error_code_parses_fixtures() {
+        assert_eq!(server_error_code("server error 600: gone"), Some(600));
+        assert_eq!(server_error_code("server error -102"), Some(-102));
+        assert_eq!(server_error_code("server error 429: chậm"), Some(429));
+        assert_eq!(server_error_code("server error 500"), Some(500));
+        assert_eq!(server_error_code("server error abc"), None);
+        assert_eq!(server_error_code("server error "), None);
+        assert_eq!(server_error_code("lỗi mạng"), None);
+        assert_eq!(server_error_code(""), None);
+    }
+
+    #[test]
+    fn recall_failure_text_known_and_unknown_codes() {
+        let expired = "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại";
+        assert_eq!(recall_failure_text("server error 600: gone"), expired);
+        assert_eq!(recall_failure_text("server error -102"), expired);
+        assert_eq!(
+            recall_failure_text("chưa đăng nhập"),
+            expired
+        );
+        assert_eq!(
+            recall_failure_text("server error 429: slow down"),
+            "thao tác quá nhanh, vui lòng thử lại sau ít giây"
+        );
+        assert_eq!(
+            recall_failure_text("server error 500: boom"),
+            "máy chủ đã từ chối (mã 500), vui lòng thử lại sau"
+        );
+        assert_eq!(
+            recall_failure_text("server error abc"),
+            "không thu hồi được tin nhắn này, vui lòng thử lại sau"
+        );
+        assert_eq!(
+            recall_failure_text("lỗi không xác định"),
+            "không thu hồi được tin nhắn này, vui lòng thử lại sau"
+        );
+    }
+
+    #[test]
+    fn forward_failure_text_known_and_unknown_codes() {
+        let expired = "phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại";
+        assert_eq!(forward_failure_text("server error 600"), expired);
+        assert_eq!(forward_failure_text("server error -102: gone"), expired);
+        assert_eq!(
+            forward_failure_text("chưa đăng nhập"),
+            expired
+        );
+        assert_eq!(
+            forward_failure_text("server error 429"),
+            "thao tác quá nhanh, vui lòng thử lại sau ít giây"
+        );
+        assert_eq!(
+            forward_failure_text("server error 403"),
+            "máy chủ đã từ chối (mã 403), vui lòng thử lại sau"
+        );
+        assert_eq!(
+            forward_failure_text("không xác định"),
+            "không chuyển tiếp được tin nhắn này, vui lòng thử lại sau"
+        );
     }
 }
 

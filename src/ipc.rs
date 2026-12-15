@@ -173,6 +173,14 @@ pub enum WireCmd {
     LoadLocalHistory {
         request: LocalHistoryRequest,
     },
+    /// In-chat search over one thread's stored messages (daemon-side query).
+    ///
+    /// The terminal result comes back as [`WireEvent::ThreadSearchResults`].
+    SearchThreadMessages {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+    },
     LoadGroupHistory {
         group_id: String,
         is_group: bool,
@@ -190,10 +198,31 @@ pub enum WireCmd {
         to_id: String,
         text: String,
         is_group: bool,
-        /// Client id of the failed bubble being retried; serde-defaulted so
-        /// frames written before it existed still decode (protocol v1).
+        /// Optimistic bubble's client id; the daemon honors it verbatim as
+        /// the wire `cliMsgId` when non-empty. Defaulted so a pre-carried-id
+        /// GUI's frame still decodes (`PROTOCOL_V` stays 1); empty keeps the
+        /// daemon's reservation-or-mint fallback. Also keys the outbox retry
+        /// claim: the worker claims a failed row by this cli id when present,
+        /// else by thread+text.
         #[serde(default)]
-        client_message_id: Option<String>,
+        client_message_id: String,
+    },
+    /// Forward several messages to one target, one request per message.
+    ///
+    /// The frame carries every message, so a huge selection can approach
+    /// the 32 MiB frame cap ([`MAX_FRAME_BYTES`]); the writer rejects an
+    /// oversize frame instead of truncating it.
+    ForwardMany {
+        target_id: String,
+        target_is_group: bool,
+        msgs: Vec<ChatMessage>,
+        target_name: String,
+    },
+    /// Read one thread's persisted draft daemon-side; answered by
+    /// [`WireEvent::DraftRestored`].
+    LoadDraft {
+        uin: String,
+        thread_id: String,
     },
     SendSeen {
         thread_id: String,
@@ -205,6 +234,12 @@ pub enum WireCmd {
     SearchMessages {
         query: String,
         generation: u64,
+    },
+    SaveDraft {
+        uin: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
     },
     Logout,
     StartCall {
@@ -249,6 +284,8 @@ pub enum WireCmd {
         file_name: String,
     },
     ReadClipboardImage,
+    /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
+    CancelUploads,
 }
 
 /// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
@@ -330,6 +367,15 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("LoadLocalHistory")
                 .field("request", request)
                 .finish(),
+            WireCmd::SearchThreadMessages {
+                thread_id,
+                query: _,
+                request_id,
+            } => f
+                .debug_struct("SearchThreadMessages")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .finish(),
             WireCmd::LoadGroupHistory {
                 group_id,
                 is_group,
@@ -361,6 +407,27 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("SearchMessages")
                 .field("generation", generation)
                 .finish_non_exhaustive(),
+            WireCmd::ForwardMany {
+                target_id,
+                target_is_group,
+                msgs,
+                target_name,
+            } => f
+                .debug_struct("ForwardMany")
+                .field("target_id", target_id)
+                .field("target_is_group", target_is_group)
+                .field("count", &msgs.len())
+                .field("target_name", target_name)
+                .finish(),
+            WireCmd::LoadDraft { uin, thread_id } => f
+                .debug_struct("LoadDraft")
+                .field("uin", uin)
+                .field("thread_id", thread_id)
+                .finish(),
+            WireCmd::SaveDraft { thread_id, .. } => f
+                .debug_struct("SaveDraft")
+                .field("thread_id", thread_id)
+                .finish(),
             WireCmd::SendSeen {
                 thread_id,
                 last_msg_id,
@@ -438,6 +505,7 @@ impl std::fmt::Debug for WireCmd {
                 .field("file_name", file_name)
                 .finish(),
             WireCmd::ReadClipboardImage => write!(f, "ReadClipboardImage"),
+            WireCmd::CancelUploads => write!(f, "CancelUploads"),
         }
     }
 }
@@ -694,6 +762,33 @@ pub enum WireEvent {
         width: u32,
         height: u32,
     },
+    /// Per-file attachment upload progress pushed by the daemon-side uploader.
+    UploadProgress {
+        progress: crate::media::UploadBatchProgress,
+    },
+    /// Terminal result of one forward batch to a single target.
+    ForwardFinished {
+        target_name: String,
+        error: Option<String>,
+        sent: usize,
+        total: usize,
+    },
+    /// Persisted composer draft for one thread (empty text when none).
+    DraftRestored {
+        account: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+    },
+    /// Terminal result of one in-chat thread search.
+    ThreadSearchResults {
+        thread_id: String,
+        query: String,
+        request_id: u64,
+        match_ids: Vec<String>,
+        truncated: bool,
+        error: Option<String>,
+    },
 }
 
 /// One decoded document page on the wire: index, raw RGBA bytes, width,
@@ -812,7 +907,11 @@ impl WireEvent {
             | WireEvent::ThreadMediaPageLoaded { .. }
             | WireEvent::DocPreviewReady { .. }
             | WireEvent::DocPreviewFailed { .. }
-            | WireEvent::ClipboardImageReady { .. } => None,
+            | WireEvent::ClipboardImageReady { .. }
+            | WireEvent::UploadProgress { .. }
+            | WireEvent::ForwardFinished { .. }
+            | WireEvent::DraftRestored { .. }
+            | WireEvent::ThreadSearchResults { .. } => None,
         }
     }
 }
@@ -1514,7 +1613,7 @@ mod tests {
                 to_id: "t1".to_string(),
                 text: "chào".to_string(),
                 is_group: false,
-                client_message_id: None,
+                client_message_id: "c9".to_string(),
             }),
         };
         let bytes = serde_json::to_vec(&client_env).expect("client envelope serializes");
@@ -1525,10 +1624,11 @@ mod tests {
                 to_id,
                 text,
                 is_group,
-                client_message_id: _,
+                client_message_id,
             }) => {
                 assert_eq!(to_id, "t1");
                 assert_eq!(text, "chào");
+                assert_eq!(client_message_id, "c9");
                 assert!(!is_group);
             }
             other => panic!("expected Cmd(SendMessage), got {other:?}"),
@@ -1752,18 +1852,72 @@ mod tests {
             to_id: "t1".to_string(),
             text: "hi".to_string(),
             is_group: true,
-            client_message_id: Some("4242".to_string()),
+            client_message_id: "c7".to_string(),
         };
         let wire_cmd = worker_cmd_to_wire(&worker_cmd).expect("SendMessage is allowlisted");
         let back = wire_cmd_to_worker(wire_cmd);
         assert!(
-            matches!(back, WorkerCmd::SendMessage { ref to_id, ref text, is_group: true, client_message_id: Some(ref cli) } if to_id == "t1" && text == "hi" && cli == "4242"),
+            matches!(back, WorkerCmd::SendMessage { ref to_id, ref text, ref client_message_id, is_group: true } if to_id == "t1" && text == "hi" && client_message_id == "c7"),
             "SendMessage survives the worker/wire roundtrip"
         );
         assert!(
             worker_cmd_to_wire(&WorkerCmd::RequestQr).is_none(),
             "non-allowlisted commands do not cross the wire"
         );
+        let forward_cmd = WorkerCmd::Forward {
+            target_id: "t2".to_string(),
+            target_is_group: true,
+            msg: ChatMessage {
+                id: "m1".to_string(),
+                text: "chào".to_string(),
+                ..Default::default()
+            },
+            target_name: "Bình".to_string(),
+        };
+        let forward_wire =
+            worker_cmd_to_wire(&forward_cmd).expect("Forward is allowlisted");
+        assert!(
+            matches!(
+                forward_wire,
+                WireCmd::ForwardMany { ref target_id, target_is_group: true, ref msgs, ref target_name }
+                    if target_id == "t2" && msgs.len() == 1 && msgs[0].id == "m1" && target_name == "Bình"
+            ),
+            "Forward maps to a one-message ForwardMany"
+        );
+        assert!(matches!(
+            wire_cmd_to_worker(forward_wire),
+            WorkerCmd::ForwardMany { .. }
+        ));
+
+        let draft_cmd = WorkerCmd::SaveDraft {
+            uin: "123".to_string(),
+            thread_id: "t1".to_string(),
+            text: "nháp".to_string(),
+            reply_ref: "m9".to_string(),
+        };
+        let draft_wire = worker_cmd_to_wire(&draft_cmd).expect("SaveDraft is allowlisted");
+        assert!(
+            matches!(
+                wire_cmd_to_worker(draft_wire),
+                WorkerCmd::SaveDraft { ref uin, ref thread_id, ref text, ref reply_ref }
+                    if uin == "123" && thread_id == "t1" && text == "nháp" && reply_ref == "m9"
+            ),
+            "SaveDraft survives the worker/wire roundtrip"
+        );
+
+        // In-chat search survives the worker/wire roundtrip both ways.
+        let search_cmd = WorkerCmd::SearchThreadMessages {
+            thread_id: "t1".to_string(),
+            query: "chào".to_string(),
+            request_id: 7,
+        };
+        let wire_cmd =
+            worker_cmd_to_wire(&search_cmd).expect("SearchThreadMessages is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire_cmd),
+            WorkerCmd::SearchThreadMessages { ref thread_id, ref query, request_id: 7 }
+                if thread_id == "t1" && query == "chào"
+        ));
 
         assert!(matches!(
             worker_cmd_to_wire(&WorkerCmd::RefreshThreads),
@@ -2480,6 +2634,41 @@ mod tests {
                 width: 640,
                 height: 480,
             },
+            WireEvent::UploadProgress {
+                progress: crate::media::UploadBatchProgress {
+                    files: vec![crate::media::UploadFileProgress {
+                        path: std::path::PathBuf::from("/tmp/ảnh.png"),
+                        index: 0,
+                        total_files: 1,
+                        done_chunks: 1,
+                        total_chunks: 2,
+                        done_bytes: 512,
+                        total_bytes: 1024,
+                        state: crate::media::UploadFileState::Uploading,
+                    }],
+                    active: true,
+                },
+            },
+            WireEvent::ForwardFinished {
+                target_name: "Bình".to_string(),
+                error: Some("server error 429".to_string()),
+                sent: 1,
+                total: 2,
+            },
+            WireEvent::DraftRestored {
+                account: "123".to_string(),
+                thread_id: "t1".to_string(),
+                text: "nháp".to_string(),
+                reply_ref: "m9".to_string(),
+            },
+            WireEvent::ThreadSearchResults {
+                thread_id: "t1".to_string(),
+                query: "chào".to_string(),
+                request_id: 7,
+                match_ids: vec!["m1".to_string(), "m2".to_string()],
+                truncated: false,
+                error: None,
+            },
         ]
     }
 
@@ -2488,6 +2677,11 @@ mod tests {
             WireCmd::RefreshThreads { manual: true },
             WireCmd::LoadLocalHistory {
                 request: LocalHistoryRequest::new("123", "t1", 4, 1),
+            },
+            WireCmd::SearchThreadMessages {
+                thread_id: "t1".to_string(),
+                query: "chào".to_string(),
+                request_id: 7,
             },
             WireCmd::LoadGroupHistory {
                 group_id: "g1".to_string(),
@@ -2506,12 +2700,32 @@ mod tests {
                 to_id: "t1".to_string(),
                 text: "chào bí mật".to_string(),
                 is_group: false,
-                client_message_id: None,
+                client_message_id: "c1".to_string(),
+            },
+            WireCmd::ForwardMany {
+                target_id: "t2".to_string(),
+                target_is_group: false,
+                msgs: vec![ChatMessage {
+                    id: "m1".to_string(),
+                    text: "chào".to_string(),
+                    ..Default::default()
+                }],
+                target_name: "Bình".to_string(),
+            },
+            WireCmd::LoadDraft {
+                uin: "123".to_string(),
+                thread_id: "t1".to_string(),
             },
             WireCmd::SendSeen {
                 thread_id: "t1".to_string(),
                 last_msg_id: "m1".to_string(),
                 is_group: false,
+            },
+            WireCmd::SaveDraft {
+                uin: "123".to_string(),
+                thread_id: "t1".to_string(),
+                text: "nháp".to_string(),
+                reply_ref: "m9".to_string(),
             },
             WireCmd::Logout,
             WireCmd::StartCall {
@@ -2552,6 +2766,7 @@ mod tests {
                 file_name: "doc.pdf".to_string(),
             },
             WireCmd::ReadClipboardImage,
+            WireCmd::CancelUploads,
         ]
     }
 
@@ -2592,7 +2807,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 39, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 43, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -2601,7 +2816,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 17, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 22, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -2896,13 +3111,28 @@ mod tests {
             to_id: "t1".to_string(),
             text: "tin nhắn bí mật".to_string(),
             is_group: false,
-            client_message_id: None,
+            client_message_id: "c9".to_string(),
         };
         let rendered = format!("{cmd:?}");
         assert_eq!(rendered, "SendMessage{..}");
         assert!(!rendered.contains("bí mật"));
         let client = ClientMsg::Cmd(cmd);
         assert!(!format!("{client:?}").contains("bí mật"));
+        let many = WireCmd::ForwardMany {
+            target_id: "t2".to_string(),
+            target_is_group: false,
+            msgs: vec![ChatMessage {
+                id: "m1".to_string(),
+                text: "tin nhắn bí mật".to_string(),
+                ..Default::default()
+            }],
+            target_name: "Bình".to_string(),
+        };
+        let rendered_many = format!("{many:?}");
+        assert!(
+            !rendered_many.contains("bí mật"),
+            "ForwardMany Debug must redact message text: {rendered_many}"
+        );
     }
 
     #[test]
