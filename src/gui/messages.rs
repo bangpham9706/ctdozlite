@@ -965,14 +965,27 @@ pub(super) fn compose_annotations(
 }
 
 /// Composite and save the annotated PNG on a background thread, then queue it in the composer.
+/// Finalize or queue failures report through [`ScreenshotInbox::Notice`] so
+/// the UI thread can toast them instead of failing silently.
 pub(super) fn export_annotated_screenshot(base: image::RgbaImage, ops: Vec<AnnotateOp>) {
     std::thread::spawn(move || {
         let composed = compose_annotations(&base, &ops);
         let Some((path, _, _, _)) = finalize_clipboard_rgba_image(composed) else {
+            push_screenshot_inbox(ScreenshotInbox::Notice(
+                "Không lưu được ảnh đã chú thích — hãy thử chụp lại.".to_string(),
+            ));
             return;
         };
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::PrepareAttachments { paths: vec![path] });
+        let queued = match WORKER_TX.get() {
+            Some(tx) => tx
+                .send(WorkerCmd::PrepareAttachments { paths: vec![path] })
+                .is_ok(),
+            None => false,
+        };
+        if !queued {
+            push_screenshot_inbox(ScreenshotInbox::Notice(
+                "Không gửi được ảnh đã chú thích vào khung soạn — hãy thử lại.".to_string(),
+            ));
         }
     });
 }
@@ -2863,7 +2876,7 @@ pub(super) fn render_message_body(
             let title_label = msg
                 .link_title
                 .as_deref()
-                .map(str::trim)
+                .map(|t| clean_photo_file_name(t.trim()))
                 .filter(|t| {
                     !t.is_empty()
                         && !t.starts_with("http://")
@@ -3134,6 +3147,14 @@ pub(super) fn render_message_body(
                         body_action = Some(BubbleAction::OpenMentionProfile { name });
                     }
                 }
+            }
+            if let Some(summary) = photo_compression_summary(msg) {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(summary)
+                        .size(11.0)
+                        .color(text_col.linear_multiply(0.65)),
+                );
             }
             return body_action;
         }
@@ -4708,7 +4729,7 @@ fn render_attachment_card(
             if kind == AttachmentKind::Video {
                 return BubbleAction::SaveMedia {
                     url: url.clone(),
-                    file_name: file_name.to_string(),
+                    file_name: clean_photo_file_name(file_name).to_string(),
                 };
             }
             BubbleAction::DownloadFile {
@@ -4934,7 +4955,7 @@ fn render_image_file_card(
                         if let Some(dl_url) = attachment_download_target(msg) {
                             action = Some(BubbleAction::SaveMedia {
                                 url: dl_url.to_string(),
-                                file_name: file_name.to_string(),
+                                file_name: clean_photo_file_name(file_name).to_string(),
                             });
                         }
                     }
@@ -5056,12 +5077,21 @@ pub(super) fn render_video_thumb_block(
         Color32::WHITE,
     );
     if let Some(label) = video_duration_label(msg) {
+        let text_size = ui.fonts(|f| {
+            f.layout_no_wrap(
+                label.clone(),
+                FontId::proportional(10.5),
+                Color32::WHITE,
+            )
+            .size()
+        });
+        let badge_size = Vec2::new(text_size.x + 12.0, (text_size.y + 4.0).max(18.0));
         let badge_rect = Rect::from_min_size(
             Pos2::new(
-                img_resp.rect.right() - 50.0,
-                img_resp.rect.bottom() - 24.0,
+                img_resp.rect.right() - badge_size.x - 6.0,
+                img_resp.rect.bottom() - badge_size.y - 6.0,
             ),
-            Vec2::new(44.0, 18.0),
+            badge_size,
         );
         ui.painter().rect_filled(
             badge_rect,
@@ -5408,6 +5438,7 @@ fn render_doc_card(
         && preview_page.is_none()
         && !preview_loading
         && preview_error.is_none()
+        && attachment_download_target(msg).is_some()
         && previewable_ext(file_name);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -5468,7 +5499,7 @@ fn render_doc_card(
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("Xem trước trang tài liệu ngay trong app");
             if prev_resp.clicked() {
-                if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                if let Some(url) = attachment_download_target(msg) {
                     action = Some(BubbleAction::FetchDocPreview {
                         url: url.to_string(),
                         file_name: file_name.to_string(),
@@ -5699,6 +5730,31 @@ pub(super) fn attachment_download_target(msg: &ChatMessage) -> Option<&str> {
         .into_iter()
         .flatten()
         .find(|url| !url.is_empty())
+}
+
+/// Strip the legacy non-HD compression suffix (` · nén <before> → <after>`)
+/// older builds baked into `link_title`, returning the clean file name so
+/// saves never inherit size text.
+pub(super) fn clean_photo_file_name(title: &str) -> &str {
+    match title.split_once(" · nén ") {
+        Some((before, _)) => before.trim_end(),
+        None => title,
+    }
+}
+
+/// User-facing compression summary for a non-HD photo ("nén <before> →
+/// <after>"): the `link_desc` sidecar written by the send path, or the
+/// legacy suffix older builds baked into `link_title`.
+pub(super) fn photo_compression_summary(msg: &ChatMessage) -> Option<String> {
+    if let Some(desc) = msg.link_desc.as_deref().map(str::trim) {
+        if desc.starts_with("nén ") {
+            return Some(desc.to_string());
+        }
+    }
+    let title = msg.link_title.as_deref()?;
+    title
+        .split_once(" · nén ")
+        .map(|(_, after)| format!("nén {after}"))
 }
 
 /// Full-size URL the image viewer opens for a photo message (falls back to the thumb).
@@ -6134,7 +6190,10 @@ fn render_photo_album_grid(
                 if save_clicked {
                     action = Some(BubbleAction::SaveMedia {
                         url: open_target,
-                        file_name: m.link_title.clone().unwrap_or_else(|| "Hình ảnh".into()),
+                        file_name: clean_photo_file_name(
+                            m.link_title.as_deref().unwrap_or("Hình ảnh"),
+                        )
+                        .to_string(),
                     });
                 } else if open_clicked {
                     if is_exhausted {
@@ -6224,6 +6283,7 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
         }
         !t.starts_with("http://")
             && !t.starts_with("https://")
+            && !t.starts_with("nén ")
             && !t.ends_with(".zdn.vn")
             && !t.ends_with(".zadn.vn")
             && !t.ends_with(".dlfl.vn")
@@ -7747,13 +7807,15 @@ pub(super) fn bubble_context_menu(
                         if let Some(thumb_url) = photo_primary_url(msg) {
                             let photo_title = msg
                                 .link_title
-                                .clone()
+                                .as_deref()
+                                .map(|t| clean_photo_file_name(t.trim()))
                                 .filter(|t| {
                                     !t.is_empty()
                                         && !t.starts_with("http://")
                                         && !t.starts_with("https://")
                                 })
-                                .unwrap_or_else(|| "Hình ảnh".to_string());
+                                .unwrap_or("Hình ảnh")
+                                .to_string();
                             if menu_item(ui, lucide::SEARCH, "Xem ảnh phóng to", pal.text_primary)
                                 .clicked()
                             {
@@ -7785,7 +7847,10 @@ pub(super) fn bubble_context_menu(
                             {
                                 action = Some(BubbleAction::SaveMedia {
                                     url: photo_open_target(msg, thumb_url),
-                                    file_name: msg.link_title.clone().unwrap_or_default(),
+                                    file_name: clean_photo_file_name(
+                                        msg.link_title.as_deref().unwrap_or_default(),
+                                    )
+                                    .to_string(),
                                 });
                                 close_menu = true;
                             }
@@ -7844,7 +7909,8 @@ pub(super) fn bubble_context_menu(
                                 {
                                     action = Some(BubbleAction::SaveMedia {
                                         url: url.to_string(),
-                                        file_name: resolved_name,
+                                        file_name: clean_photo_file_name(&resolved_name)
+                                            .to_string(),
                                     });
                                     close_menu = true;
                                 }

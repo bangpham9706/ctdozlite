@@ -2241,7 +2241,9 @@ impl ZaloGuiApp {
                 .cmp(&a.is_active())
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
+        let total_downloads = rows.len();
         rows.truncate(8);
+        let hidden_downloads = total_downloads.saturating_sub(rows.len());
         let has_finished = rows.iter().any(|row| !row.is_active());
         let mut cancel_id: Option<u64> = None;
         let mut reveal_path: Option<String> = None;
@@ -2435,6 +2437,13 @@ impl ZaloGuiApp {
                                     }
                                 });
                             });
+                        }
+                        if hidden_downloads > 0 {
+                            ui.label(
+                                RichText::new(format!("+{hidden_downloads} mục nữa"))
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            );
                         }
                     });
             });
@@ -12647,7 +12656,12 @@ impl ZaloGuiApp {
             let [tw, th] = tex.size();
             let tw_f = (tw.max(1)) as f32;
             let th_f = (th.max(1)) as f32;
-            let fit_scale = (max_stage_w / tw_f).min(max_stage_h / th_f).min(1.5);
+            let (fit_w, fit_h) = if rotation % 2 == 1 {
+                (th_f, tw_f)
+            } else {
+                (tw_f, th_f)
+            };
+            let fit_scale = (max_stage_w / fit_w).min(max_stage_h / fit_h).min(1.5);
             (tw_f * fit_scale, th_f * fit_scale, Some((tw, th)))
         } else {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
@@ -14210,36 +14224,36 @@ impl ZaloGuiApp {
         let mut trigger_play = ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
         let mut trigger_external = false;
 
-        // Check if video file has finished downloading to media/videos dir
+        let mut retry_requested = false;
         if !viewer.is_downloaded {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            let hash = crate::crypto::md5_hex(&viewer.url);
-            let temp_file = crate::storage_manager::ensure_media_category_dir(
-                &self.user_uin,
-                crate::storage_manager::MediaCategory::Videos,
-            )
-            .join(format!("zlite_video_{hash}.mp4"));
-            if temp_file.exists()
-                && std::fs::metadata(&temp_file).map(|m| m.len() > 0).unwrap_or(false)
-            {
-                viewer.cached_path = Some(temp_file.clone());
-                viewer.is_downloaded = true;
-                viewer.is_downloading = false;
-                if viewer.play_on_download {
-                    viewer.play_on_download = false;
-                    if self.settings.in_app_video_player {
-                        self.start_video_playback(
-                            temp_file.clone(),
-                            viewer.title.clone(),
-                            None,
-                        );
-                    } else {
-                        let opened = open_external_url(temp_file.to_str().unwrap_or(&viewer.url));
-                        self.show_toast(super::messages::external_video_open_toast(opened));
+            match super::workspace::video_cache_outcome(&viewer.url) {
+                Some(super::workspace::VideoCacheOutcome::Ready(path)) => {
+                    viewer.cached_path = Some(path.clone());
+                    viewer.is_downloaded = true;
+                    viewer.is_downloading = false;
+                    if viewer.play_on_download {
+                        viewer.play_on_download = false;
+                        if self.settings.in_app_video_player {
+                            self.start_video_playback(path, viewer.title.clone(), None);
+                        } else {
+                            let opened =
+                                open_external_url(path.to_str().unwrap_or(&viewer.url));
+                            self.show_toast(super::messages::external_video_open_toast(opened));
+                        }
+                    }
+                }
+                Some(super::workspace::VideoCacheOutcome::Failed(_)) => {
+                    viewer.is_downloading = false;
+                }
+                None => {
+                    if viewer.is_downloading {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     }
                 }
             }
         }
+        let cache_failure = super::workspace::video_cache_failure(&viewer.url)
+            .filter(|_| !viewer.is_downloaded);
 
         let active_tex = viewer
             .thumb_key
@@ -14316,7 +14330,13 @@ impl ZaloGuiApp {
                     painter.text(
                         hint_pos,
                         egui::Align2::CENTER_CENTER,
-                        if viewer.is_downloading { "⏳ Đang tải video…" } else { "▶ Bấm để phát video" },
+                        if cache_failure.is_some() {
+                            "Không tải được video"
+                        } else if viewer.is_downloading {
+                            "⏳ Đang tải video…"
+                        } else {
+                            "▶ Bấm để phát video"
+                        },
                         FontId::proportional(13.0),
                         Color32::WHITE,
                     );
@@ -14343,7 +14363,13 @@ impl ZaloGuiApp {
                     painter.text(
                         video_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        if viewer.is_downloading { "⏳ Đang tải video…" } else { "▶ Bấm để phát video" },
+                        if cache_failure.is_some() {
+                            "Không tải được video"
+                        } else if viewer.is_downloading {
+                            "⏳ Đang tải video…"
+                        } else {
+                            "▶ Bấm để phát video"
+                        },
                         FontId::proportional(14.0),
                         pal.text_primary,
                     );
@@ -14374,7 +14400,9 @@ impl ZaloGuiApp {
                         ui.set_max_size(Vec2::new(controls_w - 28.0, controls_h - 12.0));
                         ui.horizontal_centered(|ui| {
                             let in_app = self.settings.in_app_video_player;
-                            let play_label = if viewer.is_downloading {
+                            let play_label = if cache_failure.is_some() {
+                                "Không tải được video"
+                            } else if viewer.is_downloading {
                                 "⏳ Đang tải video…"
                             } else if in_app {
                                 "▶  Phát trong ứng dụng"
@@ -14410,16 +14438,36 @@ impl ZaloGuiApp {
 
                             ui.add_space(8.0);
 
-                            let status_text = if viewer.is_downloaded {
-                                "✅ Đã tải về bộ nhớ đệm"
+                            if cache_failure.is_some() {
+                                let retry_btn = egui::Button::new(
+                                    RichText::new("Thử tải lại")
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(14.0))
+                                .min_size(Vec2::new(96.0, 28.0));
+                                if ui
+                                    .add(retry_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Tải lại video từ máy chủ")
+                                    .clicked()
+                                {
+                                    retry_requested = true;
+                                }
                             } else {
-                                "⏳ Đang kết nối máy chủ…"
-                            };
-                            ui.label(
-                                RichText::new(status_text)
-                                    .size(12.0)
-                                    .color(pal.text_muted),
-                            );
+                                let status_text = if viewer.is_downloaded {
+                                    "✅ Đã tải về bộ nhớ đệm"
+                                } else {
+                                    "⏳ Đang kết nối máy chủ…"
+                                };
+                                ui.label(
+                                    RichText::new(status_text)
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                );
+                            }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -14464,41 +14512,45 @@ impl ZaloGuiApp {
                     });
             });
 
-        // Handle Play request (from click, space, enter, dock)
+        if retry_requested {
+            if let Some(cp) = viewer.cached_path.clone() {
+                viewer.is_downloading = true;
+                viewer.play_on_download = true;
+                super::workspace::retry_video_cache_download(viewer.url.clone(), cp);
+                self.show_toast("⏳ Đang tải video để phát…");
+            }
+        }
+
         if trigger_play || trigger_external {
             let in_app = self.settings.in_app_video_player && !trigger_external;
             if self.video_playback.is_none() {
-                if let Some(ref cp) = viewer.cached_path {
-                    if in_app {
-                        self.start_video_playback(cp.clone(), viewer.title.clone(), None);
-                    } else {
-                        let opened = open_external_url(cp.to_str().unwrap_or(&viewer.url));
+                let source_is_http =
+                    viewer.url.starts_with("http://") || viewer.url.starts_with("https://");
+                if viewer.is_downloaded {
+                    if let Some(ref cp) = viewer.cached_path {
+                        if in_app {
+                            self.start_video_playback(cp.clone(), viewer.title.clone(), None);
+                        } else {
+                            let opened = open_external_url(cp.to_str().unwrap_or(&viewer.url));
+                            self.show_toast(super::messages::external_video_open_toast(opened));
+                        }
+                    }
+                } else if cache_failure.is_some() {
+                    viewer.play_on_download = false;
+                    if trigger_external && source_is_http {
+                        let opened = open_external_url(&viewer.url);
+                        self.show_toast(super::messages::external_video_open_toast(opened));
+                    } else if !trigger_external {
+                        self.show_toast("Không tải được video — hãy thử tải lại.");
+                    }
+                } else if trigger_external {
+                    if source_is_http {
+                        let opened = open_external_url(&viewer.url);
                         self.show_toast(super::messages::external_video_open_toast(opened));
                     }
                 } else {
-                    let hash = crate::crypto::md5_hex(&viewer.url);
-                    let temp_path = crate::storage_manager::ensure_media_category_dir(
-                        &self.user_uin,
-                        crate::storage_manager::MediaCategory::Videos,
-                    )
-                    .join(format!("zlite_video_{hash}.mp4"));
-                    if temp_path.exists()
-                        && std::fs::metadata(&temp_path).map(|m| m.len() > 0).unwrap_or(false)
-                    {
-                        viewer.cached_path = Some(temp_path.clone());
-                        viewer.is_downloaded = true;
-                        viewer.is_downloading = false;
-                        if in_app {
-                            self.start_video_playback(temp_path, viewer.title.clone(), None);
-                        } else {
-                            let opened =
-                                open_external_url(temp_path.to_str().unwrap_or(&viewer.url));
-                            self.show_toast(super::messages::external_video_open_toast(opened));
-                        }
-                    } else {
-                        viewer.play_on_download = true;
-                        self.show_toast("⏳ Đang tải video để phát… Vui lòng đợi trong giây lát");
-                    }
+                    viewer.play_on_download = true;
+                    self.show_toast("⏳ Đang tải video để phát… Vui lòng đợi trong giây lát");
                 }
             }
         }
