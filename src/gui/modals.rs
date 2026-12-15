@@ -3491,7 +3491,7 @@ impl ZaloGuiApp {
                                                     ui.vertical(|ui| {
                                                         ui.set_max_width(toggle_text_w);
                                                         ui.label(RichText::new("Không gửi trạng thái \"Đang soạn tin\"").color(pal.text_primary).size(13.2).strong());
-                                                        ui.label(RichText::new("Người khác sẽ không thấy khi bạn đang gõ phím (bạn vẫn thấy khi người khác soạn tin).").color(pal.text_secondary).size(11.5));
+                                                        ui.label(RichText::new("Người khác sẽ không thấy khi bạn đang gõ phím (bạn vẫn thấy khi người khác soạn tin; chỉ trên máy này).").color(pal.text_secondary).size(11.5));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if render_toggle_switch(ui, &mut self.settings.block_typing, pal).changed() {
@@ -3506,7 +3506,7 @@ impl ZaloGuiApp {
                                                     ui.vertical(|ui| {
                                                         ui.set_max_width(toggle_text_w);
                                                         ui.label(RichText::new("Không gửi trạng thái \"Đã nhận\"").color(pal.text_primary).size(13.2).strong());
-                                                        ui.label(RichText::new("Không gửi xác nhận đã nhận tin nhắn về máy chủ.").color(pal.text_secondary).size(11.5));
+                                                        ui.label(RichText::new("Không gửi xác nhận đã nhận tin nhắn về máy chủ (chỉ trên máy này).").color(pal.text_secondary).size(11.5));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if render_toggle_switch(ui, &mut self.settings.block_delivered, pal).changed() {
@@ -3521,7 +3521,7 @@ impl ZaloGuiApp {
                                                     ui.vertical(|ui| {
                                                         ui.set_max_width(toggle_text_w);
                                                         ui.label(RichText::new("Không gửi trạng thái \"Đã xem\"").color(pal.text_primary).size(13.2).strong());
-                                                        ui.label(RichText::new("Xem tin nhắn mà không gửi thông báo đã xem cho người gửi.").color(pal.text_secondary).size(11.5));
+                                                        ui.label(RichText::new("Xem tin nhắn mà không gửi thông báo đã xem cho người gửi (chỉ trên máy này).").color(pal.text_secondary).size(11.5));
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if render_toggle_switch(ui, &mut self.settings.block_seen, pal).changed() {
