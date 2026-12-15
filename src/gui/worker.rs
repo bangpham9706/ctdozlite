@@ -796,6 +796,12 @@ pub enum WorkerCmd {
     SuggestComposerStickers {
         keyword: String,
     },
+    /// Sidebar message search over stored history. `generation` is echoed in
+    /// `GuiEvent::MessageSearchResults` so the GUI drops stale answers.
+    SearchMessages {
+        query: String,
+        generation: u64,
+    },
     ParseLinkPreview {
         url: String,
     },
@@ -2019,6 +2025,45 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
         gui_tx,
         std::path::PathBuf::from("app_settings.json"),
     );
+}
+
+/// Run the sidebar's advanced message search against `uin`'s SQLite.
+///
+/// Called on the blocking pool only. An unsafe account id, an empty/constraint-
+/// free query, an unopenable DB or a query error yields no hits: the sidebar
+/// keeps its in-RAM matches in every one of those cases.
+fn search_stored_messages(uin: &str, query: &str, limit: usize) -> Vec<crate::ipc::SearchHit> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return Vec::new();
+    }
+    let parsed = crate::store::parse_search_query(query);
+    let has_constraint = parsed.from.is_some()
+        || parsed.in_thread.is_some()
+        || !parsed.has.is_empty()
+        || parsed.before_ms.is_some()
+        || parsed.after_ms.is_some()
+        || parsed.is_starred
+        || parsed.is_pinned
+        || !parsed.phrases.is_empty()
+        || !parsed.hashtags.is_empty()
+        || !parsed.words.is_empty();
+    if !has_constraint {
+        return Vec::new();
+    }
+    let db = crate::store::db_path_for_account(uin);
+    let Ok(store) = crate::store::MessageStore::open_no_migrate(&db) else {
+        return Vec::new();
+    };
+    store
+        .search_messages_advanced(&parsed, limit)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| crate::ipc::SearchHit {
+            thread_id: m.thread_id,
+            text: m.text,
+            ts: m.ts,
+        })
+        .collect()
 }
 
 fn load_available_gui_threads(uin: &str, cloud_id: &str, gui_tx: &GuiTx) -> Vec<Thread> {
@@ -7302,6 +7347,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         )));
                                     }
                                 }
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::SearchMessages { query, generation } => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let uin = crate::account_manager::active_uin();
+                                let hits = tokio::task::spawn_blocking(move || {
+                                    search_stored_messages(&uin, &query, 25)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let _ = gui_tx_clone
+                                    .send(GuiEvent::MessageSearchResults { generation, hits });
                                 ctx_clone.request_repaint();
                             });
                         }

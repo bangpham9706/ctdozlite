@@ -22,11 +22,14 @@ pub(crate) fn resolve_group_manage_click(is_group: bool, currently_open: bool) -
 }
 
 /// Decorate-sort-undecorate for the sidebar list: pinned first, then newest
-/// presentation timestamp, ties keeping the incoming index order.
+/// activity timestamp, ties keeping the incoming index order.
 ///
 /// The pin flag and timestamp are computed once per thread instead of once per
-/// comparison, and `last_ts` is the presentation timestamp already computed for
-/// display rather than a rescan of the messages vec.
+/// comparison. The activity key is the newest of the presentation timestamp
+/// already computed for display and the last message's timestamp: live merges
+/// append to the messages vec without always refreshing
+/// `presentation.last_message_ts`, so sorting on the presentation value alone
+/// would leave a row frozen in place until the next snapshot.
 fn sorted_thread_indices(
     indices: Vec<usize>,
     threads: &[Thread],
@@ -36,9 +39,14 @@ fn sorted_thread_indices(
         .into_iter()
         .map(|idx| {
             let thread = &threads[idx];
+            let last_msg_ts = thread
+                .messages
+                .last()
+                .map(|m| normalize_ts_ms(m.ts))
+                .unwrap_or(0);
             (
                 is_pinned(thread),
-                normalize_ts_ms(thread.presentation.last_message_ts),
+                normalize_ts_ms(thread.presentation.last_message_ts).max(last_msg_ts),
                 idx,
             )
         })
@@ -1731,6 +1739,7 @@ impl ZaloGuiApp {
                         t.messages.len().hash(&mut h);
                         t.presentation.pinned.hash(&mut h);
                         t.presentation.last_message_ts.hash(&mut h);
+                        t.messages.last().map(|m| m.ts).hash(&mut h);
                     });
                     if let Some(t) = self.threads.get(self.selected_thread_index) {
                         t.id.hash(&mut h);
@@ -1886,27 +1895,54 @@ impl ZaloGuiApp {
                                     break;
                                 }
                             }
-                            // WaveA2: query SQLite when operators are present or RAM misses, so `from:X has:image` reaches DB history.
                             let pq = crate::store::parse_search_query(&self.search_query);
                             let use_db = pq.from.is_some() || pq.in_thread.is_some() || !pq.has.is_empty()
                                 || pq.before_ms.is_some() || pq.after_ms.is_some()
                                 || pq.is_starred || pq.is_pinned || !pq.phrases.is_empty() || !pq.hashtags.is_empty();
-                            if use_db || hits.len() < 25 {
-                                let db = crate::store::db_path_for_account(&self.user_uin);
-                                if let Ok(st) = crate::store::MessageStore::open_no_migrate(&db) {
-                                    if let Ok(db_hits) = st.search_messages_advanced(&pq, 25) {
-                                        for sm in db_hits {
-                                            if hits.len() >= 25 { break; }
-                                            if hits.iter().any(|(_, _, txt, _, _)| *txt == sm.text) { continue; }
-                                            let t_idx = self.threads.iter().position(|t| t.id == sm.thread_id).unwrap_or(usize::MAX);
-                                            if t_idx == usize::MAX { continue; }
-                                            let t = &self.threads[t_idx];
-                                            if self.is_thread_hidden_locked(&t.id, t.presentation.hidden) {
-                                                continue;
-                                            }
-                                            hits.push((t_idx, t.name.clone(), sm.text.clone(), crate::clock::message_time(sm.ts), t.is_group));
-                                        }
+                            const SEARCH_DEBOUNCE: f64 = 0.5;
+                            const SEARCH_RETRY: f64 = 5.0;
+                            let now = ui.input(|i| i.time);
+                            if self.search_debounce_query != self.search_query {
+                                self.search_debounce_query = self.search_query.clone();
+                                self.search_debounce_at = now;
+                            }
+                            let debounce_left = (SEARCH_DEBOUNCE - (now - self.search_debounce_at)).max(0.0);
+                            let search_pending = (use_db || hits.len() < 25)
+                                && self.search_sent_query != self.search_query;
+                            let retry_left = match self.search_dispatched_at {
+                                Some(at) if self.search_sent_query == self.search_query => {
+                                    Some((SEARCH_RETRY - (now - at)).max(0.0))
+                                }
+                                _ => None,
+                            };
+                            let dispatch = (search_pending && debounce_left == 0.0)
+                                || retry_left.is_some_and(|left| left == 0.0);
+                            if dispatch {
+                                self.search_generation = self.search_generation.wrapping_add(1);
+                                self.search_sent_query = self.search_query.clone();
+                                self.search_dispatched_at = Some(now);
+                                self.search_db_hits.clear();
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::SearchMessages {
+                                        query: self.search_query.clone(),
+                                        generation: self.search_generation,
+                                    });
+                                }
+                            } else if let Some(left) = retry_left {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+                            } else if search_pending {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(debounce_left));
+                            }
+                            if self.search_sent_query == self.search_query {
+                                for sm in &self.search_db_hits {
+                                    if hits.len() >= 25 { break; }
+                                    if hits.iter().any(|(_, _, txt, _, _)| *txt == sm.text) { continue; }
+                                    let Some(t_idx) = self.threads.iter().position(|t| t.id == sm.thread_id) else { continue; };
+                                    let t = &self.threads[t_idx];
+                                    if self.is_thread_hidden_locked(&t.id, t.presentation.hidden) {
+                                        continue;
                                     }
+                                    hits.push((t_idx, t.name.clone(), sm.text.clone(), crate::clock::message_time(sm.ts), t.is_group));
                                 }
                             }
                             hits
@@ -8160,16 +8196,28 @@ impl ZaloGuiApp {
                             match action {
                                 // Unwrapped above; albums never nest.
                                 BubbleAction::AlbumMember { .. } => {}
-                                BubbleAction::RetrySend { text } => {
+                                BubbleAction::RetrySend { text, bubble_id } => {
                                     if let Some(t) =
                                         self.threads.iter_mut().find(|t| t.id == thread_id)
                                     {
-                                        t.messages.retain(|m| {
-                                            !(m.is_outgoing
+                                        let matches_id = |m: &ChatMessage| {
+                                            !bubble_id.is_empty()
+                                                && m.is_outgoing
                                                 && m.delivery
                                                     == crate::message_model::DeliveryState::Failed
-                                                && m.text == text)
-                                        });
+                                                && (m.id == bubble_id
+                                                    || m.client_message_id == bubble_id)
+                                        };
+                                        if t.messages.iter().any(matches_id) {
+                                            t.messages.retain(|m| !matches_id(m));
+                                        } else if bubble_id.is_empty() {
+                                            t.messages.retain(|m| {
+                                                !(m.is_outgoing
+                                                    && m.delivery
+                                                        == crate::message_model::DeliveryState::Failed
+                                                    && m.text == text)
+                                            });
+                                        }
                                     }
                                     self.queue_pending_bubble(&thread_id, &text);
                                     if let Some(tx) = WORKER_TX.get() {
@@ -12320,8 +12368,18 @@ mod thread_list_sort_tests {
             if a_pinned != b_pinned {
                 return b_pinned.cmp(&a_pinned);
             }
-            let ts_a = normalize_ts_ms(ta.presentation.last_message_ts);
-            let ts_b = normalize_ts_ms(tb.presentation.last_message_ts);
+            let ts_a = normalize_ts_ms(ta.presentation.last_message_ts).max(
+                ta.messages
+                    .last()
+                    .map(|m| normalize_ts_ms(m.ts))
+                    .unwrap_or(0),
+            );
+            let ts_b = normalize_ts_ms(tb.presentation.last_message_ts).max(
+                tb.messages
+                    .last()
+                    .map(|m| normalize_ts_ms(m.ts))
+                    .unwrap_or(0),
+            );
             ts_b.cmp(&ts_a)
         });
         assert_eq!(
@@ -12332,6 +12390,9 @@ mod thread_list_sort_tests {
 
     #[test]
     fn decorated_sort_uses_presentation_ts_not_messages() {
+        // The key is max(presentation, last message): a stale presentation
+        // timestamp must not hide a newer live message, and a newer
+        // presentation timestamp must not be dragged back by an old message.
         let threads = vec![
             Thread {
                 id: "a".into(),
@@ -12353,12 +12414,24 @@ mod thread_list_sort_tests {
                 },
                 ..Default::default()
             },
+            Thread {
+                id: "c".into(),
+                presentation: SidebarPresentation {
+                    last_message_ts: 30,
+                    ..Default::default()
+                },
+                messages: vec![ChatMessage {
+                    ts: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
         ];
-        let sorted = sorted_thread_indices(vec![0, 1], &threads, |_| false);
+        let sorted = sorted_thread_indices(vec![0, 1, 2], &threads, |_| false);
         assert_eq!(
             sorted,
-            vec![1, 0],
-            "presentation timestamp orders, messages do not"
+            vec![0, 2, 1],
+            "keys are max(presentation, last message): 100, 30, 20"
         );
     }
 }
