@@ -2981,6 +2981,28 @@ async fn resync_roster_once(s: Session, gui_tx: GuiTx) -> bool {
     true
 }
 
+/// Warm the camera readiness cache on the worker's blocking pool; the UI only reads it.
+///
+/// Remote-viewer mode has no local worker runtime, so a plain thread does the probe there.
+pub fn warm_camera_readiness(repaint: Option<egui::Context>) {
+    let task = move || {
+        crate::gui::warm_camera_readiness_now();
+        if let Some(ctx) = repaint {
+            ctx.request_repaint();
+        }
+    };
+    match WORKER_RUNTIME.get() {
+        Some(handle) => {
+            drop(handle.spawn_blocking(task));
+        }
+        None => {
+            let _ = std::thread::Builder::new()
+                .name("camera-readiness-warm".into())
+                .spawn(task);
+        }
+    }
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -3021,6 +3043,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 }
             };
             let _ = WORKER_RUNTIME.set(rt.handle().clone());
+            warm_camera_readiness(Some(egui_ctx.clone()));
 
             rt.block_on(async move {
                 if crate::account_manager::is_safe_uin(&startup_uin) {
@@ -9694,6 +9717,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_video,
                             is_group,
                         } => {
+                            warm_camera_readiness(Some(egui_ctx.clone()));
                             let kind_label = if is_video { "Gọi video" } else { "Gọi thoại" };
                             call_bridge.make_call(
                                 &partner_id,
@@ -9702,6 +9726,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 is_video,
                                 is_group,
                             );
+                            let _ = gui_tx.send(GuiEvent::CallStateChanged("calling".into()));
                             let status_msg = format!(
                                 "📞 Đang khởi tạo {kind_label} trực tiếp (Pure-Rust) tới {partner_name} ({partner_id})…"
                             );
@@ -9713,6 +9738,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             cam_start_off,
                             call_id,
                         } => {
+                            warm_camera_readiness(Some(egui_ctx.clone()));
                             call_bridge.answer_call(accept, cam_start_off, &call_id);
                             egui_ctx.request_repaint();
                         }
