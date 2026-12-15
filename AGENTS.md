@@ -26,6 +26,17 @@ Operating guide for AI agents and humans working in this repository.
 
 `CMAKE_POLICY_VERSION_MINIMUM=3.5` is required when building against CMake 4.x (see `docs/KHAC_PHUC_SU_CO.md`).
 
+**Build cache in multi-worktree work:** give each worktree its own `CARGO_TARGET_DIR` under `~/.cache/` (e.g. `ctdozlite-target-<lane>` on the home disk — never a worktree-local `target/` on the 7G `/tmp` tmpfs) and delete lane targets after merge. A single target dir shared across worktrees poisons cargo fingerprints (dep-info paths differ per tree), producing stale test binaries or forced full rebuilds. Never run cargo in the main checkout with a worktree's target dir. If a binary looks stale, run `cargo clean -p ctdozlite` in that worktree (keeps warm dependencies) instead of switching to a fresh target dir. The integrator tree may keep one shared target of its own.
+
+## CodeGraph
+
+When a `.codegraph/` index exists at the repo root, reach for CodeGraph before grep/glob/Read to locate or understand code: the MCP tool `codegraph_codegraph_explore` (pass `projectPath`; OpenCode prefixes the server key, other agents may list it as `codegraph_explore`) or the shell fallback `codegraph explore "<symbol names or question>"`. One call returns the relevant symbols' verbatim source plus the call paths between them (including dynamic-dispatch hops grep cannot follow) and a blast-radius list.
+
+- **Subagents and lanes:** the index is per path (nearest `.codegraph/` at or above `projectPath`), so run `codegraph init` once inside your own worktree before exploring (seconds for this repo) and pass that worktree as `projectPath`. The index auto-syncs while the project is open, and a new index is picked up live without a restart.
+- `.codegraph/` is machine-local and never committed (ignored through the developer's global git ignore here). Indexing any other project is the user's decision.
+- Keep Read/Grep for exact-line verification, configuration and non-source files. Explore payloads are dense and stay in context, so prefer narrow queries in long sessions.
+- **Memory cap:** this machine has ~13Gi RAM; each worktree index spawns a ~0.5GB serve process. Cap concurrent lanes at ~10-12 and do not `codegraph init` in dozens of lane worktrees.
+
 ## Architecture Map
 
 | Path | Responsibility |
