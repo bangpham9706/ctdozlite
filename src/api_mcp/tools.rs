@@ -1094,7 +1094,7 @@ pub async fn execute_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -
     };
     match name {
         "zalo_status" => exec_status(&ctx).await,
-        "zalo_list_threads" => exec_list_threads(&ctx).await,
+        "zalo_list_threads" => exec_list_threads(&ctx, args).await,
         "zalo_get_messages" => exec_get_messages(&ctx, args).await,
         "zalo_search_messages" => exec_search_messages(&ctx, args).await,
         "zalo_send_message" => exec_send_message(&ctx, args).await,
@@ -1165,8 +1165,12 @@ async fn exec_status(ctx: &ToolContext<'_>) -> ToolResult {
     }))
 }
 
-async fn exec_list_threads(ctx: &ToolContext<'_>) -> ToolResult {
-    let limit = 50usize.min(500);
+async fn exec_list_threads(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .min(500) as usize;
     let result = with_history(
         session_account(ctx.session).await,
         ctx.db_path,

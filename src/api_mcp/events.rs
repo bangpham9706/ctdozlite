@@ -169,7 +169,7 @@ impl McpEventBus {
         F: FnMut(&str) -> bool,
     {
         self.events_since_filtered(since_cursor, kinds, thread_id, limit, |ev| {
-            ev.thread_id.as_deref().is_none_or(|tid| allow_thread(tid))
+            ev.thread_id.as_deref().is_none_or(&mut allow_thread)
         })
     }
 
@@ -280,7 +280,7 @@ impl McpEventBus {
         F: FnMut(&str) -> bool,
     {
         self.wait_for_events_filtered(since_cursor, kinds, thread_id, limit, timeout_ms, |ev| {
-            ev.thread_id.as_deref().is_none_or(|tid| allow_thread(tid))
+            ev.thread_id.as_deref().is_none_or(&mut allow_thread)
         })
         .await
     }
