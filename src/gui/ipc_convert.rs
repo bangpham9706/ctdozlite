@@ -252,6 +252,46 @@ impl WireEvent {
                 code: *code,
                 reason: reason.clone(),
             },
+            GuiEvent::UploadProgress { progress } => WireEvent::UploadProgress {
+                progress: progress.clone(),
+            },
+            GuiEvent::ForwardFinished {
+                target_name,
+                error,
+                sent,
+                total,
+            } => WireEvent::ForwardFinished {
+                target_name: target_name.clone(),
+                error: error.clone(),
+                sent: *sent,
+                total: *total,
+            },
+            GuiEvent::DraftRestored {
+                account,
+                thread_id,
+                text,
+                reply_ref,
+            } => WireEvent::DraftRestored {
+                account: account.clone(),
+                thread_id: thread_id.clone(),
+                text: text.clone(),
+                reply_ref: reply_ref.clone(),
+            },
+            GuiEvent::ThreadSearchResults {
+                thread_id,
+                query,
+                request_id,
+                match_ids,
+                truncated,
+                error,
+            } => WireEvent::ThreadSearchResults {
+                thread_id: thread_id.clone(),
+                query: query.clone(),
+                request_id: *request_id,
+                match_ids: match_ids.clone(),
+                truncated: *truncated,
+                error: error.clone(),
+            },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -285,7 +325,6 @@ impl WireEvent {
             | GuiEvent::Reacted { .. }
             | GuiEvent::ReactionEventsReceived(_)
             | GuiEvent::VanishSettingChanged { .. }
-            | GuiEvent::ForwardFinished { .. }
             | GuiEvent::ScreenshotCaptured { .. }
             | GuiEvent::LocalDataWiped
             | GuiEvent::ScheduledListUpdated
@@ -699,6 +738,44 @@ impl WireEvent {
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
+            WireEvent::UploadProgress { progress } => GuiEvent::UploadProgress { progress },
+            WireEvent::ForwardFinished {
+                target_name,
+                error,
+                sent,
+                total,
+            } => GuiEvent::ForwardFinished {
+                target_name,
+                error,
+                sent,
+                total,
+            },
+            WireEvent::DraftRestored {
+                account,
+                thread_id,
+                text,
+                reply_ref,
+            } => GuiEvent::DraftRestored {
+                account,
+                thread_id,
+                text,
+                reply_ref,
+            },
+            WireEvent::ThreadSearchResults {
+                thread_id,
+                query,
+                request_id,
+                match_ids,
+                truncated,
+                error,
+            } => GuiEvent::ThreadSearchResults {
+                thread_id,
+                query,
+                request_id,
+                match_ids,
+                truncated,
+                error,
+            },
         }
     }
 }
@@ -721,15 +798,64 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             have: *have,
             user_initiated: *user_initiated,
         },
+        WorkerCmd::SearchThreadMessages {
+            thread_id,
+            query,
+            request_id,
+        } => WireCmd::SearchThreadMessages {
+            thread_id: thread_id.clone(),
+            query: query.clone(),
+            request_id: *request_id,
+        },
         WorkerCmd::SendMessage {
             to_id,
             text,
             is_group,
+            client_message_id,
         } => WireCmd::SendMessage {
             to_id: to_id.clone(),
             text: text.clone(),
             is_group: *is_group,
+            client_message_id: client_message_id.clone(),
         },
+        WorkerCmd::Forward {
+            target_id,
+            target_is_group,
+            msg,
+            target_name,
+        } => WireCmd::ForwardMany {
+            target_id: target_id.clone(),
+            target_is_group: *target_is_group,
+            msgs: vec![msg.clone()],
+            target_name: target_name.clone(),
+        },
+        WorkerCmd::ForwardMany {
+            target_id,
+            target_is_group,
+            msgs,
+            target_name,
+        } => WireCmd::ForwardMany {
+            target_id: target_id.clone(),
+            target_is_group: *target_is_group,
+            msgs: msgs.clone(),
+            target_name: target_name.clone(),
+        },
+        WorkerCmd::LoadDraft { uin, thread_id } => WireCmd::LoadDraft {
+            uin: uin.clone(),
+            thread_id: thread_id.clone(),
+        },
+        WorkerCmd::SaveDraft {
+            uin,
+            thread_id,
+            text,
+            reply_ref,
+        } => WireCmd::SaveDraft {
+            uin: uin.clone(),
+            thread_id: thread_id.clone(),
+            text: text.clone(),
+            reply_ref: reply_ref.clone(),
+        },
+        WorkerCmd::CancelUploads => WireCmd::CancelUploads,
         WorkerCmd::SendSeen {
             thread_id,
             is_group,
@@ -783,7 +909,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::PollMessages { .. }
         | WorkerCmd::SyncHistory { .. }
         | WorkerCmd::SendQuote { .. }
-        | WorkerCmd::Forward { .. }
+        | WorkerCmd::FlushDrafts { .. }
         | WorkerCmd::React { .. }
         | WorkerCmd::DeleteForMe { .. }
         | WorkerCmd::RecallMessage { .. }
@@ -865,15 +991,53 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
             have,
             user_initiated,
         },
+        WireCmd::SearchThreadMessages {
+            thread_id,
+            query,
+            request_id,
+        } => WorkerCmd::SearchThreadMessages {
+            thread_id,
+            query,
+            request_id,
+        },
         WireCmd::SendMessage {
             to_id,
             text,
             is_group,
+            client_message_id,
         } => WorkerCmd::SendMessage {
             to_id,
             text,
             is_group,
+            client_message_id,
         },
+        WireCmd::ForwardMany {
+            target_id,
+            target_is_group,
+            msgs,
+            target_name,
+        } => WorkerCmd::ForwardMany {
+            target_id,
+            target_is_group,
+            msgs,
+            target_name,
+        },
+        WireCmd::LoadDraft { uin, thread_id } => WorkerCmd::LoadDraft {
+            uin,
+            thread_id,
+        },
+        WireCmd::SaveDraft {
+            uin,
+            thread_id,
+            text,
+            reply_ref,
+        } => WorkerCmd::SaveDraft {
+            uin,
+            thread_id,
+            text,
+            reply_ref,
+        },
+        WireCmd::CancelUploads => WorkerCmd::CancelUploads,
         WireCmd::SendSeen {
             thread_id,
             last_msg_id,

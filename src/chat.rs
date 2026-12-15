@@ -787,6 +787,41 @@ pub fn can_edit_message(msg: &ChatMessage, now_ms: i64) -> bool {
     age_ms >= 0 && age_ms <= EDIT_WINDOW_SECS * 1000
 }
 
+/// Assumed recall window for the UI gate only (24 hours, in seconds).
+///
+/// ASSUMED, not verified protocol fact. In-tree copy disagrees about the
+/// limit: the [`EDIT_WINDOW_SECS`] note above likens recall to a 15-minute
+/// window, the recall menu entry used to accept any outgoing message
+/// regardless of age, and Zalo's own help text is quoted as both 1 hour and
+/// 24 hours. The server stays the ultimate gate: a rejected recall is
+/// explained in Vietnamese, a too-long UI gate only costs one rejected
+/// request, while a too-short one would hide recalls the server accepts.
+pub const RECALL_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// `true` when recalling `msg` for everyone may be offered in the UI.
+///
+/// Mirrors [`can_edit_message`]'s outgoing, not-already-recalled, positive
+/// timestamp and age-window guards, but not its text-only restrictions:
+/// stickers, links, quotes and files are recallable and the existing menu
+/// already offered them.
+pub fn can_recall_message(msg: &ChatMessage, now_ms: i64) -> bool {
+    if !msg.is_outgoing {
+        return false;
+    }
+    let text = msg.text.trim();
+    if text == "[Tin nhắn đã thu hồi]"
+        || text.starts_with("[Đã thu hồi]")
+        || text == VANISH_EXPIRED_TEXT
+    {
+        return false;
+    }
+    if msg.ts <= 0 {
+        return false;
+    }
+    let age_ms = now_ms.saturating_sub(msg.ts);
+    (0..=RECALL_WINDOW_SECS * 1000).contains(&age_ms)
+}
+
 
 /// Tin nhắn tự xoá (disappearing messages) — client-side local-only.
 // Tham chiếu hành vi Zalo PC (`MSG_VANISH`, TTL picker, `expireOn` cột TTLItem):
@@ -1677,6 +1712,182 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
     }
 }
 
+/// `true` when an outgoing message is an unacknowledged local send (optimistic
+/// bubble or a failed one).
+///
+/// Such messages live in RAM only and are stripped from every persistence
+/// snapshot: this slice is UX on the existing send flow, not a durable outbox,
+/// so a restart must not resurrect them as saved failed sends.
+pub fn is_unacked_local_send(msg: &ChatMessage) -> bool {
+    msg.is_outgoing
+        && matches!(
+            msg.delivery,
+            crate::message_model::DeliveryState::Pending
+                | crate::message_model::DeliveryState::Failed
+        )
+}
+
+/// Index of the Pending outgoing bubble a failure report belongs to.
+///
+/// Failure events carry no client id, so the oldest Pending bubble with the
+/// same payload wins; empty text means an empty-bodied send (sticker).
+pub fn pending_send_index(thread: &Thread, text: &str) -> Option<usize> {
+    thread.messages.iter().position(|m| {
+        m.is_outgoing
+            && m.delivery == crate::message_model::DeliveryState::Pending
+            && if text.trim().is_empty() {
+                m.sticker_id.is_some()
+            } else {
+                m.text == text
+            }
+    })
+}
+
+/// Give the oldest matching Pending bubble the identity of an incoming
+/// acknowledgement.
+///
+/// A send path that minted its own client id (remote daemon, special sticker
+/// path) still reconciles onto the bubble instead of leaving it Pending
+/// forever and rendering a duplicate. Returns `false` when the ack already has
+/// an identity match in the thread and the normal merge should handle it.
+pub fn adopt_pending_send_ack(thread: &mut Thread, ack: &ChatMessage) -> bool {
+    if !ack.is_outgoing {
+        return false;
+    }
+    if !ack.client_message_id.is_empty()
+        && thread
+            .messages
+            .iter()
+            .any(|m| m.client_message_id == ack.client_message_id)
+    {
+        return false;
+    }
+    if !ack.id.is_empty() && thread.messages.iter().any(|m| m.id == ack.id) {
+        return false;
+    }
+    let same_payload = |m: &ChatMessage| {
+        m.is_outgoing
+            && m.delivery == crate::message_model::DeliveryState::Pending
+            && match ack.sticker_id {
+                Some(sid) => m.sticker_id == Some(sid),
+                None => m.sticker_id.is_none() && m.text == ack.text,
+            }
+    };
+    let Some(bubble) = thread.messages.iter_mut().find(|m| same_payload(m)) else {
+        return false;
+    };
+    bubble.id = ack.id.clone();
+    bubble.client_message_id = ack.client_message_id.clone();
+    bubble.delivery = ack.delivery;
+    true
+}
+
+#[cfg(test)]
+mod send_state_tests {
+    use super::*;
+    use crate::message_model::DeliveryState;
+
+    fn msg(text: &str, delivery: DeliveryState, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: "out_1".into(),
+            text: text.into(),
+            is_outgoing: true,
+            delivery,
+            ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recall_gate_mirrors_edit_window_guards() {
+        let now = 1_000_000_000_000;
+        assert!(can_recall_message(&msg("xin chào", DeliveryState::ServerAccepted, now), now));
+        assert!(can_recall_message(
+            &msg("x", DeliveryState::ServerAccepted, now - RECALL_WINDOW_SECS * 1000),
+            now
+        ));
+        assert!(!can_recall_message(
+            &msg("x", DeliveryState::ServerAccepted, now - RECALL_WINDOW_SECS * 1000 - 1),
+            now
+        ));
+        assert!(!can_recall_message(&msg("x", DeliveryState::ServerAccepted, 0), now));
+        assert!(!can_recall_message(&msg("x", DeliveryState::ServerAccepted, now + 5), now));
+        assert!(!can_recall_message(&msg("[Tin nhắn đã thu hồi]", DeliveryState::ServerAccepted, now), now));
+        assert!(!can_recall_message(&msg("[Đã thu hồi] cũ", DeliveryState::ServerAccepted, now), now));
+        let mut incoming = msg("x", DeliveryState::ServerAccepted, now);
+        incoming.is_outgoing = false;
+        assert!(!can_recall_message(&incoming, now));
+        let mut sticker = msg("", DeliveryState::ServerAccepted, now);
+        sticker.sticker_id = Some(7);
+        assert!(can_recall_message(&sticker, now));
+    }
+
+    #[test]
+    fn reserved_send_id_is_taken_once_by_matching_send() {
+        let id = 987_654_321_000;
+        reserve_send_client_id("thread-a", &send_reservation_key_text("chào"), id);
+        assert_eq!(take_send_client_id("thread-b", &send_reservation_key_text("chào")), None);
+        assert_eq!(take_send_client_id("thread-a", &send_reservation_key_text("khác")), None);
+        assert_eq!(take_send_client_id("thread-a", &send_reservation_key_text("chào")), Some(id));
+        assert_eq!(take_send_client_id("thread-a", &send_reservation_key_text("chào")), None);
+    }
+
+    #[test]
+    fn resolve_send_client_id_honors_carried_id_and_falls_back() {
+        let carried = 987_654_321_111u64;
+        assert_eq!(
+            resolve_send_client_id(&carried.to_string(), "thread-a", "text:x"),
+            carried
+        );
+        let reserved = 987_654_321_222u64;
+        reserve_send_client_id("thread-a", &send_reservation_key_text("chào"), reserved);
+        assert_eq!(
+            resolve_send_client_id("", "thread-a", &send_reservation_key_text("chào")),
+            reserved
+        );
+        assert_ne!(resolve_send_client_id("not-a-number", "thread-a", "text:y"), 0);
+        assert_ne!(resolve_send_client_id("0", "thread-a", "text:y"), 0);
+    }
+
+    #[test]
+    fn resolve_send_client_id_carried_consumes_matching_reservation() {
+        let id = 987_654_321_333u64;
+        let key = send_reservation_key_text("chào consumed");
+        reserve_send_client_id("thread-consumes", &key, id);
+        assert_eq!(
+            resolve_send_client_id(&id.to_string(), "thread-consumes", &key),
+            id
+        );
+        assert_eq!(take_send_client_id("thread-consumes", &key), None);
+        let fresh = resolve_send_client_id("", "thread-consumes", &key);
+        assert_ne!(fresh, id);
+        assert_ne!(fresh, 0);
+    }
+
+    #[test]
+    fn pending_bubble_matches_failure_and_ack() {
+        let mut thread = Thread::default();
+        thread.messages.push(msg("gửi lỗi", DeliveryState::Pending, 10));
+        thread.messages.push(msg("đã gửi", DeliveryState::ServerAccepted, 20));
+        assert_eq!(pending_send_index(&thread, "gửi lỗi"), Some(0));
+        assert_eq!(pending_send_index(&thread, "đã gửi"), None);
+        assert!(is_unacked_local_send(&thread.messages[0]));
+        assert!(!is_unacked_local_send(&thread.messages[1]));
+        let ack = ChatMessage {
+            id: "srv-9".into(),
+            client_message_id: "42".into(),
+            text: "gửi lỗi".into(),
+            is_outgoing: true,
+            delivery: DeliveryState::ServerAccepted,
+            ..Default::default()
+        };
+        assert!(adopt_pending_send_ack(&mut thread, &ack));
+        assert_eq!(thread.messages[0].id, "srv-9");
+        assert_eq!(thread.messages[0].delivery, DeliveryState::ServerAccepted);
+        assert!(!adopt_pending_send_ack(&mut thread, &ack));
+    }
+}
+
 /// Merge a local send acknowledgement without replacing an existing server clock.
 pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) {
     if message.is_outgoing
@@ -1689,14 +1900,17 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
     {
         message.delivery = crate::message_model::DeliveryState::ServerAccepted;
     }
-    let mut identities = MessageIdentityIndex::default();
-    for (row, existing) in thread.messages.iter().enumerate() {
-        identities.insert(existing, row);
+    let matched = {
+        let mut identities = MessageIdentityIndex::default();
+        for (row, existing) in thread.messages.iter().enumerate() {
+            identities.insert(existing, row);
+        }
+        identities.find(&thread.messages, &message)
+    };
+    if matched.is_none() {
+        adopt_pending_send_ack(thread, &message);
     }
-    if identities
-        .find(&thread.messages, &message)
-        .is_some_and(|row| server_message_id(&thread.messages[row]).is_some())
-    {
+    if matched.is_some_and(|row| server_message_id(&thread.messages[row]).is_some()) {
         // The acknowledgement receipt time is not the server's message timestamp.
         message.ts = 0;
         message.time.clear();
@@ -2982,6 +3196,110 @@ pub(crate) fn next_client_message_id() -> u64 {
     now.max(previous.saturating_add(1))
 }
 
+/// A client id the GUI reserved for an optimistic send bubble.
+struct ReservedSendId {
+    thread_id: String,
+    payload_key: String,
+    id: u64,
+    reserved_at: std::time::Instant,
+}
+
+/// How long a reservation may wait for its send command before it is ignored.
+const RESERVED_SEND_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Upper bound on live reservations; the oldest entry is pruned past it.
+const RESERVED_SEND_CAP: usize = 32;
+
+static RESERVED_SEND_IDS: std::sync::Mutex<Vec<ReservedSendId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Reservation key for a text or quote send.
+pub(crate) fn send_reservation_key_text(text: &str) -> String {
+    format!("text:{}", text.trim())
+}
+
+/// Reservation key for a sticker send.
+pub(crate) fn send_reservation_key_sticker(sticker_id: u64, cate_id: u64) -> String {
+    format!("sticker:{cate_id}:{sticker_id}")
+}
+
+/// Reserve `id` for the next matching send, so its wire `cliMsgId` equals the
+/// optimistic bubble's id and a late acknowledgement dedupes onto that bubble.
+///
+/// The preferred path is a carried `client_message_id` on the send command
+/// itself (see [`resolve_send_client_id`]), which also crosses IPC in remote
+/// mode. This reservation is the standalone fallback for senders that carry
+/// no id: the worker's send handlers take it by matching
+/// `(thread_id, payload_key)`. Best effort by design: a reservation expires
+/// after [`RESERVED_SEND_TTL`] and an identical payload sent concurrently
+/// can consume it first. In-memory only, never persisted; in remote mode
+/// the daemon is another process and cannot see it, so remote senders must
+/// carry the id explicitly.
+pub(crate) fn reserve_send_client_id(thread_id: &str, payload_key: &str, id: u64) {
+    let Ok(mut reserved) = RESERVED_SEND_IDS.lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    reserved.retain(|r| r.reserved_at.elapsed() < RESERVED_SEND_TTL && r.id != id);
+    if reserved.len() >= RESERVED_SEND_CAP {
+        reserved.remove(0);
+    }
+    reserved.push(ReservedSendId {
+        thread_id: thread_id.to_string(),
+        payload_key: payload_key.to_string(),
+        id,
+        reserved_at: now,
+    });
+}
+
+/// Resolve the `cliMsgId` for one text or quote send.
+///
+/// A non-empty `carried` id (the optimistic bubble's id, transported on the
+/// command itself) wins verbatim and skips the reservation-or-mint fallback,
+/// so a retry reuses the bubble's original id unchanged — including across
+/// IPC, where the daemon-side worker cannot see this process's reservations.
+/// An empty or unparseable carried id keeps the standalone behaviour: take
+/// a matching reservation, otherwise mint a fresh id. Honouring a carried id
+/// also removes its matching reservation, so a later empty-carried send of
+/// the same payload cannot reuse that id.
+pub(crate) fn resolve_send_client_id(
+    carried: &str,
+    thread_id: &str,
+    payload_key: &str,
+) -> u64 {
+    if let Some(id) = carried
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0)
+    {
+        remove_send_client_id(thread_id, payload_key, id);
+        return id;
+    }
+    take_send_client_id(thread_id, payload_key).unwrap_or_else(next_client_message_id)
+}
+
+/// Take the oldest live reservation for this send, if the GUI made one.
+pub(crate) fn take_send_client_id(thread_id: &str, payload_key: &str) -> Option<u64> {
+    let mut reserved = RESERVED_SEND_IDS.lock().ok()?;
+    let pos = reserved.iter().position(|r| {
+        r.thread_id == thread_id
+            && r.payload_key == payload_key
+            && r.reserved_at.elapsed() < RESERVED_SEND_TTL
+    })?;
+    Some(reserved.remove(pos).id)
+}
+
+/// Remove the reservation exactly matching `(thread_id, payload_key, id)`.
+pub(crate) fn remove_send_client_id(thread_id: &str, payload_key: &str, id: u64) {
+    let Ok(mut reserved) = RESERVED_SEND_IDS.lock() else {
+        return;
+    };
+    reserved.retain(|r| {
+        !(r.thread_id == thread_id && r.payload_key == payload_key && r.id == id)
+    });
+}
+
 /// Convert inline Markdown (`**bold**`, `__underline__`, `~~strikethrough~~`, `*italic*`) and
 /// line-prefix styles (`## `, `- `, `1. `) into Zalo PC's native `(clean_text, Option<textProperties>)`
 /// format (`{"styles":[{"start":N,"len":M,"st":"b,i,u,s,f_18,lst_1,lst_2"}],"ver":0}` in `compact-app-pc.js`).
@@ -3899,16 +4217,102 @@ pub async fn send_attachment_ext(
     caption: &str,
     is_original_hd: bool,
 ) -> Result<(Value, ChatMessage)> {
-    send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None).await
+    send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None, None)
+        .await
+}
+
+/// Chunk-level progress of one attachment upload, reported after every uploaded chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadChunkProgress {
+    pub done_chunks: u64,
+    pub total_chunks: u64,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Cancellation and progress hooks threaded through one attachment upload.
+///
+/// The cancel flag is shared with the GUI upload queue: the UI only flips the
+/// [`AtomicBool`](std::sync::atomic::AtomicBool), while the upload loop checks it
+/// between chunks (never mid-request), so a cancelled send stops at a chunk
+/// boundary and already-uploaded chunks are not resent.
+#[derive(Clone)]
+pub struct UploadMonitor {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<dyn Fn(UploadChunkProgress) + Send + Sync>,
+}
+
+impl UploadMonitor {
+    /// Build a monitor over a shared cancel flag and a progress callback.
+    pub fn new(
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        progress: impl Fn(UploadChunkProgress) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            cancel,
+            progress: std::sync::Arc::new(progress),
+        }
+    }
+
+    /// Whether the upload queue asked this send to stop.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Report one finished chunk to the queue.
+    pub fn report(&self, progress: UploadChunkProgress) {
+        (self.progress)(progress);
+    }
+
+    /// Stop at the next chunk boundary when the queue cancelled this send.
+    ///
+    /// # Errors
+    /// Returns [`UploadCancelled`] when the cancel flag is set.
+    pub fn check_cancel(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(UploadCancelled.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Marker error for an attachment upload stopped by the queue's cancel token.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UploadCancelled;
+
+impl std::fmt::Display for UploadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "đã hủy tải lên")
+    }
+}
+
+impl std::error::Error for UploadCancelled {}
+
+/// Cancel check for the optional monitor, so the upload loops stay readable.
+fn check_upload_cancel(monitor: Option<&UploadMonitor>) -> Result<()> {
+    match monitor {
+        Some(m) => m.check_cancel(),
+        None => Ok(()),
+    }
+}
+
+/// Progress report for the optional monitor.
+fn report_upload_progress(monitor: Option<&UploadMonitor>, progress: UploadChunkProgress) {
+    if let Some(m) = monitor {
+        m.report(progress);
+    }
 }
 
 /// Upload and send one attachment; when `layout` is set and the file is a photo sent via
 /// `photo_original/send`, it joins that album. Videos, files and the single-shot photo
-/// fallback ignore `layout`.
+/// fallback ignore `layout`. `monitor`, when set, receives per-chunk progress and can
+/// cancel the upload between chunks.
 ///
 /// # Errors
-/// Returns an error when not logged in, the file is unreadable or empty, or every upload
-/// and send path fails.
+/// Returns an error when not logged in, the file is unreadable or empty, the upload was
+/// cancelled ([`UploadCancelled`]), or every upload and send path fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_attachment_in_layout(
     s: &Session,
     to_id: &str,
@@ -3917,6 +4321,7 @@ pub async fn send_attachment_in_layout(
     caption: &str,
     is_original_hd: bool,
     layout: Option<&MediaGroupLayout>,
+    monitor: Option<&UploadMonitor>,
 ) -> Result<(Value, ChatMessage)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
@@ -3978,7 +4383,9 @@ pub async fn send_attachment_in_layout(
 
         let mut last_up_dec = Value::Null;
         let mut chunk_buf = Vec::new();
+        let mut done_bytes = 0u64;
         for chunk_id in 1..=total_chunks {
+            check_upload_cancel(monitor)?;
             let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
             if read_len == 0 {
                 break;
@@ -4006,7 +4413,18 @@ pub async fn send_attachment_in_layout(
                 .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
                 .await?;
             last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+            done_bytes += read_len as u64;
+            report_upload_progress(
+                monitor,
+                UploadChunkProgress {
+                    done_chunks: chunk_id,
+                    total_chunks,
+                    done_bytes,
+                    total_bytes: total_size,
+                },
+            );
         }
+        check_upload_cancel(monitor)?;
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
         let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
@@ -4215,7 +4633,9 @@ pub async fn send_attachment_in_layout(
 
     let mut last_up_dec = Value::Null;
     let mut chunk_buf = Vec::new();
+    let mut done_bytes = 0u64;
     for chunk_id in 1..=total_chunks {
+        check_upload_cancel(monitor)?;
         let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
         if read_len == 0 {
             break;
@@ -4243,6 +4663,16 @@ pub async fn send_attachment_in_layout(
             .await
             .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
         last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+        done_bytes += read_len as u64;
+        report_upload_progress(
+            monitor,
+            UploadChunkProgress {
+                done_chunks: chunk_id,
+                total_chunks,
+                done_bytes,
+                total_bytes: total_size,
+            },
+        );
         if let Some(code) = last_up_dec.get("error_code").and_then(Value::as_i64) {
             if code != 0 {
                 let msg = last_up_dec
@@ -4253,6 +4683,7 @@ pub async fn send_attachment_in_layout(
             }
         }
     }
+    check_upload_cancel(monitor)?;
 
     let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
     let file_id = pick_str(data_node, &["fileId", "clientFileId"]).filter(|id| id != "-1");
@@ -16415,5 +16846,32 @@ mod thread_list_index_tests {
         assert_eq!(indexed.len(), 2);
         assert_eq!(indexed[0].id, "a");
         assert_eq!(indexed[1].id, "b");
+    }
+}
+
+#[cfg(test)]
+mod upload_monitor_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn monitor_reports_progress_and_stops_when_cancelled() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let monitor = UploadMonitor::new(cancel.clone(), move |p| {
+            sink.lock().unwrap().push(p);
+        });
+        monitor.report(UploadChunkProgress {
+            done_chunks: 1,
+            total_chunks: 2,
+            done_bytes: 512,
+            total_bytes: 1024,
+        });
+        assert!(monitor.check_cancel().is_ok());
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = monitor.check_cancel().expect_err("cancelled upload");
+        assert!(err.downcast_ref::<UploadCancelled>().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

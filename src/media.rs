@@ -3763,3 +3763,133 @@ pub fn play_notification_chime() {
     });
     let _ = tx.try_send(());
 }
+
+/// Lifecycle of one file inside the active upload batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadFileState {
+    #[default]
+    Pending,
+    Uploading,
+    Sent,
+    Failed,
+    Cancelled,
+}
+
+impl UploadFileState {
+    /// Vietnamese label for the per-file bar.
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            UploadFileState::Pending => "Chờ gửi",
+            UploadFileState::Uploading => "Đang tải lên",
+            UploadFileState::Sent => "Đã gửi",
+            UploadFileState::Failed => "Lỗi",
+            UploadFileState::Cancelled => "Đã hủy",
+        }
+    }
+
+    /// Whether no further update will arrive for this file.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            UploadFileState::Sent | UploadFileState::Failed | UploadFileState::Cancelled
+        )
+    }
+}
+
+/// Per-file upload progress rendered by the composer surface.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct UploadFileProgress {
+    pub path: std::path::PathBuf,
+    pub index: usize,
+    pub total_files: usize,
+    pub done_chunks: u64,
+    pub total_chunks: u64,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub state: UploadFileState,
+}
+
+impl UploadFileProgress {
+    /// File name shown on its bar.
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// Uploaded fraction in `0.0..=1.0` for the per-file bar.
+    pub fn fraction(&self) -> f32 {
+        match self.state {
+            UploadFileState::Sent => 1.0,
+            UploadFileState::Pending => 0.0,
+            _ if self.total_chunks > 0 => {
+                (self.done_chunks as f32 / self.total_chunks as f32).clamp(0.0, 1.0)
+            }
+            _ if self.total_bytes > 0 => {
+                (self.done_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// Snapshot of the active (or just finished) upload batch.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct UploadBatchProgress {
+    pub files: Vec<UploadFileProgress>,
+    pub active: bool,
+}
+
+impl UploadBatchProgress {
+    pub fn total_files(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn done_files(&self) -> usize {
+        self.files.iter().filter(|f| f.state.is_terminal()).count()
+    }
+
+    pub fn done_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.done_bytes).sum()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.total_bytes).sum()
+    }
+
+    /// Overall fraction in `0.0..=1.0` for the batch bar.
+    pub fn fraction(&self) -> f32 {
+        let total = self.total_bytes();
+        if total > 0 {
+            (self.done_bytes() as f32 / total as f32).clamp(0.0, 1.0)
+        } else if self.total_files() > 0 {
+            self.done_files() as f32 / self.total_files() as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Vietnamese summary line for the composer panel.
+    pub fn summary_vi(&self) -> String {
+        let total = self.total_files();
+        if self.active {
+            format!(
+                "Đang gửi tệp {}/{} ({}%)",
+                self.done_files(),
+                total,
+                (self.fraction() * 100.0).round() as u32
+            )
+        } else {
+            let count = |state: UploadFileState| self.files.iter().filter(|f| f.state == state).count();
+            format!(
+                "Đã kết thúc gửi tệp: {} thành công, {} lỗi, {} đã hủy",
+                count(UploadFileState::Sent),
+                count(UploadFileState::Failed),
+                count(UploadFileState::Cancelled)
+            )
+        }
+    }
+}
+

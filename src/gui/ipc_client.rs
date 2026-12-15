@@ -49,6 +49,9 @@ const DROPPED_MSG: &str = "Không gửi được lệnh: chưa kết nối với
 /// support it in remote mode (connected-but-unmapped, distinct from the
 /// disconnected drop above).
 const UNSUPPORTED_MSG: &str = "Không hỗ trợ lệnh này trong chế độ tiến trình nền.";
+/// Shown when a command is dropped because its serialized frame exceeds
+/// the IPC frame cap; the connection stays up.
+const OVERSIZE_MSG: &str = "Không gửi được lệnh: nội dung quá lớn.";
 
 /// Whether the manager currently holds a live connection it can forward
 /// commands on. Maintained by `manager_loop` only: set once a connection's
@@ -139,7 +142,9 @@ impl ReaderGui {
 /// receipt on thread open, invisible by design) and `LoadLocalHistory`
 /// (automatic deep hydration on thread open) are ambient too: toasting on
 /// every thread open while detached would be noise, and the disconnect toast
-/// already explains the state.
+/// already explains the state. `SearchThreadMessages` (in-chat search fired
+/// per search round), `LoadDraft` (ambient per thread open) and
+/// `FlushDrafts` (exit-only drain ack, never forwarded) are silent likewise.
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -151,6 +156,7 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
         cmd,
         WorkerCmd::PollMessages { .. }
             | WorkerCmd::PersistThreads { .. }
+            | WorkerCmd::SaveDraft { .. }
             | WorkerCmd::SendTyping { .. }
             | WorkerCmd::FetchStickerImage { .. }
             | WorkerCmd::FetchMapPreview { .. }
@@ -169,6 +175,9 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchGroupMembers { .. }
             | WorkerCmd::SendSeen { .. }
             | WorkerCmd::LoadLocalHistory(..)
+            | WorkerCmd::SearchThreadMessages { .. }
+            | WorkerCmd::LoadDraft { .. }
+            | WorkerCmd::FlushDrafts { .. }
     )
 }
 
@@ -421,8 +430,19 @@ fn manager_loop(rx: Receiver<WorkerCmd>, gui_tx: GuiTx, ctx: egui::Context) {
                                     seq,
                                     body: ClientMsg::Cmd(wire),
                                 };
-                                seq += 1;
-                                ipc::write_envelope(&mut write_half, &frame).is_err()
+                                match serde_json::to_vec(&frame) {
+                                    Ok(payload)
+                                        if payload.len() > ipc::MAX_FRAME_BYTES as usize =>
+                                    {
+                                        drop_cmd_msg(&gui_tx, &cmd, OVERSIZE_MSG);
+                                        false
+                                    }
+                                    Ok(payload) => {
+                                        seq += 1;
+                                        ipc::write_frame(&mut write_half, &payload).is_err()
+                                    }
+                                    Err(_) => true,
+                                }
                             }
                             None => {
                                 drop_cmd_msg(&gui_tx, &cmd, UNSUPPORTED_MSG);
