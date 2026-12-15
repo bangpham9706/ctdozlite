@@ -55,7 +55,8 @@ use theme::*;
 pub use crate::media::run_bounded_pipe_command;
 pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
-    compute_call_top_bar_layout, image_viewer_fetch_exhausted, toast_has_leading_icon,
+    compute_call_top_bar_layout, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
+    toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use worker::WorkerCmd;
