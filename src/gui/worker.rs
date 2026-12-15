@@ -1258,6 +1258,120 @@ async fn resync_mute_snapshot_with_retry(
     }
 }
 
+/// Which thread flag a [`run_thread_flag_mutation`] task mutates.
+#[derive(Clone, Copy, Debug)]
+enum ThreadFlagOp {
+    Pin,
+    MarkUnread,
+    Hide,
+}
+
+impl ThreadFlagOp {
+    /// GUI-facing identity of the flag, used by the reconcile event.
+    const fn reconcile_kind(self) -> super::ThreadFlagKind {
+        match self {
+            Self::Pin => super::ThreadFlagKind::Pin,
+            Self::MarkUnread => super::ThreadFlagKind::MarkUnread,
+            Self::Hide => super::ThreadFlagKind::Hide,
+        }
+    }
+}
+
+/// Apply one pin/mark-unread/hide mutation and reconcile the GUI with server
+/// truth, mirroring the mute-thread flow: run the mutation, check the server
+/// `error_code`, refetch the flag's snapshot through its existing read path,
+/// then emit `GuiEvent::ThreadFlagReconciled` carrying both the outcome and the
+/// snapshot so the GUI can roll back an optimistic update and converge.
+///
+/// Hidden threads have no implemented read path yet: cmd 10048
+/// `/api/hiddenconvers/get-all` is documented in `docs/re-notes/02_chat_data.md`
+/// but its response shape is uncaptured, so for hide the mutation outcome
+/// itself is the reconcile truth and the snapshot stays `None`.
+async fn run_thread_flag_mutation(
+    s: &Session,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+    op: ThreadFlagOp,
+    thread_id: String,
+    is_group: bool,
+    desired: bool,
+) {
+    let action_uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let action_epoch = crate::account_manager::account_epoch();
+    let result = match op {
+        ThreadFlagOp::Pin => {
+            crate::chat::update_pinned_conversation(s, &thread_id, is_group, desired).await
+        }
+        ThreadFlagOp::MarkUnread => {
+            crate::chat::set_unread_mark(s, &thread_id, is_group, desired).await
+        }
+        ThreadFlagOp::Hide => {
+            crate::chat::set_hidden_conversation(s, &thread_id, is_group, desired).await
+        }
+    };
+    let (ok, error) = match result {
+        Ok(resp) => match resp_error_code(&resp) {
+            Some(code) => {
+                crate::logger::log_error(
+                    "gui::thread_flags",
+                    &format!("{op:?} rejected with error_code={code}"),
+                );
+                (false, Some(format!("mã lỗi {code}")))
+            }
+            None => (true, None),
+        },
+        Err(err) => {
+            crate::logger::log_error("gui::thread_flags", &format!("{op:?} failed: {err}"));
+            (false, Some(err.to_string()))
+        }
+    };
+    let snapshot = match op {
+        ThreadFlagOp::Pin => match crate::chat::get_pinned(s).await {
+            Ok(resp) => match crate::chat::parse_pinned_conversations_checked(&resp) {
+                Some(ids) => Some(super::ThreadFlagSnapshot::Pinned(ids)),
+                None => {
+                    crate::logger::log_error(
+                        "gui::thread_flags",
+                        "pinconvers/list returned an error; keeping local pins",
+                    );
+                    None
+                }
+            },
+            Err(err) => {
+                crate::logger::log_error(
+                    "gui::thread_flags",
+                    &format!("pinconvers/list failed: {err}"),
+                );
+                None
+            }
+        },
+        ThreadFlagOp::MarkUnread => match crate::unread::fetch_manual_unread_marks(s).await {
+            Ok(marks) => Some(super::ThreadFlagSnapshot::ManualUnread(marks)),
+            Err(err) => {
+                crate::logger::log_error(
+                    "gui::thread_flags",
+                    &format!("getUnreadMark failed: {err}"),
+                );
+                None
+            }
+        },
+        ThreadFlagOp::Hide => None,
+    };
+    if session_matches_activation(s, &action_uin, action_epoch) {
+        let _ = gui_tx.send(GuiEvent::ThreadFlagReconciled {
+            account: action_uin,
+            epoch: action_epoch,
+            kind: op.reconcile_kind(),
+            thread_id,
+            desired,
+            ok,
+            error,
+            snapshot,
+        });
+    }
+    ctx.request_repaint();
+}
+
 static ARCHIVED_CHAT_VERSION: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 static ARCHIVED_STATUS_EPOCH: std::sync::atomic::AtomicU64 =
@@ -3798,10 +3912,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             pin,
                         } => {
                             let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::update_pinned_conversation(
-                                    &s, &thread_id, is_group, pin,
+                                run_thread_flag_mutation(
+                                    &s,
+                                    &gui_tx_clone,
+                                    &ctx_clone,
+                                    ThreadFlagOp::Pin,
+                                    thread_id,
+                                    is_group,
+                                    pin,
                                 )
                                 .await;
                             });
@@ -3812,11 +3934,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             unread,
                         } => {
                             let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ =
-                                    crate::chat::set_unread_mark(&s, &thread_id, is_group, unread)
-                                        .await;
+                                run_thread_flag_mutation(
+                                    &s,
+                                    &gui_tx_clone,
+                                    &ctx_clone,
+                                    ThreadFlagOp::MarkUnread,
+                                    thread_id,
+                                    is_group,
+                                    unread,
+                                )
+                                .await;
                             });
                         }
                         WorkerCmd::MuteThread {
@@ -3912,10 +4043,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             hide,
                         } => {
                             let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::set_hidden_conversation(
-                                    &s, &thread_id, is_group, hide,
+                                run_thread_flag_mutation(
+                                    &s,
+                                    &gui_tx_clone,
+                                    &ctx_clone,
+                                    ThreadFlagOp::Hide,
+                                    thread_id,
+                                    is_group,
+                                    hide,
                                 )
                                 .await;
                             });
