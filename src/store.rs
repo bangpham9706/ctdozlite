@@ -3272,14 +3272,24 @@ impl MessageStore {
     }
 
     /// Import legacy snapshot rows without retaining message bodies in the sidebar.
-    pub fn ingest_startup_snapshot(
+    pub fn ingest_startup_snapshot(&mut self, reader: impl std::io::Read) -> Result<Vec<Thread>> {
+        Ok(self.ingest_startup_snapshot_counted(reader)?.0)
+    }
+
+    /// Import legacy snapshot rows in ONE transaction, returning the sidebar
+    /// summaries and how many messages the snapshot carried.
+    ///
+    /// All rows of the snapshot commit together or not at all: a parse or
+    /// persistence error rolls the whole file back, so readers never see a
+    /// partially imported snapshot.
+    pub fn ingest_startup_snapshot_counted(
         &mut self,
         reader: impl std::io::Read,
-    ) -> Result<Vec<Thread>> {
+    ) -> Result<(Vec<Thread>, usize)> {
         struct SnapshotVisitor<'a>(&'a mut MessageStore);
 
         impl<'de> serde::de::Visitor<'de> for SnapshotVisitor<'_> {
-            type Value = Vec<Thread>;
+            type Value = (Vec<Thread>, usize);
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a conversation snapshot array")
@@ -3290,6 +3300,7 @@ impl MessageStore {
                 mut sequence: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut summaries = Vec::new();
+                let mut carried_messages = 0usize;
                 while let Some(mut thread) = sequence.next_element::<Thread>()? {
                     if thread.id.is_empty() || thread.id == "0" {
                         continue;
@@ -3310,55 +3321,70 @@ impl MessageStore {
                     self.0
                         .persist_snapshot_thread(&thread)
                         .map_err(serde::de::Error::custom)?;
+                    carried_messages += thread
+                        .messages
+                        .iter()
+                        .filter(|m| m.text != "sendBubbleMessage")
+                        .count();
                     thread.messages = Vec::new();
                     summaries.push(thread);
                 }
                 crate::chat::deduplicate_threads(&mut summaries, None);
-                Ok(summaries)
+                Ok((summaries, carried_messages))
             }
         }
 
-        let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
-        let summaries = serde::Deserializer::deserialize_seq(&mut json, SnapshotVisitor(self))?;
-        json.end()?;
-        Ok(summaries)
+        self.conn.execute_batch("BEGIN")?;
+        let parsed = (|| -> Result<(Vec<Thread>, usize)> {
+            let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+            let value = serde::Deserializer::deserialize_seq(&mut json, SnapshotVisitor(self))?;
+            json.end()?;
+            Ok(value)
+        })();
+        match parsed {
+            Ok(value) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
+    /// Write one snapshot thread; the caller owns the surrounding transaction.
     fn persist_snapshot_thread(&mut self, thread: &Thread) -> Result<()> {
-        self.conn.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
-            let exists: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
-                [&thread.id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                let stored = StoredThread {
-                    thread_id: thread.id.clone(),
-                    name: thread.name.clone(),
-                    is_group: thread.is_group,
-                    last_ts: thread.presentation.last_message_ts,
-                    vanish_duration_sec: thread.vanish.as_ref().map_or(0, |v| v.duration_sec),
-                    vanish_started_at_sec: thread.vanish.as_ref().map_or(0, |v| v.started_at_sec),
-                    last_read_msg_id: thread.unread.last_seen_id.clone().unwrap_or_default(),
-                };
-                self.upsert_thread_inner(&stored, true, thread.presentation.contact_name)?;
-            }
-            for message in thread.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-                let id = if message.id.is_empty() {
-                    format!("{}_{}", thread.id, message.ts)
-                } else {
-                    message.id.clone()
-                };
-                self.persist_snapshot_message(thread, message, &id)?;
-            }
-            self.conn.execute_batch("COMMIT")?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = self.conn.execute_batch("ROLLBACK");
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
+            [&thread.id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let stored = StoredThread {
+                thread_id: thread.id.clone(),
+                name: thread.name.clone(),
+                is_group: thread.is_group,
+                last_ts: thread.presentation.last_message_ts,
+                vanish_duration_sec: thread.vanish.as_ref().map_or(0, |v| v.duration_sec),
+                vanish_started_at_sec: thread.vanish.as_ref().map_or(0, |v| v.started_at_sec),
+                last_read_msg_id: thread.unread.last_seen_id.clone().unwrap_or_default(),
+            };
+            self.upsert_thread_inner(&stored, true, thread.presentation.contact_name)?;
         }
-        result
+        for message in thread
+            .messages
+            .iter()
+            .filter(|m| m.text != "sendBubbleMessage")
+        {
+            let id = if message.id.is_empty() {
+                format!("{}_{}", thread.id, message.ts)
+            } else {
+                message.id.clone()
+            };
+            self.persist_snapshot_message(thread, message, &id)?;
+        }
+        Ok(())
     }
 
     fn persist_snapshot_message(
@@ -5655,5 +5681,88 @@ mod tests {
         assert_eq!(plain[0].1, "");
         assert_eq!(plain[0].2, "");
         assert!(plain[0].3);
+    }
+
+    fn snapshot_thread(id: &str, message_ids: &[&str]) -> Thread {
+        Thread {
+            id: id.into(),
+            name: format!("Thread {id}"),
+            messages: message_ids
+                .iter()
+                .map(|mid| ChatMessage {
+                    id: (*mid).into(),
+                    text: format!("Message {mid}"),
+                    ts: 1_780_000_000_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn startup_snapshot_ingest_commits_all_rows_together() {
+        let mut db = MessageStore::open(":memory:").unwrap();
+        db.upsert_message(&StoredMessage {
+            msg_id: "kept".into(),
+            thread_id: "existing".into(),
+            sender_id: "s".into(),
+            sender_name: "S".into(),
+            text: "kept".into(),
+            msg_type: "text".into(),
+            ts: 1,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
+        let good = serde_json::to_string(&snapshot_thread("100", &["m1"])).unwrap();
+        assert!(db
+            .ingest_startup_snapshot(format!("[{good},{{").as_bytes())
+            .is_err());
+        let threads: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE thread_id = '100'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(threads, 0);
+        let messages: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = '100'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 0);
+        assert_eq!(db.messages_for("existing", 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn startup_snapshot_counts_carried_messages() {
+        let mut first = snapshot_thread("100", &["m1"]);
+        first.messages.push(ChatMessage {
+            id: "bubble".into(),
+            text: "sendBubbleMessage".into(),
+            ..Default::default()
+        });
+        let second = snapshot_thread("200", &["m2"]);
+        let input = serde_json::to_vec(&[&first, &second]).unwrap();
+
+        let mut db = MessageStore::open(":memory:").unwrap();
+        let (summaries, carried) = db
+            .ingest_startup_snapshot_counted(input.as_slice())
+            .unwrap();
+        assert_eq!(carried, 2);
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().all(|thread| thread.messages.is_empty()));
+        assert_eq!(db.messages_for("100", 20).unwrap().len(), 1);
+        assert_eq!(db.messages_for("200", 20).unwrap().len(), 1);
+
+        let (empty, carried) = db.ingest_startup_snapshot_counted("[]".as_bytes()).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(carried, 0);
     }
 }
