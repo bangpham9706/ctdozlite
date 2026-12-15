@@ -1966,7 +1966,6 @@ pub(crate) struct AppSettings {
     play_notification_sound: bool,
     #[serde(default)]
     pub(crate) tray_bubble_mode: TrayBubbleMode,
-    quick_messages_enabled: bool,
     quick_reply_enabled: bool,
     quick_reply_items: Vec<String>,
     #[serde(skip)]
@@ -1989,7 +1988,6 @@ pub(crate) struct AppSettings {
     send_message_key: String, // "enter" | "cmd_enter"
     suggest_stickers_while_typing: bool,
     suggest_mentions: bool,
-    enable_gif_search: bool,
     enable_sticker_keyword_search: bool,
     selected_mic_device: String,
     selected_camera_device: String,
@@ -2081,7 +2079,6 @@ impl Default for AppSettings {
             enable_notifications: true,
             play_notification_sound: true,
             tray_bubble_mode: TrayBubbleMode::Full,
-            quick_messages_enabled: true,
             quick_reply_enabled: true,
             quick_reply_items: default_quick_reply_items(),
             quick_reply_draft: String::new(),
@@ -2098,7 +2095,6 @@ impl Default for AppSettings {
             send_message_key: "enter".into(),
             suggest_stickers_while_typing: true,
             suggest_mentions: true,
-            enable_gif_search: true,
             enable_sticker_keyword_search: true,
             selected_mic_device: String::new(),
             selected_camera_device: String::new(),
@@ -2796,6 +2792,8 @@ pub struct ZaloGuiApp {
     composer_mention_selected: usize,
     dismissed_mention_suggest_for: String,
     composer_focus_pending: bool,
+    /// Emoji picked from the sticker picker's Emoji tab, inserted at the composer cursor.
+    pending_emoji_insert: Option<String>,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
     pending_attachments: Vec<attachments::PendingAttachment>,
@@ -3391,6 +3389,7 @@ impl ZaloGuiApp {
             vanish_picker_open: false,
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
+            pending_emoji_insert: None,
             sticker_textures: HashMap::new(),
             texture_lru: crate::media_resources::ResourceLru::new(24 * 1024 * 1024),
             last_frame_textures: HashSet::new(),

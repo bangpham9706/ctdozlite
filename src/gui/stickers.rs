@@ -7,6 +7,7 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StickerTab {
     Popular,
+    Emoji,
     Onion,
     Pack(u64),
     Search,
@@ -955,6 +956,7 @@ impl ZaloGuiApp {
 
                     for (tab, title) in [
                         (StickerTab::Popular, format!("{} Phổ biến", lucide::FLAME)),
+                        (StickerTab::Emoji, format!("{} Emoji", lucide::SMILE)),
                         (StickerTab::Onion, "Củ hành (30)".to_string()),
                         (StickerTab::Search, format!("{} Tìm nhãn", lucide::SEARCH)),
                         (StickerTab::Store, store_count_lbl),
@@ -1339,6 +1341,9 @@ impl ZaloGuiApp {
                             self.render_sticker_items_grid(ui, &items, thread_id, is_group, pal);
                         }
                     }
+                    StickerTab::Emoji => {
+                        self.render_emoji_picker_grid(ui, pal);
+                    }
                     StickerTab::Popular | StickerTab::Onion => {
                         let presets = if self.sticker_tab == StickerTab::Popular {
                             POPULAR_STICKERS
@@ -1485,6 +1490,75 @@ impl ZaloGuiApp {
                         }
                     }
                 });
+            });
+    }
+
+    /// Emoji tab of the sticker picker: every bundled Twemoji sequence drawn by
+    /// `ColorEmoji`; a click queues an insertion into the composer at the cursor.
+    pub(super) fn render_emoji_picker_grid(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let keys = super::color_emoji::emoji_keys();
+        if keys.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0);
+                ui.label(
+                    RichText::new("Không tải được bộ emoji đi kèm.")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+            });
+            return;
+        }
+        ui.label(
+            RichText::new("Bấm một emoji để chèn vào ô nhập tin nhắn tại vị trí con trỏ.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(2.0);
+        const CELL: f32 = 28.0;
+        const GAP: f32 = 2.0;
+        let columns = (((ui.available_width() + GAP) / (CELL + GAP)).floor() as usize).max(1);
+        let count = keys.len();
+        egui::ScrollArea::vertical()
+            .id_salt("emoji_picker_grid")
+            .auto_shrink([false, false])
+            .show_rows(ui, CELL, count.div_ceil(columns), |ui, rows| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row in rows {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        let start = row * columns;
+                        for &key in &keys[start..(start + columns).min(count)] {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(CELL), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    Rounding::same(6.0),
+                                    pal.bg_hover,
+                                );
+                            }
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                key,
+                                FontId::proportional(17.0),
+                                pal.text_primary,
+                            );
+                            let codepoints: Vec<String> = key
+                                .chars()
+                                .map(|c| format!("U+{:04X}", c as u32))
+                                .collect();
+                            if resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!("Chèn emoji {}", codepoints.join(" ")))
+                                .clicked()
+                            {
+                                self.pending_emoji_insert =
+                                    Some(super::color_emoji::insertion_text(key));
+                            }
+                        }
+                    });
+                }
             });
     }
 
@@ -1891,6 +1965,7 @@ impl ZaloGuiApp {
     pub(super) fn sticker_tab_salt(&self) -> u64 {
         match self.sticker_tab {
             StickerTab::Popular => 1,
+            StickerTab::Emoji => 5,
             StickerTab::Onion => 2,
             StickerTab::Search => 3,
             StickerTab::Store => 4,
