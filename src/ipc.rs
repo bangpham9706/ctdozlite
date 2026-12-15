@@ -196,6 +196,14 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Runtime call device switching: mic/camera/speaker names ("" = system default)
+    /// plus microphone gain in percent (`0..=200`).
+    SetCallDevices {
+        mic: String,
+        camera: String,
+        speaker: String,
+        gain: u32,
+    },
 }
 
 impl std::fmt::Debug for WireCmd {
@@ -270,6 +278,18 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("SetCallMediaState")
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
+                .finish(),
+            WireCmd::SetCallDevices {
+                mic,
+                camera,
+                speaker,
+                gain,
+            } => f
+                .debug_struct("SetCallDevices")
+                .field("mic", mic)
+                .field("camera", camera)
+                .field("speaker", speaker)
+                .field("gain", gain)
                 .finish(),
         }
     }
@@ -1115,6 +1135,17 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::SetCallDevices {
+            mic,
+            camera,
+            speaker,
+            gain,
+        } => WireCmd::SetCallDevices {
+            mic: mic.clone(),
+            camera: camera.clone(),
+            speaker: speaker.clone(),
+            gain: *gain,
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1258,6 +1289,17 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> WorkerCmd {
         } => WorkerCmd::SetCallMediaState {
             is_on_mic,
             is_on_cam,
+        },
+        WireCmd::SetCallDevices {
+            mic,
+            camera,
+            speaker,
+            gain,
+        } => WorkerCmd::SetCallDevices {
+            mic,
+            camera,
+            speaker,
+            gain,
         },
     }
 }
@@ -2159,6 +2201,12 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::SetCallDevices {
+                mic: "Micro USB".to_string(),
+                camera: "Camera 0".to_string(),
+                speaker: "Loa USB".to_string(),
+                gain: 120,
+            },
         ]
     }
 
@@ -2208,7 +2256,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 11, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 12, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }

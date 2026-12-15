@@ -28,8 +28,22 @@ pub const CAPTURE_TARGET_SAMPLES: usize = FRAME_SAMPLES * 2;
 
 static SELECTED_MIC_DEVICE: Mutex<String> = Mutex::new(String::new());
 static SELECTED_CAMERA_DEVICE: Mutex<String> = Mutex::new(String::new());
+static SELECTED_SPEAKER_DEVICE: Mutex<String> = Mutex::new(String::new());
 static CACHED_DEVICES: Mutex<Option<(Vec<String>, Vec<String>)>> = Mutex::new(None);
+static CACHED_SPEAKER_DEVICES: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
+static SPEAKER_DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
+/// Latest device selection pushed over IPC plus its generation number.
+/// Every media loop applies a generation once, so one request reaches all call legs.
+static CALL_DEVICE_REQUEST: Mutex<(u64, CallDeviceSelection)> = Mutex::new((
+    0,
+    CallDeviceSelection {
+        mic: String::new(),
+        camera: String::new(),
+        speaker: String::new(),
+        gain: 100,
+    },
+));
 static SHARED_CAM_H264: Mutex<(u64, Vec<u8>, Vec<u8>)> = Mutex::new((0, Vec::new(), Vec::new()));
 static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -94,6 +108,110 @@ pub fn selected_camera_device() -> String {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+/// Select the speaker (audio output) device used for call playback (`""` = system default).
+pub fn set_selected_speaker_device(name: &str) {
+    if let Ok(mut g) = SELECTED_SPEAKER_DEVICE.lock() {
+        *g = name.trim().to_string();
+    }
+}
+
+/// Currently selected speaker (audio output) device (`""` = system default).
+pub fn selected_speaker_device() -> String {
+    SELECTED_SPEAKER_DEVICE
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Device selection pushed from the GUI to the daemon: mic/camera/speaker names
+/// (`""` = system default) and microphone gain in percent (`0..=200`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallDeviceSelection {
+    pub mic: String,
+    pub camera: String,
+    pub speaker: String,
+    pub gain: u32,
+}
+
+/// Apply a GUI device selection: update the shared device globals and publish a new
+/// request generation that every running media loop picks up exactly once.
+pub fn apply_call_devices(mut sel: CallDeviceSelection) {
+    sel.gain = sel.gain.min(200);
+    set_mic_gain_percent(sel.gain);
+    set_selected_mic_device(&sel.mic);
+    set_selected_camera_device(&sel.camera);
+    set_selected_speaker_device(&sel.speaker);
+    if let Ok(mut g) = CALL_DEVICE_REQUEST.lock() {
+        g.0 = g.0.wrapping_add(1);
+        g.1 = sel;
+    }
+}
+
+/// Generation of the latest published device request.
+pub fn call_device_generation() -> u64 {
+    CALL_DEVICE_REQUEST.lock().map(|g| g.0).unwrap_or(0)
+}
+
+/// Return the pending device request when it is newer than `applied`.
+pub fn take_call_device_request(applied: u64) -> Option<(u64, CallDeviceSelection)> {
+    let g = CALL_DEVICE_REQUEST.lock().ok()?;
+    if g.0 > applied {
+        Some((g.0, g.1.clone()))
+    } else {
+        None
+    }
+}
+
+fn probe_speaker_devices_sync() -> Vec<String> {
+    let mut speakers = Vec::new();
+    let host = cpal::default_host();
+    if let Ok(devs) = host.output_devices() {
+        for d in devs {
+            if let Ok(name) = d.name() {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() && !speakers.contains(&trimmed) {
+                    speakers.push(trimmed);
+                }
+            }
+        }
+    }
+    speakers
+}
+
+/// Return cached speaker (audio output) device names, scanning in the background when
+/// the cache is cold or `refresh` is set. Never blocks the UI thread.
+pub fn list_speaker_devices_nonblocking(refresh: bool) -> (Vec<String>, bool) {
+    let cached = CACHED_SPEAKER_DEVICES.lock().ok().and_then(|g| g.clone());
+    if let (false, Some(list)) = (refresh, cached.clone()) {
+        return (list, SPEAKER_DEVICES_SCANNING.load(Ordering::Acquire));
+    }
+    let list = cached.unwrap_or_default();
+    if SPEAKER_DEVICES_SCANNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let spawned = thread::Builder::new()
+            .name("speaker-device-scan".into())
+            .spawn(|| {
+                struct ScanResetGuard;
+                impl Drop for ScanResetGuard {
+                    fn drop(&mut self) {
+                        SPEAKER_DEVICES_SCANNING.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _guard = ScanResetGuard;
+                let list = probe_speaker_devices_sync();
+                if let Ok(mut g) = CACHED_SPEAKER_DEVICES.lock() {
+                    *g = Some(list);
+                }
+            });
+        if spawned.is_err() {
+            SPEAKER_DEVICES_SCANNING.store(false, Ordering::SeqCst);
+        }
+    }
+    (list, SPEAKER_DEVICES_SCANNING.load(Ordering::Acquire))
 }
 
 static VERIFIED_FFMPEG_EXE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -2600,6 +2718,109 @@ fn forward_call_video_aus(stop: Arc<AtomicBool>, rx: VideoFanoutRx, gui_tx: crat
     }
 }
 
+/// Resolve an input (microphone) device by exact name, if it is currently present.
+fn find_input_device(host: &cpal::Host, preferred: &str) -> Option<cpal::Device> {
+    let name = preferred.trim();
+    if name.is_empty() {
+        return None;
+    }
+    host.input_devices()
+        .ok()?
+        .find(|d| d.name().map(|n| n.trim() == name).unwrap_or(false))
+}
+
+/// Resolve an output (speaker) device by exact name, if it is currently present.
+fn find_output_device(host: &cpal::Host, preferred: &str) -> Option<cpal::Device> {
+    let name = preferred.trim();
+    if name.is_empty() {
+        return None;
+    }
+    host.output_devices()
+        .ok()?
+        .find(|d| d.name().map(|n| n.trim() == name).unwrap_or(false))
+}
+
+/// Build and start a capture stream feeding `input_buf` (downmixed to mono 16 kHz).
+fn open_mic_stream(
+    device: &cpal::Device,
+    input_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let cfg = device
+        .default_input_config()
+        .map_err(|e| format!("không đọc được cấu hình micro: {e}"))?;
+    let rate = cfg.sample_rate().0.max(8000);
+    let channels = (cfg.channels() as usize).max(1);
+    let ib = input_buf.clone();
+    let mut cap_resampler = CaptureResampler::new(rate, SAMPLE_RATE, channels);
+    let mut cap_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let stream = device
+        .build_input_stream(
+            &cfg.into(),
+            move |data: &[f32], _| {
+                cap_scratch.clear();
+                cap_resampler.process(data, &mut cap_scratch);
+                if !cap_scratch.is_empty() {
+                    if let Ok(mut b) = ib.lock() {
+                        b.push_samples(&cap_scratch);
+                    }
+                }
+            },
+            |e| eprintln!("input stream err {e}"),
+            None,
+        )
+        .map_err(|e| format!("không mở được micro: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("không chạy được micro: {e}"))?;
+    Ok((stream, rate, channels))
+}
+
+/// Build and start a playback stream draining `output_buf` (upsampled to the device rate).
+fn open_speaker_stream(
+    device: &cpal::Device,
+    output_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let cfg = device
+        .default_output_config()
+        .map_err(|e| format!("không đọc được cấu hình loa: {e}"))?;
+    let rate = cfg.sample_rate().0.max(8000);
+    let channels = (cfg.channels() as usize).max(1);
+    let ob = output_buf.clone();
+    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, rate, channels);
+    let stream = device
+        .build_output_stream(
+            &cfg.into(),
+            move |data: &mut [f32], _| {
+                if let Ok(mut b) = ob.lock() {
+                    pb_resampler.fill_output(&mut b, data);
+                } else {
+                    data.fill(0.0);
+                }
+            },
+            |e| eprintln!("output stream err {e}"),
+            None,
+        )
+        .map_err(|e| format!("không mở được loa: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("không chạy được loa: {e}"))?;
+    Ok((stream, rate, channels))
+}
+
+/// Surface a Vietnamese call status/toast from the media thread without blocking it.
+fn notify_call_status(
+    gui_tx: &Option<crate::gui::GuiTx>,
+    egui_ctx: &Option<eframe::egui::Context>,
+    message: String,
+) {
+    if let Some(tx) = gui_tx {
+        let _ = tx.send(crate::gui::GuiEvent::StatusUpdate(message));
+    }
+    if let Some(ctx) = egui_ctx {
+        ctx.request_repaint();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
@@ -2659,51 +2880,9 @@ fn run_media_loop(
     }
     let mut primary_video_ingress = ctdozlite_native_video_ingress::ingress::VideoIngress::new();
     let host = cpal::default_host();
-    let preferred_mic = selected_mic_device();
-    let input_dev = host
-        .input_devices()
-        .ok()
-        .and_then(|mut ds| {
-            if preferred_mic.is_empty() {
-                None
-            } else {
-                ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
-            }
-        })
-        .or_else(|| host.default_input_device());
-    let input_dev = match input_dev {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no input device");
-            return;
-        }
-    };
-    let output_dev = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no output device");
-            return;
-        }
-    };
-
-    let in_cfg = match input_dev.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: input config err {e}");
-            return;
-        }
-    };
-    let out_cfg = match output_dev.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: output config err {e}");
-            return;
-        }
-    };
-    let in_rate = in_cfg.sample_rate().0.max(8000);
-    let in_channels = (in_cfg.channels() as usize).max(1);
-    let out_rate = out_cfg.sample_rate().0.max(8000);
-    let out_channels = (out_cfg.channels() as usize).max(1);
+    let mut applied_device_gen = call_device_generation();
+    let mut current_mic = selected_mic_device();
+    let mut current_speaker = selected_speaker_device();
 
     let input_buf: Arc<Mutex<BoundedAudioBuffer>> = Arc::new(Mutex::new(
         BoundedAudioBuffer::new(CAPTURE_MAX_SAMPLES, CAPTURE_TARGET_SAMPLES),
@@ -2711,59 +2890,37 @@ fn run_media_loop(
     let output_buf: Arc<Mutex<BoundedAudioBuffer>> = Arc::new(Mutex::new(
         BoundedAudioBuffer::new(PLAYBACK_MAX_SAMPLES, PLAYBACK_TARGET_SAMPLES),
     ));
-    let ib = input_buf.clone();
-    let mut cap_resampler = CaptureResampler::new(in_rate, SAMPLE_RATE, in_channels);
-    let mut cap_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
 
-    // Input stream: downmix stereo -> mono and downsample `in_rate` -> 16000 Hz
-    let input_stream = match input_dev.build_input_stream(
-        &in_cfg.into(),
-        move |data: &[f32], _| {
-            cap_scratch.clear();
-            cap_resampler.process(data, &mut cap_scratch);
-            if !cap_scratch.is_empty() {
-                if let Ok(mut b) = ib.lock() {
-                    b.push_samples(&cap_scratch);
+    let (mut input_stream, in_rate, in_channels) = match find_input_device(&host, &current_mic)
+        .or_else(|| host.default_input_device())
+    {
+        Some(dev) => match open_mic_stream(&dev, &input_buf) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("media: {e}");
+                return;
+            }
+        },
+        None => {
+            eprintln!("media: no input device");
+            return;
+        }
+    };
+    let (mut output_stream, out_rate, out_channels) =
+        match find_output_device(&host, &current_speaker).or_else(|| host.default_output_device())
+        {
+            Some(dev) => match open_speaker_stream(&dev, &output_buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("media: {e}");
+                    return;
                 }
+            },
+            None => {
+                eprintln!("media: no output device");
+                return;
             }
-        },
-        |e| eprintln!("input stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build input err {e}");
-            return;
-        }
-    };
-    if let Err(e) = input_stream.play() {
-        eprintln!("media: play input err {e}");
-    }
-
-    // Output stream: upsample 16000 Hz mono -> `out_rate` and duplicate across `out_channels`
-    let ob2 = output_buf.clone();
-    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, out_rate, out_channels);
-    let output_stream = match output_dev.build_output_stream(
-        &out_cfg.into(),
-        move |data: &mut [f32], _| {
-            if let Ok(mut b) = ob2.lock() {
-                pb_resampler.fill_output(&mut b, data);
-            } else {
-                data.fill(0.0);
-            }
-        },
-        |e| eprintln!("output stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build output err {e}");
-            return;
-        }
-    };
-    if let Err(e) = output_stream.play() {
-        eprintln!("media: play output err {e}");
-    }
+        };
 
     let mut encoder = match Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip) {
         Ok(mut e) => {
@@ -2873,6 +3030,74 @@ fn run_media_loop(
     }
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some((gen, req)) = take_call_device_request(applied_device_gen) {
+            applied_device_gen = gen;
+            if req.mic != current_mic {
+                let dev = find_input_device(&host, &req.mic).or_else(|| {
+                    if req.mic.trim().is_empty() {
+                        host.default_input_device()
+                    } else {
+                        None
+                    }
+                });
+                match dev {
+                    Some(dev) => match open_mic_stream(&dev, &input_buf) {
+                        Ok((stream, rate, channels)) => {
+                            input_stream = stream;
+                            current_mic = req.mic.clone();
+                            crate::voip_log::line(
+                                "CALL",
+                                format!("mic switched dev={} rate={rate} ch={channels}", req.mic),
+                            );
+                        }
+                        Err(e) => notify_call_status(
+                            &gui_tx_extra,
+                            &egui_ctx_extra,
+                            format!("⚠️ Không chuyển được Micro: {e}"),
+                        ),
+                    },
+                    None => notify_call_status(
+                        &gui_tx_extra,
+                        &egui_ctx_extra,
+                        format!("⚠️ Không tìm thấy Micro '{}'", req.mic),
+                    ),
+                }
+            }
+            if req.speaker != current_speaker {
+                let dev = find_output_device(&host, &req.speaker).or_else(|| {
+                    if req.speaker.trim().is_empty() {
+                        host.default_output_device()
+                    } else {
+                        None
+                    }
+                });
+                match dev {
+                    Some(dev) => match open_speaker_stream(&dev, &output_buf) {
+                        Ok((stream, rate, channels)) => {
+                            output_stream = stream;
+                            current_speaker = req.speaker.clone();
+                            crate::voip_log::line(
+                                "CALL",
+                                format!(
+                                    "speaker switched dev={} rate={rate} ch={channels}",
+                                    req.speaker
+                                ),
+                            );
+                        }
+                        Err(e) => notify_call_status(
+                            &gui_tx_extra,
+                            &egui_ctx_extra,
+                            format!("⚠️ Không chuyển được Loa: {e}"),
+                        ),
+                    },
+                    None => notify_call_status(
+                        &gui_tx_extra,
+                        &egui_ctx_extra,
+                        format!("⚠️ Không tìm thấy Loa '{}'", req.speaker),
+                    ),
+                }
+            }
+        }
         let mut frame: Vec<f32> = input_buf
             .lock()
             .ok()
@@ -3840,4 +4065,50 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+#[cfg(test)]
+mod device_switch_tests {
+    use super::*;
+
+    #[test]
+    fn call_device_requests_advance_generation_and_apply_once() {
+        let before = call_device_generation();
+        apply_call_devices(CallDeviceSelection {
+            mic: "mic-a".into(),
+            camera: "cam-a".into(),
+            speaker: "spk-a".into(),
+            gain: 150,
+        });
+        let after = call_device_generation();
+        assert_eq!(after, before.wrapping_add(1));
+        assert_eq!(mic_gain_percent(), 150);
+        assert_eq!(selected_mic_device(), "mic-a");
+        assert_eq!(selected_camera_device(), "cam-a");
+        assert_eq!(selected_speaker_device(), "spk-a");
+        let taken = take_call_device_request(before).expect("pending request");
+        assert_eq!(taken.0, after);
+        assert_eq!(taken.1.mic, "mic-a");
+        assert_eq!(taken.1.speaker, "spk-a");
+        assert_eq!(taken.1.gain, 150);
+        assert!(
+            take_call_device_request(after).is_none(),
+            "a generation applies exactly once"
+        );
+
+        apply_call_devices(CallDeviceSelection {
+            mic: String::new(),
+            camera: String::new(),
+            speaker: String::new(),
+            gain: 250,
+        });
+        assert_eq!(mic_gain_percent(), 200, "gain clamps to 200%");
+        assert_eq!(selected_speaker_device(), "");
+        assert_eq!(
+            take_call_device_request(after).map(|(_, sel)| sel.gain),
+            Some(200)
+        );
+
+        set_mic_gain_percent(100);
+    }
 }
