@@ -1,6 +1,7 @@
 //! Composer attachment queue: native multi-file / folder pickers, clipboard file lists and
 //! thumbnail preparation for the pending-attachment strip above the composer.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -46,6 +47,10 @@ pub struct PreparedBatch {
     pub items: Vec<PreparedAttachment>,
     /// Files dropped because the batch exceeded [`MAX_PENDING_ATTACHMENTS`].
     pub truncated: usize,
+    /// Files refused by the queue-time preflight, with their Vietnamese
+    /// reason. Carried with the batch (not in a process global) so a daemon
+    /// that prepared it can hand them back to the viewer over IPC.
+    pub rejected: Vec<RejectedAttachment>,
 }
 
 /// Extensions the receive path treats as images are sent as photos too.
@@ -489,21 +494,6 @@ pub fn preflight_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<RejectedAttach
     (accepted, rejected)
 }
 
-/// Rejections from the last prepared batch, drained by the composer surface.
-static QUEUE_REJECTIONS: Mutex<Vec<RejectedAttachment>> = Mutex::new(Vec::new());
-
-fn record_queue_rejections(rejected: Vec<RejectedAttachment>) {
-    let mut slot = QUEUE_REJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    slot.extend(rejected);
-}
-
-/// Take the rejections recorded by the last [`prepare_batch`] so the composer can
-/// toast them once. Returns them all and clears the slot.
-pub fn take_queue_rejections() -> Vec<RejectedAttachment> {
-    let mut slot = QUEUE_REJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *slot)
-}
-
 pub use crate::media::{UploadBatchProgress, UploadFileProgress, UploadFileState};
 
 /// A live batch can stay quiet after its last chunk progress event while:
@@ -730,20 +720,160 @@ pub fn prepare_one(path: PathBuf) -> PreparedAttachment {
     PreparedAttachment { path, preview }
 }
 
+/// Whether a queued tile renders an image preview instead of a file icon:
+/// the path classifies as an image and the effective send kind is Photo
+/// (an explicit File/Video override keeps the icon on purpose).
+pub fn tile_shows_image_preview(path: &Path, kind: SendKind) -> bool {
+    is_image_path(path) && effective_send_kind(path, kind) == SendKind::Photo
+}
+
+/// Byte cap read before decoding one composer preview. The source file is
+/// already bounded by [`MAX_UPLOAD_BYTES`] at preflight, but a preview only
+/// needs a sane image, so a much tighter cap is enforced here too.
+pub const PREVIEW_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest source edge accepted by the preview decoder.
+const PREVIEW_MAX_DIM: u32 = 10_000;
+/// Decoder allocation cap for one preview (mirrors the backup image decode).
+const PREVIEW_MAX_ALLOC: u64 = 128 * 1024 * 1024;
+
+/// Identity of a queued file for the thumbnail cache: path plus the metadata
+/// that invalidates a stale decode.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct PreviewKey {
+    pub path: PathBuf,
+    pub mtime: std::time::SystemTime,
+    pub size: u64,
+}
+
+impl PreviewKey {
+    /// Cache key for `path`, or `None` when it is not a readable regular file.
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            path: path.to_path_buf(),
+            mtime: meta.modified().ok()?,
+            size: meta.len(),
+        })
+    }
+}
+
+/// State one queued local preview can be in.
+#[derive(Debug)]
+pub enum PreviewPoll {
+    /// The file is gone or unreadable: keep the icon tile.
+    Unavailable,
+    /// The bounded decode is running on its own thread.
+    Loading,
+    /// Decoded; the caller turns it into a texture.
+    Ready {
+        dims: (u32, u32),
+        image: egui::ColorImage,
+    },
+    /// Decode failed; the icon tile stays until the file changes.
+    Failed,
+}
+
+enum PreviewSlot {
+    Loading,
+    Ready(Option<(u32, u32, egui::ColorImage)>),
+}
+
+/// Bounded cache of composer thumbnails, keyed by [`PreviewKey`].
+static PREVIEW_CACHE: LazyLock<Mutex<HashMap<PreviewKey, PreviewSlot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Keep the decoded-thumbnail cache small: at most this many entries; when
+/// it overflows, settled entries are dropped (live requests stay).
+const PREVIEW_CACHE_MAX: usize = 128;
+
+fn preview_cache() -> std::sync::MutexGuard<'static, HashMap<PreviewKey, PreviewSlot>> {
+    PREVIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ask for (or poll) a bounded thumbnail of a queued local file.
+///
+/// The first call for a path spawns the decode on a plain thread; later calls
+/// report its state. Keyed by `(path, mtime, size)`, so a rewritten file is
+/// decoded again. Never blocks on the decode: the egui frame only polls.
+pub fn poll_local_preview(path: &Path) -> PreviewPoll {
+    let Some(key) = PreviewKey::of(path) else {
+        return PreviewPoll::Unavailable;
+    };
+    {
+        let mut cache = preview_cache();
+        match cache.get(&key) {
+            Some(PreviewSlot::Ready(Some((w, h, img)))) => {
+                return PreviewPoll::Ready {
+                    dims: (*w, *h),
+                    image: img.clone(),
+                };
+            }
+            Some(PreviewSlot::Ready(None)) => return PreviewPoll::Failed,
+            Some(PreviewSlot::Loading) => return PreviewPoll::Loading,
+            None => {
+                if cache.len() >= PREVIEW_CACHE_MAX {
+                    cache.retain(|_, slot| matches!(slot, PreviewSlot::Loading));
+                }
+                cache.insert(key.clone(), PreviewSlot::Loading);
+            }
+        }
+    }
+    std::thread::spawn(move || {
+        let decoded = decode_local_preview(&key.path);
+        let mut cache = preview_cache();
+        cache.insert(key, PreviewSlot::Ready(decoded));
+    });
+    PreviewPoll::Loading
+}
+
+/// Decode one bounded thumbnail off the UI thread; `None` on any rejection.
+fn decode_local_preview(path: &Path) -> Option<(u32, u32, egui::ColorImage)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > PREVIEW_FILE_MAX_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(PREVIEW_MAX_DIM);
+    limits.max_image_height = Some(PREVIEW_MAX_DIM);
+    limits.max_alloc = Some(PREVIEW_MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let thumb = if w > THUMB_EDGE || h > THUMB_EDGE {
+        image::imageops::thumbnail(&rgba, THUMB_EDGE, THUMB_EDGE)
+    } else {
+        rgba
+    };
+    let (tw, th) = thumb.dimensions();
+    let col = egui::ColorImage::from_rgba_unmultiplied(
+        [tw as usize, th as usize],
+        thumb.as_raw(),
+    );
+    Some((w, h, col))
+}
+
 /// Resolve paths into a capped batch with previews, after the queue-time preflight
-/// ([`preflight_paths`]): rejected files never reach the composer queue and their
-/// Vietnamese reasons are recorded for [`take_queue_rejections`]. Blocking: call
+/// ([`preflight_paths`]): rejected files never reach the composer queue and travel
+/// with the batch so the caller can toast their Vietnamese reasons. Blocking: call
 /// from a worker thread.
 pub fn prepare_batch(paths: Vec<PathBuf>) -> PreparedBatch {
     let (accepted, rejected) = preflight_paths(paths);
-    record_queue_rejections(rejected);
     let truncated = accepted.len().saturating_sub(MAX_PENDING_ATTACHMENTS);
     let items = accepted
         .into_iter()
         .take(MAX_PENDING_ATTACHMENTS)
         .map(prepare_one)
         .collect();
-    PreparedBatch { items, truncated }
+    PreparedBatch {
+        items,
+        truncated,
+        rejected,
+    }
 }
 
 /// Open the native dialog for `mode`. Returns `None` when the user cancels; a chosen
@@ -1337,6 +1467,39 @@ mod tests {
         assert!(!is_image_path(Path::new("a.pdf")));
         assert!(is_video_path(Path::new("a.m4v")));
         assert!(!is_video_path(Path::new("a.gif")));
+    }
+
+    #[test]
+    fn only_image_tiles_sent_as_photo_show_a_preview() {
+        let png = Path::new("a.png");
+        assert!(tile_shows_image_preview(png, SendKind::Auto));
+        assert!(tile_shows_image_preview(png, SendKind::Photo));
+        assert!(!tile_shows_image_preview(png, SendKind::File));
+        assert!(!tile_shows_image_preview(png, SendKind::Video));
+        assert!(!tile_shows_image_preview(Path::new("a.pdf"), SendKind::Auto));
+        assert!(!tile_shows_image_preview(
+            Path::new("a.mp4"),
+            SendKind::Auto
+        ));
+    }
+
+    #[test]
+    fn preview_key_follows_path_metadata_and_rejects_missing_files() {
+        let path = temp_file("preview_key.bin", 4);
+        let first = PreviewKey::of(&path).expect("readable file keys");
+        assert_eq!(first.path, path);
+        assert_eq!(first.size, 4);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open temp file");
+        file.write_all(&[1u8; 3]).expect("grow temp file");
+        drop(file);
+        let second = PreviewKey::of(&path).expect("readable file keys again");
+        assert_eq!(second.size, 7);
+        assert_ne!(first, second, "size change invalidates the cached decode");
+        let _ = std::fs::remove_file(&path);
+        assert!(PreviewKey::of(&path).is_none());
     }
 
     fn temp_file(name: &str, bytes: usize) -> PathBuf {

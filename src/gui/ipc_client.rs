@@ -590,6 +590,10 @@ fn preserved_cli(client_message_id: &str) -> Option<String> {
 /// outcome is unknowable here, and replaying a popped command could
 /// duplicate a non-idempotent send. The synthesized failure instead leaves
 /// the retry to the user, whose retry reuses the preserved client id.
+///
+/// An attachment batch has no optimistic bubble and its cli id is minted
+/// daemon-side, so its failure is reported without one: the caption (if
+/// any) comes back to the composer through the GUI handler.
 fn send_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     match cmd {
         WorkerCmd::SendMessage {
@@ -618,6 +622,12 @@ fn send_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
             text: String::new(),
             error: msg.to_string(),
             client_message_id: preserved_cli(client_message_id),
+        }),
+        WorkerCmd::SendAttachments { to_id, caption, .. } => Some(GuiEvent::SendFailed {
+            thread_id: to_id.clone(),
+            text: caption.clone(),
+            error: msg.to_string(),
+            client_message_id: None,
         }),
         _ => None,
     }
@@ -929,6 +939,9 @@ fn manager_loop(
 
         let mut timers = ipc::IdleTimers::new();
         CONNECTED.store(true, Ordering::Release);
+        // Keys still pinned as loading were requested on a dead connection:
+        // their answers can never arrive, so release them for a retry.
+        let _ = gui_tx.send(GuiEvent::DaemonReconnected);
         'conn: loop {
             while let Ok(activity) = activity_rx.try_recv() {
                 timers.note_frame();
@@ -1873,6 +1886,24 @@ mod tests {
                     matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
                         if thread_id == "t1" && text.is_empty() && error == DROPPED_MSG
                             && client_message_id.as_deref() == Some("9003"))
+                },
+            ),
+            (
+                WorkerCmd::SendAttachments {
+                    to_id: "t1".to_string(),
+                    is_group: false,
+                    items: vec![crate::chat::SendAttachmentItem {
+                        id: 1,
+                        path: std::path::PathBuf::from("/tmp/ảnh.png"),
+                        kind: crate::chat::SendKind::Auto,
+                    }],
+                    caption: "chú thích".to_string(),
+                    original_hd: false,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text == "chú thích" && error == DROPPED_MSG
+                            && client_message_id.is_none())
                 },
             ),
             (

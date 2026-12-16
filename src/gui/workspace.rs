@@ -11490,6 +11490,8 @@ impl ZaloGuiApp {
                     if !self.pending_attachments.is_empty() {
                         let mut remove_idx: Option<usize> = None;
                         let mut clear_all = false;
+                        let mut decoded_thumbs: Vec<(usize, (u32, u32), egui::ColorImage)> =
+                            Vec::new();
                         egui::Frame::none()
                             .fill(pal.bg_elevated)
                             .inner_margin(Margin::symmetric(14.0, 6.0))
@@ -11534,6 +11536,12 @@ impl ZaloGuiApp {
                                                     .file_name()
                                                     .map(|n| n.to_string_lossy().into_owned())
                                                     .unwrap_or_default();
+                                                let kind = super::attachments::pending_send_kind(&att.path);
+                                                let is_vid = super::attachments::is_video_path(&att.path);
+                                                let is_img = super::attachments::tile_shows_image_preview(
+                                                    &att.path,
+                                                    kind,
+                                                );
                                                 match &att.thumb {
                                                     Some(tex) => {
                                                         egui::Image::new(tex)
@@ -11542,7 +11550,15 @@ impl ZaloGuiApp {
                                                             .paint_at(ui, tile);
                                                     }
                                                     None => {
-                                                        let is_vid = super::attachments::is_video_path(&att.path);
+                                                        if is_img {
+                                                            if let super::attachments::PreviewPoll::Ready {
+                                                                dims,
+                                                                image,
+                                                            } = super::attachments::poll_local_preview(&att.path)
+                                                            {
+                                                                decoded_thumbs.push((idx, dims, image));
+                                                            }
+                                                        }
                                                         let tile_bg = if is_vid {
                                                             if pal.is_dark {
                                                                 Color32::from_rgb(30, 58, 95)
@@ -11554,6 +11570,8 @@ impl ZaloGuiApp {
                                                         };
                                                         let icon_glyph = if is_vid {
                                                             lucide::FILM
+                                                        } else if is_img {
+                                                            lucide::IMAGE
                                                         } else {
                                                             lucide::FILE_TEXT
                                                         };
@@ -11563,28 +11581,37 @@ impl ZaloGuiApp {
                                                             pal.text_secondary
                                                         };
                                                         ui.painter().rect_filled(tile, Rounding::same(6.0), tile_bg);
-                                                        draw_lucide_icon(
-                                                            ui.painter(),
-                                                            tile.center() - Vec2::new(0.0, 7.0),
-                                                            icon_glyph,
-                                                            18.0,
-                                                            icon_col,
-                                                        );
                                                         let lbl = if is_vid {
                                                             "VIDEO".to_string()
+                                                        } else if is_img {
+                                                            String::new()
                                                         } else {
                                                             att.path
                                                                 .extension()
                                                                 .map(|e| e.to_string_lossy().to_uppercase())
                                                                 .unwrap_or_default()
                                                         };
-                                                        ui.painter().text(
-                                                            tile.center() + Vec2::new(0.0, 6.0),
-                                                            egui::Align2::CENTER_CENTER,
-                                                            truncate_chars(&lbl, 5),
-                                                            egui::FontId::proportional(10.0),
+                                                        let icon_offset = if lbl.is_empty() {
+                                                            Vec2::ZERO
+                                                        } else {
+                                                            Vec2::new(0.0, -7.0)
+                                                        };
+                                                        draw_lucide_icon(
+                                                            ui.painter(),
+                                                            tile.center() + icon_offset,
+                                                            icon_glyph,
+                                                            18.0,
                                                             icon_col,
                                                         );
+                                                        if !lbl.is_empty() {
+                                                            ui.painter().text(
+                                                                tile.center() + Vec2::new(0.0, 6.0),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                truncate_chars(&lbl, 5),
+                                                                egui::FontId::proportional(10.0),
+                                                                icon_col,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                                 if tile_resp.hovered() {
@@ -11592,89 +11619,38 @@ impl ZaloGuiApp {
                                                     ui.painter().circle_filled(badge, 7.0, pal.bg_sidebar);
                                                     draw_lucide_icon(ui.painter(), badge, lucide::X, 10.0, pal.text_primary);
                                                 }
-                                                let kind = super::attachments::pending_send_kind(&att.path);
-                                                let effective = super::attachments::effective_send_kind(&att.path, kind);
-                                                let kind_rect = egui::Rect::from_min_size(
-                                                    egui::pos2(tile.left(), tile.bottom() - 13.0),
-                                                    Vec2::new(tile.width(), 13.0),
-                                                );
-                                                let kind_id = ui.make_persistent_id(("pending_kind", &att.path));
-                                                let kind_popup_id = ui.make_persistent_id(("pending_kind_popup", &att.path));
-                                                let kind_resp = ui.interact(kind_rect, kind_id, Sense::click());
-                                                let kind_label = match kind {
-                                                    crate::chat::SendKind::Auto => "TỰ ĐỘNG",
-                                                    crate::chat::SendKind::Photo => "ẢNH",
-                                                    crate::chat::SendKind::File => "TỆP",
-                                                    crate::chat::SendKind::Video => "VIDEO",
-                                                };
-                                                let kind_bg = match effective {
-                                                    crate::chat::SendKind::Photo => pal.accent_online,
-                                                    crate::chat::SendKind::Video => pal.primary,
-                                                    _ => pal.text_secondary,
-                                                };
-                                                ui.painter().rect_filled(
-                                                    kind_rect,
-                                                    Rounding {
-                                                        nw: 0.0,
-                                                        ne: 0.0,
-                                                        sw: 6.0,
-                                                        se: 6.0,
-                                                    },
-                                                    kind_bg,
-                                                );
-                                                ui.painter().text(
-                                                    kind_rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    kind_label,
-                                                    egui::FontId::proportional(8.5),
-                                                    Color32::WHITE,
-                                                );
-                                                let kind_resp = kind_resp
-                                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                                    .on_hover_text("Chọn kiểu gửi cho tệp này");
-                                                if kind_resp.clicked() {
-                                                    ui.memory_mut(|m| m.toggle_popup(kind_popup_id));
-                                                }
                                                 let mut picked_kind: Option<crate::chat::SendKind> = None;
-                                                egui::popup::popup_above_or_below_widget(
-                                                    ui,
-                                                    kind_popup_id,
-                                                    &kind_resp,
-                                                    egui::AboveOrBelow::Above,
-                                                    egui::PopupCloseBehavior::CloseOnClick,
-                                                    |ui| {
-                                                        ui.set_min_width(170.0);
-                                                        for (option, label) in [
-                                                            (crate::chat::SendKind::Auto, "Tự động (theo loại tệp)"),
-                                                            (crate::chat::SendKind::Photo, "Gửi dạng Ảnh"),
-                                                            (crate::chat::SendKind::File, "Gửi dạng Tệp tin"),
-                                                            (crate::chat::SendKind::Video, "Gửi dạng Video"),
-                                                        ] {
-                                                            if ui.selectable_label(kind == option, label).clicked() {
-                                                                picked_kind = Some(option);
-                                                            }
+                                                tile_resp.context_menu(|ui| {
+                                                    ui.set_min_width(170.0);
+                                                    for (option, label) in [
+                                                        (crate::chat::SendKind::Auto, "Tự động (theo loại tệp)"),
+                                                        (crate::chat::SendKind::Photo, "Gửi dạng Ảnh"),
+                                                        (crate::chat::SendKind::File, "Gửi dạng Tệp tin"),
+                                                        (crate::chat::SendKind::Video, "Gửi dạng Video"),
+                                                    ] {
+                                                        if ui.selectable_label(kind == option, label).clicked() {
+                                                            picked_kind = Some(option);
+                                                            ui.close_menu();
                                                         }
-                                                    },
-                                                );
+                                                    }
+                                                });
                                                 if let Some(option) = picked_kind {
                                                     super::attachments::set_pending_send_kind(&att.path, option);
                                                 }
-                                                let kind_hint = if effective == crate::chat::SendKind::Photo {
-                                                    " · Ảnh"
-                                                } else if effective == crate::chat::SendKind::Video {
-                                                    " · Video"
-                                                } else {
-                                                    " · Tệp"
+                                                let kind_hint = match kind {
+                                                    crate::chat::SendKind::Auto => String::new(),
+                                                    crate::chat::SendKind::Photo => " · Ảnh".to_string(),
+                                                    crate::chat::SendKind::File => " · Tệp".to_string(),
+                                                    crate::chat::SendKind::Video => " · Video".to_string(),
                                                 };
                                                 let hover_text = match att.dims {
-                                                    Some((w, h)) => format!("{fname} · {w}×{h} px{kind_hint} — bấm để bỏ"),
-                                                    None => format!("{fname}{kind_hint} — bấm để bỏ"),
+                                                    Some((w, h)) => format!("{fname} · {w}×{h} px{kind_hint} — bấm để bỏ, chuột phải để đổi kiểu gửi"),
+                                                    None => format!("{fname}{kind_hint} — bấm để bỏ, chuột phải để đổi kiểu gửi"),
                                                 };
                                                 if tile_resp
                                                     .on_hover_cursor(CursorIcon::PointingHand)
                                                     .on_hover_text(hover_text)
                                                     .clicked()
-                                                    && !kind_resp.hovered()
                                                 {
                                                     remove_idx = Some(idx);
                                                 }
@@ -11682,6 +11658,22 @@ impl ZaloGuiApp {
                                         });
                                     });
                             });
+                        for (idx, dims, image) in decoded_thumbs {
+                            let name = self
+                                .pending_attachments
+                                .get(idx)
+                                .map(|a| format!("attach_preview_{}", a.path.display()))
+                                .unwrap_or_default();
+                            let tex = ui.ctx().load_texture(
+                                name,
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            if let Some(att) = self.pending_attachments.get_mut(idx) {
+                                att.dims = Some(dims);
+                                att.thumb = Some(tex);
+                            }
+                        }
                         if clear_all {
                             super::attachments::retain_pending_send_kinds(&[]);
                             self.pending_attachments.clear();
@@ -11689,9 +11681,6 @@ impl ZaloGuiApp {
                             let removed = self.pending_attachments.remove(idx);
                             super::attachments::forget_pending_send_kind(&removed.path);
                         }
-                    }
-                    for rejected in super::attachments::take_queue_rejections() {
-                        self.show_toast(rejected.toast_vi());
                     }
                     let thread_sched: Vec<crate::scheduler::ScheduledMessage> = self
                         .scheduled_items
@@ -11896,11 +11885,7 @@ impl ZaloGuiApp {
                             if !dropped.is_empty() {
                                 let quick_send = live_drag_ptr.map_or(true, |p| p.y < drop_split_y);
                                 if quick_send {
-                                    // Remote: SendAttachments is outside the M1
-                                    // allowlist; never claim an upload started.
-                                    if self.remote {
-                                        self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                                    } else if super::attachments::is_upload_active() {
+                                    if super::attachments::is_upload_active() {
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::PrepareAttachments { paths: dropped });
                                         }
@@ -12050,11 +12035,9 @@ impl ZaloGuiApp {
                                     .on_hover_text("Gửi hình ảnh (chọn được nhiều ảnh)")
                                     .clicked()
                                 {
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::PickAttachments {
-                                            mode: super::attachments::PickMode::Images,
-                                        });
-                                    }
+                                    self.dispatch_pick_attachments(
+                                        super::attachments::PickMode::Images,
+                                    );
                                 }
 
                                 let hd_active = self.send_hd_original;
@@ -12191,9 +12174,7 @@ impl ZaloGuiApp {
                                     },
                                 );
                                 if let Some(mode) = pick_mode {
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::PickAttachments { mode });
-                                    }
+                                    self.dispatch_pick_attachments(mode);
                                 }
                                 if open_poll_create {
                                     if let Some(thread_id) = poll_create_thread_id {
@@ -12809,11 +12790,7 @@ impl ZaloGuiApp {
                                     } else if (send_clicked || enter_pressed)
                                         && !self.pending_attachments.is_empty()
                                     {
-                                        // Remote: SendAttachments is outside the M1 allowlist; keep the pasted files and caption instead of draining them into a drop.
-                                        if self.remote {
-                                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                                            response.request_focus();
-                                        } else if super::attachments::is_upload_active() {
+                                        if super::attachments::is_upload_active() {
                                             self.show_toast(
                                                 "⏳ Đang gửi tệp trước, vui lòng chờ.",
                                             );
@@ -14583,6 +14560,29 @@ impl ZaloGuiApp {
     }
 
     /// Show a retried bubble as Pending again while its resend is in flight.
+    /// Route the native attachment picker.
+    ///
+    /// In remote mode the daemon cannot show a dialog (it may be headless and
+    /// the user is at the viewer anyway), so this process opens it on a plain
+    /// thread and hands the chosen paths to the daemon-forwarded prepare
+    /// command. Standalone keeps the existing worker path.
+    fn dispatch_pick_attachments(&self, mode: super::attachments::PickMode) {
+        if !self.remote {
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::PickAttachments { mode });
+            }
+            return;
+        }
+        std::thread::spawn(move || {
+            let Some(paths) = super::attachments::pick_attachments(mode) else {
+                return;
+            };
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::PrepareAttachments { paths });
+            }
+        });
+    }
+
     fn mark_bubble_pending(&mut self, thread_id: &str, msg_index: usize) {
         if let Some(m) = self
             .threads
