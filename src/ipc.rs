@@ -63,6 +63,28 @@ pub struct WireDecodedImage {
     pub rgba_b64: WireImageRgbaB64,
 }
 
+/// One composer-queue file resolved daemon-side for
+/// [`WireEvent::AttachmentsPrepared`]: the path the viewer queues verbatim,
+/// the source pixel size, and the bounded thumbnail when the file decodes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WirePreparedAttachment {
+    pub path: PathBuf,
+    /// Original `(width, height)` of the source image, kept for the tile hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<(u32, u32)>,
+    /// Small preview decoded under the same caps as other wire images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<WireDecodedImage>,
+}
+
+/// One path refused by the queue-time preflight, with the Vietnamese reason
+/// the viewer toasts (the daemon records none of it itself).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WireRejectedAttachment {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
 /// Encoded call AUs dropped at the IPC boundary (oversize or undecodable).
 static CALL_AU_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -585,6 +607,27 @@ pub enum WireCmd {
     },
     /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
     CancelUploads,
+    /// Resolve picked/dropped/pasted paths into composer queue items
+    /// daemon-side (queue-time preflight plus bounded thumbnail decode);
+    /// answered by [`WireEvent::AttachmentsPrepared`]. Paths cross verbatim
+    /// because the daemon runs on the same machine and user as the viewer.
+    PrepareAttachments {
+        paths: Vec<PathBuf>,
+    },
+    /// Upload and send queued attachments; the daemon owns the session, so
+    /// it performs the upload. Progress and terminal outcomes arrive as
+    /// `StatusUpdate` / `UploadProgress` / `AttachmentSent` / `SendFailed`
+    /// (and `MessageSent` for a caption without photos), mirroring the
+    /// in-process worker.
+    SendAttachments {
+        to_id: String,
+        is_group: bool,
+        items: Vec<crate::chat::SendAttachmentItem>,
+        #[serde(default)]
+        caption: String,
+        #[serde(default)]
+        original_hd: bool,
+    },
     /// Fetch one group poll (`/api/poll/detail`); answered by [`WireEvent::PollDetailLoaded`].
     FetchPoll {
         poll_id: String,
@@ -969,7 +1012,9 @@ impl std::fmt::Debug for WireCmd {
     /// Redacted `Debug`: `SendMessage` prints no fields and `SearchMessages`
     /// only its generation, so message text and the search query can never
     /// leak through a `{:?}` of a command (or of an enclosing
-    /// `ClientMsg`/`Envelope<ClientMsg>`).
+    /// `ClientMsg`/`Envelope<ClientMsg>`). `PrepareAttachments` and
+    /// `SendAttachments` likewise print only counts, never file paths or the
+    /// caption.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WireCmd::RefreshThreads { manual } => f
@@ -1224,6 +1269,21 @@ impl std::fmt::Debug for WireCmd {
                 .field("shared_media", &shared_media_by_uid.len())
                 .finish(),
             WireCmd::CancelUploads => write!(f, "CancelUploads"),
+            WireCmd::PrepareAttachments { paths } => f
+                .debug_struct("PrepareAttachments")
+                .field("count", &paths.len())
+                .finish(),
+            WireCmd::SendAttachments {
+                to_id,
+                is_group,
+                items,
+                ..
+            } => f
+                .debug_struct("SendAttachments")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .field("count", &items.len())
+                .finish_non_exhaustive(),
             WireCmd::FetchPoll { poll_id } => f
                 .debug_struct("FetchPoll")
                 .field("poll_id", poll_id)
@@ -1747,6 +1807,15 @@ pub enum WireEvent {
     UploadProgress {
         progress: crate::media::UploadBatchProgress,
     },
+    /// Answer to [`WireCmd::PrepareAttachments`]: files ready for the composer
+    /// queue (with their bounded previews), how many were truncated past the
+    /// queue cap, and the paths refused by the preflight with their reason.
+    AttachmentsPrepared {
+        items: Vec<WirePreparedAttachment>,
+        truncated: usize,
+        #[serde(default)]
+        rejections: Vec<WireRejectedAttachment>,
+    },
     /// Terminal result of one forward batch to a single target.
     ForwardFinished {
         target_name: String,
@@ -2213,6 +2282,7 @@ impl WireEvent {
             | WireEvent::ClipboardImageReady { .. }
             | WireEvent::ImageCopiedToClipboard { .. }
             | WireEvent::UploadProgress { .. }
+            | WireEvent::AttachmentsPrepared { .. }
             | WireEvent::ForwardFinished { .. }
             | WireEvent::DraftRestored { .. }
             | WireEvent::ThreadSearchResults { .. }
@@ -3558,6 +3628,86 @@ mod tests {
             owned.into_gui_event(),
             GuiEvent::SocialTimelineLoaded(Err(ref e)) if e == "mất kết nối"
         ));
+    }
+
+    #[test]
+    fn attachment_cmds_roundtrip_worker_wire_worker() {
+        let worker = WorkerCmd::PrepareAttachments {
+            paths: vec![
+                PathBuf::from("/tmp/ảnh.png"),
+                PathBuf::from("/tmp/tài liệu.pdf"),
+            ],
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("PrepareAttachments is allowlisted");
+        match wire_cmd_to_worker(wire) {
+            Some(WorkerCmd::PrepareAttachments { paths }) => assert_eq!(
+                paths,
+                vec![
+                    PathBuf::from("/tmp/ảnh.png"),
+                    PathBuf::from("/tmp/tài liệu.pdf")
+                ]
+            ),
+            _ => panic!("expected PrepareAttachments back"),
+        }
+        let worker = WorkerCmd::SendAttachments {
+            to_id: "t1".to_string(),
+            is_group: true,
+            items: vec![crate::chat::SendAttachmentItem {
+                id: 5,
+                path: PathBuf::from("/tmp/ảnh.png"),
+                kind: crate::chat::SendKind::Photo,
+            }],
+            caption: "chú thích".to_string(),
+            original_hd: true,
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("SendAttachments is allowlisted");
+        match wire_cmd_to_worker(wire) {
+            Some(WorkerCmd::SendAttachments {
+                to_id,
+                is_group,
+                items,
+                caption,
+                original_hd,
+            }) => {
+                assert_eq!(to_id, "t1");
+                assert!(is_group);
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, 5);
+                assert_eq!(items[0].kind, crate::chat::SendKind::Photo);
+                assert_eq!(items[0].path, PathBuf::from("/tmp/ảnh.png"));
+                assert_eq!(caption, "chú thích");
+                assert!(original_hd);
+            }
+            _ => panic!("expected SendAttachments back"),
+        }
+    }
+
+    #[test]
+    fn attachments_prepared_roundtrips_gui_wire_gui() {
+        use crate::gui::attachments::{PreparedAttachment, PreparedBatch, RejectedAttachment};
+        let gui = GuiEvent::AttachmentsPrepared(PreparedBatch {
+            items: vec![PreparedAttachment {
+                path: PathBuf::from("/tmp/ảnh.png"),
+                preview: None,
+            }],
+            truncated: 2,
+            rejected: vec![RejectedAttachment {
+                path: PathBuf::from("/tmp/rỗng.bin"),
+                reason: "tệp rỗng (0 byte)".to_string(),
+            }],
+        });
+        let wire = WireEvent::from_gui_event(&gui).expect("AttachmentsPrepared maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::AttachmentsPrepared(batch) => {
+                assert_eq!(batch.items.len(), 1);
+                assert_eq!(batch.items[0].path, PathBuf::from("/tmp/ảnh.png"));
+                assert!(batch.items[0].preview.is_none());
+                assert_eq!(batch.truncated, 2);
+                assert_eq!(batch.rejected.len(), 1);
+                assert_eq!(batch.rejected[0].reason, "tệp rỗng (0 byte)");
+            }
+            _ => panic!("expected AttachmentsPrepared gui event"),
+        }
     }
 
     #[test]
@@ -5760,6 +5910,18 @@ mod tests {
                     active: true,
                 },
             },
+            WireEvent::AttachmentsPrepared {
+                items: vec![WirePreparedAttachment {
+                    path: PathBuf::from("/tmp/ảnh.png"),
+                    dims: Some((640, 480)),
+                    preview: None,
+                }],
+                truncated: 1,
+                rejections: vec![WireRejectedAttachment {
+                    path: PathBuf::from("/tmp/rỗng.bin"),
+                    reason: "tệp rỗng (0 byte)".to_string(),
+                }],
+            },
             WireEvent::ForwardFinished {
                 target_name: "Bình".to_string(),
                 error: Some("server error 429".to_string()),
@@ -6209,6 +6371,20 @@ mod tests {
                 url: "https://example.invalid/photo.jpg".to_string(),
             },
             WireCmd::CancelUploads,
+            WireCmd::PrepareAttachments {
+                paths: vec![std::path::PathBuf::from("/tmp/ảnh.png")],
+            },
+            WireCmd::SendAttachments {
+                to_id: "t1".to_string(),
+                is_group: false,
+                items: vec![crate::chat::SendAttachmentItem {
+                    id: 7,
+                    path: std::path::PathBuf::from("/tmp/ảnh.png"),
+                    kind: crate::chat::SendKind::Auto,
+                }],
+                caption: "chú thích".to_string(),
+                original_hd: true,
+            },
             WireCmd::FetchPoll {
                 poll_id: "p1".to_string(),
             },
@@ -6470,7 +6646,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 88, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 89, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -6479,7 +6655,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 67, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 69, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }

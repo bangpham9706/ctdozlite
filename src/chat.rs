@@ -4012,7 +4012,10 @@ pub async fn send_attachment_with_client_id(
 
 /// How one queued attachment is sent: the composer's per-item override or the
 /// extension-based default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SendKind {
     /// Classify by file extension, as the send path always did.
     #[default]
@@ -4026,7 +4029,7 @@ pub enum SendKind {
 }
 
 /// One queued attachment travelling from the composer to the send path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SendAttachmentItem {
     /// Composer-local id for this send; the progress seam keys on it.
     pub id: u64,

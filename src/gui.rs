@@ -1747,6 +1747,10 @@ pub enum GuiEvent {
     },
     /// Worker detected an OS sleep/hibernate wall-clock jump exceeding the threshold.
     SystemWakeDetected { jump_secs: i64 },
+    /// The remote viewer attached to a daemon again. Anything still pinned in
+    /// `loading_stickers` was requested on the lost connection, whose answers
+    /// died with it, so the GUI releases those keys for a retry.
+    DaemonReconnected,
     /// Periodic 5-second watchdog heartbeat emitted only when idle auto-lock is active.
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
@@ -10982,6 +10986,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::AttachmentsPrepared(batch) => {
                     self.queue_attachments(ctx, batch.items, batch.truncated);
+                    for rejected in batch.rejected {
+                        self.show_toast(rejected.toast_vi());
+                    }
                 }
                 GuiEvent::TypingEventsReceived(evs) => {
                     for ev in evs {
@@ -13139,6 +13146,11 @@ impl ZaloGuiApp {
                     if self.app_lock_config.lock_on_sleep {
                         self.try_trigger_lock(ctx);
                     }
+                }
+                GuiEvent::DaemonReconnected => {
+                    // Replies to fetches sent on the lost connection can never
+                    // arrive; releasing the keys lets the next frame retry.
+                    self.loading_stickers.clear();
                 }
                 GuiEvent::LockWatchdogTick => {
                     let now_ui = ctx.input(|i| i.time);

@@ -618,6 +618,29 @@ impl WireEvent {
             GuiEvent::UploadProgress { progress } => WireEvent::UploadProgress {
                 progress: progress.clone(),
             },
+            GuiEvent::AttachmentsPrepared(batch) => WireEvent::AttachmentsPrepared {
+                items: batch
+                    .items
+                    .iter()
+                    .map(|item| crate::ipc::WirePreparedAttachment {
+                        path: item.path.clone(),
+                        dims: item.preview.as_ref().map(|(w, h, _)| (*w, *h)),
+                        preview: item
+                            .preview
+                            .as_ref()
+                            .and_then(|(_, _, image)| encode_wire_image(image)),
+                    })
+                    .collect(),
+                truncated: batch.truncated,
+                rejections: batch
+                    .rejected
+                    .iter()
+                    .map(|r| crate::ipc::WireRejectedAttachment {
+                        path: r.path.clone(),
+                        reason: r.reason.clone(),
+                    })
+                    .collect(),
+            },
             GuiEvent::ForwardFinished {
                 target_name,
                 error,
@@ -806,7 +829,6 @@ impl WireEvent {
             | GuiEvent::BackupImportFinished { .. }
             | GuiEvent::OwnBackupImported { .. }
             | GuiEvent::ContactCardSent { .. }
-            | GuiEvent::AttachmentsPrepared(_)
             | GuiEvent::StickerSuggestKeywordsLoaded(_)
             | GuiEvent::ComposerStickerSuggestions { .. }
             | GuiEvent::LinkPreviewReady(_)
@@ -854,6 +876,7 @@ impl WireEvent {
             | GuiEvent::GroupWatchUpdated { .. }
             | GuiEvent::ReminderSaved { .. }
             | GuiEvent::SystemWakeDetected { .. }
+            | GuiEvent::DaemonReconnected
             | GuiEvent::LockWatchdogTick
             | GuiEvent::SettingsPathPicked { .. }
             | GuiEvent::ForgotLockSignedOut => return None,
@@ -1529,6 +1552,34 @@ impl WireEvent {
                 }
             }
             WireEvent::UploadProgress { progress } => GuiEvent::UploadProgress { progress },
+            WireEvent::AttachmentsPrepared {
+                items,
+                truncated,
+                rejections,
+            } => GuiEvent::AttachmentsPrepared(super::attachments::PreparedBatch {
+                items: items
+                    .into_iter()
+                    .map(|item| {
+                        let preview = item.preview.and_then(|wire| {
+                            let image = decode_wire_image(&wire)?;
+                            let (w, h) = item.dims.unwrap_or((wire.width, wire.height));
+                            Some((w, h, image))
+                        });
+                        super::attachments::PreparedAttachment {
+                            path: item.path,
+                            preview,
+                        }
+                    })
+                    .collect(),
+                truncated,
+                rejected: rejections
+                    .into_iter()
+                    .map(|r| super::attachments::RejectedAttachment {
+                        path: r.path,
+                        reason: r.reason,
+                    })
+                    .collect(),
+            }),
             WireEvent::ForwardFinished {
                 target_name,
                 error,
@@ -1799,6 +1850,22 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             starred: *starred,
         },
         WorkerCmd::CancelUploads => WireCmd::CancelUploads,
+        WorkerCmd::PrepareAttachments { paths } => WireCmd::PrepareAttachments {
+            paths: paths.clone(),
+        },
+        WorkerCmd::SendAttachments {
+            to_id,
+            is_group,
+            items,
+            caption,
+            original_hd,
+        } => WireCmd::SendAttachments {
+            to_id: to_id.clone(),
+            is_group: *is_group,
+            items: items.clone(),
+            caption: caption.clone(),
+            original_hd: *original_hd,
+        },
         WorkerCmd::SendSeen {
             thread_id,
             is_group,
@@ -2193,8 +2260,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::FlushDrafts { .. }
         | WorkerCmd::SendContactCard { .. }
         | WorkerCmd::PickAttachments { .. }
-        | WorkerCmd::PrepareAttachments { .. }
-        | WorkerCmd::SendAttachments { .. }
         | WorkerCmd::TriggerScreenshot
         | WorkerCmd::SendVoice { .. }
         | WorkerCmd::SendTyping { .. }
@@ -2332,6 +2397,20 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             starred,
         },
         WireCmd::CancelUploads => WorkerCmd::CancelUploads,
+        WireCmd::PrepareAttachments { paths } => WorkerCmd::PrepareAttachments { paths },
+        WireCmd::SendAttachments {
+            to_id,
+            is_group,
+            items,
+            caption,
+            original_hd,
+        } => WorkerCmd::SendAttachments {
+            to_id,
+            is_group,
+            items,
+            caption,
+            original_hd,
+        },
         WireCmd::SendSeen {
             thread_id,
             last_msg_id,
