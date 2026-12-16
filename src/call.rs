@@ -4763,18 +4763,27 @@ impl CallBridge {
                                             st.is_group,
                                             st.group_host_call.clone(),
                                             st.from_uid_u32,
+                                            st.hold_gate.effective_mic_on(),
                                         ))
                                     }
                                     _ => None,
                                 }
                             };
-                            if let Some((cid, peer_id, is_group, host_call, self_uid)) = upgrade {
+                            if let Some((
+                                cid,
+                                peer_id,
+                                is_group,
+                                host_call,
+                                self_uid,
+                                effective_mic_on,
+                            )) = upgrade
+                            {
                                 if accept {
                                     let req_12006 = json!({
                                         "calleeId": peer_id,
                                         "callId": cid,
                                         "isOnCam": if cam_start_off { 0 } else { 1 },
-                                        "isOnMic": 1,
+                                        "isOnMic": if effective_mic_on { 1 } else { 0 },
                                         "data": ""
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 12006, &req_12006).await;
@@ -4788,7 +4797,7 @@ impl CallBridge {
                                             "hostCall": host_val,
                                             "userId": self_uid as u64,
                                             "callState": 3,
-                                            "audioState": 1,
+                                            "audioState": if effective_mic_on { 1 } else { 0 },
                                             "videoState": if cam_start_off { 0 } else { 1 },
                                             "params": ""
                                         });
@@ -5050,6 +5059,7 @@ impl CallBridge {
                                 let group_host_call = st.group_host_call.clone();
                                 let group_partners_str = st.group_partners_str.clone();
                                 let codec_str = build_answer_codec_list(&st.codecs);
+                                let mic_on_at_answer = st.hold_gate.effective_mic_on();
 
                                 if accept {
                                     if st.peer_cam_enabled && !st.is_video {
@@ -5141,6 +5151,9 @@ impl CallBridge {
                                                         st.cam_enabled = false;
                                                         m.set_cam_enabled(false);
                                                     }
+                                                    m.set_mic_muted(
+                                                        !st.hold_gate.effective_mic_on(),
+                                                    );
                                                     st.media = Some(m);
                                                     true
                                                 }
@@ -5253,7 +5266,7 @@ impl CallBridge {
                                             "callId": call_id,
                                             "hostCall": host_val,
                                             "callState": 3,
-                                            "audioState": 1,
+                                            "audioState": if mic_on_at_answer { 1 } else { 0 },
                                             "videoState": if is_video && !cam_start_off { 1 } else { 0 },
                                             "params": ""
                                         });
@@ -6099,6 +6112,9 @@ impl CallBridge {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
                                                 let leg_codecs = st.codecs.clone();
+                                                let effective_mic_on =
+                                                    st.hold_gate.effective_mic_on();
+                                                let cam_on = st.cam_enabled;
                                                 let leg_started = {
                                                     let leg = &mut st.extra_legs[idx];
                                                     let ans_media = event_media_params(&data);
@@ -6156,9 +6172,11 @@ impl CallBridge {
                                                         start_result.is_ok(),
                                                     ) {
                                                         MediaConnectDecision::Connect => {
-                                                            leg.media = Some(
-                                                                start_result.expect("checked ok"),
-                                                            );
+                                                            let m =
+                                                                start_result.expect("checked ok");
+                                                            m.set_mic_muted(!effective_mic_on);
+                                                            m.set_cam_enabled(cam_on);
+                                                            leg.media = Some(m);
                                                             leg.is_connected = true;
                                                             Some((
                                                                 leg.call_id,
@@ -6327,6 +6345,9 @@ impl CallBridge {
                                                     if !st.cam_enabled {
                                                         m.set_cam_enabled(false);
                                                     }
+                                                    m.set_mic_muted(
+                                                        !st.hold_gate.effective_mic_on(),
+                                                    );
                                                     st.media = Some(m);
                                                     true
                                                 }
@@ -6354,6 +6375,7 @@ impl CallBridge {
                                         let callee_id = st.partner_id.clone();
                                         let is_vid_now = st.is_video;
                                         let cam_now = st.cam_enabled;
+                                        let mic_on_now = st.hold_gate.effective_mic_on();
                                         let group_host_now = st.group_host_call.clone();
                                         let self_uid32_now = st.from_uid_u32;
                                         if !media_failed && is_group_call {
@@ -6367,7 +6389,7 @@ impl CallBridge {
                                                     "hostCall": host_val,
                                                     "userId": self_uid32_now as u64,
                                                     "callState": 3,
-                                                    "audioState": 1,
+                                                    "audioState": if mic_on_now { 1 } else { 0 },
                                                     "videoState": if is_vid_now && cam_now { 1 } else { 0 },
                                                     "params": ""
                                                 });
@@ -6390,7 +6412,7 @@ impl CallBridge {
                                                         "calleeId": callee_id,
                                                         "callId": call_id,
                                                         "isOnCam": if cam_now { 1 } else { 0 },
-                                                        "isOnMic": 1,
+                                                        "isOnMic": if mic_on_now { 1 } else { 0 },
                                                         "data": ""
                                                     });
                                                     let _ = dispatch_send_signal(
@@ -6725,6 +6747,9 @@ impl CallBridge {
                                                 if !st.cam_enabled {
                                                     m.set_cam_enabled(false);
                                                 }
+                                                m.set_mic_muted(
+                                                    !st.hold_gate.effective_mic_on(),
+                                                );
                                                 st.media = Some(m);
                                             })
                                         {
