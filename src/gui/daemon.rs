@@ -568,6 +568,32 @@ pub(super) struct Notifier {
     since_ms: i64,
 }
 
+/// Fold live mute/unmute control events into the daemon's notification
+/// prefs, so banners respect a mute set from another device at once (the
+/// attached GUI's `SyncDaemonPrefs` would otherwise lag until its next sync).
+///
+/// Mirrors the GUI's `apply_mute_events_to_state` settings half: the event's
+/// `settings_until` (falling back to the wire expiry, then indefinite) is the
+/// value stored in `muted_threads`.
+fn fold_mute_events(
+    muted_threads: &mut HashMap<String, i64>,
+    events: &[crate::chat::MuteControlEvent],
+) -> bool {
+    let mut changed = false;
+    for ev in events {
+        if ev.muted {
+            let until_val = ev
+                .settings_until
+                .unwrap_or_else(|| ev.muted_until.unwrap_or(-1));
+            crate::unread::set_muted_thread(muted_threads, &ev.thread_id, ev.is_group, until_val);
+        } else {
+            crate::unread::clear_muted_thread(muted_threads, &ev.thread_id, ev.is_group);
+        }
+        changed = true;
+    }
+    changed
+}
+
 impl Notifier {
     /// Build the notifier from the daemon's settings baseline.
     fn new(prefs: DaemonPrefs, shared_prefs: Arc<super::ipc_bridge::SharedDaemonPrefs>) -> Self {
@@ -651,6 +677,15 @@ impl Notifier {
         dnd_expiry_active(dnd_until, now_unix)
     }
 
+    /// Dispatch one worker event to the daemon-side notification state.
+    ///
+    /// `ReactionEventsReceived` is deliberately not handled: its payload
+    /// (message/client ids, sender id, emoji, timestamp) carries no message
+    /// text and no reactor display name, and the daemon's cached threads hold
+    /// no message bodies to look them up, so a faithful reaction banner
+    /// cannot be built here. Counts still reach attached viewers through the
+    /// bridge forward and the viewer's own reaction handler; a daemon-side
+    /// reaction banner stays a documented residual.
     pub(super) fn handle(&mut self, event: &GuiEvent) {
         self.refresh_shared_prefs();
         match event {
@@ -771,6 +806,9 @@ impl Notifier {
                     format!("{preview}{extra}")
                 };
                 crate::os_notify::notify_background("⏰ Bạn có nhắc hẹn đến hạn", &body);
+            }
+            GuiEvent::MuteEventsReceived { events, .. } => {
+                fold_mute_events(&mut self.prefs.muted_threads, events);
             }
             _ => {}
         }
@@ -920,6 +958,45 @@ mod tests {
             name: "An".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mute_events_fold_into_daemon_prefs() {
+        let mut muted: HashMap<String, i64> = HashMap::new();
+        let events = [
+            crate::chat::MuteControlEvent {
+                thread_id: "g1".to_string(),
+                is_group: true,
+                muted: true,
+                muted_until: Some(100),
+                settings_until: Some(-1),
+            },
+            crate::chat::MuteControlEvent {
+                thread_id: "u2".to_string(),
+                is_group: false,
+                muted: true,
+                muted_until: None,
+                settings_until: None,
+            },
+        ];
+        assert!(fold_mute_events(&mut muted, &events));
+        assert_eq!(muted.get("g1"), Some(&-1), "settings_until wins for the settings map");
+        assert_eq!(
+            muted.get("2"),
+            Some(&-1),
+            "DM keys normalize to the bare peer id; no expiry means indefinite"
+        );
+        fold_mute_events(
+            &mut muted,
+            &[crate::chat::MuteControlEvent {
+                thread_id: "g1".to_string(),
+                is_group: true,
+                muted: false,
+                ..Default::default()
+            }],
+        );
+        assert!(!muted.contains_key("g1"), "unmute clears the entry");
+        assert_eq!(muted.get("2"), Some(&-1), "unrelated threads stay muted");
     }
 
     fn incoming(text: &str) -> crate::chat::Thread {

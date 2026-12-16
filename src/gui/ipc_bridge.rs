@@ -654,6 +654,35 @@ impl SnapshotCache {
                 });
                 false
             }
+            GuiEvent::MuteEventsReceived { events, .. } => {
+                for ev in events {
+                    for thread in self.threads.iter_mut() {
+                        thread.apply_mute_event(ev);
+                    }
+                    if let Some(WireEvent::MuteSnapshotSynced { mute_map, .. }) =
+                        self.mute.as_mut()
+                    {
+                        if ev.muted {
+                            let until_val = ev
+                                .settings_until
+                                .unwrap_or_else(|| ev.muted_until.unwrap_or(-1));
+                            crate::unread::set_muted_thread(
+                                mute_map,
+                                &ev.thread_id,
+                                ev.is_group,
+                                until_val,
+                            );
+                        } else {
+                            crate::unread::clear_muted_thread(
+                                mute_map,
+                                &ev.thread_id,
+                                ev.is_group,
+                            );
+                        }
+                    }
+                }
+                false
+            }
             GuiEvent::IncomingCall {
                 call_id,
                 caller_id,
@@ -2226,6 +2255,60 @@ mod tests {
             .find(|t| t.id() == "t2")
             .expect("t2 cached");
         assert_eq!(t2.to_thread().preview, "keep");
+    }
+
+    #[test]
+    fn mute_events_fold_into_cached_threads_and_snapshot_map() {
+        let mut cache = SnapshotCache::default();
+        cache.threads = vec![
+            ThreadSummary::from_thread(&Thread {
+                id: "g1".to_string(),
+                is_group: true,
+                ..Default::default()
+            }),
+            ThreadSummary::from_thread(&Thread {
+                id: "u2".to_string(),
+                ..Default::default()
+            }),
+        ];
+        cache.mute = Some(WireEvent::MuteSnapshotSynced {
+            account: "123".to_string(),
+            epoch: 7,
+            mute_map: HashMap::new(),
+        });
+        let changed = cache.apply(&GuiEvent::MuteEventsReceived {
+            account: "123".to_string(),
+            epoch: 7,
+            events: vec![crate::chat::MuteControlEvent {
+                thread_id: "g1".to_string(),
+                is_group: true,
+                muted: true,
+                muted_until: Some(100),
+                settings_until: Some(-1),
+            }],
+        });
+        assert!(!changed, "mute events never republish the thread watch lists");
+        let g1 = cache
+            .threads
+            .iter()
+            .find(|t| t.id() == "g1")
+            .expect("g1 cached")
+            .to_thread();
+        assert!(g1.presentation.muted && g1.unread.muted);
+        assert_eq!(g1.unread.muted_until, Some(100));
+        let u2 = cache
+            .threads
+            .iter()
+            .find(|t| t.id() == "u2")
+            .expect("u2 cached")
+            .to_thread();
+        assert!(!u2.presentation.muted, "unrelated thread untouched");
+        match cache.mute.as_ref() {
+            Some(WireEvent::MuteSnapshotSynced { mute_map, .. }) => {
+                assert_eq!(mute_map.get("g1"), Some(&-1), "cached snapshot map folded");
+            }
+            other => panic!("expected cached mute snapshot, got {other:?}"),
+        }
     }
 
     #[test]

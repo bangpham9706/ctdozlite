@@ -386,6 +386,15 @@ fn fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
 /// `MessagePinResult` (rolling back an optimistic flip, or toasting
 /// when remote mode waited for the acknowledgement), and
 /// `DownloadFile` answers `FileDownloaded(Err)`.
+///
+/// Thread-state actions answer with the same terminal event the worker
+/// sends on failure, so optimistic state (op_seq baselines, pickers, pending
+/// removals) never wedges on a disconnect: `MuteThread` toasts like its
+/// handler, `SetSplitPriorityInbox`/`UpdateArchivedThread` answer their
+/// completion events with an error (rolling the optimistic toggle back),
+/// `SetThreadVanish` toasts because its ack carries no failure shape,
+/// `DeleteThread` answers `ThreadDeleted` with an error (the viewer keeps
+/// the thread), and `LeaveGroup` answers a failed `GroupLeft`.
 fn remote_action_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     match cmd {
         WorkerCmd::React { .. } => Some(GuiEvent::StatusUpdate(format!(
@@ -424,6 +433,68 @@ fn remote_action_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
         WorkerCmd::DownloadFile { .. } => {
             Some(GuiEvent::FileDownloaded(Err(msg.to_string())))
         }
+        WorkerCmd::MuteThread { .. } => Some(GuiEvent::StatusUpdate(format!(
+            "Cập nhật thông báo thất bại: {msg}"
+        ))),
+        WorkerCmd::SetSplitPriorityInbox {
+            uin,
+            activation_gen,
+            enabled,
+            previous,
+            op_seq,
+        } => Some(GuiEvent::ArchivedChatStatusUpdated {
+            uin: uin.clone(),
+            activation_gen: *activation_gen,
+            enabled: *enabled,
+            previous: *previous,
+            op_seq: *op_seq,
+            error: Some(msg.to_string()),
+        }),
+        WorkerCmd::UpdateArchivedThread {
+            uin,
+            activation_gen,
+            thread_id,
+            is_group,
+            archive,
+            previous_archived,
+            op_seq,
+            version,
+        } => Some(GuiEvent::ArchivedThreadUpdated {
+            uin: uin.clone(),
+            activation_gen: *activation_gen,
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+            archived: *archive,
+            previous_archived: *previous_archived,
+            op_seq: *op_seq,
+            version: *version,
+            synced_snapshot: None,
+            error: Some(msg.to_string()),
+        }),
+        WorkerCmd::SetThreadVanish { .. } => Some(GuiEvent::Toast(format!(
+            "Không đổi được tin nhắn tự xoá: {msg}"
+        ))),
+        WorkerCmd::DeleteThread {
+            thread_id,
+            is_group,
+            ..
+        } => Some(GuiEvent::ThreadDeleted {
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+            error: Some(msg.to_string()),
+        }),
+        WorkerCmd::LeaveGroup {
+            uin,
+            activation_gen,
+            group_id,
+            ..
+        } => Some(GuiEvent::GroupLeft {
+            uin: uin.clone(),
+            activation_gen: *activation_gen,
+            group_id: group_id.clone(),
+            success: false,
+            error: Some(msg.to_string()),
+        }),
         _ => None,
     }
 }
@@ -1482,6 +1553,81 @@ mod tests {
                     backup_scope: super::super::backup_media_scope(),
                 },
                 |ev| matches!(ev, GuiEvent::FileDownloaded(Err(e)) if e == "mất kết nối"),
+            ),
+            (
+                WorkerCmd::MuteThread {
+                    thread_id: "t1".to_string(),
+                    is_group: false,
+                    duration_sec: -1,
+                    mute: true,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StatusUpdate(s) if s == "Cập nhật thông báo thất bại: mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::SetSplitPriorityInbox {
+                    uin: "123".to_string(),
+                    activation_gen: 4,
+                    enabled: true,
+                    previous: false,
+                    op_seq: 2,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::ArchivedChatStatusUpdated { uin, activation_gen, enabled, previous, op_seq, error }
+                        if uin == "123" && *activation_gen == 4 && *enabled && !*previous && *op_seq == 2
+                            && error.as_deref() == Some("mất kết nối"))
+                },
+            ),
+            (
+                WorkerCmd::UpdateArchivedThread {
+                    uin: "123".to_string(),
+                    activation_gen: 4,
+                    thread_id: "g1".to_string(),
+                    is_group: true,
+                    archive: true,
+                    previous_archived: false,
+                    version: 9,
+                    op_seq: 3,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::ArchivedThreadUpdated { thread_id, archived, previous_archived, op_seq, synced_snapshot, error, .. }
+                        if thread_id == "g1" && *archived && !*previous_archived && *op_seq == 3
+                            && synced_snapshot.is_none() && error.as_deref() == Some("mất kết nối"))
+                },
+            ),
+            (
+                WorkerCmd::SetThreadVanish {
+                    thread_id: "t1".to_string(),
+                    duration_sec: 86400,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::Toast(s) if s == "Không đổi được tin nhắn tự xoá: mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::DeleteThread {
+                    thread_id: "t1".to_string(),
+                    is_group: false,
+                    last_cli_msg_id: "c9".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::ThreadDeleted { thread_id, is_group, error }
+                        if thread_id == "t1" && !*is_group && error.as_deref() == Some("mất kết nối"))
+                },
+            ),
+            (
+                WorkerCmd::LeaveGroup {
+                    uin: "123".to_string(),
+                    activation_gen: 4,
+                    group_id: "g1".to_string(),
+                    silent: true,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::GroupLeft { uin, activation_gen, group_id, success, error }
+                        if uin == "123" && *activation_gen == 4 && group_id == "g1"
+                            && !*success && error.as_deref() == Some("mất kết nối"))
+                },
             ),
         ];
         for (cmd, check) in &cases {

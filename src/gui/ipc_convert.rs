@@ -378,6 +378,87 @@ impl WireEvent {
                 thread_id: thread_id.clone(),
                 expired_ids: expired_ids.clone(),
             },
+            GuiEvent::ReactionEventsReceived(events) => {
+                WireEvent::ReactionEventsReceived(events.clone())
+            }
+            GuiEvent::VanishSettingChanged {
+                thread_id,
+                duration_sec,
+                started_at_sec,
+            } => WireEvent::VanishSettingChanged {
+                thread_id: thread_id.clone(),
+                duration_sec: *duration_sec,
+                started_at_sec: *started_at_sec,
+            },
+            GuiEvent::MuteEventsReceived {
+                account,
+                epoch,
+                events,
+            } => WireEvent::MuteEventsReceived {
+                account: account.clone(),
+                epoch: *epoch,
+                events: events.clone(),
+            },
+            GuiEvent::ArchivedChatStatusUpdated {
+                uin,
+                activation_gen,
+                enabled,
+                previous,
+                op_seq,
+                error,
+            } => WireEvent::ArchivedChatStatusUpdated {
+                uin: uin.clone(),
+                activation_gen: *activation_gen,
+                enabled: *enabled,
+                previous: *previous,
+                op_seq: *op_seq,
+                error: error.clone(),
+            },
+            GuiEvent::ArchivedThreadUpdated {
+                uin,
+                activation_gen,
+                thread_id,
+                is_group,
+                archived,
+                previous_archived,
+                op_seq,
+                version,
+                synced_snapshot,
+                error,
+            } => WireEvent::ArchivedThreadUpdated {
+                uin: uin.clone(),
+                activation_gen: *activation_gen,
+                thread_id: thread_id.clone(),
+                is_group: *is_group,
+                archived: *archived,
+                previous_archived: *previous_archived,
+                op_seq: *op_seq,
+                version: *version,
+                synced_snapshot: synced_snapshot.clone(),
+                error: error.clone(),
+            },
+            GuiEvent::GroupLeft {
+                uin,
+                activation_gen,
+                group_id,
+                success,
+                error,
+            } => WireEvent::GroupLeft {
+                uin: uin.clone(),
+                activation_gen: *activation_gen,
+                group_id: group_id.clone(),
+                success: *success,
+                error: error.clone(),
+            },
+            GuiEvent::ThreadDeleted {
+                thread_id,
+                is_group,
+                error,
+            } => WireEvent::ThreadDeleted {
+                thread_id: thread_id.clone(),
+                is_group: *is_group,
+                error: error.clone(),
+            },
             GuiEvent::ReminderDue(items) => WireEvent::ReminderDue(items.clone()),
             GuiEvent::TypingEventsReceived(events) => {
                 WireEvent::TypingEventsReceived(events.clone())
@@ -722,8 +803,6 @@ impl WireEvent {
             | GuiEvent::GroupMembersLoaded { .. }
             | GuiEvent::FriendStatusChecked { .. }
             | GuiEvent::QuoteSent { .. }
-            | GuiEvent::ReactionEventsReceived(_)
-            | GuiEvent::VanishSettingChanged { .. }
             | GuiEvent::ScreenshotCaptured { .. }
             | GuiEvent::LocalDataWiped
             | GuiEvent::ScheduledListUpdated
@@ -738,11 +817,8 @@ impl WireEvent {
             | GuiEvent::PinnedSnapshotSynced { .. }
             | GuiEvent::ThreadFlagReconciled { .. }
             | GuiEvent::ThreadFlagDropped { .. }
-            | GuiEvent::MuteEventsReceived { .. }
             | GuiEvent::ArchivedChatStatusSynced { .. }
-            | GuiEvent::ArchivedChatStatusUpdated { .. }
             | GuiEvent::ArchivedChatListSynced { .. }
-            | GuiEvent::ArchivedThreadUpdated { .. }
             | GuiEvent::PhoneSyncProgress { .. }
             | GuiEvent::PhoneSyncFinished { .. }
             | GuiEvent::BoardPinsUpdated { .. }
@@ -760,7 +836,6 @@ impl WireEvent {
             | GuiEvent::GroupStatsReady { .. }
             | GuiEvent::ReminderListUpdated
             | GuiEvent::ScriptToast { .. }
-            | GuiEvent::GroupLeft { .. }
             | GuiEvent::ScriptLogsUpdated { .. }
             | GuiEvent::GroupSummaryReady { .. }
             | GuiEvent::ThreadScriptsLoaded { .. }
@@ -1208,6 +1283,87 @@ impl WireEvent {
             } => GuiEvent::VanishExpired {
                 thread_id,
                 expired_ids,
+            },
+            WireEvent::ReactionEventsReceived(events) => {
+                GuiEvent::ReactionEventsReceived(events)
+            }
+            WireEvent::VanishSettingChanged {
+                thread_id,
+                duration_sec,
+                started_at_sec,
+            } => GuiEvent::VanishSettingChanged {
+                thread_id,
+                duration_sec,
+                started_at_sec,
+            },
+            WireEvent::MuteEventsReceived {
+                account,
+                epoch,
+                events,
+            } => GuiEvent::MuteEventsReceived {
+                account,
+                epoch,
+                events,
+            },
+            WireEvent::ArchivedChatStatusUpdated {
+                uin,
+                activation_gen,
+                enabled,
+                previous,
+                op_seq,
+                error,
+            } => GuiEvent::ArchivedChatStatusUpdated {
+                uin,
+                activation_gen,
+                enabled,
+                previous,
+                op_seq,
+                error,
+            },
+            WireEvent::ArchivedThreadUpdated {
+                uin,
+                activation_gen,
+                thread_id,
+                is_group,
+                archived,
+                previous_archived,
+                op_seq,
+                version,
+                synced_snapshot,
+                error,
+            } => GuiEvent::ArchivedThreadUpdated {
+                uin,
+                activation_gen,
+                thread_id,
+                is_group,
+                archived,
+                previous_archived,
+                op_seq,
+                version,
+                synced_snapshot,
+                error,
+            },
+            WireEvent::GroupLeft {
+                uin,
+                activation_gen,
+                group_id,
+                success,
+                error,
+            } => GuiEvent::GroupLeft {
+                uin,
+                activation_gen,
+                group_id,
+                success,
+                error,
+            },
+            WireEvent::ThreadDeleted {
+                thread_id,
+                is_group,
+                error,
+            } => GuiEvent::ThreadDeleted {
+                thread_id,
+                is_group,
+                error,
             },
             WireEvent::ReminderDue(items) => GuiEvent::ReminderDue(items),
             WireEvent::TypingEventsReceived(events) => GuiEvent::TypingEventsReceived(events),
@@ -1920,6 +2076,76 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             url: url.clone(),
             base_card: base_card.clone(),
         },
+        WorkerCmd::MuteThread {
+            thread_id,
+            is_group,
+            duration_sec,
+            mute,
+        } => WireCmd::MuteThread {
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+            duration_sec: *duration_sec,
+            mute: *mute,
+        },
+        WorkerCmd::SetSplitPriorityInbox {
+            uin,
+            activation_gen,
+            enabled,
+            previous,
+            op_seq,
+        } => WireCmd::SetSplitPriorityInbox {
+            uin: uin.clone(),
+            activation_gen: *activation_gen,
+            enabled: *enabled,
+            previous: *previous,
+            op_seq: *op_seq,
+        },
+        WorkerCmd::UpdateArchivedThread {
+            uin,
+            activation_gen,
+            thread_id,
+            is_group,
+            archive,
+            previous_archived,
+            version,
+            op_seq,
+        } => WireCmd::UpdateArchivedThread {
+            uin: uin.clone(),
+            activation_gen: *activation_gen,
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+            archive: *archive,
+            previous_archived: *previous_archived,
+            version: *version,
+            op_seq: *op_seq,
+        },
+        WorkerCmd::SetThreadVanish {
+            thread_id,
+            duration_sec,
+        } => WireCmd::SetThreadVanish {
+            thread_id: thread_id.clone(),
+            duration_sec: *duration_sec,
+        },
+        WorkerCmd::DeleteThread {
+            thread_id,
+            is_group,
+            last_cli_msg_id,
+        } => WireCmd::DeleteThread {
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+            last_cli_msg_id: last_cli_msg_id.clone(),
+        },
+        WorkerCmd::LeaveGroup {
+            uin,
+            activation_gen,
+            group_id,
+            silent,
+        } => WireCmd::LeaveGroup {
+            uin: uin.clone(),
+            activation_gen: *activation_gen,
+            group_id: group_id.clone(),
+            silent: *silent,
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1957,13 +2183,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::PinThread { .. }
         | WorkerCmd::RefreshBoardPins { .. }
         | WorkerCmd::MarkThreadUnread { .. }
-        | WorkerCmd::MuteThread { .. }
         | WorkerCmd::HideThread { .. }
-        | WorkerCmd::SetSplitPriorityInbox { .. }
-        | WorkerCmd::UpdateArchivedThread { .. }
-        | WorkerCmd::SetThreadVanish { .. }
-        | WorkerCmd::DeleteThread { .. }
-        | WorkerCmd::LeaveGroup { .. }
         | WorkerCmd::FetchSocialProfile { .. }
         | WorkerCmd::FetchGroupMembers { .. }
         | WorkerCmd::FetchMySocialAvatars { .. }
@@ -2360,6 +2580,76 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
                 generation: backup_generation,
                 retired: std::sync::atomic::AtomicBool::new(false),
             }),
+        },
+        WireCmd::MuteThread {
+            thread_id,
+            is_group,
+            duration_sec,
+            mute,
+        } => WorkerCmd::MuteThread {
+            thread_id,
+            is_group,
+            duration_sec,
+            mute,
+        },
+        WireCmd::SetSplitPriorityInbox {
+            uin,
+            activation_gen,
+            enabled,
+            previous,
+            op_seq,
+        } => WorkerCmd::SetSplitPriorityInbox {
+            uin,
+            activation_gen,
+            enabled,
+            previous,
+            op_seq,
+        },
+        WireCmd::UpdateArchivedThread {
+            uin,
+            activation_gen,
+            thread_id,
+            is_group,
+            archive,
+            previous_archived,
+            version,
+            op_seq,
+        } => WorkerCmd::UpdateArchivedThread {
+            uin,
+            activation_gen,
+            thread_id,
+            is_group,
+            archive,
+            previous_archived,
+            version,
+            op_seq,
+        },
+        WireCmd::SetThreadVanish {
+            thread_id,
+            duration_sec,
+        } => WorkerCmd::SetThreadVanish {
+            thread_id,
+            duration_sec,
+        },
+        WireCmd::DeleteThread {
+            thread_id,
+            is_group,
+            last_cli_msg_id,
+        } => WorkerCmd::DeleteThread {
+            thread_id,
+            is_group,
+            last_cli_msg_id,
+        },
+        WireCmd::LeaveGroup {
+            uin,
+            activation_gen,
+            group_id,
+            silent,
+        } => WorkerCmd::LeaveGroup {
+            uin,
+            activation_gen,
+            group_id,
+            silent,
         },
         WireCmd::SyncDaemonPrefs { .. } => return None,
     })

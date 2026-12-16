@@ -1711,6 +1711,13 @@ pub enum GuiEvent {
         success: bool,
         error: Option<String>,
     },
+    /// Terminal result of `WorkerCmd::DeleteThread`: in remote mode the viewer
+    /// removes the thread only on success, and toasts `error` otherwise.
+    ThreadDeleted {
+        thread_id: String,
+        is_group: bool,
+        error: Option<String>,
+    },
     /// Log script của thread đang mở thay đổi → drawer Scripts refresh.
     ScriptLogsUpdated { thread_id: String },
     /// Kết quả tóm tắt nhóm chạy off-UI-thread (`INV-3`).
@@ -8099,6 +8106,33 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Remove one thread from RAM and the local store after the daemon
+    /// acknowledged a destructive action (`GroupLeft` success,
+    /// `ThreadDeleted` success).
+    ///
+    /// Remote-only: standalone mode performs the same removal before sending
+    /// the command, so this is a no-op there and its ordering is unchanged.
+    pub(super) fn apply_remote_thread_removed(&mut self, tid: &str) {
+        if !self.remote {
+            return;
+        }
+        let uin = self.user_uin.clone();
+        let tid_bg = tid.to_string();
+        std::thread::spawn(move || {
+            let db = crate::store::db_path_for_account(&uin);
+            if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                let _ = store.delete_thread(&tid_bg);
+            }
+        });
+        if let Some(pos) = self.threads.iter().position(|t| t.id == tid) {
+            self.threads.remove(pos);
+            if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty() {
+                self.selected_thread_index = self.threads.len() - 1;
+            }
+        }
+        self.persist_threads_async();
+    }
+
     /// Reconcile one pin/mark-unread/hide mutation outcome: confirm the newest
     /// optimistic update, or restore its exact previous state with a Vietnamese
     /// toast naming the failed action. A snapshot carried by the same event is
@@ -11663,10 +11697,32 @@ impl ZaloGuiApp {
                             self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
                             self.thread_list_cache = None;
                         }
+                        self.apply_remote_thread_removed(&group_id);
                         self.show_toast("Đã rời nhóm thành công");
                     } else if let Some(err) = error {
                         self.show_toast(format!("Rời nhóm thất bại: {err}"));
                     }
+                }
+                GuiEvent::ThreadDeleted {
+                    thread_id,
+                    is_group: _,
+                    error,
+                } => {
+                    if !self.remote {
+                        continue;
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(format!("Xoá hội thoại thất bại: {err}"));
+                        continue;
+                    }
+                    let name = self
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    self.apply_remote_thread_removed(&thread_id);
+                    self.show_toast(format!("Đã xoá hội thoại \"{name}\""));
                 }
                 GuiEvent::ScriptLogsUpdated { .. } => {
                     // Drawer Scripts đọc log trực tiếp từ DB khi render nên chỉ cần repaint.
