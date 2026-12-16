@@ -79,8 +79,13 @@ handshake (daemon exit while attached = GUI sees disconnect).
   Remote GUI sets `os_notify::set_os_banners_suppressed(true)` (new
   process-local flag checked at the top of `dispatch`), does not
   register the open callback, and does not spawn its own tray — all
-  gated on remote mode. Daemon ringtone thread is suppressed while a
-  client is attached (shared `Arc<AtomicBool>` gui_attached); the
+  gated on remote mode. Call sounds (connecting, ringback, ringtone,
+  busy, end) are daemon-owned in IPC mode too: the daemon plays them
+  whether or not a viewer is attached (**amended** — the earlier
+  attach suppression left an attached viewer silent, because the GUI
+  played nothing, while the bridge consumer already saw every call
+  event before forwarding). Single-process mode plays the same sounds
+  from the GUI call handlers under the same sound/DND gates. The
   daemon call OS banner still sends. In-app GUI popups/toasts stay.
 - D8. Epoch: add `account_manager::adopt_active_account(uin, epoch)`
   (sets `ACTIVE_UIN`/`ACCOUNT_EPOCH` without bump). GUI client adopts

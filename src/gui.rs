@@ -4158,6 +4158,9 @@ pub struct ZaloGuiApp {
     pub(crate) send_hd_original: bool,
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
     active_call: Option<ActiveCallOverlay>,
+    /// Call-sound decision state for single-process mode; in IPC mode
+    /// the daemon owns call sounds (ADR 0005, D7 as amended).
+    call_sound_tracker: crate::media::CallSoundTracker,
     image_viewer: Option<ImageViewerModal>,
     image_print_modal: Option<ImagePrintModal>,
     next_print_request_id: u64,
@@ -4896,6 +4899,7 @@ impl ZaloGuiApp {
             send_hd_original: true,
             typing_map: HashMap::new(),
             active_call: None,
+            call_sound_tracker: crate::media::CallSoundTracker::new(),
             image_viewer: None,
             image_print_modal: None,
             next_print_request_id: 0,
@@ -7320,7 +7324,36 @@ impl ZaloGuiApp {
             ipc_client::queue_daemon_prefs(prefs.to_wire_cmd(self.daemon_prefs_epoch));
         } else {
             prefs.apply_process_state();
+            if !prefs.notifications_active() || !prefs.sound {
+                self.call_sound_tracker.silence_loops();
+                crate::media::stop_call_sounds();
+            }
         }
+    }
+
+    /// Drive the single-process call sounds for one trigger.
+    ///
+    /// Remote mode stays silent because the daemon owns call sounds
+    /// there (ADR 0005, D7 as amended). The tracker keeps its own
+    /// connected history, so the gates read current settings directly
+    /// instead of the overlay the terminal arm is about to clear.
+    fn drive_call_sound(
+        &mut self,
+        trigger: crate::media::CallSoundTrigger,
+        caller_muted: bool,
+    ) {
+        if self.remote {
+            return;
+        }
+        let sound_on =
+            self.settings.play_notification_sound && self.settings.enable_notifications;
+        let dnd_active = self
+            .settings
+            .dnd_active_at(crate::login::unix_now());
+        let action = self
+            .call_sound_tracker
+            .on_event(trigger, sound_on, dnd_active, caller_muted);
+        crate::media::apply_call_sound_action(action);
     }
 
     pub(super) fn is_thread_hidden(&self, tid: &str, presentation_hidden: bool) -> bool {
@@ -10588,6 +10621,9 @@ impl ZaloGuiApp {
                     self.show_toast(toast_text);
                 }
                 GuiEvent::CallStateChanged(state) => {
+                    if let Some(trigger) = crate::media::call_sound_trigger_for_state(&state) {
+                        self.drive_call_sound(trigger, false);
+                    }
                     if call_state_is_terminal(&state) {
                         let keep_error_dialog =
                             terminal_state_keeps_error_dialog(self.active_call.as_ref());
@@ -10697,6 +10733,17 @@ impl ZaloGuiApp {
                         ctx.request_repaint();
                         continue;
                     }
+                    let caller_muted = crate::unread::active_mute_until(
+                        &self.settings.muted_threads,
+                        &caller_id,
+                        is_group,
+                        crate::login::unix_now(),
+                    )
+                    .is_some();
+                    self.drive_call_sound(
+                        crate::media::CallSoundTrigger::IncomingCall,
+                        caller_muted,
+                    );
                     #[cfg(windows)]
                     self.restore_windows_tray(ctx);
                     let caller_hidden_locked = {
@@ -10748,6 +10795,7 @@ impl ZaloGuiApp {
                     ));
                 }
                 GuiEvent::CallRejected { code, reason } => {
+                    self.drive_call_sound(crate::media::CallSoundTrigger::Rejected, false);
                     let toast = call_rejected_toast(code, &reason);
                     let busy = toast.is_some();
                     if let Some(msg) = toast {
