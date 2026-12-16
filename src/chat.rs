@@ -5966,6 +5966,52 @@ fn sender_fetch_redirect_allowed(url: &reqwest::Url) -> bool {
     is_safe_external_image_url(url.as_str())
 }
 
+/// True when a DNS answer set is non-empty and every address is public
+/// according to the shared MCP download predicate
+/// ([`crate::api_mcp::tools::is_forbidden_ssrf_ip`]). Any single non-global
+/// answer — loopback, private, link-local, CGNAT, documentation, ULA, or a
+/// mapped/embedded spelling of one — denies the whole set.
+fn resolved_addrs_all_public(addrs: &[std::net::IpAddr]) -> bool {
+    !addrs.is_empty()
+        && addrs
+            .iter()
+            .all(|ip| !crate::api_mcp::tools::is_forbidden_ssrf_ip(*ip))
+}
+
+/// Resolve the parsed host of `raw_url` and require every DNS answer to be a
+/// public address, mirroring the MCP download path
+/// (`download_bytes_ssrf_safe`). IP-literal hosts skip resolution because the
+/// lexical gate already judged the literal itself; any resolution failure or
+/// timeout denies (fail closed).
+async fn external_host_resolves_public(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_string();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::IpAddr> = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.map(|addr| addr.ip()).collect(),
+        _ => return false,
+    };
+    resolved_addrs_all_public(&addrs)
+}
+
 /// Byte cap for a link-preview scrape. OpenGraph tags live in the document
 /// head, so reading a bounded prefix (twice the shared HTML limit) keeps the
 /// old first-128KiB parse window while never buffering a whole page.
@@ -5974,10 +6020,22 @@ const LINK_PREVIEW_MAX_BYTES: usize = 2 * crate::media_resources::HTML_LIMIT;
 /// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags directly from a webpage URL.
 ///
 /// Sender-controlled URLs that fail [`is_safe_external_image_url`] are skipped
-/// silently, redirects to such targets are not followed, and at most
-/// [`LINK_PREVIEW_MAX_BYTES`] of the body are read.
+/// silently; non-literal hosts must additionally resolve through DNS to
+/// public addresses only (any non-global answer, or a resolution failure,
+/// denies the fetch); redirects to URLs failing the lexical gate are not
+/// followed; and at most [`LINK_PREVIEW_MAX_BYTES`] of the body are read.
+///
+/// Residual: redirect hops re-run only the synchronous lexical gate inside
+/// reqwest's redirect policy, which cannot await DNS, so a redirect to a
+/// public *name* that resolves to a private address is not re-validated
+/// here. The initial URL's DNS gate above is the load-bearing check, and the
+/// same validate-then-connect DNS gap (no IP pinning) is accepted on the MCP
+/// download path.
 pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
     if !is_safe_external_image_url(url) {
+        return None;
+    }
+    if !external_host_resolves_public(url).await {
         return None;
     }
     let client = reqwest::Client::builder()
@@ -10766,40 +10824,38 @@ pub fn is_zalo_photo_cdn_url(url: &str) -> bool {
 /// Check that a remote URL does not target loopback, private RFC1918, or link-local destinations.
 ///
 /// Only `http://`/`https://` URLs whose host is a public name or address pass.
-/// Userinfo, percent-encoded hosts, trailing-dot spellings of denied names,
-/// integer/octal/hex/short-form IPv4 encodings, and non-global IPv4/IPv6
-/// literals (loopback, private, link-local, CGNAT, documentation, unique-local,
-/// multicast, unspecified, IPv4-mapped private) are denied. The check is
-/// lexical: a public hostname that resolves to a private address through DNS
-/// is not detectable here and remains a residual risk.
+/// The URL is first parsed with the WHATWG parser (the same one `reqwest`
+/// uses), so ASCII tab/newline stripping and IPv4 number normalization apply
+/// before judging: `https://127.0.0\t.1/` parses to host `127.0.0.1` and is
+/// denied, as are integer/octal/hex/short-form spellings of denied addresses.
+/// Every check runs against the parsed host and port — never raw string
+/// splits — covering userinfo, percent-encoded hosts (decoded by the parser,
+/// then judged), trailing-dot spellings of denied names, and non-global
+/// IPv4/IPv6 literals (loopback, private, link-local, CGNAT, documentation,
+/// unique-local, multicast, unspecified, IPv4-mapped private). This
+/// synchronous helper cannot resolve DNS: a public hostname that resolves to
+/// a private address is only detectable by callers that await resolution
+/// before fetching (the link-preview scrape does; see
+/// `scrape_opengraph_metadata`).
 pub fn is_safe_external_image_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    let without_scheme = if let Some(rest) = lower.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        rest
-    } else {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
         return false;
     };
-    let authority = without_scheme
-        .split(&['/', '?', '#'][..])
-        .next()
-        .unwrap_or("");
-    if authority.contains('@') || authority.contains('%') {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        match bracketed.split(']').next() {
-            Some(inner) => inner.trim(),
-            None => return false,
-        }
-    } else {
-        if authority.matches(':').count() > 1 {
-            return false;
-        }
-        authority.split(':').next().unwrap_or("").trim()
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
     }
-    .trim_end_matches('.');
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
@@ -18411,6 +18467,7 @@ mod sender_fetch_safety_tests {
             "http://172.32.0.1/img.jpg",
             "https://stc-chat.zdn.vn/images/stickers/default/thumb/1.png",
             "https://[2606:4700:4700::1111]/img.jpg",
+            "https://exam\tple.com/img.jpg",
         ] {
             assert!(is_safe_external_image_url(url), "expected allowed: {url}");
         }
@@ -18448,6 +18505,18 @@ mod sender_fetch_safety_tests {
             "file:///etc/passwd",
             "gopher://example.com/img.jpg",
             "",
+            "https://127.0.0\t.1/img.jpg",
+            "https://127.0.0\n.1/img.jpg",
+            "https://127.0.0.1\t/img.jpg",
+            "https://127.0.0.1%09@example.com/img.jpg",
+            "https://example.com%09@127.0.0.1/img.jpg",
+            "https://127.0.0.1\t@example.com/img.jpg",
+            "http://2852039166/latest/meta-data/",
+            "http://0x7f.0.0.1/img.jpg",
+            "http://0177.0.0.01/img.jpg",
+            "http://127.0.0.1./img.jpg",
+            "http://[::ffff:7f00:1]/img.jpg",
+            "http://[0:0:0:0:0:ffff:127.0.0.1]/img.jpg",
         ] {
             assert!(!is_safe_external_image_url(url), "expected denied: {url}");
         }
@@ -18481,6 +18550,23 @@ mod sender_fetch_safety_tests {
         let meta = parse_opengraph_html(html, "https://example.com/story");
         assert_eq!(meta.title, "T");
         assert_eq!(meta.thumb, "");
+    }
+
+    #[test]
+    fn resolved_addrs_gate_requires_nonempty_all_public() {
+        let public_v4: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        let public_v6: std::net::IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let private_v4: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let metadata_v4: std::net::IpAddr = "169.254.169.254".parse().unwrap();
+        let mapped_loopback: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let ula_v6: std::net::IpAddr = "fd00::1".parse().unwrap();
+        assert!(resolved_addrs_all_public(&[public_v4, public_v6]));
+        assert!(resolved_addrs_all_public(&[public_v4]));
+        assert!(!resolved_addrs_all_public(&[public_v4, private_v4]));
+        assert!(!resolved_addrs_all_public(&[public_v4, metadata_v4]));
+        assert!(!resolved_addrs_all_public(&[mapped_loopback]));
+        assert!(!resolved_addrs_all_public(&[public_v6, ula_v6]));
+        assert!(!resolved_addrs_all_public(&[]));
     }
 
     #[test]
