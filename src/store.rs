@@ -9410,7 +9410,7 @@ mod tests {
                 10,
                 "[Hình ảnh]",
                 "chat.photo",
-                r#"{"link_url":"https://photo.example/p.jpg","link_thumb":"https://photo.example/t.jpg"}"#,
+                r#"{"link_url":"https://photo.zdn.vn/p.jpg","link_thumb":"https://photo.zdn.vn/t.jpg"}"#,
             ))
             .unwrap();
         store
@@ -9452,7 +9452,7 @@ mod tests {
             vec!["v1", "p1"]
         );
         assert_eq!(photos.rows[1].kind, ThreadMediaKind::Photo);
-        assert_eq!(photos.rows[1].thumb_url, "https://photo.example/t.jpg");
+        assert_eq!(photos.rows[1].thumb_url, "https://photo.zdn.vn/t.jpg");
         assert_eq!(photos.rows[0].kind, ThreadMediaKind::Video);
 
         let files = store
