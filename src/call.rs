@@ -515,7 +515,11 @@ pub struct TwccFeedbackSummary {
     pub lost: u32,
 }
 
-/// Parse a TWCC feedback packet (RFC 8888 §3.1) and count how many of our sent packets were lost.
+/// Parse a peer transport-wide congestion control feedback packet (`PT=205, FMT=15`, draft-holmer-rmcat-transport-wide-cc-extensions-01 §3.1) and count how many of our sent packets were lost.
+///
+/// Chunk layout (§3.1.2-§3.1.4): bit 15 clear is a run-length chunk whose bits 14-13 hold the status symbol and whose bits 12-0 hold the raw run length; bit 15 set with bit 14 clear is a one-bit status vector of 14 symbols in bits 13-0; bits 15-14 set (`11`) is a two-bit status vector of 7 symbols in bits 13-0, first symbol most significant. Symbols (§3.1.1) are `0` not received, `1` received with a small delta, and `2` received with a large delta; the reserved symbol `3` carries no delta and is counted as not received, matching WebRTC `DecodeSymbol` handling of peer input.
+///
+/// All status chunks precede the receive-delta section (§3.1.5), so delta bytes are never interleaved between chunks. This summary consumes only the lost and total counts, so the trailing delta section needs no walking; it also means a multi-chunk packet is not desynchronised by delta bytes. Vector symbols past the packet status count are tail padding and are ignored by taking at most the remaining count from each chunk.
 pub fn parse_rtcp_twcc_feedback(rtcp: &[u8]) -> Option<TwccFeedbackSummary> {
     let mut i = 0usize;
     while i + 20 <= rtcp.len() {
@@ -535,19 +539,39 @@ pub fn parse_rtcp_twcc_feedback(rtcp: &[u8]) -> Option<TwccFeedbackSummary> {
             while remaining > 0 && off + 2 <= end {
                 let chunk = u16::from_be_bytes([rtcp[off], rtcp[off + 1]]);
                 off += 2;
-                let status = (chunk & 0x03) as u8;
-                let run = ((chunk >> 2) as u32 + 1).min(remaining);
-                total += run;
-                if status == 0 {
-                    lost += run;
+                if chunk & 0x8000 == 0 {
+                    let status = ((chunk >> 13) & 0x03) as u8;
+                    let run_raw = (chunk & 0x1FFF) as u32;
+                    if run_raw == 0 {
+                        break;
+                    }
+                    let run = run_raw.min(remaining);
+                    total += run;
+                    if status == 0 || status == 3 {
+                        lost += run;
+                    }
+                    remaining -= run;
+                } else if chunk & 0x4000 == 0 {
+                    let take = 14u32.min(remaining);
+                    for pos in 0..take {
+                        let symbol = (chunk >> (13 - pos)) & 0x01;
+                        total += 1;
+                        if symbol == 0 {
+                            lost += 1;
+                        }
+                    }
+                    remaining -= take;
+                } else {
+                    let take = 7u32.min(remaining);
+                    for pos in 0..take {
+                        let symbol = (chunk >> (12 - 2 * pos)) & 0x03;
+                        total += 1;
+                        if symbol == 0 || symbol == 3 {
+                            lost += 1;
+                        }
+                    }
+                    remaining -= take;
                 }
-                let delta_bytes = match status {
-                    1 => run as usize,
-                    2 => run as usize * 2,
-                    _ => 0,
-                };
-                off = (off + delta_bytes).min(end);
-                remaining -= run;
             }
             return Some(TwccFeedbackSummary {
                 base_seq,
@@ -7359,22 +7383,41 @@ mod rtcp_stats_tests {
         assert_eq!(blocks[0].fraction_lost, 3);
     }
 
+    /// Hand-built from the chunk layout: `0x0005` is a run-length chunk (`0` | symbol `00` | run 5, lost), `0x2002` is a run-length chunk (`0` | symbol `01` | run 2, received small), and `0xD2C0` is a two-bit vector chunk (`11` | `01` | `00` | `10` | `11` | padding `00` x3) whose first four symbols are received-small, lost, received-large, and reserved-counted-lost. Base `0xFFFE` with count 11 crosses the 16-bit wrap.
     #[test]
     fn twcc_feedback_parser_counts_lost_packets() {
-        let mut pkt = vec![0x8Fu8, 205, 0, 6];
+        let mut pkt = vec![0x8Fu8, 205, 0, 7];
         pkt.extend_from_slice(&0x11111111u32.to_be_bytes());
         pkt.extend_from_slice(&0x22222222u32.to_be_bytes());
-        pkt.extend_from_slice(&500u16.to_be_bytes());
-        pkt.extend_from_slice(&7u16.to_be_bytes());
+        pkt.extend_from_slice(&0xFFFEu16.to_be_bytes());
+        pkt.extend_from_slice(&11u16.to_be_bytes());
         pkt.extend_from_slice(&[0, 0, 0, 1]);
-        pkt.extend_from_slice(&(1u16 << 2).to_be_bytes());
-        pkt.extend_from_slice(&((1u16 << 2) | 1).to_be_bytes());
-        pkt.extend_from_slice(&[0, 0]);
-        pkt.extend_from_slice(&(2u16 << 2).to_be_bytes());
+        pkt.extend_from_slice(&0x0005u16.to_be_bytes());
+        pkt.extend_from_slice(&0x2002u16.to_be_bytes());
+        pkt.extend_from_slice(&0xD2C0u16.to_be_bytes());
+        pkt.extend_from_slice(&[7, 8, 9, 0, 10]);
+        pkt.push(0);
         let summary = parse_rtcp_twcc_feedback(&pkt).expect("twcc feedback");
-        assert_eq!(summary.base_seq, 500);
-        assert_eq!(summary.total, 7);
-        assert_eq!(summary.lost, 5);
+        assert_eq!(summary.base_seq, 0xFFFE);
+        assert_eq!(summary.total, 11);
+        assert_eq!(summary.lost, 7);
+    }
+
+    /// Hand-built one-bit vector chunk `0xA800`: `10` marker followed by 14 one-bit symbols `1010` and zero padding, of which only the first four fall inside the packet status count.
+    #[test]
+    fn twcc_feedback_parser_handles_one_bit_vector_chunk() {
+        let mut pkt = vec![0x8Fu8, 205, 0, 5];
+        pkt.extend_from_slice(&0x11111111u32.to_be_bytes());
+        pkt.extend_from_slice(&0x22222222u32.to_be_bytes());
+        pkt.extend_from_slice(&600u16.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 1]);
+        pkt.extend_from_slice(&0xA800u16.to_be_bytes());
+        pkt.extend_from_slice(&[3, 4]);
+        let summary = parse_rtcp_twcc_feedback(&pkt).expect("twcc feedback");
+        assert_eq!(summary.base_seq, 600);
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.lost, 2);
     }
 
     #[test]

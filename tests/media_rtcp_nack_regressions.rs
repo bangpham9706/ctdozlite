@@ -4,6 +4,7 @@ use zalo_rust::media::{
     AUDIO_NACK_CACHE_SIZE, AUDIO_NACK_RESEND_COOLDOWN_MS, SAMPLE_RATE, VIDEO_NACK_CACHE_SIZE,
     VIDEO_NACK_RESEND_COOLDOWN_MS,
 };
+use zalo_rust::call::parse_rtcp_twcc_feedback;
 use zalo_rust::voip_log::{describe_rtcp, parse_rtp};
 
 #[test]
@@ -256,6 +257,37 @@ fn twcc_feedback_tracker_builds_valid_rfc_pt205_fmt15_with_losses_deltas_and_wra
         .build_feedback(0x19F5_F925, 0x0F57_B003)
         .expect("second twcc feedback");
     assert_eq!(fb2[19], 1);
+}
+
+/// Expected totals and losses are derived from the recorded and omitted sequence sets themselves: received packets are exactly the recorded ones, and every other sequence number inside the reported span is lost.
+#[test]
+fn twcc_sender_feedback_parses_back_to_the_recorded_lost_set() {
+    let mut tracker = TwccFeedbackTracker::new();
+    tracker.record(0xFFFE, 64_000);
+    tracker.record(0xFFFF, 84_000);
+    tracker.record(0x0001, 204_000);
+    let fb = tracker
+        .build_feedback(0x19F5_F925, 0x0F57_B003)
+        .expect("twcc feedback");
+    let summary = parse_rtcp_twcc_feedback(&fb).expect("parsed twcc feedback");
+    assert_eq!(summary.base_seq, 0xFFFE);
+    assert_eq!(summary.total, 4);
+    assert_eq!(summary.lost, 1);
+
+    let mut wide_tracker = TwccFeedbackTracker::new();
+    for seq in 100u16..=120 {
+        if seq == 105 || seq == 118 {
+            continue;
+        }
+        wide_tracker.record(seq, 64_000 + u64::from(seq - 100) * 20_000);
+    }
+    let wide_fb = wide_tracker
+        .build_feedback(0x19F5_F925, 0x0F57_B003)
+        .expect("wide twcc feedback");
+    let wide_summary = parse_rtcp_twcc_feedback(&wide_fb).expect("parsed wide twcc feedback");
+    assert_eq!(wide_summary.base_seq, 100);
+    assert_eq!(wide_summary.total, 21);
+    assert_eq!(wide_summary.lost, 2);
 }
 
 #[test]
