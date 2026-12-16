@@ -3613,9 +3613,6 @@ pub struct CallBridge {
     /// Reservation taken synchronously by the first queued dial so a second
     /// outgoing call is refused before the engine task gets a chance to run.
     dial_reserved: Arc<AtomicBool>,
-    /// Clone of the engine's installed-call slot, retained with the channel.
-    #[allow(dead_code)]
-    active_call: Arc<Mutex<Option<PureRustCallState>>>,
 }
 
 impl CallBridge {
@@ -3627,7 +3624,6 @@ impl CallBridge {
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CallEngineCmd>();
         let active_call: Arc<Mutex<Option<PureRustCallState>>> = Arc::new(Mutex::new(None));
-        let bridge_active_call = active_call.clone();
         let dial_reserved: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let dial_reserved_engine = dial_reserved.clone();
         let cmd_tx_inner = cmd_tx.clone();
@@ -7219,7 +7215,6 @@ impl CallBridge {
         Self {
             cmd_tx,
             dial_reserved: dial_reserved.clone(),
-            active_call: bridge_active_call,
         }
     }
 
