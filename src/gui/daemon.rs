@@ -336,6 +336,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
 /// [`crate::ipc::DaemonPrefs`] for the derivation the GUI uses live).
 fn initial_daemon_prefs(settings: &super::AppSettings) -> DaemonPrefs {
     let now_unix = crate::login::unix_now();
+    let disk_config = crate::app_lock::AppLockConfig::load_default();
     DaemonPrefs {
         enable_notifications: settings.enable_notifications,
         sound: settings.play_notification_sound,
@@ -352,8 +353,8 @@ fn initial_daemon_prefs(settings: &super::AppSettings) -> DaemonPrefs {
             delivered: settings.block_delivered,
             seen: settings.block_seen,
         },
-        app_locked: false,
-        hide_when_locked: initial_hide_when_locked(),
+        app_locked: initial_app_locked_seed(&disk_config),
+        hide_when_locked: initial_hide_when_locked(&disk_config),
         dnd_until: if settings.dnd_active_at(now_unix) {
             settings.dnd_until.max(0) as u64
         } else {
@@ -362,10 +363,33 @@ fn initial_daemon_prefs(settings: &super::AppSettings) -> DaemonPrefs {
     }
 }
 
+/// Seed the daemon's live App Lock flag from the persisted config result,
+/// failing closed: locked when `app_lock.json` has App Lock enabled or cannot
+/// be parsed, unlocked when it is missing or explicitly disabled.
+///
+/// This mirrors the `external_app_locked: None` branch of the api_mcp config
+/// semantics so a headless daemon (autostart/hidden launch) and a standalone
+/// `--api-only` server agree on the same disk state before any GUI viewer
+/// attaches. An attached viewer's `SyncDaemonPrefs` then overrides the seed
+/// live. It deliberately differs from `app_lock::should_lock_on_startup`,
+/// whose saved-credentials condition decides whether the GUI lock *screen*
+/// shows, not whether the API surface starts closed.
+fn initial_app_locked_seed(
+    config_result: &anyhow::Result<Option<crate::app_lock::AppLockConfig>>,
+) -> bool {
+    match config_result {
+        Ok(Some(cfg)) => cfg.enabled,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// Whether banners must be masked while the app lock is on, per the saved
 /// app-lock config (masking is the safe default when it cannot be read).
-fn initial_hide_when_locked() -> bool {
-    match crate::app_lock::AppLockConfig::load_default() {
+fn initial_hide_when_locked(
+    config_result: &anyhow::Result<Option<crate::app_lock::AppLockConfig>>,
+) -> bool {
+    match config_result {
         Ok(Some(cfg)) => cfg.hide_notifications_when_locked,
         _ => true,
     }
@@ -1033,6 +1057,31 @@ mod tests {
         assert_eq!(prefs.dnd_until, settings.dnd_until as u64);
         settings.dnd_until = 1;
         assert_eq!(initial_daemon_prefs(&settings).dnd_until, 0);
+    }
+
+    #[test]
+    fn initial_app_locked_seed_matches_disk_semantics() {
+        use crate::app_lock::AppLockConfig;
+        let enabled = AppLockConfig {
+            enabled: true,
+            ..AppLockConfig::default()
+        };
+        assert!(
+            initial_app_locked_seed(&Ok(Some(enabled))),
+            "enabled persisted config seeds locked (fail-closed before any viewer attaches)"
+        );
+        assert!(
+            !initial_app_locked_seed(&Ok(Some(AppLockConfig::default()))),
+            "disabled persisted config seeds unlocked"
+        );
+        assert!(
+            !initial_app_locked_seed(&Ok(None)),
+            "missing persisted config seeds unlocked"
+        );
+        assert!(
+            initial_app_locked_seed(&Err(anyhow::anyhow!("corrupt config"))),
+            "unreadable persisted config seeds locked (fail-closed)"
+        );
     }
 
     #[test]
