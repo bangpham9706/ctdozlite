@@ -98,7 +98,7 @@ ctdozlite --data-dir ~/.local/share/ctdozlite --mcp --thread <THREAD_ID>
 ## 3. Chế độ HTTP, Streamable HTTP (`/mcp`) & SSE
 
 Chạy headless trên `127.0.0.1` (bắt buộc có `--api-port <PORT>` hoặc `CTDOZLITE_API_PORT`, cùng
-`CTDOZLITE_API_TOKEN`; thiếu token thì server từ chối khởi động):
+một token API; thiếu token thì server từ chối khởi động):
 
 ```bash
 export CTDOZLITE_API_TOKEN="mat-khau-api-cua-ban"
@@ -106,10 +106,22 @@ ctdozlite --data-dir ~/.local/share/ctdozlite --api-port 17890 --api-only
 ```
 
 - **Xác thực Bearer Token:** mọi endpoint HTTP yêu cầu
-  `Authorization: Bearer <token>`; thiếu hoặc sai trả `401 Unauthorized`. Token đọc từ
-  `CTDOZLITE_API_TOKEN` và không bao giờ được ghi log. Kiểm tra Bearer chạy trước cả
-  preflight `OPTIONS`: request `OPTIONS` thiếu/sai token cũng trả `401`, chỉ preflight
-  có Bearer hợp lệ mới trả `204`.
+  `Authorization: Bearer <token>`; thiếu hoặc sai trả `401 Unauthorized`.
+  Kiểm tra Bearer chạy trước cả preflight `OPTIONS`: request `OPTIONS` thiếu/sai token
+  cũng trả `401`, chỉ preflight có Bearer hợp lệ mới trả `204`.
+- **Nguồn token (theo thứ tự ưu tiên):**
+  1. `CTDOZLITE_API_TOKEN` (giá trị đã cắt khoảng trắng, không rỗng).
+  2. Tệp tại `CTDOZLITE_API_TOKEN_FILE` nếu biến này được đặt.
+  3. Mặc định `$XDG_CONFIG_HOME/ctdozlite/api_token` khi `XDG_CONFIG_HOME` là đường dẫn
+     tuyệt đối, ngược lại `~/.config/ctdozlite/api_token`.
+
+  Tệp token phải là tệp thường, thuộc chủ sở hữu đang chạy tiến trình và không cho
+  group/other đọc ghi (`0600`, ví dụ `chmod 600`), tối đa 4 KiB; token là dòng đầu tiên
+  sau khi cắt khoảng trắng. Tệp sai quyền bị bỏ qua kèm một cảnh báo (không in nội dung)
+  và MCP/REST tắt như khi thiếu token. Token không bao giờ được ghi log.
+- **Vì sao có tệp token:** tiến trình daemon tự khởi động lúc đăng nhập không thể mang bí
+  mật trong `.desktop` hay `environment.d`; tệp `0600` cho MCP/REST chạy headless sau khi
+  khởi động lại máy mà không lộ token trong môi trường hay tệp cấu hình phiên.
 - **Streamable HTTP & SSE — bắt tay phiên (`Mcp-Session-Id`):**
   1. Gửi `POST /mcp` (hoặc `POST /api/v1/mcp`) với một yêu cầu `initialize` mà chưa cần
      header phiên; máy chủ trả kết quả `initialize` kèm header phản hồi
@@ -165,6 +177,7 @@ ctdozlite --data-dir ~/.local/share/ctdozlite --api-port 17890 --api-only
 | `--mcp-download-dir <PATH>` | `CTDOZLITE_MCP_DOWNLOAD_DIR` | `~/Downloads/Zalo Received Files` | Thư mục sandbox cho tệp tải về |
 | `--mcp-upload-dir <PATHS>` | `CTDOZLITE_MCP_UPLOAD_DIRS` | **Rỗng (fail-closed)** | Các thư mục gốc được phép đọc `file_path` khi gửi tệp |
 | — | `CTDOZLITE_API_TOKEN` | Bắt buộc cho HTTP | Token Bearer cho mọi endpoint HTTP |
+| — | `CTDOZLITE_API_TOKEN_FILE` | `$XDG_CONFIG_HOME/ctdozlite/api_token` hoặc `~/.config/ctdozlite/api_token` | Tệp token `0600` dùng khi `CTDOZLITE_API_TOKEN` trống |
 
 Ghi chú an toàn:
 

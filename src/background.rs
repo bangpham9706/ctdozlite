@@ -258,6 +258,23 @@ pub fn apply_setting(enabled: bool) {
 }
 
 
+/// `$XDG_CONFIG_HOME`, else `~/.config`, ignoring a relative value the way
+/// the XDG spec requires.
+///
+/// Shared by the autostart entry and the local API token file so both follow
+/// the same rules.
+pub(crate) fn config_home() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+        let dir = std::path::PathBuf::from(dir);
+        if dir.is_absolute() {
+            return Some(dir);
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| std::path::Path::new(&home).join(".config"))
+}
+
 /// The `~/.config/autostart/<entry>.desktop` path inside `config_home`.
 #[cfg(target_os = "linux")]
 pub fn autostart_entry_path(config_home: &Path) -> std::path::PathBuf {
@@ -343,21 +360,7 @@ pub fn sync_autostart_in(config_home: &Path, enabled: bool) -> std::io::Result<(
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::sync_autostart_in;
-    use std::path::{Path, PathBuf};
-    /// `$XDG_CONFIG_HOME`, else `~/.config`, ignoring a relative value the way
-    /// the XDG spec requires.
-    fn config_home() -> Option<PathBuf> {
-        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
-            let dir = PathBuf::from(dir);
-            if dir.is_absolute() {
-                return Some(dir);
-            }
-        }
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|home| Path::new(&home).join(".config"))
-    }
+    use super::{config_home, sync_autostart_in};
 
     pub fn sync(enabled: bool) -> std::io::Result<()> {
         match config_home() {
