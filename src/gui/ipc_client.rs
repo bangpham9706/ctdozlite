@@ -156,8 +156,7 @@ impl ReaderGui {
 /// Enumerated additions (fix wave): the required `SendTyping`,
 /// `ParseLinkPreview`, plus every
 /// other ambient variant found by grepping the `WorkerCmd` enum:
-/// `FetchZInstantCard`, `FetchStickerStore`,
-/// `FetchStickerPack`, `SuggestComposerStickers`,
+/// `SuggestComposerStickers`,
 /// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
 /// `CheckForUpdates { silent: true }`, and (fix wave r2)
 /// `CheckFriendStatus` (auto-sent once
@@ -165,6 +164,10 @@ impl ReaderGui {
 /// header render when the members map misses). `SearchMessages` is ambient
 /// too: it is dispatched automatically (debounced) while the user types, and
 /// the sidebar's in-RAM matches still answer when the daemon is unreachable.
+/// `FetchZInstantCard`, `FetchStickerStore` and `FetchStickerPack` were
+/// listed here before the HIGH-3 fix, but each pins a pending flag or key
+/// whose only clear is its terminal event, so they now synthesize that
+/// event instead of being silent (see [`pending_fetch_failure_event`]).
 ///
 /// Flag-carrying ambient commands are decided by their own flag rather than
 /// listed wholesale: `LoadGroupHistory { user_initiated: false }` is the
@@ -196,6 +199,13 @@ impl ReaderGui {
 /// [`remote_action_failure_event`]). `SearchStickers` in particular
 /// pins `sticker_search_loading`, whose only clear is its results
 /// event.
+/// The pending-state fetches (`TranslateMessage`, `LookupPhone`,
+/// `FetchStickerStore`, `FetchStickerPack`, `FetchZInstantCard`) follow the
+/// same precedent: each pins a flag or key whose only clear is its terminal
+/// event, so a drop synthesizes that event instead of vanishing silently
+/// (see [`pending_fetch_failure_event`]). `SearchGifs`/`FetchGifTrending`
+/// are included there too: they set busy spinners cleared only by their
+/// loaded events.
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -210,11 +220,6 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::SaveDraft { .. }
             | WorkerCmd::SendTyping { .. }
             | WorkerCmd::ParseLinkPreview { .. }
-            | WorkerCmd::FetchZInstantCard { .. }
-            | WorkerCmd::FetchStickerStore
-            | WorkerCmd::FetchStickerPack { .. }
-            | WorkerCmd::SearchGifs { .. }
-            | WorkerCmd::FetchGifTrending { .. }
             | WorkerCmd::SearchMessages { .. }
             | WorkerCmd::SuggestComposerStickers { .. }
             | WorkerCmd::FetchVideoThumbnail { .. }
@@ -423,6 +428,67 @@ fn remote_action_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     }
 }
 
+/// Terminal failure event synthesized for a pending-state fetch that
+/// cannot reach the daemon, mirroring the poll precedent above.
+///
+/// Each command pins a flag or key whose only clear is its terminal
+/// event, so a drop must answer with that event or the UI wedges for
+/// the whole session (HIGH-3): `TranslateMessage` inserts
+/// `translate_pending` (cleared only by `MessageTranslated`), `LookupPhone`
+/// sets `phone_lookup_loading` (cleared only by `PhoneLookupSuccess`/
+/// `PhoneLookupFailed`), `FetchStickerStore` sets `sticker_store_loading`
+/// (cleared only by `StickerStoreLoaded`, whose empty arm is the worker's
+/// own failure shape), `FetchStickerPack` pins `loading_sticker_packs`
+/// (cleared by `StickerPackItemsLoaded`, whose empty arm lands the pack
+/// in the failed set so its retry button appears), and `FetchZInstantCard`
+/// pins a `zinst_<msg_id>` key in `loading_stickers` (cleared by
+/// `StickerImageFailed`, the worker's own failure event). `SearchGifs` and
+/// `FetchGifTrending` pin `gif_search_loading`/`gif_trending_loading`,
+/// cleared only by their loaded events, so a drop answers with the empty
+/// loaded event.
+fn pending_fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::TranslateMessage {
+            thread_id,
+            msg_id,
+            generation,
+            ..
+        } => Some(GuiEvent::MessageTranslated {
+            thread_id: thread_id.clone(),
+            msg_id: msg_id.clone(),
+            result: Err(msg.to_string()),
+            generation: *generation,
+        }),
+        WorkerCmd::LookupPhone { .. } => {
+            Some(GuiEvent::PhoneLookupFailed(msg.to_string()))
+        }
+        WorkerCmd::FetchStickerStore => Some(GuiEvent::StickerStoreLoaded(Vec::new())),
+        WorkerCmd::FetchStickerPack { cate_id, name } => {
+            Some(GuiEvent::StickerPackItemsLoaded {
+                cate_id: *cate_id,
+                name: name.clone(),
+                items: Vec::new(),
+            })
+        }
+        WorkerCmd::FetchZInstantCard { msg_id, .. } => {
+            Some(GuiEvent::StickerImageFailed {
+                key: format!("zinst_{msg_id}"),
+                permanent: false,
+            })
+        }
+        WorkerCmd::SearchGifs { keyword, offset } => Some(GuiEvent::GifSearchResults {
+            keyword: keyword.clone(),
+            offset: *offset,
+            items: Vec::new(),
+        }),
+        WorkerCmd::FetchGifTrending { offset } => Some(GuiEvent::GifTrendingLoaded {
+            offset: *offset,
+            items: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
 /// Remove a dropped voice recording exactly as the worker handler does
 /// after a send settles: the file first, then its owner-only directory.
 fn cleanup_dropped_voice(
@@ -496,6 +562,10 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         return;
     }
     if let Some(event) = remote_action_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = pending_fetch_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
         return;
     }
@@ -1421,6 +1491,93 @@ mod tests {
             assert!(check(&event), "synthesized event must match the command");
         }
         assert!(remote_action_failure_event(
+            &WorkerCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            "mất kết nối",
+        )
+        .is_none());
+    }
+
+    /// Every pending-state fetch must synthesize the terminal event that
+    /// clears its flag or pinned key, and none may be silent (HIGH-3):
+    /// without synthesis a disconnect wedges translate, phone lookup and
+    /// the sticker store/pack spinners for the whole session.
+    #[test]
+    fn pending_fetch_drops_synthesize_failure_events() {
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::TranslateMessage {
+                    thread_id: "t1".to_string(),
+                    msg_id: "m1".to_string(),
+                    text: "chào".to_string(),
+                    target_lang: "en".to_string(),
+                    source_lang: "auto".to_string(),
+                    generation: 3,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::MessageTranslated { thread_id, msg_id, result: Err(e), generation }
+                        if thread_id == "t1" && msg_id == "m1" && e == "mất kết nối" && *generation == 3)
+                },
+            ),
+            (
+                WorkerCmd::LookupPhone {
+                    phone: "0912345678".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::PhoneLookupFailed(e) if e == "mất kết nối"),
+            ),
+            (
+                WorkerCmd::FetchStickerStore,
+                |ev| matches!(ev, GuiEvent::StickerStoreLoaded(packs) if packs.is_empty()),
+            ),
+            (
+                WorkerCmd::FetchStickerPack {
+                    cate_id: 4,
+                    name: "Động vật".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StickerPackItemsLoaded { cate_id, name, items }
+                        if *cate_id == 4 && name == "Động vật" && items.is_empty())
+                },
+            ),
+            (
+                WorkerCmd::FetchZInstantCard {
+                    msg_id: "m1".to_string(),
+                    url: "https://example.invalid/card.html".to_string(),
+                    base_card: crate::chat::OaRichCard::default(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StickerImageFailed { key, permanent: false }
+                        if key == "zinst_m1")
+                },
+            ),
+            (
+                WorkerCmd::SearchGifs {
+                    keyword: "mèo".to_string(),
+                    offset: 48,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::GifSearchResults { keyword, offset, items }
+                        if keyword == "mèo" && *offset == 48 && items.is_empty())
+                },
+            ),
+            (
+                WorkerCmd::FetchGifTrending { offset: 24 },
+                |ev| {
+                    matches!(ev, GuiEvent::GifTrendingLoaded { offset, items }
+                        if *offset == 24 && items.is_empty())
+                },
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "pending fetches must not be silent");
+            let event = pending_fetch_failure_event(cmd, "mất kết nối")
+                .expect("pending fetch drop synthesizes");
+            assert!(check(&event), "synthesized event must match the command");
+        }
+        assert!(pending_fetch_failure_event(
             &WorkerCmd::SendSeen {
                 thread_id: "t1".to_string(),
                 last_msg_id: "m1".to_string(),

@@ -9813,6 +9813,13 @@ pub(super) fn spawn_session_worker(
                                             "gui::fetch_sticker_pack",
                                             &e.to_string(),
                                         );
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::StickerPackItemsLoaded {
+                                                cate_id,
+                                                name: name.clone(),
+                                                items: Vec::new(),
+                                            },
+                                        );
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                             "Không tải được bộ nhãn \"{name}\": {e}"
                                         )));
@@ -9992,9 +9999,15 @@ pub(super) fn spawn_session_worker(
                                 // String sở hữu riêng, auto dùng &'static từ heuristic.
                                 let send_result = if let Some(m) = manual_src {
                                     if m.eq_ignore_ascii_case(target_norm) {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
-                                            "Tin nhắn đã đúng ngôn ngữ đích, không cần dịch".into(),
-                                        ));
+                                        let _ = gui_tx_clone.send(GuiEvent::MessageTranslated {
+                                            thread_id: thread_id.clone(),
+                                            msg_id: msg_id.clone(),
+                                            result: Err(
+                                                "Tin nhắn đã đúng ngôn ngữ đích, không cần dịch"
+                                                    .to_string(),
+                                            ),
+                                            generation,
+                                        });
                                         ctx_clone.request_repaint();
                                         return;
                                     }
@@ -10002,16 +10015,28 @@ pub(super) fn spawn_session_worker(
                                 } else {
                                     let Some(source) = crate::chat::translate_source_for_target(&text, target_norm)
                                     else {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
-                                            "Tin nhắn đã đúng ngôn ngữ đích (hoặc quá ngắn), không cần dịch".into(),
-                                        ));
+                                        let _ = gui_tx_clone.send(GuiEvent::MessageTranslated {
+                                            thread_id: thread_id.clone(),
+                                            msg_id: msg_id.clone(),
+                                            result: Err(
+                                                "Tin nhắn đã đúng ngôn ngữ đích (hoặc quá ngắn), không cần dịch"
+                                                    .to_string(),
+                                            ),
+                                            generation,
+                                        });
                                         ctx_clone.request_repaint();
                                         return;
                                     };
                                     if source.eq_ignore_ascii_case(target_norm) {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
-                                            "Tin nhắn đã đúng ngôn ngữ đích, không cần dịch".into(),
-                                        ));
+                                        let _ = gui_tx_clone.send(GuiEvent::MessageTranslated {
+                                            thread_id: thread_id.clone(),
+                                            msg_id: msg_id.clone(),
+                                            result: Err(
+                                                "Tin nhắn đã đúng ngôn ngữ đích, không cần dịch"
+                                                    .to_string(),
+                                            ),
+                                            generation,
+                                        });
                                         ctx_clone.request_repaint();
                                         return;
                                     }
@@ -10022,14 +10047,17 @@ pub(super) fn spawn_session_worker(
                                         let _ = gui_tx_clone.send(GuiEvent::MessageTranslated {
                                             thread_id,
                                             msg_id,
-                                            text: translated,
+                                            result: Ok(translated),
                                             generation,
                                         });
                                     }
                                     Err(e) => {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "⚠️ Lỗi dịch: {e}"
-                                        )));
+                                        let _ = gui_tx_clone.send(GuiEvent::MessageTranslated {
+                                            thread_id,
+                                            msg_id,
+                                            result: Err(format!("⚠️ Lỗi dịch: {e}")),
+                                            generation,
+                                        });
                                     }
                                 }
                                 ctx_clone.request_repaint();

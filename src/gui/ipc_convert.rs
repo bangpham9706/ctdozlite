@@ -322,6 +322,39 @@ impl WireEvent {
                     items: items.clone(),
                 }
             }
+            GuiEvent::MessageTranslated {
+                thread_id,
+                msg_id,
+                result,
+                generation,
+            } => WireEvent::MessageTranslated {
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                result: result.clone(),
+                generation: *generation,
+            },
+            GuiEvent::PhoneLookupSuccess(result) => {
+                WireEvent::PhoneLookupSuccess(result.clone())
+            }
+            GuiEvent::PhoneLookupFailed(error) => {
+                WireEvent::PhoneLookupFailed(error.clone())
+            }
+            GuiEvent::StickerStoreLoaded(packs) => {
+                WireEvent::StickerStoreLoaded(packs.clone())
+            }
+            GuiEvent::StickerPackItemsLoaded {
+                cate_id,
+                name,
+                items,
+            } => WireEvent::StickerPackItemsLoaded {
+                cate_id: *cate_id,
+                name: name.clone(),
+                items: items.clone(),
+            },
+            GuiEvent::ZInstantCardLoaded { msg_id, card } => WireEvent::ZInstantCardLoaded {
+                msg_id: msg_id.clone(),
+                card: card.clone(),
+            },
             GuiEvent::MessagePinResult {
                 thread_id,
                 msg_id,
@@ -683,16 +716,10 @@ impl WireEvent {
             | GuiEvent::OwnBackupImported { .. }
             | GuiEvent::ContactCardSent { .. }
             | GuiEvent::AttachmentsPrepared(_)
-            | GuiEvent::ZInstantCardLoaded { .. }
-            | GuiEvent::StickerStoreLoaded(_)
-            | GuiEvent::StickerPackItemsLoaded { .. }
             | GuiEvent::StickerSuggestKeywordsLoaded(_)
             | GuiEvent::ComposerStickerSuggestions { .. }
             | GuiEvent::LinkPreviewReady(_)
-            | GuiEvent::MessageTranslated { .. }
             | GuiEvent::GroupMembersLoaded { .. }
-            | GuiEvent::PhoneLookupSuccess(_)
-            | GuiEvent::PhoneLookupFailed(_)
             | GuiEvent::FriendStatusChecked { .. }
             | GuiEvent::QuoteSent { .. }
             | GuiEvent::ReactionEventsReceived(_)
@@ -1134,6 +1161,32 @@ impl WireEvent {
             },
             WireEvent::StickerSearchResults { keyword, items } => {
                 GuiEvent::StickerSearchResults { keyword, items }
+            }
+            WireEvent::MessageTranslated {
+                thread_id,
+                msg_id,
+                result,
+                generation,
+            } => GuiEvent::MessageTranslated {
+                thread_id,
+                msg_id,
+                result,
+                generation,
+            },
+            WireEvent::PhoneLookupSuccess(result) => GuiEvent::PhoneLookupSuccess(result),
+            WireEvent::PhoneLookupFailed(error) => GuiEvent::PhoneLookupFailed(error),
+            WireEvent::StickerStoreLoaded(packs) => GuiEvent::StickerStoreLoaded(packs),
+            WireEvent::StickerPackItemsLoaded {
+                cate_id,
+                name,
+                items,
+            } => GuiEvent::StickerPackItemsLoaded {
+                cate_id,
+                name,
+                items,
+            },
+            WireEvent::ZInstantCardLoaded { msg_id, card } => {
+                GuiEvent::ZInstantCardLoaded { msg_id, card }
             }
             WireEvent::MessagePinResult {
                 thread_id,
@@ -1837,6 +1890,36 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             backup_account: backup_scope.account_id.clone(),
             backup_generation: backup_scope.generation,
         },
+        WorkerCmd::TranslateMessage {
+            thread_id,
+            msg_id,
+            text,
+            target_lang,
+            source_lang,
+            generation,
+        } => WireCmd::TranslateMessage {
+            thread_id: thread_id.clone(),
+            msg_id: msg_id.clone(),
+            text: text.clone(),
+            target_lang: target_lang.clone(),
+            source_lang: source_lang.clone(),
+            generation: *generation,
+        },
+        WorkerCmd::LookupPhone { phone } => WireCmd::LookupPhone { phone: phone.clone() },
+        WorkerCmd::FetchStickerStore => WireCmd::FetchStickerStore,
+        WorkerCmd::FetchStickerPack { cate_id, name } => WireCmd::FetchStickerPack {
+            cate_id: *cate_id,
+            name: name.clone(),
+        },
+        WorkerCmd::FetchZInstantCard {
+            msg_id,
+            url,
+            base_card,
+        } => WireCmd::FetchZInstantCard {
+            msg_id: msg_id.clone(),
+            url: url.clone(),
+            base_card: base_card.clone(),
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1859,13 +1942,8 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::TriggerScreenshot
         | WorkerCmd::SendVoice { .. }
         | WorkerCmd::SendTyping { .. }
-        | WorkerCmd::FetchZInstantCard { .. }
-        | WorkerCmd::FetchStickerStore
-        | WorkerCmd::FetchStickerPack { .. }
         | WorkerCmd::SuggestComposerStickers { .. }
         | WorkerCmd::ParseLinkPreview { .. }
-        | WorkerCmd::TranslateMessage { .. }
-        | WorkerCmd::LookupPhone { .. }
         | WorkerCmd::AddFriend { .. }
         | WorkerCmd::CheckFriendStatus { .. }
         | WorkerCmd::AcceptFriend { .. }
@@ -2225,6 +2303,35 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             is_group,
         },
         WireCmd::SearchStickers { keyword } => WorkerCmd::SearchStickers { keyword },
+        WireCmd::TranslateMessage {
+            thread_id,
+            msg_id,
+            text,
+            target_lang,
+            source_lang,
+            generation,
+        } => WorkerCmd::TranslateMessage {
+            thread_id,
+            msg_id,
+            text,
+            target_lang,
+            source_lang,
+            generation,
+        },
+        WireCmd::LookupPhone { phone } => WorkerCmd::LookupPhone { phone },
+        WireCmd::FetchStickerStore => WorkerCmd::FetchStickerStore,
+        WireCmd::FetchStickerPack { cate_id, name } => {
+            WorkerCmd::FetchStickerPack { cate_id, name }
+        }
+        WireCmd::FetchZInstantCard {
+            msg_id,
+            url,
+            base_card,
+        } => WorkerCmd::FetchZInstantCard {
+            msg_id,
+            url,
+            base_card,
+        },
         WireCmd::PinMessage {
             thread_id,
             is_group,
