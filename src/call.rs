@@ -6044,6 +6044,7 @@ impl CallBridge {
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
+                                                let cam_now = st.cam_enabled;
                                                 let leg_codecs = st.codecs.clone();
                                                 let leg_started = {
                                                     let leg = &mut st.extra_legs[idx];
@@ -6102,9 +6103,12 @@ impl CallBridge {
                                                         start_result.is_ok(),
                                                     ) {
                                                         MediaConnectDecision::Connect => {
-                                                            leg.media = Some(
-                                                                start_result.expect("checked ok"),
-                                                            );
+                                                            let started_media =
+                                                                start_result.expect("checked ok");
+                                                            if !cam_now {
+                                                                started_media.set_cam_enabled(false);
+                                                            }
+                                                            leg.media = Some(started_media);
                                                             leg.is_connected = true;
                                                             Some((
                                                                 leg.call_id,

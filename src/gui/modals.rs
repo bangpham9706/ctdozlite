@@ -10522,6 +10522,14 @@ impl ZaloGuiApp {
                                             .clicked()
                                     {
                                         call.cam_enabled = !call.cam_enabled;
+                                        if !call.cam_enabled {
+                                            crate::gui::remove_cached_texture(
+                                                &mut self.sticker_textures,
+                                                &mut self.texture_lru,
+                                                &mut self.last_frame_textures,
+                                                "call_local_video",
+                                            );
+                                        }
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::SetCallMediaState {
                                                 is_on_mic: !call.mic_muted,
