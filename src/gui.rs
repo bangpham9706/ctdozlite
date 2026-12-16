@@ -4967,6 +4967,12 @@ impl ZaloGuiApp {
     /// Activate the application lock screen and close transient modals, popovers, and viewers.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
         self.app_locked = true;
+        // A banner queued before this transition still holds clear text; tell
+        // the notifier to mask it before anything is sent.
+        crate::os_notify::set_app_lock_state(
+            true,
+            self.app_lock_config.hide_notifications_when_locked,
+        );
         self.incoming_popup = None;
         self.toast_notice = None;
         self.toast_reveal_path = None;
@@ -9240,6 +9246,9 @@ impl eframe::App for ZaloGuiApp {
         #[cfg(target_os = "linux")]
         crate::window_activate::clear_wayland_handles();
         crate::os_theme::shutdown();
+        // Stop the notifier too: it owns a D-Bus connection and a thread, and the
+        // GUI exit is its owner's termination point.
+        crate::os_notify::shutdown();
         self.reset_backup_ui();
         if !self.allow_quit {
             use std::io::Write;
@@ -9270,6 +9279,12 @@ impl eframe::App for ZaloGuiApp {
 
 impl ZaloGuiApp {
     fn update_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Keep the notifier's queued-banner masking in step with the lock state
+        // and the hide-content setting (unlock, settings toggle, startup lock).
+        crate::os_notify::set_app_lock_state(
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+        );
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {

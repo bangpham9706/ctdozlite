@@ -59,7 +59,7 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                        updater::notify_os_new_update(
+                        updater::notify_os_new_update_detached(
                             &info.latest_version,
                             &info.current_version,
                             &info.release_title,
