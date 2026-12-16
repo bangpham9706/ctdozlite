@@ -276,6 +276,13 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         });
         return;
     }
+    if let WorkerCmd::CopyImageToClipboard { request_id, .. } = cmd {
+        let _ = gui_tx.send(GuiEvent::ImageCopiedToClipboard {
+            request_id: *request_id,
+            result: Err(super::CopyImageError::Unavailable),
+        });
+        return;
+    }
     let force_loud =
         connected_unmapped && matches!(cmd, WorkerCmd::LoadThreadMediaPage { .. });
     if force_loud || !is_silent(cmd) {

@@ -3,7 +3,7 @@
 //! The wire protocol lives in [`crate::ipc`]; the types it converts to and from
 //! are GUI types, so the mapping lives here in the GUI layer.
 
-use super::{DownloadOutcome, GuiEvent, WorkerCmd};
+use super::{CopyImageError, DownloadOutcome, GuiEvent, WorkerCmd};
 use crate::ipc::{
     RedactedProxyUrl, SnapshotKind, WireCmd, WireDownloadOutcome, WireEvent,
     color_image_raw_rgba, raw_rgba_color_image,
@@ -378,6 +378,15 @@ impl WireEvent {
                 width: *width,
                 height: *height,
             },
+            GuiEvent::ImageCopiedToClipboard { request_id, result } => {
+                WireEvent::ImageCopiedToClipboard {
+                    request_id: *request_id,
+                    error: match result {
+                        Ok(()) => None,
+                        Err(error) => Some(error.wire_code().to_string()),
+                    },
+                }
+            }
             GuiEvent::UploadProgress { progress } => WireEvent::UploadProgress {
                 progress: progress.clone(),
             },
@@ -957,6 +966,15 @@ impl WireEvent {
                 width,
                 height,
             },
+            WireEvent::ImageCopiedToClipboard { request_id, error } => {
+                GuiEvent::ImageCopiedToClipboard {
+                    request_id,
+                    result: match error {
+                        None => Ok(()),
+                        Some(code) => Err(CopyImageError::from_wire_code(&code)),
+                    },
+                }
+            }
             WireEvent::UploadProgress { progress } => GuiEvent::UploadProgress { progress },
             WireEvent::ForwardFinished {
                 target_name,
@@ -1170,6 +1188,10 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             file_name: file_name.clone(),
         },
         WorkerCmd::ReadClipboardImage => WireCmd::ReadClipboardImage,
+        WorkerCmd::CopyImageToClipboard { request_id, url } => WireCmd::CopyImageToClipboard {
+            request_id: *request_id,
+            url: url.clone(),
+        },
         WorkerCmd::SetProxy { proxy_url } => WireCmd::SetProxy {
             proxy_url: proxy_url.clone(),
         },
@@ -1410,6 +1432,9 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             file_name,
         },
         WireCmd::ReadClipboardImage => WorkerCmd::ReadClipboardImage,
+        WireCmd::CopyImageToClipboard { request_id, url } => {
+            WorkerCmd::CopyImageToClipboard { request_id, url }
+        }
         WireCmd::SetProxy { proxy_url } => WorkerCmd::SetProxy { proxy_url },
         WireCmd::SyncDaemonPrefs { .. } => return None,
     })

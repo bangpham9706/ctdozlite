@@ -455,6 +455,11 @@ pub enum WireCmd {
         file_name: String,
     },
     ReadClipboardImage,
+    /// Copy a photo itself to the daemon-side OS clipboard; answered by [`WireEvent::ImageCopiedToClipboard`].
+    CopyImageToClipboard {
+        request_id: u64,
+        url: String,
+    },
     /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
     CancelUploads,
     /// Replace the daemon-owner preferences wholesale (notifications, mutes,
@@ -754,6 +759,11 @@ impl std::fmt::Debug for WireCmd {
                 .field("file_name", file_name)
                 .finish(),
             WireCmd::ReadClipboardImage => write!(f, "ReadClipboardImage"),
+            WireCmd::CopyImageToClipboard { request_id, .. } => f
+                .debug_struct("CopyImageToClipboard")
+                .field("request_id", request_id)
+                .field("url", &"..")
+                .finish(),
             WireCmd::CancelUploads => write!(f, "CancelUploads"),
             WireCmd::SyncDaemonPrefs {
                 epoch,
@@ -1031,6 +1041,11 @@ pub enum WireEvent {
         width: u32,
         height: u32,
     },
+    /// Terminal result of one [`WireCmd::CopyImageToClipboard`]; `error` is `None` on success, else a stable code (`too_large` / `unavailable`).
+    ImageCopiedToClipboard {
+        request_id: u64,
+        error: Option<String>,
+    },
     /// Per-file attachment upload progress pushed by the daemon-side uploader.
     UploadProgress {
         progress: crate::media::UploadBatchProgress,
@@ -1187,6 +1202,7 @@ impl WireEvent {
             | WireEvent::DocPreviewReady { .. }
             | WireEvent::DocPreviewFailed { .. }
             | WireEvent::ClipboardImageReady { .. }
+            | WireEvent::ImageCopiedToClipboard { .. }
             | WireEvent::UploadProgress { .. }
             | WireEvent::ForwardFinished { .. }
             | WireEvent::DraftRestored { .. }
@@ -1707,7 +1723,7 @@ pub fn probe_daemon(timeout: Duration, open_thread: Option<String>, want_show: b
 mod tests {
     use super::*;
     use crate::gui::ipc_convert::{wire_cmd_to_worker, worker_cmd_to_wire};
-    use crate::gui::{GuiEvent, WorkerCmd};
+    use crate::gui::{CopyImageError, GuiEvent, WorkerCmd};
     use std::os::unix::net::UnixStream;
 
     fn pong_envelope(seq: u64, nonce: u64) -> Envelope<ServerMsg> {
@@ -2684,6 +2700,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn copy_image_wire_conversions_preserve_every_field() {
+        let worker = WorkerCmd::CopyImageToClipboard {
+            request_id: 9,
+            url: "https://example.invalid/photo.jpg".to_string(),
+        };
+        let wire_cmd = worker_cmd_to_wire(&worker).expect("CopyImageToClipboard maps to wire");
+        match &wire_cmd {
+            WireCmd::CopyImageToClipboard { request_id, url } => {
+                assert_eq!(*request_id, 9);
+                assert_eq!(url, "https://example.invalid/photo.jpg");
+            }
+            other => panic!("expected CopyImageToClipboard wire, got {other:?}"),
+        }
+        match wire_cmd_to_worker(wire_cmd) {
+            Some(WorkerCmd::CopyImageToClipboard { request_id, url }) => {
+                assert_eq!(request_id, 9);
+                assert_eq!(url, "https://example.invalid/photo.jpg");
+            }
+            _ => panic!("expected CopyImageToClipboard worker"),
+        }
+
+        for (result, code) in [
+            (Ok(()), None),
+            (Err(CopyImageError::TooLarge), Some("too_large")),
+            (Err(CopyImageError::Unavailable), Some("unavailable")),
+        ] {
+            let gui = GuiEvent::ImageCopiedToClipboard { request_id: 9, result };
+            let wire = WireEvent::from_gui_event(&gui).expect("ImageCopiedToClipboard maps to wire");
+            assert_eq!(wire.account_epoch(), None);
+            match &wire {
+                WireEvent::ImageCopiedToClipboard { request_id, error } => {
+                    assert_eq!(*request_id, 9);
+                    assert_eq!(error.as_deref(), code);
+                }
+                other => panic!("expected ImageCopiedToClipboard wire, got {other:?}"),
+            }
+            match wire.into_gui_event() {
+                GuiEvent::ImageCopiedToClipboard { request_id, result: back } => {
+                    assert_eq!(request_id, 9);
+                    assert_eq!(back, result);
+                }
+                _ => panic!("expected ImageCopiedToClipboard gui"),
+            }
+        }
+
+        let wire = WireEvent::ImageCopiedToClipboard {
+            request_id: 9,
+            error: Some("future_code".to_string()),
+        };
+        match wire.into_gui_event() {
+            GuiEvent::ImageCopiedToClipboard {
+                request_id: 9,
+                result: Err(CopyImageError::Unavailable),
+            } => {}
+            _ => panic!("expected unknown code to degrade to Unavailable"),
+        }
+    }
+
     fn sample_thread(id: &str) -> Thread {
         Thread {
             id: id.to_string(),
@@ -2914,6 +2989,10 @@ mod tests {
                 width: 640,
                 height: 480,
             },
+            WireEvent::ImageCopiedToClipboard {
+                request_id: 9,
+                error: Some("too_large".to_string()),
+            },
             WireEvent::UploadProgress {
                 progress: crate::media::UploadBatchProgress {
                     files: vec![crate::media::UploadFileProgress {
@@ -3053,6 +3132,10 @@ mod tests {
                 file_name: "doc.pdf".to_string(),
             },
             WireCmd::ReadClipboardImage,
+            WireCmd::CopyImageToClipboard {
+                request_id: 9,
+                url: "https://example.invalid/photo.jpg".to_string(),
+            },
             WireCmd::CancelUploads,
             sample_prefs().to_wire_cmd(7),
             WireCmd::SetProxy {
@@ -3098,7 +3181,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 44, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 45, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -3107,7 +3190,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 24, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 25, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
