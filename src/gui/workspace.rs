@@ -9867,6 +9867,7 @@ impl ZaloGuiApp {
                                                 || self.feed_modal_open
                                                 || self.schedule_modal_open
                                                 || self.saved_modal_open
+                                                || self.poll_create_draft.is_some()
                                                 || self.reminder_modal_open
                                                 || self.folder_modal_open
                                                 || self.forward_msg.is_some()
@@ -11933,6 +11934,12 @@ impl ZaloGuiApp {
                                     ui.memory_mut(|m| m.toggle_popup(attach_menu_id));
                                 }
                                 let mut pick_mode: Option<super::attachments::PickMode> = None;
+                                let poll_create_thread_id = self
+                                    .threads
+                                    .get(self.selected_thread_index)
+                                    .filter(|t| t.is_group)
+                                    .map(|t| t.id.clone());
+                                let mut open_poll_create = false;
                                 egui::popup::popup_above_or_below_widget(
                                     ui,
                                     attach_menu_id,
@@ -11953,11 +11960,22 @@ impl ZaloGuiApp {
                                         {
                                             pick_mode = Some(super::attachments::PickMode::Folder);
                                         }
+                                        if poll_create_thread_id.is_some()
+                                            && ui.button("Tạo bình chọn").clicked()
+                                        {
+                                            open_poll_create = true;
+                                        }
                                     },
                                 );
                                 if let Some(mode) = pick_mode {
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::PickAttachments { mode });
+                                    }
+                                }
+                                if open_poll_create {
+                                    if let Some(thread_id) = poll_create_thread_id {
+                                        self.poll_create_draft =
+                                            Some(PollCreateDraftState::new(thread_id));
                                     }
                                 }
 
@@ -12820,6 +12838,7 @@ impl ZaloGuiApp {
         self.render_doc_viewer_modal(ctx, pal);
         self.render_phone_lookup_modal(ctx, pal);
         self.render_schedule_modal(ctx, pal);
+        self.render_poll_create_modal(ctx, pal);
         self.render_saved_modal(ctx, pal);
         self.render_reminder_ui(ctx, pal);
         self.render_edit_history_modal(ctx, pal);

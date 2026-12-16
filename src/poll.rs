@@ -9,6 +9,9 @@ use crate::chat::ChatMessage;
 /// Server error for a vote on a closed or locked poll (`STR_BLOCKED_POLL` in Zalo Web).
 pub const ERR_POLL_BLOCKED: i64 = 166;
 
+/// Server error for a create against a group the server rejects.
+pub const ERR_POLL_INVALID_GROUP: i64 = 161;
+
 /// The poll a `group.poll` message refers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollRef {
@@ -92,8 +95,14 @@ pub struct PollDetail {
     pub joined: bool,
     pub closed: bool,
     pub allow_multi_choices: bool,
+    /// Whether voters may add their own option to this poll.
+    pub allow_add_new_option: bool,
     pub is_anonymous: bool,
     pub is_hide_vote_preview: bool,
+    /// Group the poll belongs to, when the server sends it.
+    pub group_id: String,
+    /// `poll_type` from the server (`0` for a plain poll).
+    pub poll_type: i64,
     /// Deadline in ms since the epoch; `0` means none.
     pub expired_time: i64,
     /// Distinct voters, when the server sends it.
@@ -146,6 +155,9 @@ pub fn poll_response_data(resp: &Value) -> anyhow::Result<Value> {
     if code == ERR_POLL_BLOCKED {
         anyhow::bail!("Bình chọn đã bị khóa");
     }
+    if code == ERR_POLL_INVALID_GROUP {
+        anyhow::bail!("Nhóm không hợp lệ (mã lỗi 161)");
+    }
     if code != 0 {
         let msg = resp
             .get("error_message")
@@ -179,8 +191,11 @@ pub fn parse_poll_detail(resp: &Value) -> anyhow::Result<PollDetail> {
         joined: as_bool(data.get("joined")),
         closed: as_bool(data.get("closed")),
         allow_multi_choices: as_bool(data.get("allow_multi_choices")),
+        allow_add_new_option: as_bool(data.get("allow_add_new_option")),
         is_anonymous: as_bool(data.get("is_anonymous")),
         is_hide_vote_preview: as_bool(data.get("is_hide_vote_preview")),
+        group_id: data.get("group_id").and_then(id_string).unwrap_or_default(),
+        poll_type: as_i64(data.get("poll_type")).unwrap_or(0),
         expired_time: as_i64(data.get("expired_time")).unwrap_or(0),
         num_vote: as_i64(data.get("num_vote")),
     })
@@ -200,6 +215,104 @@ pub fn detail_params(poll_id: &str, imei: &str) -> Value {
 /// `vote` params: `{poll_id, option_ids, imei}`; `option_ids` is a plain array.
 pub fn vote_params(poll_id: &str, option_ids: &[i64], imei: &str) -> Value {
     json!({ "poll_id": poll_id_value(poll_id), "option_ids": option_ids, "imei": imei })
+}
+
+/// Draft of a new poll, before params are built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollCreateDraft {
+    pub question: String,
+    pub options: Vec<String>,
+    pub allow_multi_choices: bool,
+    pub allow_add_new_option: bool,
+    pub is_anonymous: bool,
+    pub is_hide_vote_preview: bool,
+    /// Deadline in ms since the epoch; `0` means none.
+    pub expired_time: i64,
+}
+
+/// Normalise a create draft, or explain in Vietnamese why it cannot be sent.
+///
+/// Trims the question and options, drops empty and duplicate options, forces
+/// `allow_add_new_option` off for hide-preview polls, and requires a deadline of
+/// `0` (none) or a time after `now_ms`.
+///
+/// # Errors
+/// Returns a user-facing Vietnamese message: empty or overlong question, fewer than
+/// two or more than thirty options, or a deadline that is not in the future.
+pub fn validate_poll_create(
+    draft: &PollCreateDraft,
+    now_ms: i64,
+) -> Result<PollCreateDraft, String> {
+    let question = draft.question.trim().to_string();
+    if question.is_empty() {
+        return Err("Câu hỏi bình chọn không được để trống".into());
+    }
+    if question.chars().count() > 200 {
+        return Err("Câu hỏi bình chọn tối đa 200 ký tự".into());
+    }
+    let mut options: Vec<String> = Vec::new();
+    for raw in &draft.options {
+        let opt = raw.trim().to_string();
+        if !opt.is_empty() && !options.contains(&opt) {
+            options.push(opt);
+        }
+    }
+    if options.len() < 2 {
+        return Err("Bình chọn cần ít nhất 2 phương án".into());
+    }
+    if options.len() > 30 {
+        return Err("Bình chọn tối đa 30 phương án".into());
+    }
+    if draft.expired_time != 0 && draft.expired_time <= now_ms {
+        return Err("Hạn kết thúc phải ở thời điểm trong tương lai".into());
+    }
+    Ok(PollCreateDraft {
+        question,
+        options,
+        allow_multi_choices: draft.allow_multi_choices,
+        allow_add_new_option: draft.allow_add_new_option && !draft.is_hide_vote_preview,
+        is_anonymous: draft.is_anonymous,
+        is_hide_vote_preview: draft.is_hide_vote_preview,
+        expired_time: draft.expired_time,
+    })
+}
+
+/// `createPoll` params (cmd `12080`); `group_id` is the cleaned grid and `src` is `CHAT_BAR`.
+pub fn create_params(group_id: &str, draft: &PollCreateDraft, imei: &str) -> Value {
+    json!({
+        "group_id": group_id,
+        "question": draft.question,
+        "options": draft.options,
+        "allow_multi_choices": draft.allow_multi_choices,
+        "allow_add_new_option": draft.allow_add_new_option,
+        "is_anonymous": draft.is_anonymous,
+        "is_hide_vote_preview": draft.is_hide_vote_preview,
+        "poll_type": 0,
+        "expired_time": draft.expired_time,
+        "pinAct": 0,
+        "src": 1,
+        "imei": imei,
+    })
+}
+
+/// `addOption` params (cmd `12083`): `new_options` is a JSON string and no `imei` is sent.
+pub fn add_option_params(poll_id: &str, content: &str, voted_option_ids: &[i64]) -> Value {
+    let new_options = json!([{ "content": content, "voted": false }]).to_string();
+    json!({
+        "poll_id": poll_id_value(poll_id),
+        "new_options": new_options,
+        "voted_option_ids": voted_option_ids,
+    })
+}
+
+/// `sharePoll` params (cmd `12085`): `{poll_id, imei}`.
+pub fn share_params(poll_id: &str, imei: &str) -> Value {
+    json!({ "poll_id": poll_id_value(poll_id), "imei": imei })
+}
+
+/// `lockPoll` params (cmd `12089`): `{poll_id, imei}`.
+pub fn end_params(poll_id: &str, imei: &str) -> Value {
+    json!({ "poll_id": poll_id_value(poll_id), "imei": imei })
 }
 
 /// The web client sends the numeric `pollId` from the event unchanged.
@@ -314,4 +427,171 @@ pub fn selection_changed(selection: &[i64], current: &[i64]) -> bool {
     b.sort_unstable();
     b.dedup();
     a != b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(question: &str, options: &[&str]) -> PollCreateDraft {
+        PollCreateDraft {
+            question: question.to_string(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            allow_multi_choices: true,
+            allow_add_new_option: true,
+            is_anonymous: false,
+            is_hide_vote_preview: false,
+            expired_time: 0,
+        }
+    }
+
+    #[test]
+    fn create_params_exact_shape() {
+        let mut d = draft(" Hỏi gì? ", &["Có", "Không"]);
+        d.expired_time = 1_700_000_000_000;
+        let v = create_params("12345", &d, "imei-xyz");
+        let obj = v.as_object().expect("params object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "allow_add_new_option",
+                "allow_multi_choices",
+                "expired_time",
+                "group_id",
+                "imei",
+                "is_anonymous",
+                "is_hide_vote_preview",
+                "options",
+                "pinAct",
+                "poll_type",
+                "question",
+                "src",
+            ]
+        );
+        assert_eq!(v["group_id"], json!("12345"));
+        assert_eq!(v["imei"], json!("imei-xyz"));
+        assert_eq!(v["poll_type"], json!(0));
+        assert_eq!(v["src"], json!(1));
+        assert_eq!(v["pinAct"], json!(0));
+        assert!(v["pinAct"].is_number());
+        assert_eq!(v["expired_time"], json!(1_700_000_000_000_i64));
+        assert_eq!(v["options"], json!(["Có", "Không"]));
+        assert_eq!(v["allow_multi_choices"], json!(true));
+    }
+
+    #[test]
+    fn add_option_params_has_string_new_options_and_no_imei() {
+        let v = add_option_params("987", "Phương án mới", &[3, 5]);
+        let obj = v.as_object().expect("params object");
+        assert_eq!(obj.len(), 3);
+        assert!(!obj.contains_key("imei"));
+        assert!(!obj.contains_key("group_id"));
+        assert_eq!(v["poll_id"], json!(987));
+        assert_eq!(v["voted_option_ids"], json!([3, 5]));
+        let raw = v["new_options"].as_str().expect("new_options is a string");
+        let parsed: Value = serde_json::from_str(raw).expect("new_options parses");
+        assert_eq!(
+            parsed,
+            json!([{ "content": "Phương án mới", "voted": false }])
+        );
+    }
+
+    #[test]
+    fn share_and_end_params_are_poll_id_and_imei_only() {
+        for v in [share_params("42", "imei-1"), end_params("42", "imei-1")] {
+            let obj = v.as_object().expect("params object");
+            assert_eq!(obj.len(), 2);
+            assert_eq!(v["poll_id"], json!(42));
+            assert_eq!(v["imei"], json!("imei-1"));
+        }
+    }
+
+    #[test]
+    fn parse_poll_detail_create_response_shape() {
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "poll_id": 1001,
+                "creator": "user-1",
+                "question": "Đi đâu?",
+                "group_id": "555",
+                "options": [
+                    { "option_id": 1, "content": "Đà Lạt", "votes": 0, "voted": false, "voters": [] },
+                    { "option_id": 2, "content": "Huế", "votes": 0, "voted": false, "voters": [] }
+                ],
+                "joined": true,
+                "closed": false,
+                "allow_multi_choices": true,
+                "allow_add_new_option": true,
+                "is_anonymous": false,
+                "is_hide_vote_preview": false,
+                "poll_type": 0,
+                "expired_time": 0,
+                "num_vote": 0
+            }
+        });
+        let d = parse_poll_detail(&resp).expect("detail parses");
+        assert_eq!(d.poll_id, "1001");
+        assert_eq!(d.creator, "user-1");
+        assert_eq!(d.question, "Đi đâu?");
+        assert_eq!(d.group_id, "555");
+        assert_eq!(d.poll_type, 0);
+        assert!(d.allow_add_new_option);
+        assert!(d.allow_multi_choices);
+        assert_eq!(d.options.len(), 2);
+        assert_eq!(d.options[0].content, "Đà Lạt");
+    }
+
+    #[test]
+    fn validate_poll_create_trims_and_dedupes() {
+        let now = 1_700_000_000_000_i64;
+        let d = draft("  Hỏi?  ", &["  Có ", "Không", "Có", "", "  "]);
+        let ok = validate_poll_create(&d, now).expect("valid draft");
+        assert_eq!(ok.question, "Hỏi?");
+        assert_eq!(ok.options, ["Có", "Không"]);
+        assert!(ok.allow_add_new_option);
+    }
+
+    #[test]
+    fn validate_poll_create_rejects_bad_drafts() {
+        let now = 1_700_000_000_000_i64;
+        assert!(validate_poll_create(&draft("   ", &["A", "B"]), now).is_err());
+        let long_q = "x".repeat(201);
+        assert!(validate_poll_create(&draft(&long_q, &["A", "B"]), now).is_err());
+        assert!(validate_poll_create(&draft("H?", &["A"]), now).is_err());
+        assert!(validate_poll_create(&draft("H?", &["A", "A"]), now).is_err());
+        let many: Vec<String> = (0..31).map(|i| format!("opt{i}")).collect();
+        let many_refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(validate_poll_create(&draft("H?", &many_refs), now).is_err());
+        let thirty_refs: Vec<&str> = many_refs[..30].to_vec();
+        assert!(validate_poll_create(&draft("H?", &thirty_refs), now).is_ok());
+        let mut past = draft("H?", &["A", "B"]);
+        past.expired_time = now - 1;
+        assert!(validate_poll_create(&past, now).is_err());
+        let mut future = draft("H?", &["A", "B"]);
+        future.expired_time = now + 60_000;
+        assert!(validate_poll_create(&future, now).is_ok());
+        let mut at_now = draft("H?", &["A", "B"]);
+        at_now.expired_time = now;
+        assert!(validate_poll_create(&at_now, now).is_err());
+    }
+
+    #[test]
+    fn validate_poll_create_hide_preview_forces_add_off() {
+        let now = 1_700_000_000_000_i64;
+        let mut d = draft("H?", &["A", "B"]);
+        d.is_hide_vote_preview = true;
+        let ok = validate_poll_create(&d, now).expect("valid draft");
+        assert!(ok.is_hide_vote_preview);
+        assert!(!ok.allow_add_new_option);
+    }
+
+    #[test]
+    fn poll_response_data_invalid_group_code() {
+        let resp = json!({ "error_code": 161, "error_message": "bad group" });
+        let err = poll_response_data(&resp).expect_err("161 rejected");
+        assert!(err.to_string().contains("161"), "{err}");
+    }
 }

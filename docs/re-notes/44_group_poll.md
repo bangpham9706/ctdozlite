@@ -1,4 +1,4 @@
-# Group polls: detail and vote
+# Group polls: detail, vote, create and lifecycle
 
 ## Goal
 
@@ -20,7 +20,7 @@ Zalo Web lazy chunk, downloaded 2026-11-20 from `zalo-chat-static.zadn.vn/v1/laz
 | same | 13661565 | `getGroupPollDomain(){return this.getDomainByType(o.GROUP_POLL)}` |
 | same | 11658837 | `static getPollDetail(e,t)` |
 | same | 11659340 | `static vote(e,t,n)` |
-| same | 11659823 | `static lockPoll(e)` (`/api/poll/end`, not used here) |
+| same | 11659823 | `static lockPoll(e)` (`/api/poll/end`) |
 | same | 11284318 | `_preParsePollData`: response handling |
 | same | 2431580 | vote modal: `u.default.vote(t,n,e)`, then `Object.assign(data,{options:e.options})` |
 | same | 2431730 | vote error `166` → `STR_BLOCKED_POLL` |
@@ -46,7 +46,7 @@ static vote(e,t,n){let a={poll_id:t,option_ids:n,imei:…getZaloClientID()},
 - `option_ids` is an array of option ids (`getCheckedIdsList()`), not a JSON string. The group
   id argument `e` is not sent.
 - Adding a new option goes through `/api/poll/option/add` (`new_options` as a JSON string,
-  `voted_option_ids`); not implemented here.
+  `voted_option_ids`); see the lifecycle section below.
 
 ## Response
 
@@ -97,100 +97,45 @@ has no such entry, the request falls back to the `group` host.
   both calls. The run did not record whether that was the service-map entry or the
   `group` fallback.
 
-## Capture plan: poll creation (NOT YET CAPTURED)
+## Poll creation and lifecycle (renderer evidence)
 
-The sections above document detail and vote from the Zalo Web bundle. The command table
-also lists creation as `12080 /api/poll/create`, but no create request, response or
-`group.poll` create event has been recorded yet. This section is the plan for that
-capture. **Nothing below is verified**: every `<...>` is filled from the capture, and no
-param name, endpoint or command id is asserted beyond the web-bundle table entry already
-quoted above.
+The create/share/add-option/close flows below come from the same official renderer chunk
+as detail and vote (reverse-engineered; the JS command numbers are internal to that
+client and are not sent by this app):
 
-### Preconditions
+| Evidence | What |
+| :--- | --- |
+| E1 command table, `1.c72c0957b455ab70b73c.js` @ 2521356 | `12080 /api/poll/create`, `12083 /api/poll/option/add`, `12085 /api/poll/share`, `12089 /api/poll/end` |
+| E2 statics near `getPollDetail` @ 11658837 | `createPoll` (POST form), `addOption` (GET), `sharePoll` (POST), `lockPoll` (POST); all params via `encodeAES(JSON)` on the `group_poll` domain |
+| E4 manager mapping @ 13661565 | `getGroupPollDomain()` resolves the `group_poll` service key, as for detail/vote |
+| E6/E7 defaults/config | `allow_multi_choices` and `allow_add_new_option` default on, `is_anonymous`/`is_hide_vote_preview` default off |
 
-- Zalo PC build `<record exactly>` (an earlier note targeted 26.10.11; do not assume the
-  same build), plus the clone account from `capture.md`.
-- The account is a member of a test group with at least three members, and the phone is
-  logged into the same account to cross-check what the server renders.
-- HTTPS capture tooling per `capture.md` (mitmproxy recommended, Fiddler Classic as the
-  GUI alternative), one flow file per action, named e.g. `poll-create-baseline.flow`.
-- Redaction: this note keeps key names and value types only. Replace real uids, group
-  ids and poll ids with `<uid>`, `<gid>`, `<poll-id>`. Never paste `zpw_sek`, `zpw_enk`,
-  `signkey`, cookies or full headers, and never commit a flow file.
+Requests (common query `zpw_ver`/`zpw_type`, `params=<encodeAES(JSON)>`):
 
-### Flow (one action per capture)
+- Create, `POST /api/poll/create`: `{group_id, question, options, allow_multi_choices,
+  allow_add_new_option, is_anonymous, is_hide_vote_preview, poll_type: 0, expired_time,
+  pinAct, src: 1, imei}`. `group_id` is the cleaned grid (no `g`/`group_` prefix);
+  `options` is a trimmed, deduped string array of 2..30 entries; `question` is at most
+  200 chars; `expired_time` is ms epoch with `0` = none and future-only otherwise;
+  `allow_add_new_option` is forced off when `is_hide_vote_preview` is set; `src: 1` is
+  `CHAT_BAR`. This client always sends `pinAct: 0` (no pin checkbox yet), so no board
+  pin happens at create time.
+- Add option, `GET /api/poll/option/add`: `{poll_id, new_options, voted_option_ids}`.
+  `new_options` is a JSON *string* (`[{content, voted}]`), `poll_id` is numeric, and
+  deliberately neither `imei` nor `group_id` is sent. We write new options with
+  `voted: false`.
+- Share, `POST /api/poll/share`: `{poll_id, imei}`; any viewer may share to the board.
+- Close, `POST /api/poll/end`: `{poll_id, imei}`; the server allows the creator only,
+  and the client gates the button the same way (`detail.creator` == current user).
 
-1. Open Zalo PC, sign in with the clone account, open the test group.
-2. Click the `+` (attach) button at the left of the message box and choose the entry
-   that opens the poll form. Record the exact menu label you see; Vietnamese builds may
-   label it differently from English ones, so do not trust this plan for the wording.
-3. Fill the form with sentinels: question `CAPTURE-POLL-Q-<n>`, options
-   `CAPTURE-POLL-OPT-A-<n>`, `CAPTURE-POLL-OPT-B-<n>`, `...-C-<n>`.
-4. Leave every other control at its default for the baseline capture, then click the
-   create/submit button.
-5. Wait until the poll card appears in the thread and on the phone, then stop the
-   capture.
-6. Repeat per variant with a fresh `<n>`.
+Responses: create answers with the detail shape, so it goes through the same
+`_preParsePollData` handling (`parse_poll_detail`, including `allow_add_new_option`,
+`group_id` and `poll_type`). Add-option and close are followed by a detail re-read.
+Errors: `161` invalid group, `166` poll closed or locked.
 
-If the PC build has no poll entry, capture the same flow from Zalo Web
-(`chat.zalo.me`) with the same account and group, and name the client in the note.
+Not implemented:
 
-### Variants (differential captures)
-
-Do one capture per row, changing only that row's control, and record the exact label of
-the control you changed.
-
-| # | Variant | Purpose |
-| :-- | :--- | :--- |
-| 1 | 2 options, all defaults | baseline request/response shape |
-| 2 | 3 options | option array shape and any count field |
-| 3 | multi-choice control on | flag name and value type |
-| 4 | anonymous-voters control on | flag name and value type |
-| 5 | deadline/expiry set, only if the form offers one | deadline key name, unit and zero value when unset |
-| 6 | option image, only if the form offers one | whether an upload precedes the create call |
-| 7 | submit with an empty question or option | server error code and message |
-
-### What to record (names of things, never guessed values)
-
-Every request fired between the submit click and the card appearing, in order:
-
-- HTTP method; host verbatim; path verbatim; query parameter names in order.
-- The numeric command id, if the URL or body carries one.
-- The decrypted `params` JSON: every key, its value type
-  (string/number/bool/array/object), and which sentinel value it carries. Keep the names
-  exactly as captured.
-- Common params present (`zpw_ver`, `zpw_type`, ...): names and values (not secret; they
-  are version evidence).
-- `signkey`: presence only, and which request fields it appears to cover as far as the
-  request shape shows - never its value.
-- Cookie names present (`zpw_sek`, `zpw_enk`, ...) - never their values.
-- Response: HTTP status; envelope keys; `error_code`; `error_message`; inner `data` keys
-  and value types; the key holding the new poll id (write `<poll-id>`).
-- Follow-up requests (detail fetch, upload), with the same checklist.
-- The `group.poll` create event pushed to the thread: `msgType`, `content.action`,
-  `content.params` keys and the option element keys. Compare with the detail shape above.
-- What the phone shows (question, options, counts) to confirm the poll is server-side.
-
-### Parser skeleton
-
-```text
-# DO-NOT-WIRE / SKELETON ONLY - NOT VERIFIED
-# Fill every <...> from the capture; delete what the capture does not contain.
-parse_create_poll_response(envelope):
-  if envelope.error_code != 0: return server_error(envelope)
-  data = decrypt(envelope.data)              # record whether it matches detail's path
-  return {
-    poll_id:    data.<recorded poll id key>,
-    question:   data.<recorded question key>,
-    options:    data.<recorded options key>.[ { option_id: <...>, content: <...> } ],
-    created_time: data.<...>,                # record the unit
-    expired_time: data.<...>,                # record the unit; record what "none" is
-  }
-```
-
-### DO NOT WIRE
-
-- No Rust change, endpoint, param constant or command id until the create flow is
-  captured and the placeholders above are filled from it.
-- Do not copy detail/vote field names into a create request by assumption: the create
-  request may name things differently from the response.
+- `extendPoll`: no evidence for an extend request exists anywhere in the renderer;
+  it stays blocked and must not be invented.
+- Pin-after-create (`pinAct` board pin) and the admin `lockCreatePoll` creation gate:
+  deferred; the pin field is sent as `0` and server rejections surface as toasts.

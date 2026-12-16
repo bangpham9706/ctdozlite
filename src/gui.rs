@@ -1339,6 +1339,26 @@ pub enum GuiEvent {
         poll_id: String,
         result: Result<Vec<crate::poll::PollOption>, String>,
     },
+    /// Outcome of `WorkerCmd::CreatePoll`: the created poll's detail, or the error.
+    PollCreated {
+        thread_id: String,
+        result: Result<crate::poll::PollDetail, String>,
+    },
+    /// Outcome of `WorkerCmd::SharePoll`.
+    PollShared {
+        poll_id: String,
+        result: Result<(), String>,
+    },
+    /// Outcome of `WorkerCmd::LockPoll`, before the detail re-read.
+    PollLocked {
+        poll_id: String,
+        result: Result<(), String>,
+    },
+    /// Outcome of `WorkerCmd::AddPollOption`, before the detail re-read.
+    PollOptionAdded {
+        poll_id: String,
+        result: Result<(), String>,
+    },
     /// Server-side pinned board items for one conversation.
     BoardPinsUpdated {
         thread_id: String,
@@ -4314,6 +4334,8 @@ pub struct ZaloGuiApp {
     pub(crate) pending_leave_group: Option<(usize, String, String)>,
     /// Group poll cards (session-only), keyed by poll id.
     polls: HashMap<String, PollCardState>,
+    /// Poll creation draft while its modal is open.
+    poll_create_draft: Option<PollCreateDraftState>,
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
     doc_previews: crate::mem_compact::CompressedTextCache,
     memory_compact_ticks: u32,
@@ -5016,6 +5038,7 @@ impl ZaloGuiApp {
             pending_delete_thread: None,
             pending_leave_group: None,
             polls: HashMap::new(),
+            poll_create_draft: None,
             doc_previews: crate::mem_compact::CompressedTextCache::new(32, 1024 * 1024),
             memory_compact_ticks: 0,
             doc_preview_blobs: crate::mem_compact::BoundedCache::new(2, 32 * 1024 * 1024),
@@ -11566,6 +11589,62 @@ impl ZaloGuiApp {
                             "Đã lưu bình chọn".to_string()
                         }
                         Err(e) => format!("Có lỗi xảy ra trong quá trình bình chọn: {e}"),
+                    };
+                    self.show_toast(toast);
+                }
+                GuiEvent::PollCreated { thread_id: _, result } => {
+                    match result {
+                        Ok(detail) => {
+                            let poll_id = detail.poll_id.clone();
+                            let st = self.polls.entry(poll_id).or_default();
+                            st.detail = Some(detail);
+                            st.loading = false;
+                            st.error = None;
+                            self.poll_create_draft = None;
+                            self.show_toast("Đã tạo bình chọn".to_string());
+                        }
+                        Err(e) => {
+                            if let Some(draft) = self.poll_create_draft.as_mut() {
+                                draft.sending = false;
+                                draft.error = Some(e.clone());
+                            }
+                            self.show_toast(format!("Không tạo được bình chọn: {e}"));
+                        }
+                    }
+                }
+                GuiEvent::PollShared { poll_id, result } => {
+                    let st = self.polls.entry(poll_id).or_default();
+                    st.lifecycle_busy = false;
+                    let toast = match result {
+                        Ok(()) => "Đã chia sẻ bình chọn".to_string(),
+                        Err(e) => format!("Có lỗi xảy ra khi chia sẻ bình chọn: {e}"),
+                    };
+                    self.show_toast(toast);
+                }
+                GuiEvent::PollLocked { poll_id, result } => {
+                    let st = self.polls.entry(poll_id).or_default();
+                    st.lifecycle_busy = false;
+                    let toast = match result {
+                        Ok(()) => {
+                            if let Some(d) = st.detail.as_mut() {
+                                d.closed = true;
+                            }
+                            st.loading = true;
+                            "Đã đóng bình chọn".to_string()
+                        }
+                        Err(e) => format!("Có lỗi xảy ra khi đóng bình chọn: {e}"),
+                    };
+                    self.show_toast(toast);
+                }
+                GuiEvent::PollOptionAdded { poll_id, result } => {
+                    let st = self.polls.entry(poll_id).or_default();
+                    st.lifecycle_busy = false;
+                    let toast = match result {
+                        Ok(()) => {
+                            st.loading = true;
+                            "Đã thêm phương án".to_string()
+                        }
+                        Err(e) => format!("Có lỗi xảy ra khi thêm phương án: {e}"),
                     };
                     self.show_toast(toast);
                 }
