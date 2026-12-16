@@ -14334,7 +14334,7 @@ pub async fn reject_friend_request(s: &Session, fid: &str) -> Result<Value> {
     Ok(dec)
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PhoneLookupResult {
     pub user_id: String,
     pub display_name: String,
@@ -14344,6 +14344,22 @@ pub struct PhoneLookupResult {
     pub status: String,
     #[serde(default)]
     pub friendship: FriendshipStatus,
+}
+
+/// The phone number is personal data: `Debug` redacts it (like the wire
+/// proxy URL) so a `{:?}` of a lookup result can never leak it into logs.
+impl std::fmt::Debug for PhoneLookupResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneLookupResult")
+            .field("user_id", &self.user_id)
+            .field("display_name", &self.display_name)
+            .field("zalo_name", &self.zalo_name)
+            .field("phone", &"..")
+            .field("avatar", &self.avatar)
+            .field("status", &self.status)
+            .field("friendship", &self.friendship)
+            .finish()
+    }
 }
 
 /// Normalize a Vietnamese or international phone string for Zalo's `/api/friend/profile/get`.

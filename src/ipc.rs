@@ -734,6 +734,43 @@ pub enum WireCmd {
         #[serde(default)]
         backup_generation: u64,
     },
+    /// Translate one message daemon-side; answered by
+    /// [`WireEvent::MessageTranslated`]. The message text crosses only
+    /// the `0600` daemon socket and must never be logged: the manual
+    /// `Debug` below omits it, like [`WireCmd::SendMessage`].
+    TranslateMessage {
+        thread_id: String,
+        msg_id: String,
+        text: String,
+        target_lang: String,
+        source_lang: String,
+        generation: u64,
+    },
+    /// Look up a Zalo profile by phone number daemon-side; answered by
+    /// [`WireEvent::PhoneLookupSuccess`] or [`WireEvent::PhoneLookupFailed`].
+    ///
+    /// The phone number is personal data: it crosses only the `0600`
+    /// daemon socket and the manual `Debug` below prints no fields.
+    LookupPhone {
+        phone: String,
+    },
+    /// Fetch the sticker store pack list daemon-side; answered by
+    /// [`WireEvent::StickerStoreLoaded`].
+    FetchStickerStore,
+    /// Fetch one sticker pack's items daemon-side; answered by
+    /// [`WireEvent::StickerPackItemsLoaded`].
+    FetchStickerPack {
+        cate_id: u64,
+        name: String,
+    },
+    /// Fetch and parse one ZInstant PC HTML OA card daemon-side block;
+    /// answered by [`WireEvent::ZInstantCardLoaded`] on success or
+    /// [`WireEvent::StickerImageFailed`] with the `zinst_` key on failure.
+    FetchZInstantCard {
+        msg_id: String,
+        url: String,
+        base_card: crate::chat::OaRichCard,
+    },
 }
 
 impl WireCmd {
@@ -1211,6 +1248,29 @@ impl std::fmt::Debug for WireCmd {
                 .field("file_name", file_name)
                 .finish_non_exhaustive(),
             WireCmd::SetCallScreenShare { .. } => write!(f, "SetCallScreenShare{{..}}"),
+            WireCmd::TranslateMessage {
+                thread_id,
+                msg_id,
+                generation,
+                ..
+            } => f
+                .debug_struct("TranslateMessage")
+                .field("thread_id", thread_id)
+                .field("msg_id", msg_id)
+                .field("generation", generation)
+                .finish_non_exhaustive(),
+            WireCmd::LookupPhone { .. } => write!(f, "LookupPhone{{..}}"),
+            WireCmd::FetchStickerStore => write!(f, "FetchStickerStore"),
+            WireCmd::FetchStickerPack { cate_id, name } => f
+                .debug_struct("FetchStickerPack")
+                .field("cate_id", cate_id)
+                .field("name", name)
+                .finish(),
+            WireCmd::FetchZInstantCard { msg_id, .. } => f
+                .debug_struct("FetchZInstantCard")
+                .field("msg_id", msg_id)
+                .field("url", &"..")
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -1681,6 +1741,43 @@ pub enum WireEvent {
     FileDownloaded {
         result: Result<(String, String), String>,
     },
+    /// Terminal result of one [`WireCmd::TranslateMessage`]: the
+    /// translated text, or why translation did not happen. Both arms
+    /// clear the viewer's pending key for the message.
+    MessageTranslated {
+        thread_id: String,
+        msg_id: String,
+        result: Result<String, String>,
+        generation: u64,
+    },
+    /// A phone lookup succeeded daemon-side; answer to
+    /// [`WireCmd::LookupPhone`]. The profile's phone number redacts
+    /// itself in `Debug` (see `PhoneLookupResult`).
+    PhoneLookupSuccess(crate::chat::PhoneLookupResult),
+    /// A phone lookup failed daemon-side; the error text is shown by
+    /// the viewer's phone modal.
+    PhoneLookupFailed(String),
+    /// Sticker store pack list daemon-side; an empty list also answers
+    /// a failed fetch, clearing the viewer's store loading flag. Answer
+    /// to [`WireCmd::FetchStickerStore`].
+    StickerStoreLoaded(Vec<crate::chat::StickerPackInfo>),
+    /// One sticker pack's items daemon-side; an empty `items` also
+    /// answers a failed fetch, which lands the pack in the viewer's
+    /// failed set so its retry button appears. Answer to
+    /// [`WireCmd::FetchStickerPack`].
+    StickerPackItemsLoaded {
+        cate_id: u64,
+        name: String,
+        items: Vec<crate::chat::StickerItem>,
+    },
+    /// One hydrated ZInstant OA card daemon-side; answer to
+    /// [`WireCmd::FetchZInstantCard`]. A failed fetch answers with
+    /// [`WireEvent::StickerImageFailed`] keyed `zinst_<msg_id>` instead,
+    /// mirroring the worker's failure arm.
+    ZInstantCardLoaded {
+        msg_id: String,
+        card: crate::chat::OaRichCard,
+    },
 }
 
 /// Raw RGBA bytes and dimensions of one QR code image on the wire.
@@ -1884,6 +1981,12 @@ impl WireEvent {
             | WireEvent::StickerSearchResults { .. }
             | WireEvent::MessagePinResult { .. }
             | WireEvent::FileDownloaded { .. }
+            | WireEvent::MessageTranslated { .. }
+            | WireEvent::PhoneLookupSuccess(_)
+            | WireEvent::PhoneLookupFailed(_)
+            | WireEvent::StickerStoreLoaded(_)
+            | WireEvent::StickerPackItemsLoaded { .. }
+            | WireEvent::ZInstantCardLoaded { .. }
             | WireEvent::ProxyUpdated { .. } => None,
         }
     }
@@ -4160,6 +4263,211 @@ mod tests {
         }
     }
 
+    /// Translate, phone lookup, sticker store/pack and ZInstant fetches
+    /// survive every conversion direction (HIGH-3): the wire commands map
+    /// worker -> wire -> worker, their terminal events map
+    /// GUI -> wire -> GUI, and the phone/translate payloads stay out of
+    /// `Debug` output.
+    #[test]
+    fn pending_fetch_wire_conversions_preserve_every_field() {
+        let worker_cases = vec![
+            WorkerCmd::TranslateMessage {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                text: "xin chào bí mật".to_string(),
+                target_lang: "en".to_string(),
+                source_lang: "auto".to_string(),
+                generation: 3,
+            },
+            WorkerCmd::LookupPhone {
+                phone: "0912345678".to_string(),
+            },
+            WorkerCmd::FetchStickerStore,
+            WorkerCmd::FetchStickerPack {
+                cate_id: 4,
+                name: "Động vật".to_string(),
+            },
+            WorkerCmd::FetchZInstantCard {
+                msg_id: "m1".to_string(),
+                url: "https://example.invalid/card.html".to_string(),
+                base_card: crate::chat::OaRichCard {
+                    title: Some("Cửa hàng".to_string()),
+                    ..Default::default()
+                },
+            },
+        ];
+        for worker in &worker_cases {
+            let wire = worker_cmd_to_wire(worker).expect("pending fetch maps to wire");
+            let back = wire_cmd_to_worker(wire).expect("wire maps back to worker");
+            assert_wired_worker_matches(worker, &back);
+        }
+
+        let translate_debug = format!(
+            "{:?}",
+            WireCmd::TranslateMessage {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                text: "xin chào bí mật".to_string(),
+                target_lang: "en".to_string(),
+                source_lang: "auto".to_string(),
+                generation: 3,
+            }
+        );
+        assert!(
+            !translate_debug.contains("bí mật"),
+            "TranslateMessage Debug must redact message text: {translate_debug}"
+        );
+        let lookup_debug = format!("{:?}", WireCmd::LookupPhone {
+            phone: "0912345678".to_string(),
+        });
+        assert!(
+            !lookup_debug.contains("0912345678"),
+            "LookupPhone Debug must redact the phone number: {lookup_debug}"
+        );
+        let zinstant_debug = format!(
+            "{:?}",
+            WireCmd::FetchZInstantCard {
+                msg_id: "m1".to_string(),
+                url: "https://example.invalid/card.html".to_string(),
+                base_card: crate::chat::OaRichCard::default(),
+            }
+        );
+        assert!(
+            !zinstant_debug.contains("example.invalid"),
+            "FetchZInstantCard Debug must redact the URL: {zinstant_debug}"
+        );
+
+        let profile = crate::chat::PhoneLookupResult {
+            user_id: "u1".to_string(),
+            display_name: "An".to_string(),
+            zalo_name: "An".to_string(),
+            phone: "0912345678".to_string(),
+            avatar: "a.png".to_string(),
+            status: "xin chào".to_string(),
+            friendship: crate::chat::FriendshipStatus::Friend,
+        };
+        assert!(
+            !format!("{profile:?}").contains("0912345678"),
+            "PhoneLookupResult Debug must redact the phone number"
+        );
+        let gui_cases = vec![
+            GuiEvent::MessageTranslated {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                result: Ok("hello".to_string()),
+                generation: 3,
+            },
+            GuiEvent::MessageTranslated {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                result: Err("⚠️ Lỗi dịch: hết hạn".to_string()),
+                generation: 4,
+            },
+            GuiEvent::PhoneLookupSuccess(profile),
+            GuiEvent::PhoneLookupFailed("không tìm thấy".to_string()),
+            GuiEvent::StickerStoreLoaded(vec![crate::chat::StickerPackInfo {
+                id: 4,
+                name: "Động vật".to_string(),
+                total_image: 12,
+                icon_url: "https://example.invalid/icon.png".to_string(),
+            }]),
+            GuiEvent::StickerPackItemsLoaded {
+                cate_id: 4,
+                name: "Động vật".to_string(),
+                items: vec![crate::chat::StickerItem {
+                    sticker_id: 21,
+                    cate_id: 4,
+                    sticker_type: 7,
+                    label: "Mèo".to_string(),
+                }],
+            },
+            GuiEvent::ZInstantCardLoaded {
+                msg_id: "m1".to_string(),
+                card: crate::chat::OaRichCard {
+                    title: Some("Cửa hàng".to_string()),
+                    ..Default::default()
+                },
+            },
+        ];
+        for gui in gui_cases {
+            let wire = WireEvent::from_gui_event(&gui).expect("pending fetch event maps to wire");
+            assert_eq!(wire.account_epoch(), None, "pending fetch events are epoch-less");
+            let expected = serde_json::to_value(&wire).expect("original wire serializes");
+            let back = wire.into_gui_event();
+            let back_wire =
+                WireEvent::from_gui_event(&back).expect("converted gui maps back to wire");
+            assert_eq!(
+                serde_json::to_value(&back_wire).expect("back wire serializes"),
+                expected,
+                "pending fetch event survives every conversion direction"
+            );
+        }
+    }
+
+    /// Field-wise check that the worker -> wire -> worker round trip of one
+    /// pending-fetch command kept every field (`WorkerCmd` carries no
+    /// `PartialEq`, so this matches per variant like the sibling tests).
+    fn assert_wired_worker_matches(expected: &WorkerCmd, back: &WorkerCmd) {
+        match (expected, back) {
+            (
+                WorkerCmd::TranslateMessage {
+                    thread_id,
+                    msg_id,
+                    text,
+                    target_lang,
+                    source_lang,
+                    generation,
+                },
+                WorkerCmd::TranslateMessage {
+                    thread_id: b_thread,
+                    msg_id: b_msg,
+                    text: b_text,
+                    target_lang: b_target,
+                    source_lang: b_source,
+                    generation: b_generation,
+                },
+            ) => {
+                assert_eq!(thread_id, b_thread);
+                assert_eq!(msg_id, b_msg);
+                assert_eq!(text, b_text);
+                assert_eq!(target_lang, b_target);
+                assert_eq!(source_lang, b_source);
+                assert_eq!(generation, b_generation);
+            }
+            (WorkerCmd::LookupPhone { phone }, WorkerCmd::LookupPhone { phone: b_phone }) => {
+                assert_eq!(phone, b_phone);
+            }
+            (WorkerCmd::FetchStickerStore, WorkerCmd::FetchStickerStore) => {}
+            (
+                WorkerCmd::FetchStickerPack { cate_id, name },
+                WorkerCmd::FetchStickerPack {
+                    cate_id: b_cate,
+                    name: b_name,
+                },
+            ) => {
+                assert_eq!(cate_id, b_cate);
+                assert_eq!(name, b_name);
+            }
+            (
+                WorkerCmd::FetchZInstantCard {
+                    msg_id,
+                    url,
+                    base_card,
+                },
+                WorkerCmd::FetchZInstantCard {
+                    msg_id: b_msg,
+                    url: b_url,
+                    base_card: b_card,
+                },
+            ) => {
+                assert_eq!(msg_id, b_msg);
+                assert_eq!(url, b_url);
+                assert_eq!(base_card, b_card);
+            }
+            _ => panic!("pending fetch round trip changed the variant"),
+        }
+    }
+
     #[test]
     fn poll_wire_conversions_preserve_every_field() {
         let draft = crate::poll::PollCreateDraft {
@@ -4927,6 +5235,45 @@ mod tests {
                     "/home/user/Downloads/doc.pdf".to_string(),
                 )),
             },
+            WireEvent::MessageTranslated {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                result: Ok("hello".to_string()),
+                generation: 3,
+            },
+            WireEvent::PhoneLookupSuccess(crate::chat::PhoneLookupResult {
+                user_id: "u1".to_string(),
+                display_name: "An".to_string(),
+                zalo_name: "An".to_string(),
+                phone: "0912345678".to_string(),
+                avatar: String::new(),
+                status: String::new(),
+                friendship: crate::chat::FriendshipStatus::Unknown,
+            }),
+            WireEvent::PhoneLookupFailed("không tìm thấy".to_string()),
+            WireEvent::StickerStoreLoaded(vec![crate::chat::StickerPackInfo {
+                id: 4,
+                name: "Động vật".to_string(),
+                total_image: 12,
+                icon_url: "https://example.invalid/icon.png".to_string(),
+            }]),
+            WireEvent::StickerPackItemsLoaded {
+                cate_id: 4,
+                name: "Động vật".to_string(),
+                items: vec![crate::chat::StickerItem {
+                    sticker_id: 21,
+                    cate_id: 4,
+                    sticker_type: 7,
+                    label: "mèo".to_string(),
+                }],
+            },
+            WireEvent::ZInstantCardLoaded {
+                msg_id: "m1".to_string(),
+                card: crate::chat::OaRichCard {
+                    title: Some("Cửa hàng".to_string()),
+                    ..Default::default()
+                },
+            },
         ]
     }
 
@@ -5193,6 +5540,30 @@ mod tests {
                 backup_account: "123".to_string(),
                 backup_generation: 3,
             },
+            WireCmd::TranslateMessage {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                text: "chào bí mật".to_string(),
+                target_lang: "en".to_string(),
+                source_lang: "auto".to_string(),
+                generation: 3,
+            },
+            WireCmd::LookupPhone {
+                phone: "0912345678".to_string(),
+            },
+            WireCmd::FetchStickerStore,
+            WireCmd::FetchStickerPack {
+                cate_id: 4,
+                name: "Động vật".to_string(),
+            },
+            WireCmd::FetchZInstantCard {
+                msg_id: "m1".to_string(),
+                url: "https://example.invalid/card.html".to_string(),
+                base_card: crate::chat::OaRichCard {
+                    title: Some("Cửa hàng".to_string()),
+                    ..Default::default()
+                },
+            },
         ]
     }
 
@@ -5233,7 +5604,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 71, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 77, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -5242,7 +5613,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 52, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 57, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -5610,6 +5981,41 @@ mod tests {
             epoch: 4,
             user_initiated: true,
             window_edge_ts: Some(1_700_000_000_000),
+        });
+        assert_parity(|| GuiEvent::MessageTranslated {
+            thread_id: "t1".to_string(),
+            msg_id: "m1".to_string(),
+            result: Ok("xin chào".to_string()),
+            generation: 3,
+        });
+        assert_parity(|| GuiEvent::MessageTranslated {
+            thread_id: "t1".to_string(),
+            msg_id: "m1".to_string(),
+            result: Err("⚠️ Lỗi dịch: hết hạn".to_string()),
+            generation: 4,
+        });
+        assert_parity(|| GuiEvent::PhoneLookupSuccess(crate::chat::PhoneLookupResult {
+            user_id: "u1".to_string(),
+            display_name: "An".to_string(),
+            zalo_name: "An".to_string(),
+            phone: "0912345678".to_string(),
+            avatar: String::new(),
+            status: String::new(),
+            friendship: crate::chat::FriendshipStatus::Friend,
+        }));
+        assert_parity(|| GuiEvent::PhoneLookupFailed("không tìm thấy".to_string()));
+        assert_parity(|| GuiEvent::StickerStoreLoaded(Vec::new()));
+        assert_parity(|| GuiEvent::StickerPackItemsLoaded {
+            cate_id: 4,
+            name: "Động vật".to_string(),
+            items: Vec::new(),
+        });
+        assert_parity(|| GuiEvent::ZInstantCardLoaded {
+            msg_id: "m1".to_string(),
+            card: crate::chat::OaRichCard {
+                title: Some("Cửa hàng".to_string()),
+                ..Default::default()
+            },
         });
         assert_parity(|| GuiEvent::LocalHistoryLoaded {
             request: LocalHistoryRequest::new("123", "t1", 4, 1),

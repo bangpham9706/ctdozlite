@@ -1159,7 +1159,10 @@ pub enum GuiEvent {
     MessageTranslated {
         thread_id: String,
         msg_id: String,
-        text: String,
+        /// Translated text, or why translation did not happen (already in
+        /// the target language, or the translation request failed). Both
+        /// arms are terminal: they clear `translate_pending`.
+        result: Result<String, String>,
         /// Generation lúc request được gửi; stale completion bị bỏ qua.
         generation: u64,
     },
@@ -11221,7 +11224,7 @@ impl ZaloGuiApp {
                 GuiEvent::MessageTranslated {
                     thread_id,
                     msg_id,
-                    text,
+                    result,
                     generation,
                 } => {
                     let key = crate::chat::translate_request_key(&thread_id, &msg_id);
@@ -11230,17 +11233,23 @@ impl ZaloGuiApp {
                     }
                     self.translate_generation.remove(&key);
                     self.translate_pending.remove(&key);
-                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                        if let Some(m) = t
-                            .messages
-                            .iter_mut()
-                            .find(|m| crate::message_navigation::message_matches_reference(m, &msg_id))
-                        {
-                            // Từ chối kết quả tới sau khi tin đã vanish.
-                            if crate::chat::is_vanished_message(m) {
-                                return;
+                    match result {
+                        Ok(text) => {
+                            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                                if let Some(m) = t.messages.iter_mut().find(|m| {
+                                    crate::message_navigation::message_matches_reference(
+                                        m, &msg_id,
+                                    )
+                                }) {
+                                    if crate::chat::is_vanished_message(m) {
+                                        return;
+                                    }
+                                    m.translation = Some(text);
+                                }
                             }
-                            m.translation = Some(text);
+                        }
+                        Err(error) => {
+                            self.status_msg = error;
                         }
                     }
                 }
