@@ -1,8 +1,10 @@
 use serde_json::json;
 use zalo_rust::call::{
-    build_hold_body, build_requestcall_401_body, format_call_init_error, hold_signal_command,
-    HoldMicGate,
+    answer_media_start_state, build_hold_body, build_requestcall_401_body, extra_leg_media_start_state,
+    format_call_init_error, hold_signal_command, primary_leg_media_start_state,
+    upgrade_media_start_state, HoldMicGate,
 };
+use zalo_rust::media::MediaStartState;
 use zalo_rust::endpoints;
 use zalo_rust::session::{redact_urls_in_text, Domains};
 
@@ -171,4 +173,92 @@ fn media_start_effective_mic_matrix() {
         assert_eq!(!gate.effective_mic_on(), !expected_live);
     }
     assert!(HoldMicGate::default().effective_mic_on());
+}
+
+#[test]
+/// Answering muted with the camera off boots silent and camera-less, so the
+/// first frames are never a live leak until a post-start setter lands.
+fn answer_start_state_boots_mic_and_cam_from_effective_state() {
+    let st = answer_media_start_state(false, true, true, false);
+    assert_eq!(
+        st,
+        MediaStartState {
+            mic_muted: true,
+            cam_enabled: false
+        }
+    );
+
+    let st = answer_media_start_state(true, false, false, false);
+    assert!(!st.mic_muted);
+    assert!(!st.cam_enabled);
+
+    let st = answer_media_start_state(true, true, false, false);
+    assert!(st.cam_enabled);
+    assert!(!st.mic_muted);
+
+    let st = answer_media_start_state(true, true, true, false);
+    assert!(!st.cam_enabled);
+
+    let st = answer_media_start_state(true, true, false, true);
+    assert!(!st.cam_enabled);
+}
+
+/// A group leg restart while self screen-sharing boots with the camera off
+/// even though the call state still records `cam_enabled = true`; a plain
+/// video restart boots live, and a held call boots with the mic gated.
+#[test]
+fn primary_leg_start_state_never_boots_cam_while_self_sharing() {
+    let st = primary_leg_media_start_state(true, true, true, true);
+    assert!(!st.cam_enabled);
+    assert!(!st.mic_muted);
+
+    let st = primary_leg_media_start_state(true, true, true, false);
+    assert!(st.cam_enabled);
+
+    let st = primary_leg_media_start_state(false, false, false, false);
+    assert!(st.mic_muted);
+    assert!(!st.cam_enabled);
+}
+
+/// An extra group leg boots with the primary camera and hold state, and
+/// never with the camera on during a self screen share.
+#[test]
+fn extra_leg_start_state_mirrors_cam_and_hold_state() {
+    let st = extra_leg_media_start_state(false, true, true);
+    assert_eq!(
+        st,
+        MediaStartState {
+            mic_muted: true,
+            cam_enabled: false
+        }
+    );
+
+    let st = extra_leg_media_start_state(true, true, false);
+    assert!(st.cam_enabled);
+    assert!(!st.mic_muted);
+
+    let st = extra_leg_media_start_state(true, false, false);
+    assert!(!st.cam_enabled);
+}
+
+/// A `SetMediaState(cam on)` upgrade starts the leg with the camera live and
+/// the requested mic state from the first frame, and a self screen share
+/// keeps the boot camera off even when the camera was requested on.
+#[test]
+fn upgrade_start_state_applies_requested_states_from_first_frame() {
+    let st = upgrade_media_start_state(false, true, false);
+    assert_eq!(
+        st,
+        MediaStartState {
+            mic_muted: true,
+            cam_enabled: true
+        }
+    );
+
+    let st = upgrade_media_start_state(true, true, true);
+    assert!(!st.cam_enabled);
+    assert!(!st.mic_muted);
+
+    let st = upgrade_media_start_state(true, false, false);
+    assert!(!st.cam_enabled);
 }

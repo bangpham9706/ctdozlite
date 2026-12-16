@@ -1258,6 +1258,21 @@ pub struct MediaStartup {
     pub no_speaker: bool,
 }
 
+/// Effective microphone and camera state a media leg must boot with.
+///
+/// The leg atomics are initialised from this state before the media thread
+/// spawns, so the first encoded frames already honour the caller's mute and
+/// camera choices instead of going live until a post-start setter lands.
+/// The default is a live microphone with the camera off, matching the
+/// historical [`MediaHandle::start`] behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaStartState {
+    /// Whether the microphone starts muted.
+    pub mic_muted: bool,
+    /// Whether the camera starts enabled.
+    pub cam_enabled: bool,
+}
+
 /// Map the media thread's startup acknowledgement onto the result callers
 /// see: an explicit failure and a missing acknowledgement (timeout or a
 /// thread that ended first) are both startup failures, never success. A
@@ -1301,6 +1316,7 @@ impl MediaHandle {
             None,
             CallCodecs::default(),
             None,
+            MediaStartState::default(),
         )
     }
 
@@ -1313,6 +1329,10 @@ impl MediaHandle {
     /// `slot_cell`, when given, names the leg's live slot: while it holds the renumber
     /// sentinel the loop starts unassigned instead of registering a generation for a
     /// bogus slot.
+    ///
+    /// `start_state` seeds the microphone and camera atomics before the
+    /// media thread spawns, so a leg never transmits a live microphone or
+    /// camera frame the caller meant to start muted or off.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_sockets(
         rtp_addr: String,
@@ -1330,10 +1350,11 @@ impl MediaHandle {
         egui_ctx: Option<eframe::egui::Context>,
         codecs: CallCodecs,
         relay_token_cell: Option<Arc<AtomicU32>>,
+        start_state: MediaStartState,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let mic_muted = Arc::new(AtomicBool::new(false));
-        let cam_enabled = Arc::new(AtomicBool::new(is_video));
+        let mic_muted = Arc::new(AtomicBool::new(start_state.mic_muted));
+        let cam_enabled = Arc::new(AtomicBool::new(start_state.cam_enabled));
         let relay_token = match relay_token_cell {
             Some(cell) => {
                 if cell.load(Ordering::Relaxed) == 0 && relay_token != 0 {

@@ -717,6 +717,72 @@ impl HoldMicGate {
     }
 }
 
+/// Initial media state for a leg started by answering a call.
+///
+/// The microphone boots muted unless effectively on, and the camera boots
+/// on only for a video call the user did not ask to start camera-off; a
+/// local screen share in progress also forces the camera off.
+pub fn answer_media_start_state(
+    effective_mic_on: bool,
+    is_video: bool,
+    cam_start_off: bool,
+    screen_sharing_self: bool,
+) -> crate::media::MediaStartState {
+    crate::media::MediaStartState {
+        mic_muted: !effective_mic_on,
+        cam_enabled: is_video && !cam_start_off && !screen_sharing_self,
+    }
+}
+
+/// Initial media state for a primary leg (re)started at connect time.
+///
+/// The camera boots on only when the call is video and the camera state
+/// recorded on the call is on, and never while the local user is sharing
+/// their screen.
+pub fn primary_leg_media_start_state(
+    effective_mic_on: bool,
+    is_video: bool,
+    cam_enabled: bool,
+    screen_sharing_self: bool,
+) -> crate::media::MediaStartState {
+    crate::media::MediaStartState {
+        mic_muted: !effective_mic_on,
+        cam_enabled: is_video && cam_enabled && !screen_sharing_self,
+    }
+}
+
+/// Initial media state for an additional group member leg started at
+/// connect time.
+///
+/// The leg mirrors the primary call's recorded camera state from its first
+/// frame, and never starts the camera while the local user is sharing
+/// their screen.
+pub fn extra_leg_media_start_state(
+    effective_mic_on: bool,
+    cam_enabled: bool,
+    screen_sharing_self: bool,
+) -> crate::media::MediaStartState {
+    crate::media::MediaStartState {
+        mic_muted: !effective_mic_on,
+        cam_enabled: cam_enabled && !screen_sharing_self,
+    }
+}
+
+/// Initial media state for a leg started by a media-state upgrade.
+///
+/// The requested microphone and camera states apply from the first frame,
+/// except that a local screen share keeps the camera off at boot.
+pub fn upgrade_media_start_state(
+    effective_mic_on: bool,
+    is_on_cam: bool,
+    screen_sharing_self: bool,
+) -> crate::media::MediaStartState {
+    crate::media::MediaStartState {
+        mic_muted: !effective_mic_on,
+        cam_enabled: is_on_cam && !screen_sharing_self,
+    }
+}
+
 /// Format a call initialization (`401`) error cleanly for UI banners and chat history
 /// with any URL query tokens (`params=...`) redacted and transient transport errors summarized.
 pub fn format_call_init_error(err: &anyhow::Error) -> String {
@@ -5238,15 +5304,17 @@ impl CallBridge {
                                                 Some(ctx_clone.clone()),
                                                 st.codecs.clone(),
                                                 Some(st.relay_token_cell.clone()),
+                                                answer_media_start_state(
+                                                    st.hold_gate.effective_mic_on(),
+                                                    st.is_video,
+                                                    cam_start_off,
+                                                    st.screen_sharing_self,
+                                                ),
                                             ) {
                                                 Ok(m) => {
                                                     if cam_start_off {
                                                         st.cam_enabled = false;
-                                                        m.set_cam_enabled(false);
                                                     }
-                                                    m.set_mic_muted(
-                                                        !st.hold_gate.effective_mic_on(),
-                                                    );
                                                     st.media = Some(m);
                                                     true
                                                 }
@@ -5444,6 +5512,11 @@ impl CallBridge {
                                         Some(egui_ctx.clone()),
                                         st.codecs.clone(),
                                         Some(st.relay_token_cell.clone()),
+                                        upgrade_media_start_state(
+                                            effective_mic_on,
+                                            is_on_cam,
+                                            st.screen_sharing_self,
+                                        ),
                                     ) {
                                         Ok(m) => {
                                             st.media = Some(m);
@@ -6204,10 +6277,10 @@ impl CallBridge {
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
-                                                let cam_now = st.cam_enabled;
                                                 let effective_mic_on =
                                                     st.hold_gate.effective_mic_on();
                                                 let cam_on = st.cam_enabled;
+                                                let screen_sharing_self = st.screen_sharing_self;
                                                 let leg_started = {
                                                     let ans_media = event_media_params(&data);
                                                     let (leg_codecs, used_primary_fallback) =
@@ -6275,6 +6348,11 @@ impl CallBridge {
                                                             Some(egui_ctx.clone()),
                                                             leg.codecs.clone(),
                                                             Some(leg.relay_token_cell.clone()),
+                                                            extra_leg_media_start_state(
+                                                                effective_mic_on,
+                                                                cam_on,
+                                                                screen_sharing_self,
+                                                            ),
                                                         );
                                                     match media_connect_decision(
                                                         start_result.is_ok(),
@@ -6282,12 +6360,6 @@ impl CallBridge {
                                                         MediaConnectDecision::Connect => {
                                                             let started_media =
                                                                 start_result.expect("checked ok");
-                                                            started_media
-                                                                .set_mic_muted(!effective_mic_on);
-                                                            started_media.set_cam_enabled(cam_on);
-                                                            if !cam_now {
-                                                                started_media.set_cam_enabled(false);
-                                                            }
                                                             leg.media = Some(started_media);
                                                             leg.is_connected = true;
                                                             Some((
@@ -6452,14 +6524,14 @@ impl CallBridge {
                                                 Some(egui_ctx.clone()),
                                                 st.codecs.clone(),
                                                 Some(st.relay_token_cell.clone()),
+                                                primary_leg_media_start_state(
+                                                    st.hold_gate.effective_mic_on(),
+                                                    st.is_video,
+                                                    st.cam_enabled,
+                                                    st.screen_sharing_self,
+                                                ),
                                             ) {
                                                 Ok(m) => {
-                                                    if !st.cam_enabled {
-                                                        m.set_cam_enabled(false);
-                                                    }
-                                                    m.set_mic_muted(
-                                                        !st.hold_gate.effective_mic_on(),
-                                                    );
                                                     st.media = Some(m);
                                                     true
                                                 }
@@ -6854,14 +6926,14 @@ impl CallBridge {
                                                 Some(egui_ctx.clone()),
                                                 st.codecs.clone(),
                                                 Some(st.relay_token_cell.clone()),
+                                                primary_leg_media_start_state(
+                                                    st.hold_gate.effective_mic_on(),
+                                                    st.is_video,
+                                                    st.cam_enabled,
+                                                    st.screen_sharing_self,
+                                                ),
                                             )
                                             .map(|m| {
-                                                if !st.cam_enabled {
-                                                    m.set_cam_enabled(false);
-                                                }
-                                                m.set_mic_muted(
-                                                    !st.hold_gate.effective_mic_on(),
-                                                );
                                                 st.media = Some(m);
                                             })
                                         {
