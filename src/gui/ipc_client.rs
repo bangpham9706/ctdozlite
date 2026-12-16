@@ -560,6 +560,68 @@ fn pending_fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     }
 }
 
+/// Carried client id preserved on a synthesized `SendFailed`, if any.
+///
+/// An empty carried id stays `None`: the GUI handler then matches the
+/// Pending bubble by thread and text alone (the `EditMessageCommit`
+/// precedent in [`core_failure_event`]), while a present id is preserved
+/// verbatim so a retry reclaims the same bubble and outbox row.
+fn preserved_cli(client_message_id: &str) -> Option<String> {
+    (!client_message_id.trim().is_empty()).then(|| client_message_id.to_string())
+}
+
+/// Terminal failure event synthesized for a cli-carrying send that cannot
+/// reach the daemon, mirroring the poll precedent above.
+///
+/// [`WorkerCmd::SendMessage`] and [`WorkerCmd::SendQuote`] pin an optimistic
+/// Pending bubble keyed by their text and carried client id; the worker
+/// answers their failures with `SendFailed` carrying that text and the
+/// resolved client id, which marks the bubble Failed and retryable.
+/// [`WorkerCmd::SendGif`] answers `SendFailed` with an empty text, matching
+/// its bubble, which carries no text. Without this arm a dropped send only
+/// toasted and its bubble stayed Pending for the whole session: retrying a
+/// Pending bubble only reports that it is still sending.
+///
+/// Synthesis is deliberately chosen over requeue-and-retry on a reconnect
+/// for every drop lane, the manager write-failure lane included: the frame
+/// write is not atomic (length prefix and payload are separate writes), so
+/// a failed write may have flushed a partial or even a complete frame whose
+/// outcome is unknowable here, and replaying a popped command could
+/// duplicate a non-idempotent send. The synthesized failure instead leaves
+/// the retry to the user, whose retry reuses the preserved client id.
+fn send_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::SendMessage {
+            to_id,
+            text,
+            client_message_id,
+            ..
+        }
+        | WorkerCmd::SendQuote {
+            to_id,
+            text,
+            client_message_id,
+            ..
+        } => Some(GuiEvent::SendFailed {
+            thread_id: to_id.clone(),
+            text: text.clone(),
+            error: msg.to_string(),
+            client_message_id: preserved_cli(client_message_id),
+        }),
+        WorkerCmd::SendGif {
+            to_id,
+            client_message_id,
+            ..
+        } => Some(GuiEvent::SendFailed {
+            thread_id: to_id.clone(),
+            text: String::new(),
+            error: msg.to_string(),
+            client_message_id: preserved_cli(client_message_id),
+        }),
+        _ => None,
+    }
+}
+
 /// Remove a dropped voice recording exactly as the worker handler does
 /// after a send settles: the file first, then its owner-only directory.
 fn cleanup_dropped_voice(
@@ -637,6 +699,10 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         return;
     }
     if let Some(event) = pending_fetch_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = send_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
         return;
     }
@@ -736,6 +802,15 @@ fn drain_for(rx: &Receiver<WorkerCmd>, gui_tx: &GuiTx, dur: Duration) {
 
 /// Owns the connection lifecycle: connect, `Hello`, forward commands, ping,
 /// and reconnect with 0.5s → 1s → 2s → 5s (cap) backoff after a loss.
+///
+/// A command whose frame fails to write was already popped from the channel,
+/// so before tearing the connection down it is answered through the same
+/// drop synthesis as a disconnected drain (`drop_cmd`, with the disconnected
+/// reason): synthesis consumes it exactly once, and the reconnect replay
+/// (`Hello`, then the retained prefs frame) holds no copy of it, so no
+/// terminal event can be synthesized twice for one command. Commands still
+/// queued in the channel at that point keep the usual disconnected-drain
+/// synthesis during the backoff.
 fn manager_loop(
     rx: Receiver<WorkerCmd>,
     prefs_rx: Receiver<WireCmd>,
@@ -979,6 +1054,7 @@ fn manager_loop(
                             }
                         };
                         if write_err {
+                            drop_cmd(&gui_tx, &cmd);
                             let _ =
                                 gui_tx.send(GuiEvent::StatusUpdate(DISCONNECTED_MSG.to_string()));
                             let _ = write_half.shutdown(std::net::Shutdown::Both);
@@ -1647,10 +1723,6 @@ mod tests {
         .is_none());
     }
 
-    /// Every pending-state fetch must synthesize the terminal event that
-    /// clears its flag or pinned key, and none may be silent (HIGH-3):
-    /// without synthesis a disconnect wedges translate, phone lookup and
-    /// the sticker store/pack spinners for the whole session.
     #[test]
     fn pending_fetch_drops_synthesize_failure_events() {
         let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
@@ -1732,6 +1804,114 @@ mod tests {
             "mất kết nối",
         )
         .is_none());
+    }
+
+    #[test]
+    fn write_failure_drops_synthesize_failure_events() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gui_tx = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::SendMessage {
+                    to_id: "t1".to_string(),
+                    text: "chào".to_string(),
+                    is_group: false,
+                    client_message_id: "9001".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text == "chào" && error == DROPPED_MSG
+                            && client_message_id.as_deref() == Some("9001"))
+                },
+            ),
+            (
+                WorkerCmd::SendMessage {
+                    to_id: "t1".to_string(),
+                    text: "chào".to_string(),
+                    is_group: false,
+                    client_message_id: String::new(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text == "chào" && error == DROPPED_MSG
+                            && client_message_id.is_none())
+                },
+            ),
+            (
+                WorkerCmd::SendQuote {
+                    to_id: "t1".to_string(),
+                    text: "trích dẫn".to_string(),
+                    quoted: crate::chat::ChatMessage::default(),
+                    is_group: false,
+                    client_message_id: "9002".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text == "trích dẫn" && error == DROPPED_MSG
+                            && client_message_id.as_deref() == Some("9002"))
+                },
+            ),
+            (
+                WorkerCmd::SendGif {
+                    to_id: "t1".to_string(),
+                    gif: crate::chat::GifItem {
+                        id: "g1".to_string(),
+                        href: "https://example.invalid/g.gif".to_string(),
+                        ..Default::default()
+                    },
+                    is_group: false,
+                    client_message_id: "9003".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text.is_empty() && error == DROPPED_MSG
+                            && client_message_id.as_deref() == Some("9003"))
+                },
+            ),
+            (
+                WorkerCmd::FetchPoll {
+                    poll_id: "p1".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollDetailLoaded { poll_id, result: Err(e) }
+                        if poll_id == "p1" && e == DROPPED_MSG)
+                },
+            ),
+            (
+                WorkerCmd::FetchStickerImage {
+                    key: "stk_1_2".to_string(),
+                    url: "https://example.invalid/s.png".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StickerImageFailed { key, permanent: false }
+                        if key == "stk_1_2")
+                },
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "write-failure cases must not be silent");
+            drop_cmd(&gui_tx, cmd);
+            let event = rx
+                .try_recv()
+                .expect("write-failure drop synthesizes exactly one event");
+            assert!(check(&event), "synthesized event must match the command");
+            assert!(
+                rx.try_recv().is_err(),
+                "one dropped command must not synthesize a second event"
+            );
+        }
+        let seen = WorkerCmd::SendSeen {
+            thread_id: "t1".to_string(),
+            last_msg_id: "m1".to_string(),
+            is_group: false,
+        };
+        assert!(is_silent(&seen));
+        assert!(send_failure_event(&seen, DROPPED_MSG).is_none());
+        drop_cmd(&gui_tx, &seen);
+        assert!(
+            rx.try_recv().is_err(),
+            "a silent command synthesizes no terminal event"
+        );
     }
 
     /// A dropped voice send removes its recording file and directory,
