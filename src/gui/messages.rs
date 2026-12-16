@@ -720,8 +720,39 @@ pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {
     }
 }
 
+/// Builds the media-cache file name for a finalized RGBA PNG export.
+///
+/// The prefix is reduced to letters, digits, and underscores so a kind label
+/// such as `clipboard` or `photoedit` can never form a path segment; an empty
+/// or all-symbol prefix falls back to `image`. The timestamp and sequence
+/// keep rapid successive exports from colliding inside the cache directory.
+pub(super) fn finalized_png_file_name(prefix: &str, now_ms: u128, seq: u64) -> String {
+    let clean: String = prefix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches('_');
+    let stem = if clean.is_empty() { "image" } else { clean };
+    format!("{stem}_{now_ms}_{seq}.png")
+}
+
 pub(super) fn finalize_clipboard_rgba_image(
     rgba: image::RgbaImage,
+) -> Option<(std::path::PathBuf, u32, u32, egui::ColorImage)> {
+    finalize_rgba_png_with_prefix(rgba, "clipboard")
+}
+
+/// Saves `rgba` as a PNG under `prefix` in the media cache and returns its path,
+/// dimensions, and a thumbnail-sized color image for preview widgets.
+pub(super) fn finalize_rgba_png_with_prefix(
+    rgba: image::RgbaImage,
+    prefix: &str,
 ) -> Option<(std::path::PathBuf, u32, u32, egui::ColorImage)> {
     static CLIPBOARD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (width, height) = rgba.dimensions();
@@ -734,7 +765,7 @@ pub(super) fn finalize_clipboard_rgba_image(
         .unwrap_or(0);
     let seq = CLIPBOARD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = crate::account_manager::ensure_media_cache_dir()
-        .join(format!("clipboard_{now_ms}_{seq}.png"));
+        .join(finalized_png_file_name(prefix, now_ms, seq));
     rgba.save(&path).ok()?;
 
     let thumb = if width > 240 || height > 240 {
@@ -781,6 +812,12 @@ pub(crate) enum AnnotateOp {
         width: f32,
     },
     Rect {
+        from: [f32; 2],
+        to: [f32; 2],
+        color: [u8; 4],
+        width: f32,
+    },
+    Ellipse {
         from: [f32; 2],
         to: [f32; 2],
         color: [u8; 4],
@@ -881,6 +918,120 @@ fn blur_annotate_region(img: &mut image::RgbaImage, from: [f32; 2], to: [f32; 2]
     image::imageops::replace(img, &blurred, x0 as i64, y0 as i64);
 }
 
+fn stamp_annotate_ellipse(
+    img: &mut image::RgbaImage,
+    from: [f32; 2],
+    to: [f32; 2],
+    color: [u8; 4],
+    width: f32,
+) {
+    let cx = (from[0] + to[0]) * 0.5;
+    let cy = (from[1] + to[1]) * 0.5;
+    let rx = ((to[0] - from[0]) * 0.5).abs();
+    let ry = ((to[1] - from[1]) * 0.5).abs();
+    let steps = ((rx.max(ry) * 4.0).ceil() as usize).clamp(16, 4096);
+    let mut prev = [cx + rx, cy];
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+        let p = [cx + rx * t.cos(), cy + ry * t.sin()];
+        stamp_annotate_line(img, prev, p, color, width);
+        prev = p;
+    }
+}
+
+/// Returns a copy of `op` shifted by `(dx, dy)` in image-pixel coordinates.
+pub(super) fn translate_annotate_op(op: &AnnotateOp, dx: f32, dy: f32) -> AnnotateOp {
+    let shift = |p: [f32; 2]| [p[0] + dx, p[1] + dy];
+    match op {
+        AnnotateOp::Stroke {
+            points,
+            color,
+            width,
+        } => AnnotateOp::Stroke {
+            points: points.iter().map(|p| shift(*p)).collect(),
+            color: *color,
+            width: *width,
+        },
+        AnnotateOp::Rect {
+            from,
+            to,
+            color,
+            width,
+        } => AnnotateOp::Rect {
+            from: shift(*from),
+            to: shift(*to),
+            color: *color,
+            width: *width,
+        },
+        AnnotateOp::Ellipse {
+            from,
+            to,
+            color,
+            width,
+        } => AnnotateOp::Ellipse {
+            from: shift(*from),
+            to: shift(*to),
+            color: *color,
+            width: *width,
+        },
+        AnnotateOp::Line {
+            from,
+            to,
+            color,
+            width,
+            arrow,
+        } => AnnotateOp::Line {
+            from: shift(*from),
+            to: shift(*to),
+            color: *color,
+            width: *width,
+            arrow: *arrow,
+        },
+        AnnotateOp::Blur { from, to } => AnnotateOp::Blur {
+            from: shift(*from),
+            to: shift(*to),
+        },
+    }
+}
+
+/// Normalizes an unordered crop rectangle into clamped `(x, y, width, height)` pixels.
+///
+/// Corners may arrive in any order and outside the image; the rectangle is
+/// floored/ceiled outward and clamped to the bounds. Rectangles narrower or
+/// shorter than two pixels are rejected so an accidental micro-drag leaves
+/// the image unchanged instead of producing a sliver crop.
+pub(super) fn normalize_crop_rect(
+    from: [f32; 2],
+    to: [f32; 2],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let x0 = from[0].min(to[0]).floor().clamp(0.0, width as f32) as u32;
+    let y0 = from[1].min(to[1]).floor().clamp(0.0, height as f32) as u32;
+    let x1 = from[0].max(to[0]).ceil().clamp(0.0, width as f32) as u32;
+    let y1 = from[1].max(to[1]).ceil().clamp(0.0, height as f32) as u32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w < 2 || h < 2 {
+        return None;
+    }
+    Some((x0, y0, w, h))
+}
+
+/// Maximum pixel count accepted as photo-editor source material (64 MP).
+///
+/// Decoding stays on the worker; the cap bounds the RGBA buffer handed to the
+/// UI thread, since 64 MP is roughly 256 MiB as RGBA8.
+pub(super) const MAX_PHOTO_EDITOR_PIXELS: u64 = 64_000_000;
+
+/// True when an image of `width` by `height` exceeds the photo-editor pixel cap.
+pub(super) fn photo_editor_pixels_exceed_cap(width: u32, height: u32) -> bool {
+    (width as u64).saturating_mul(height as u64) > MAX_PHOTO_EDITOR_PIXELS
+}
+
 /// Composite the annotations onto the captured image. Runs off the UI thread.
 pub(super) fn compose_annotations(
     base: &image::RgbaImage,
@@ -917,6 +1068,14 @@ pub(super) fn compose_annotations(
                     stamp_annotate_line(&mut out, corners[i], corners[(i + 1) % 4], *color, *width);
                 }
             }
+            AnnotateOp::Ellipse {
+                from,
+                to,
+                color,
+                width,
+            } => {
+                stamp_annotate_ellipse(&mut out, *from, *to, *color, *width);
+            }
             AnnotateOp::Line {
                 from,
                 to,
@@ -950,16 +1109,90 @@ pub(super) fn compose_annotations(
     out
 }
 
+/// Composites annotations after an optional crop given in original image coordinates.
+///
+/// A `None` or degenerate crop delegates to [`compose_annotations`] untouched so
+/// the screenshot path stays byte-identical. A valid crop is normalized and
+/// clamped to the base bounds, the base is cropped first, and every op is
+/// translated by the negated crop origin before compositing; editor state
+/// therefore keeps ops in original coordinates while the export is cropped.
+pub(super) fn compose_annotated(
+    base: &image::RgbaImage,
+    ops: &[AnnotateOp],
+    crop: Option<([f32; 2], [f32; 2])>,
+) -> image::RgbaImage {
+    let Some((from, to)) = crop else {
+        return compose_annotations(base, ops);
+    };
+    let Some((x0, y0, w, h)) = normalize_crop_rect(from, to, base.width(), base.height()) else {
+        return compose_annotations(base, ops);
+    };
+    let cropped = image::imageops::crop_imm(base, x0, y0, w, h).to_image();
+    let translated: Vec<AnnotateOp> = ops
+        .iter()
+        .map(|op| translate_annotate_op(op, -(x0 as f32), -(y0 as f32)))
+        .collect();
+    compose_annotations(&cropped, &translated)
+}
+
+/// Which annotated-image flow an export belongs to; drives the PNG file-name
+/// prefix and the Vietnamese failure notices shown in the composer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnnotateExportKind {
+    Screenshot,
+    PhotoEdit,
+}
+
+impl AnnotateExportKind {
+    fn file_prefix(self) -> &'static str {
+        match self {
+            AnnotateExportKind::Screenshot => "clipboard",
+            AnnotateExportKind::PhotoEdit => "photoedit",
+        }
+    }
+
+    fn save_failure(self) -> &'static str {
+        match self {
+            AnnotateExportKind::Screenshot => {
+                "Không lưu được ảnh đã chú thích — hãy thử chụp lại."
+            }
+            AnnotateExportKind::PhotoEdit => "Không lưu được ảnh đã chỉnh sửa — hãy thử lại.",
+        }
+    }
+
+    fn queue_failure(self) -> &'static str {
+        match self {
+            AnnotateExportKind::Screenshot => {
+                "Không gửi được ảnh đã chú thích vào khung soạn — hãy thử lại."
+            }
+            AnnotateExportKind::PhotoEdit => {
+                "Không gửi được ảnh đã chỉnh sửa vào khung soạn — hãy thử lại."
+            }
+        }
+    }
+}
+
 /// Composite and save the annotated PNG on a background thread, then queue it in the composer.
 /// Finalize or queue failures report through [`ScreenshotInbox::Notice`] so
 /// the UI thread can toast them instead of failing silently.
 pub(super) fn export_annotated_screenshot(base: image::RgbaImage, ops: Vec<AnnotateOp>) {
+    export_annotated_image(base, ops, None, AnnotateExportKind::Screenshot);
+}
+
+/// Composites `ops` (with an optional original-coordinate `crop`) on a background
+/// thread, saves the PNG under the kind's file-name prefix, and queues the file
+/// in the composer through the ordinary attachment path.
+pub(super) fn export_annotated_image(
+    base: image::RgbaImage,
+    ops: Vec<AnnotateOp>,
+    crop: Option<([f32; 2], [f32; 2])>,
+    kind: AnnotateExportKind,
+) {
     std::thread::spawn(move || {
-        let composed = compose_annotations(&base, &ops);
-        let Some((path, _, _, _)) = finalize_clipboard_rgba_image(composed) else {
-            push_screenshot_inbox(ScreenshotInbox::Notice(
-                "Không lưu được ảnh đã chú thích — hãy thử chụp lại.".to_string(),
-            ));
+        let composed = compose_annotated(&base, &ops, crop);
+        let Some((path, _, _, _)) = finalize_rgba_png_with_prefix(composed, kind.file_prefix())
+        else {
+            push_screenshot_inbox(ScreenshotInbox::Notice(kind.save_failure().to_string()));
             return;
         };
         let queued = match WORKER_TX.get() {
@@ -970,7 +1203,7 @@ pub(super) fn export_annotated_screenshot(base: image::RgbaImage, ops: Vec<Annot
         };
         if !queued {
             push_screenshot_inbox(ScreenshotInbox::Notice(
-                "Không gửi được ảnh đã chú thích vào khung soạn — hãy thử lại.".to_string(),
+                kind.queue_failure().to_string(),
             ));
         }
     });
@@ -9663,6 +9896,128 @@ mod annotate_tests {
             }],
         );
         assert_eq!(out.dimensions(), (16, 16));
+    }
+
+    #[test]
+    fn compose_ellipse_outline_only() {
+        let base = white(40, 40);
+        let out = compose_annotations(
+            &base,
+            &[AnnotateOp::Ellipse {
+                from: [5.0, 5.0],
+                to: [35.0, 35.0],
+                color: [0, 128, 0, 255],
+                width: 3.0,
+            }],
+        );
+        assert_eq!(out.get_pixel(20, 5)[1], 128);
+        assert_eq!(out.get_pixel(20, 20), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn compose_cropped_offsets_ops() {
+        let base = white(40, 40);
+        let ops = [AnnotateOp::Stroke {
+            points: vec![[15.0, 15.0]],
+            color: [255, 0, 0, 255],
+            width: 4.0,
+        }];
+        let out = compose_annotated(&base, &ops, Some(([10.0, 10.0], [30.0, 30.0])));
+        assert_eq!(out.dimensions(), (20, 20));
+        assert_eq!(out.get_pixel(5, 5), &image::Rgba([255, 0, 0, 255]));
+        assert_eq!(out.get_pixel(15, 15), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn compose_cropped_clamps_unordered_and_empty_is_unchanged() {
+        let base = white(40, 40);
+        let ops = [AnnotateOp::Stroke {
+            points: vec![[15.0, 15.0]],
+            color: [255, 0, 0, 255],
+            width: 4.0,
+        }];
+        let unordered = compose_annotated(&base, &ops, Some(([30.0, 30.0], [10.0, 10.0])));
+        assert_eq!(unordered.dimensions(), (20, 20));
+        assert_eq!(unordered.get_pixel(5, 5), &image::Rgba([255, 0, 0, 255]));
+
+        let beyond = compose_annotated(&base, &ops, Some(([-20.0, -20.0], [100.0, 100.0])));
+        assert_eq!(beyond.dimensions(), (40, 40));
+        assert_eq!(beyond.get_pixel(15, 15), &image::Rgba([255, 0, 0, 255]));
+
+        let empty = compose_annotated(&base, &ops, Some(([15.0, 15.0], [15.0, 15.0])));
+        assert_eq!(empty.dimensions(), (40, 40));
+        assert_eq!(empty.get_pixel(15, 15), &image::Rgba([255, 0, 0, 255]));
+        assert_eq!(empty.get_pixel(5, 5), &image::Rgba([255, 255, 255, 255]));
+
+        let tiny = compose_annotated(&base, &ops, Some(([15.0, 15.0], [16.0, 16.0])));
+        assert_eq!(tiny.dimensions(), (40, 40));
+        assert_eq!(tiny.get_pixel(15, 15), &image::Rgba([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn compose_crop_then_blur_offsets_region() {
+        let mut base = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
+        for y in 0..40 {
+            for x in 0..20 {
+                base.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let ops = [AnnotateOp::Blur {
+            from: [15.0, 0.0],
+            to: [35.0, 40.0],
+        }];
+        let out = compose_annotated(&base, &ops, Some(([10.0, 0.0], [30.0, 40.0])));
+        assert_eq!(out.dimensions(), (20, 40));
+        let near_edge = out.get_pixel(9, 20)[0];
+        assert!(
+            near_edge > 0 && near_edge < 255,
+            "expected the translated blur to smooth the edge, got {near_edge}"
+        );
+        assert_eq!(out.get_pixel(2, 20), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn normalize_crop_rect_unordered_corners_and_clamps() {
+        assert_eq!(
+            normalize_crop_rect([30.0, 25.0], [10.0, 5.0], 40, 40),
+            Some((10, 5, 20, 20))
+        );
+        assert_eq!(
+            normalize_crop_rect([-5.0, -5.0], [100.0, 100.0], 40, 40),
+            Some((0, 0, 40, 40))
+        );
+        assert_eq!(
+            normalize_crop_rect([5.2, 5.2], [9.8, 9.8], 40, 40),
+            Some((5, 5, 5, 5))
+        );
+        assert_eq!(normalize_crop_rect([5.0, 5.0], [5.0, 5.0], 40, 40), None);
+        assert_eq!(normalize_crop_rect([5.0, 5.0], [6.0, 9.0], 40, 40), None);
+        assert_eq!(normalize_crop_rect([0.0, 0.0], [10.0, 10.0], 0, 40), None);
+    }
+
+    #[test]
+    fn photo_editor_pixel_cap_predicate() {
+        assert!(!photo_editor_pixels_exceed_cap(8000, 8000));
+        assert!(photo_editor_pixels_exceed_cap(8000, 8001));
+        assert!(!photo_editor_pixels_exceed_cap(0, 4000));
+        assert!(photo_editor_pixels_exceed_cap(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn finalized_png_file_name_prefixes() {
+        assert_eq!(
+            finalized_png_file_name("photoedit", 123, 4),
+            "photoedit_123_4.png"
+        );
+        assert_eq!(
+            finalized_png_file_name("clipboard", 123, 4),
+            "clipboard_123_4.png"
+        );
+        let hostile = finalized_png_file_name("../evil", 1, 1);
+        assert!(!hostile.contains('/'), "prefix leaked a separator: {hostile}");
+        assert!(!hostile.contains(".."), "prefix leaked dots: {hostile}");
+        assert!(hostile.ends_with("_1_1.png"), "unexpected name: {hostile}");
+        assert_eq!(finalized_png_file_name("", 7, 3), "image_7_3.png");
     }
 }
 
