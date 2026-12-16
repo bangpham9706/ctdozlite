@@ -49,6 +49,33 @@ const ZERO_IV: [u8; 16] = [0u8; 16];
 /// reports its own `maxUsers`; every later group request uses the server value.
 const GROUP_CALL_MAX_USERS_FALLBACK: u64 = 8;
 
+/// Seconds an outgoing call may ring unanswered before it is cancelled.
+///
+/// Mirrors the 60 s unanswered timeout of the direct and mesh group dial
+/// paths; the SFU group dial arms the same timer.
+pub const UNANSWERED_CALL_TIMEOUT_SECS: u64 = 60;
+
+/// Whether an outgoing call whose timer fired is still unanswered.
+///
+/// `call_matches` pins the timer to the call it was armed for, so a late
+/// timer never cancels a successor call.
+pub fn unanswered_caller_expired(
+    call_matches: bool,
+    is_caller: bool,
+    is_connected: bool,
+) -> bool {
+    call_matches && is_caller && !is_connected
+}
+
+/// Whether media should start at the first connect transition of a leg.
+///
+/// A leg that was not connected before and has no media handle yet starts
+/// media exactly once, at the connect signal; a leg already publishing
+/// keeps its running handle.
+pub fn should_start_media_on_first_connect(was_connected: bool, media_present: bool) -> bool {
+    !was_connected && !media_present
+}
+
 /// Call type constants matching `[zcall-v2] call-helper::makeCall` (`r = n ? (t ? 6 : 5) : (t ? 3 : 1)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -2054,6 +2081,53 @@ fn collect_relay_servers(payload: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// Resolve relay server address strings to the deduplicated socket
+/// addresses a reply for this call may legitimately arrive from.
+///
+/// `collect_relay_servers` returns `"ip:port"` strings (IPv4 relay pairs);
+/// `send_to` resolves those same strings per packet, so resolving once at
+/// probe time yields the exact source set the kernel will accept replies
+/// from. RTCP replies are sourced from the RTCP addresses, everything else
+/// from the RTP addresses.
+async fn resolve_relay_server_addrs(
+    servers: &[(String, String)],
+    use_rtcp: bool,
+) -> Vec<std::net::SocketAddr> {
+    let mut out: Vec<std::net::SocketAddr> = Vec::new();
+    for (rtp_addr, rtcp_addr) in servers {
+        let addr = if use_rtcp { rtcp_addr } else { rtp_addr };
+        if let Ok(iter) = tokio::net::lookup_host(addr.as_str()).await {
+            for resolved in iter {
+                if !out.contains(&resolved) {
+                    out.push(resolved);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the call id echoed in a ZRTP Init reply is this call's id.
+///
+/// The reply framing carries the call id at bytes `25..29` (see
+/// `parse_zrtp_init_response`); a reply naming any other call is not
+/// evidence that this call's relay registered us.
+pub fn zrtp_ret_call_matches(ret_call_id: u32, expected_call_id: u32) -> bool {
+    ret_call_id == expected_call_id
+}
+
+/// Whether a ZRTP Init reply may be adopted: the sender is a relay server
+/// collected for this call and the echoed call id is this call's id.
+pub fn zrtp_reply_accepted(
+    peer: std::net::SocketAddr,
+    expected_sources: &[std::net::SocketAddr],
+    ret_call_id: u32,
+    expected_call_id: u32,
+) -> bool {
+    crate::media::relay_peer_matches(expected_sources, peer)
+        && zrtp_ret_call_matches(ret_call_id, expected_call_id)
+}
+
 /// Results gathered during the pre-call UDP Echo (`cmd=5`) and ZRTP Init (`cmd=12`/`11`) handshake.
 #[derive(Debug, Clone, Default)]
 pub struct ZrtpProbeResult {
@@ -2202,6 +2276,8 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     probe.local_port = local_port;
 
     let servers = collect_relay_servers(payload);
+    let expected_rtp_sources = resolve_relay_server_addrs(&servers, false).await;
+    let expected_rtcp_sources = resolve_relay_server_addrs(&servers, true).await;
     // `protocol == 3` uses `sub_cmd = 2` (`0x008DAF8C`), which instructs the relay server
     // to include `"public_ip|public_port"` in its `0x02 0x7E` response.
     let sub_cmd: u8 = 2;
@@ -2257,6 +2333,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
             _ = tokio::time::sleep_until(deadline) => break,
             res = rtp_sock.recv_from(&mut recv_buf) => {
                 let Ok((n, peer)) = res else { continue; };
+                if !crate::media::relay_peer_matches(&expected_rtp_sources, peer) {
+                    continue;
+                }
                 let peer_str = peer.to_string();
                 if n >= 21
                     && recv_buf[0] == 0x01
@@ -2272,7 +2351,9 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         "ZRTP",
                         format!("RTP init resp from {peer_str}: res={code} call={ret_call} token={token} pub={pub_addr:?}"),
                     );
-                    if code == 0 {
+                    if code == 0
+                        && zrtp_reply_accepted(peer, &expected_rtp_sources, ret_call, call_id)
+                    {
                         server_tokens.insert(peer_str.clone(), token);
                         if probe.selected_rtp.is_none() {
                             probe.selected_rtp = Some(peer_str.clone());
@@ -2311,13 +2392,18 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
             }
             res = rtcp_sock.recv_from(&mut rtcp_buf) => {
                 let Ok((n, peer)) = res else { continue; };
+                if !crate::media::relay_peer_matches(&expected_rtcp_sources, peer) {
+                    continue;
+                }
                 let peer_str = peer.to_string();
                 if let Some((code, ret_call, token, pub_addr)) = parse_zrtp_init_response(&rtcp_buf[..n]) {
                     trace_line(
                         "ZRTP",
                         format!("RTCP init resp from {peer_str}: res={code} call={ret_call} token={token} pub={pub_addr:?}"),
                     );
-                    if code == 0 {
+                    if code == 0
+                        && zrtp_reply_accepted(peer, &expected_rtcp_sources, ret_call, call_id)
+                    {
                         server_tokens.entry(peer_str.clone()).or_insert(token);
                         if probe.token == 0 {
                             probe.token = token;
@@ -2364,6 +2450,8 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
     let active_token = probe.token;
     let token_cell = probe.relay_token_cell.clone();
     let leg_slot_loop = leg_slot.clone();
+    let expected_rtp_loop = expected_rtp_sources.clone();
+    let expected_rtcp_loop = expected_rtcp_sources.clone();
 
     tokio::spawn(async move {
         let mut seq: u32 = echo_seq;
@@ -2451,30 +2539,45 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                     }
                 }
                 Ok((n, peer)) = rtp_loop.recv_from(&mut buf_rtp) => {
-                    if let Some((0, _, token, pub_addr)) = parse_zrtp_init_response(&buf_rtp[..n]) {
-                        server_tokens.entry(peer.to_string()).or_insert(token);
-                        if cur_token == 0 {
-                            cur_token = token;
-                            token_cell.store(token, std::sync::atomic::Ordering::Relaxed);
+                    if crate::media::relay_peer_matches(&expected_rtp_loop, peer) {
+                        if let Some((code, ret_call, token, pub_addr)) =
+                            parse_zrtp_init_response(&buf_rtp[..n])
+                        {
+                            if code == 0
+                                && zrtp_reply_accepted(peer, &expected_rtp_loop, ret_call, call_id)
+                            {
+                                server_tokens.entry(peer.to_string()).or_insert(token);
+                                if cur_token == 0 {
+                                    cur_token = token;
+                                    token_cell.store(token, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
+                            }
+                        } else {
+                            note_relay_token(cur_token, &buf_rtp[..n], &mut logged_relay_tokens);
+                            push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtp[..n]);
                         }
-                        trace_line("ZRTP", format!("late RTP init ack from {peer}: token={token} pub={pub_addr:?}"));
-                    } else {
-                        note_relay_token(cur_token, &buf_rtp[..n], &mut logged_relay_tokens);
-                        push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtp[..n]);
                     }
                 }
                 Ok((n, peer)) = rtcp_loop.recv_from(&mut buf_rtcp) => {
-                    if let Some((0, _, token, pub_addr)) = parse_zrtp_init_response(&buf_rtcp[..n]) {
-                        server_tokens.entry(peer.to_string()).or_insert(token);
-                        if cur_token == 0 {
-                            cur_token = token;
-                            token_cell.store(token, std::sync::atomic::Ordering::Relaxed);
-                            trace_line("ZRTP", format!("late RTCP init ack from {peer}: token={token} pub={pub_addr:?}"));
+                    if crate::media::relay_peer_matches(&expected_rtcp_loop, peer) {
+                        if let Some((code, ret_call, token, pub_addr)) =
+                            parse_zrtp_init_response(&buf_rtcp[..n])
+                        {
+                            if code == 0
+                                && zrtp_reply_accepted(peer, &expected_rtcp_loop, ret_call, call_id)
+                            {
+                                server_tokens.entry(peer.to_string()).or_insert(token);
+                                if cur_token == 0 {
+                                    cur_token = token;
+                                    token_cell.store(token, std::sync::atomic::Ordering::Relaxed);
+                                    trace_line("ZRTP", format!("late RTCP init ack from {peer}: token={token} pub={pub_addr:?}"));
+                                }
+                            }
+                        } else {
+                            note_relay_token(cur_token, &buf_rtcp[..n], &mut logged_relay_tokens);
+                            push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtcp[..n]);
                         }
-                    } else {
-                        note_relay_token(cur_token, &buf_rtcp[..n], &mut logged_relay_tokens);
-                        // Not a ZRTP init reply: hand it to the media loop (PLI/FIR handling).
-                        push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtcp[..n]);
                     }
                 }
             }
@@ -3605,29 +3708,6 @@ impl CallBridge {
                                         let _ =
                                             dispatch_send_signal(&s_snap, 12098, &req_12098_init)
                                                 .await;
-                                        crate::media::set_group_srtp_key(
-                                            Some(sess_id.clone()),
-                                            true,
-                                        );
-                                        let media_handle =
-                                            crate::media::MediaHandle::start_with_sockets(
-                                                rtp_ip.clone(),
-                                                rtcp_ip.clone(),
-                                                from_uid_u32,
-                                                partner_uid_u32,
-                                                true,
-                                                zrtp_probe.token,
-                                                udp_rtp_sock.clone(),
-                                                udp_rtcp_sock.clone(),
-                                                slot_cell.load(std::sync::atomic::Ordering::Relaxed),
-                                                Some(slot_cell.clone()),
-                                                is_video,
-                                                Some(gui_tx_clone.clone()),
-                                                Some(ctx_clone.clone()),
-                                                CallCodecs::default(),
-                                                Some(zrtp_probe.relay_token_cell.clone()),
-                                            )
-                                            .ok();
                                         *active_clone.lock().await = Some(PureRustCallState {
                                             call_id: real_call_id,
                                             thread_id: partner_id.clone(),
@@ -3650,8 +3730,8 @@ impl CallBridge {
                                             relay_token_cell: zrtp_probe.relay_token_cell.clone(),
                                             slot_cell,
                                             group_id_u32,
-                                            group_host_call: host_call,
-                                            group_partners_str: partners_str_updated,
+                                            group_host_call: host_call.clone(),
+                                            group_partners_str: partners_str_updated.clone(),
                                             group_max_users: max_users,
                                             group_pending_uids,
                                             group_active_uids: Vec::new(),
@@ -3660,7 +3740,7 @@ impl CallBridge {
                                             udp_rtcp_sock,
                                             keepalive_abort,
                                             audio: None,
-                                            media: media_handle,
+                                            media: None,
                                             extra_legs: Vec::new(),
                                             invite_payload: Value::Null,
                                             ringing_sent: true,
@@ -3672,6 +3752,92 @@ impl CallBridge {
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                             "🔔 Đang gọi nhóm {grp_name} (ID #{real_call_id})…"
                                         )));
+                                        {
+                                            let active_timeout = active_clone.clone();
+                                            let gui_timeout = gui_tx_clone.clone();
+                                            let ctx_timeout = ctx_clone.clone();
+                                            let s_timeout = s_snap.clone();
+                                            let dismissed_timeout = dismissed_clone;
+                                            let sfu_cid = real_call_id;
+                                            let sfu_host_call = host_call.clone();
+                                            let sfu_partners = partners_str_updated.clone();
+                                            let sfu_clean_gid = clean_gid.clone();
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(std::time::Duration::from_secs(
+                                                    UNANSWERED_CALL_TIMEOUT_SECS,
+                                                ))
+                                                .await;
+                                                let mut g = active_timeout.lock().await;
+                                                let expired = g.as_ref().is_some_and(|st| {
+                                                    unanswered_caller_expired(
+                                                        st.call_id == sfu_cid,
+                                                        st.is_caller,
+                                                        st.is_connected,
+                                                    )
+                                                });
+                                                if !expired {
+                                                    return;
+                                                }
+                                                let Some(st) = g.take() else {
+                                                    return;
+                                                };
+                                                drop(g);
+                                                mark_call_dismissed_by_peer(
+                                                    &dismissed_timeout,
+                                                    st.call_id,
+                                                );
+                                                let thread = st.thread_id.clone();
+                                                let is_vid = st.is_video;
+                                                let _ = gui_timeout.send(GuiEvent::MessageSent {
+                                                    client_message_id: String::new(),
+                                                    thread_id: thread,
+                                                    text: if is_vid {
+                                                        "📹 Cuộc gọi video đi (0s) — Người nhận bận hoặc không phản hồi"
+                                                            .into()
+                                                    } else {
+                                                        "📞 Cuộc gọi đi (0s) — Người nhận bận hoặc không phản hồi"
+                                                            .into()
+                                                    },
+                                                    msg_id: format!(
+                                                        "call_{}",
+                                                        crate::login::unix_now()
+                                                    ),
+                                                });
+                                                let _ = gui_timeout.send(GuiEvent::StatusUpdate(
+                                                    "Người nhận bận hoặc không phản hồi".into(),
+                                                ));
+                                                let _ = gui_timeout
+                                                    .send(GuiEvent::CallStateChanged("timeout".into()));
+                                                ctx_timeout.request_repaint();
+                                                tokio::spawn(async move {
+                                                    let host_val: Value = sfu_host_call
+                                                        .parse::<u64>()
+                                                        .map(|n| json!(n))
+                                                        .unwrap_or_else(|_| {
+                                                            json!(sfu_host_call)
+                                                        });
+                                                    let partners_val = if sfu_partners.is_empty()
+                                                    {
+                                                        "[]".to_string()
+                                                    } else {
+                                                        sfu_partners
+                                                    };
+                                                    let req_12437 = json!({
+                                                        "calleeId": host_val,
+                                                        "callId": sfu_cid,
+                                                        "callType": if is_vid { 1_u8 } else { 0_u8 },
+                                                        "hostCall": host_val,
+                                                        "data": "",
+                                                        "partners": partners_val,
+                                                        "groupId": sfu_clean_gid
+                                                    });
+                                                    let _ = dispatch_send_signal(
+                                                        &s_timeout, 12437, &req_12437,
+                                                    )
+                                                    .await;
+                                                });
+                                            });
+                                        }
                                         ctx_clone.request_repaint();
                                         return;
                                     }
@@ -3977,12 +4143,17 @@ impl CallBridge {
                                 let s_timeout = s_snap.clone();
                                 let dismissed_timeout = dismissed_clone;
                                 tokio::spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                    tokio::time::sleep(std::time::Duration::from_secs(
+                                        UNANSWERED_CALL_TIMEOUT_SECS,
+                                    ))
+                                    .await;
                                     let mut g = active_timeout.lock().await;
                                     let expired = g.as_ref().is_some_and(|st| {
-                                        st.call_id == primary_cid
-                                            && st.is_caller
-                                            && !st.is_connected
+                                        unanswered_caller_expired(
+                                            st.call_id == primary_cid,
+                                            st.is_caller,
+                                            st.is_connected,
+                                        )
                                     });
                                     if !expired {
                                         return;
@@ -5624,8 +5795,44 @@ impl CallBridge {
                                     }
                                 }
                                 if call_state == 3 && st.is_caller && !st.is_connected {
+                                    let was_connected = st.is_connected;
                                     st.is_connected = true;
                                     st.started_at = std::time::Instant::now();
+                                    if should_start_media_on_first_connect(
+                                        was_connected,
+                                        st.media.is_some(),
+                                    ) {
+                                        crate::media::set_group_srtp_key(
+                                            Some(st.sess_id.clone()),
+                                            true,
+                                        );
+                                        if let Ok(m) =
+                                            crate::media::MediaHandle::start_with_sockets(
+                                                st.rtp_ip.clone(),
+                                                st.rtcp_ip.clone(),
+                                                st.from_uid_u32,
+                                                st.partner_uid_u32,
+                                                st.is_caller,
+                                                st.relay_token,
+                                                st.udp_rtp_sock.clone(),
+                                                st.udp_rtcp_sock.clone(),
+                                                st.slot_cell.load(
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                ),
+                                                Some(st.slot_cell.clone()),
+                                                st.is_video,
+                                                Some(gui_tx.clone()),
+                                                Some(egui_ctx.clone()),
+                                                st.codecs.clone(),
+                                                Some(st.relay_token_cell.clone()),
+                                            )
+                                        {
+                                            if !st.cam_enabled {
+                                                m.set_cam_enabled(false);
+                                            }
+                                            st.media = Some(m);
+                                        }
+                                    }
                                     let _ =
                                         gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(

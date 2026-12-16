@@ -12,7 +12,7 @@ use ctdozlite_native_video_ingress::fanout::{
 };
 use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::UdpSocket;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{
     atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
@@ -2003,7 +2003,10 @@ pub fn is_stale_media_datagram(raw_pkt: &[u8]) -> bool {
     !matches!(inner.get(1), Some(b) if (200..=207).contains(b))
 }
 
-fn drain_stale_udp_packets(sock: Option<&tokio::net::UdpSocket>) -> (usize, Vec<(String, Vec<u8>)>) {
+fn drain_stale_udp_packets(
+    sock: Option<&tokio::net::UdpSocket>,
+    expected_peer_addrs: &[SocketAddr],
+) -> (usize, Vec<(String, Vec<u8>)>) {
     let Some(s) = sock else {
         return (0, Vec::new());
     };
@@ -2013,6 +2016,9 @@ fn drain_stale_udp_packets(sock: Option<&tokio::net::UdpSocket>) -> (usize, Vec<
     for _ in 0..4096 {
         match s.try_recv_from(&mut buf) {
             Ok((n, peer)) => {
+                if !relay_peer_matches(expected_peer_addrs, peer) {
+                    continue;
+                }
                 let pkt = &buf[..n];
                 if is_stale_media_datagram(pkt) {
                     dropped += 1;
@@ -2122,6 +2128,129 @@ fn relay_token_decision(own: u32, inbound: Option<u32>) -> RelayTokenAction {
         Some(token) if token != own => RelayTokenAction::Mismatch(token),
         _ => RelayTokenAction::Keep,
     }
+}
+
+/// Whether `peer` is one of the expected relay socket addresses for this leg.
+///
+/// Every relay socket in this client is unconnected (`send_to`/`recv_from`
+/// only, never `connect`), so the kernel performs no source filtering and
+/// this check is the only barrier against forged UDP datagrams.
+pub fn relay_peer_matches(expected: &[SocketAddr], peer: SocketAddr) -> bool {
+    expected.contains(&peer)
+}
+
+/// Resolve the `"ip:port"` relay strings of one leg to the deduplicated set
+/// of socket addresses a legitimate datagram for this leg may come from.
+pub fn resolve_relay_peer_addrs(rtp_addr: &str, rtcp_addr: &str) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in [rtp_addr, rtcp_addr] {
+        if addr.is_empty() {
+            continue;
+        }
+        if let Ok(iter) = addr.to_socket_addrs() {
+            for resolved in iter {
+                if !out.contains(&resolved) {
+                    out.push(resolved);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Maximum number of partner ids tracked from relay room updates per leg.
+///
+/// The bound mirrors `SLOT_GENERATIONS_MAX` and `PEER_BRIDGE_MAX_SLOTS`
+/// (64): a participant past that bound owns no media slot or audio bridge
+/// queue, so tracking it further can only grow the subscribe list.
+pub const ROOM_PARTNERS_MAX: usize = 64;
+
+/// Parse the trailing `u32 LE` partner ids of a `CMD_ZAVI_ROOM_UPDATED`
+/// datagram (`cmd == 0x0032`, result code at `21..25`).
+///
+/// The framing carries no declared partner count: the payload after the
+/// 25-byte header is only a sequence of 4-byte ids, so a trailing partial
+/// word is ignored and the caller bounds the result with
+/// [`admit_room_partner`]. Returns `None` for any datagram that is not a
+/// successful room update.
+pub fn parse_room_update_partners(pkt: &[u8]) -> Option<Vec<u32>> {
+    if pkt.len() < 29
+        || !matches!(pkt[0], 0x01 | 0x02)
+        || !matches!(pkt[1], 0x00 | 0x7E)
+        || u16::from_le_bytes([pkt[18], pkt[19]]) != 0x0032
+    {
+        return None;
+    }
+    let res_code = i32::from_le_bytes([pkt[21], pkt[22], pkt[23], pkt[24]]);
+    if res_code != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut idx = 25usize;
+    while idx + 4 <= pkt.len() {
+        out.push(u32::from_le_bytes([
+            pkt[idx],
+            pkt[idx + 1],
+            pkt[idx + 2],
+            pkt[idx + 3],
+        ]));
+        idx += 4;
+    }
+    Some(out)
+}
+
+/// Admit one partner id to the tracked room list, enforcing the zero/self,
+/// duplicate and [`ROOM_PARTNERS_MAX`] bounds. Returns `true` when admitted.
+pub fn admit_room_partner(partners: &mut Vec<u32>, uid: u32, from_uid_u32: u32) -> bool {
+    if uid == 0
+        || uid == from_uid_u32
+        || partners.contains(&uid)
+        || partners.len() >= ROOM_PARTNERS_MAX
+    {
+        return false;
+    }
+    partners.push(uid);
+    true
+}
+
+/// Whether an RTCP Sender Report may set the video SSRC used for reports.
+///
+/// Once a video SSRC is established, a later report from the relay must not
+/// rewrite it; the first report wins until real video RTP replaces it.
+pub fn should_adopt_sr_video_ssrc(current_video_ssrc: u32, candidate: u32) -> bool {
+    current_video_ssrc == 0 && candidate != 0
+}
+
+/// Minimum interval between network-triggered keyframe restarts.
+///
+/// The bound is the encoder minimum GOP: `build_camera_ffmpeg_output_args`
+/// emits `fps=24` with `keyint=24:min-keyint=12`, so periodic IDRs land
+/// every second and never closer than 500 ms; the outbound PLI throttle in
+/// the media loop uses the same 500 ms cadence.
+pub const KEYFRAME_RESTART_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Whether a keyframe restart may fire at `now` given the last granted one.
+pub fn keyframe_restart_allowed(last_request: Option<Instant>, now: Instant) -> bool {
+    match last_request {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= KEYFRAME_RESTART_MIN_INTERVAL,
+    }
+}
+
+/// Request a keyframe restart unless the previous grant is still inside
+/// [`KEYFRAME_RESTART_MIN_INTERVAL`]. Suppressed requests do not move the
+/// window. Returns `true` when the request was granted.
+pub fn request_keyframe_restart(
+    want_keyframe: &AtomicBool,
+    last_request: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !keyframe_restart_allowed(*last_request, now) {
+        return false;
+    }
+    *last_request = Some(now);
+    want_keyframe.store(true, Ordering::Relaxed);
+    true
 }
 
 /// Drop inbox leftovers older than `max_age` so a restarted slot does not replay a finished
@@ -5821,6 +5950,7 @@ fn run_media_loop(
     };
     let rtp_sock_addr = rtp_addr.parse::<std::net::SocketAddr>().ok();
     let rtcp_sock_addr = rtcp_addr.parse::<std::net::SocketAddr>().ok();
+    let expected_peer_addrs = resolve_relay_peer_addrs(&rtp_addr, &rtcp_addr);
     let call_started_at = std::time::Instant::now();
     let mut last_rtcp = call_started_at - Duration::from_secs(1);
     let mut last_nego = call_started_at - Duration::from_secs(2);
@@ -5841,7 +5971,8 @@ fn run_media_loop(
     if let Ok(mut b) = output_buf.lock() {
         b.clear();
     }
-    let (flushed_stale_pkts, mut startup_ctrl) = drain_stale_udp_packets(udp_rtp_sock.as_deref());
+    let (flushed_stale_pkts, mut startup_ctrl) =
+        drain_stale_udp_packets(udp_rtp_sock.as_deref(), &expected_peer_addrs);
     let mut rx_audio = RxStats::new(SAMPLE_RATE);
     let mut rx_video = RxStats::new(90_000);
     let mut peer_ssrc: u32 = 0;
@@ -5880,6 +6011,7 @@ fn run_media_loop(
     let mut vsr_zero_blocks: u32 = 0;
     let mut last_logged_vsr_target: Option<u32> = None;
     let mut last_pli = std::time::Instant::now() - Duration::from_secs(10);
+    let mut last_keyframe_request: Option<std::time::Instant> = None;
     let mut logged_relay_token_mismatches: std::collections::BTreeSet<u32> =
         std::collections::BTreeSet::new();
     crate::voip_log::line(
@@ -6557,6 +6689,9 @@ fn run_media_loop(
             let Some((n, peer)) = recv_info else {
                 break;
             };
+            if !relay_peer_matches(&expected_peer_addrs, peer) {
+                continue;
+            }
             incoming_dgrams.push((
                 crate::voip_log::Via::RtpSock,
                 peer.to_string(),
@@ -6594,21 +6729,10 @@ fn run_media_loop(
                 && matches!(raw_pkt[1], 0x00 | 0x7E)
                 && u16::from_le_bytes([raw_pkt[18], raw_pkt[19]]) == 0x0032
             {
-                let res_code =
-                    i32::from_le_bytes([raw_pkt[21], raw_pkt[22], raw_pkt[23], raw_pkt[24]]);
-                if res_code == 0 {
-                    let mut idx = 25usize;
+                if let Some(new_partners) = parse_room_update_partners(&raw_pkt) {
                     let mut added = false;
-                    while idx + 4 <= n {
-                        let p_uid = u32::from_le_bytes([
-                            raw_pkt[idx],
-                            raw_pkt[idx + 1],
-                            raw_pkt[idx + 2],
-                            raw_pkt[idx + 3],
-                        ]);
-                        idx += 4;
-                        if p_uid != 0 && p_uid != from_uid_u32 && !room_partners.contains(&p_uid) {
-                            room_partners.push(p_uid);
+                    for p_uid in new_partners {
+                        if admit_room_partner(&mut room_partners, p_uid, from_uid_u32) {
                             added = true;
                         }
                     }
@@ -6627,7 +6751,11 @@ fn run_media_loop(
                             nego_seq = nego_seq.wrapping_add(1);
                             send_dgram(tsock, &sub_pkt, rtarget, &mut txs);
                         }
-                        want_keyframe.store(true, Ordering::Relaxed);
+                        request_keyframe_restart(
+                            &want_keyframe,
+                            &mut last_keyframe_request,
+                            Instant::now(),
+                        );
                     }
                 }
                 continue;
@@ -6643,12 +6771,7 @@ fn run_media_loop(
                 let sub_cmd_20 = raw_pkt[20];
                 let sender_uid =
                     u32::from_le_bytes([raw_pkt[10], raw_pkt[11], raw_pkt[12], raw_pkt[13]]);
-                if sender_uid != 0
-                    && sender_uid != from_uid_u32
-                    && !room_partners.contains(&sender_uid)
-                {
-                    room_partners.push(sender_uid);
-                }
+                admit_room_partner(&mut room_partners, sender_uid, from_uid_u32);
                 if sub_cmd_20 == 0x0C
                     && sender_uid != 0
                     && sender_uid != from_uid_u32
@@ -6687,8 +6810,11 @@ fn run_media_loop(
                             }
                         }
                     }
-                    // A partner subscribed to our video stream: force an immediate IDR keyframe!
-                    want_keyframe.store(true, Ordering::Relaxed);
+                    request_keyframe_restart(
+                        &want_keyframe,
+                        &mut last_keyframe_request,
+                        Instant::now(),
+                    );
                 }
                 continue;
             }
@@ -6724,7 +6850,9 @@ fn run_media_loop(
                     }
                     if raw_pkt[0] == 0x0F {
                         if let Some(remote_video_ssrc) = rtcp_sender_ssrc(inner_rtp) {
-                            video_ssrc = remote_video_ssrc;
+                            if should_adopt_sr_video_ssrc(video_ssrc, remote_video_ssrc) {
+                                video_ssrc = remote_video_ssrc;
+                            }
                         }
                     }
                     let (expected_nack_ssrc, is_video_rtcp) = if raw_pkt[0] == 0x0F {
@@ -6774,8 +6902,13 @@ fn run_media_loop(
                             }
                         }
                     }
-                    if wl.rtcp("<", via, raw_pkt[0], n, &peer_s, inner_rtp) {
-                        want_keyframe.store(true, Ordering::Relaxed);
+                    if wl.rtcp("<", via, raw_pkt[0], n, &peer_s, inner_rtp)
+                        && request_keyframe_restart(
+                            &want_keyframe,
+                            &mut last_keyframe_request,
+                            Instant::now(),
+                        )
+                    {
                         crate::call::trace_line(
                             "RTCP<",
                             format!("from={peer_s} PLI/FIR -> force IDR"),
