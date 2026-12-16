@@ -1110,6 +1110,31 @@ fn slot_generation_is_current(latest: u64, mine: u64) -> bool {
     latest <= mine
 }
 
+/// Bound for one media thread to open its devices and initialise the Opus
+/// encoder and decoder before [`MediaHandle::start_with_sockets`] reports
+/// success. Cold PipeWire/ALSA opens plus codec init are normally far under
+/// a second; five seconds leaves headroom for a busy audio server while
+/// staying well inside the call-connect watchdog, and the wait only ever
+/// expires on the failure path.
+pub const MEDIA_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Map the media thread's startup acknowledgement onto the result callers
+/// see: an explicit failure and a missing acknowledgement (timeout or a
+/// thread that ended first) are both startup failures, never success.
+fn media_startup_outcome(
+    ack: std::result::Result<Result<(), String>, std::sync::mpsc::RecvTimeoutError>,
+) -> std::result::Result<(), String> {
+    match ack {
+        Ok(inner) => inner,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err("media startup timed out".into())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("media thread ended before startup completed".into())
+        }
+    }
+}
+
 pub struct MediaHandle {
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
@@ -1201,6 +1226,7 @@ impl MediaHandle {
         let mute_t = mic_muted.clone();
         let cam_t = cam_enabled.clone();
         let token_t = relay_token.clone();
+        let (startup_tx, startup_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let t = thread::spawn(move || {
             run_media_loop(
                 stop_t,
@@ -1223,9 +1249,19 @@ impl MediaHandle {
                 gui_tx,
                 egui_ctx,
                 codecs,
+                Some(startup_tx),
             );
         });
         threads.push(t);
+
+        if let Err(e) = media_startup_outcome(startup_rx.recv_timeout(MEDIA_STARTUP_TIMEOUT)) {
+            stop.store(true, Ordering::Relaxed);
+            anyhow::bail!("{e}");
+        }
+        if threads.iter().all(|t| t.is_finished()) {
+            stop.store(true, Ordering::Relaxed);
+            anyhow::bail!("media thread ended before startup completed");
+        }
 
         Ok(Self {
             stop,
@@ -2232,6 +2268,18 @@ fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
             }
         }
     });
+}
+
+/// Whether sibling bridge PCM may be mixed into this leg's uplink.
+///
+/// A muted mic is a privacy gate: other participants' audio relayed under
+/// this leg's SSRC must not reach the uplink while muted, whatever the mic
+/// gain. The gain deliberately does not gate the bridge: it scales only the
+/// leg's own captured frame (the loop applies it after the APM, never to
+/// `bridge_frame`), so a gain near zero with the mic unmuted keeps relaying
+/// conference audio exactly as before.
+fn bridge_mix_allowed(muted: bool, _gain: f32, slot_assigned: bool, has_bridge: bool) -> bool {
+    slot_assigned && has_bridge && !muted
 }
 
 /// Pop one bridge frame from sibling slots into `out`; false when not enough is queued.
@@ -5687,6 +5735,10 @@ fn ingress_slot_ready(slot_cell: Option<&Arc<AtomicU16>>, slot: u16, assigned: b
 /// sends no video at all. Keyframe requests stay set for the capture side,
 /// which consumes `want_keyframe` when it encodes (or restarts) its next
 /// frame; the FFmpeg path also relies on its periodic keyframes.
+///
+/// `startup_tx` receives exactly one acknowledgement: `Ok` once the mic,
+/// speaker, encoder and decoder are ready, or the failure text from the
+/// first step that failed, after which the loop returns.
 #[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
@@ -5709,6 +5761,7 @@ fn run_media_loop(
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
     codecs: CallCodecs,
+    mut startup_tx: Option<std::sync::mpsc::Sender<Result<(), String>>>,
 ) {
     let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
     let video_synced = primary_video_queue.synced.clone();
@@ -5772,11 +5825,17 @@ fn run_media_loop(
             Ok(v) => v,
             Err(e) => {
                 eprintln!("media: {e}");
+                if let Some(tx) = startup_tx.take() {
+                    let _ = tx.send(Err(e));
+                }
                 return;
             }
         },
         None => {
             eprintln!("media: no input device");
+            if let Some(tx) = startup_tx.take() {
+                let _ = tx.send(Err("no input device".into()));
+            }
             return;
         }
     };
@@ -5787,11 +5846,17 @@ fn run_media_loop(
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("media: {e}");
+                    if let Some(tx) = startup_tx.take() {
+                        let _ = tx.send(Err(e));
+                    }
                     return;
                 }
             },
             None => {
                 eprintln!("media: no output device");
+                if let Some(tx) = startup_tx.take() {
+                    let _ = tx.send(Err("no output device".into()));
+                }
                 return;
             }
         };
@@ -5806,9 +5871,22 @@ fn run_media_loop(
         }
         Err(e) => {
             eprintln!("media: encoder err {e}");
+            if let Some(tx) = startup_tx.take() {
+                let _ = tx.send(Err(format!("encoder err {e}")));
+            }
             return;
         }
     };
+    if let Err(e) = Decoder::new(SAMPLE_RATE, OpusChannels::Mono) {
+        eprintln!("media: decoder err {e}");
+        if let Some(tx) = startup_tx.take() {
+            let _ = tx.send(Err(format!("decoder err {e}")));
+        }
+        return;
+    }
+    if let Some(tx) = startup_tx.take() {
+        let _ = tx.send(Ok(()));
+    }
     let audio_clock_rate = codecs.audio_clock_rate();
     let mut audio_streams: HashMap<u32, AudioStreamState> = HashMap::new();
 
@@ -6119,16 +6197,18 @@ fn run_media_loop(
         }
         if frame.len() == FRAME_SAMPLES {
             last_rtp_tx = std::time::Instant::now();
+            let muted = mic_muted.load(Ordering::Relaxed);
+            let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut bridge_frame = [0.0f32; FRAME_SAMPLES];
             let has_bridge =
                 slot_assigned && take_peer_bridge_audio(slot_idx, &mut bridge_frame);
-            if has_bridge {
+            let mix_bridge = bridge_mix_allowed(muted, gain, slot_assigned, has_bridge);
+            if mix_bridge {
                 call_apm.push_bridge_render(&bridge_frame);
             }
             call_apm.process_frame(&mut frame);
-            let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut peak = 0.0_f32;
-            if mic_muted.load(Ordering::Relaxed) || gain <= 0.001 {
+            if muted || gain <= 0.001 {
                 frame.fill(0.0);
             } else {
                 for s in &mut frame {
@@ -6137,7 +6217,7 @@ fn run_media_loop(
                 }
             }
             MIC_LEVEL_PERMILLE.store((peak * 1000.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
-            if has_bridge {
+            if mix_bridge {
                 for (s, b) in frame.iter_mut().zip(bridge_frame.iter()) {
                     *s = (*s + *b).clamp(-1.0, 1.0);
                 }
@@ -8204,16 +8284,16 @@ impl UploadBatchProgress {
 #[cfg(test)]
 mod ingress_routing_tests {
     use super::{
-        build_video_rtcp_report, clear_peer_bridge_audio, discard_rtcp_inbox_older_than,
-        drain_rtcp_inbox, group_call_tile_texture_key, ingress_slot_ready, live_slot,
-        mix_peer_bridge_audio, pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox,
-        push_rtcp_inbox_for_slot, push_rtcp_inbox_for_slot_cell, relay_header_token,
-        relay_token_decision, remote_video_texture_key, slot_generation_is_current,
-        slot_owns_primary_resources, video_report_block, video_report_target,
-        with_camera_capture_lease, CamAuSender, CameraCaptureProcess, CameraLane,
-        CameraLoopGuard, CameraOwnership, CaptureKillOutcome, RelayTokenAction,
-        RemoteVideoKey, RxStats, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES,
-        PEER_AUDIO_BRIDGE, RTCP_INBOX,
+        bridge_mix_allowed, build_video_rtcp_report, clear_peer_bridge_audio,
+        discard_rtcp_inbox_older_than, drain_rtcp_inbox, group_call_tile_texture_key,
+        ingress_slot_ready, live_slot, media_startup_outcome, mix_peer_bridge_audio,
+        pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox, push_rtcp_inbox_for_slot,
+        push_rtcp_inbox_for_slot_cell, relay_header_token, relay_token_decision,
+        remote_video_texture_key, slot_generation_is_current, slot_owns_primary_resources,
+        video_report_block, video_report_target, with_camera_capture_lease, CamAuSender,
+        CameraCaptureProcess, CameraLane, CameraLoopGuard, CameraOwnership, CaptureKillOutcome,
+        RelayTokenAction, RemoteVideoKey, RxStats, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH,
+        FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -8470,6 +8550,45 @@ mod ingress_routing_tests {
         assert!(
             frame.iter().all(|s| *s == 0.0),
             "a cleared slot must not mix a finished call's PCM"
+        );
+    }
+
+    #[test]
+    fn muted_mic_gates_conference_bridge_uplink() {
+        for gain in [0.0_f32, 0.0005, 1.0, 2.0] {
+            assert!(
+                !bridge_mix_allowed(true, gain, true, true),
+                "muted must discard bridge PCM at gain {gain}"
+            );
+            assert!(
+                bridge_mix_allowed(false, gain, true, true),
+                "unmuted mixes bridge PCM at gain {gain} (gain scales own mic only)"
+            );
+        }
+        assert!(
+            !bridge_mix_allowed(false, 1.0, false, true),
+            "an unassigned slot never mixes"
+        );
+        assert!(
+            !bridge_mix_allowed(false, 1.0, true, false),
+            "no queued bridge frame, nothing to mix"
+        );
+    }
+
+    #[test]
+    fn media_startup_ack_maps_every_failure_to_err() {
+        assert_eq!(media_startup_outcome(Ok(Ok(()))), Ok(()));
+        assert_eq!(
+            media_startup_outcome(Ok(Err("no input device".into()))),
+            Err("no input device".into())
+        );
+        assert_eq!(
+            media_startup_outcome(Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            Err("media startup timed out".into())
+        );
+        assert_eq!(
+            media_startup_outcome(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
+            Err("media thread ended before startup completed".into())
         );
     }
 
