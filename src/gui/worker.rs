@@ -1292,6 +1292,9 @@ pub enum WorkerCmd {
     },
     /// Read an image from the clipboard on the worker; answered with `GuiEvent::ClipboardImageReady`.
     ReadClipboardImage,
+    /// Copy a photo itself to the OS clipboard on the worker; answered with `GuiEvent::ImageCopiedToClipboard`.
+    /// `backup-media:` urls answer `Unavailable` (documented limitation: no resumable byte source here).
+    CopyImageToClipboard { request_id: u64, url: String },
     FetchVideoThumbnail {
         key: String,
         url: String,
@@ -11213,6 +11216,149 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     path,
                                     width,
                                     height,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::CopyImageToClipboard { request_id, url } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            let decode_sem = media_decode_sem.clone();
+                            let fetch_sem = media_fetch_sem.clone();
+                            tokio::spawn(async move {
+                                let result: Result<(), CopyImageError> =
+                                    if url.trim().is_empty()
+                                        || url.starts_with("backup-media:")
+                                    {
+                                        Err(CopyImageError::Unavailable)
+                                    } else {
+                                        let cache_path = crate::storage_manager::ensure_media_category_dir(
+                                            &crate::account_manager::active_uin(),
+                                            crate::storage_manager::MediaCategory::Photos,
+                                        )
+                                        .join(format!("{}.png", hd_cache_key(&url)));
+                                        let bytes_opt = match std::fs::read(&cache_path).ok() {
+                                            Some(bytes) => Some(bytes),
+                                            None if !url.starts_with("http://")
+                                                && !url.starts_with("https://") =>
+                                            {
+                                                let file_path =
+                                                    url.strip_prefix("local://").unwrap_or(&url);
+                                                std::fs::read(file_path).ok()
+                                            }
+                                            None => match fetch_sem.acquire_owned().await {
+                                                Ok(_fetch_permit) => {
+                                                    let client = {
+                                                        session_clone.lock().await.clone().http
+                                                    };
+                                                    let fetch_url =
+                                                        crate::store::jxl_to_jpg_url(&url);
+                                                    let mut body = match client
+                                                        .get(&fetch_url)
+                                                        .timeout(Duration::from_secs(12))
+                                                        .header(
+                                                            "Accept",
+                                                            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                                                        )
+                                                        .header(
+                                                            "Referer",
+                                                            crate::endpoints::CHAT_WEB_REFERER,
+                                                        )
+                                                        .send()
+                                                        .await
+                                                    {
+                                                        Ok(resp) if resp.status().is_success() => {
+                                                            resp.bytes().await.ok()
+                                                        }
+                                                        _ => None,
+                                                    };
+                                                    if body.is_none() && fetch_url != url {
+                                                        body = match client
+                                                            .get(&url)
+                                                            .timeout(Duration::from_secs(12))
+                                                            .header(
+                                                                "Accept",
+                                                                "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                                                            )
+                                                            .header(
+                                                                "Referer",
+                                                                crate::endpoints::CHAT_WEB_REFERER,
+                                                            )
+                                                            .send()
+                                                            .await
+                                                        {
+                                                            Ok(resp)
+                                                                if resp.status().is_success() =>
+                                                            {
+                                                                resp.bytes().await.ok()
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                    }
+                                                    body.map(|b| b.to_vec())
+                                                }
+                                                Err(_) => None,
+                                            },
+                                        };
+                                        match bytes_opt {
+                                            None => Err(CopyImageError::Unavailable),
+                                            Some(bytes) => {
+                                                match decode_sem.acquire_owned().await {
+                                                    Ok(decode_permit) => {
+                                                        let hint = url.clone();
+                                                        match tokio::task::spawn_blocking(
+                                                            move || {
+                                                                let _permit_guard =
+                                                                    decode_permit;
+                                                                let Some((
+                                                                    dyn_img,
+                                                                    _transcoded_png,
+                                                                )) =
+                                                                    decode_image_with_fallback(
+                                                                        &bytes, &hint,
+                                                                    )
+                                                                else {
+                                                                    return Err(
+                                                                        CopyImageError::Unavailable,
+                                                                    );
+                                                                };
+                                                                if let Some(error) = crate::gui::messages::copy_image_rejection(
+                                                                    dyn_img.width(),
+                                                                    dyn_img.height(),
+                                                                ) {
+                                                                    return Err(error);
+                                                                }
+                                                                let Some(png) = crate::gui::messages::encode_copy_image_png(
+                                                                    &dyn_img,
+                                                                ) else {
+                                                                    return Err(
+                                                                        CopyImageError::Unavailable,
+                                                                    );
+                                                                };
+                                                                if crate::gui::messages::write_clipboard_png(&png) {
+                                                                    Ok(())
+                                                                } else {
+                                                                    Err(CopyImageError::Unavailable)
+                                                                }
+                                                            },
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(result) => result,
+                                                            Err(_) => {
+                                                                Err(CopyImageError::Unavailable)
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(_) => Err(CopyImageError::Unavailable),
+                                                }
+                                            }
+                                        }
+                                    };
+                                let _ = gui_tx_clone.send(GuiEvent::ImageCopiedToClipboard {
+                                    request_id,
+                                    result,
                                 });
                                 ctx_clone.request_repaint();
                             });

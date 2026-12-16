@@ -6757,6 +6757,7 @@ impl ZaloGuiApp {
                                                                         wheel_accum: 0.0,
                                                                         gallery,
                                                                         gallery_index,
+                                                                        copy_pending_request: None,
                                                                     });
                                                             }
                                                         }
@@ -10618,6 +10619,7 @@ impl ZaloGuiApp {
                                         wheel_accum: 0.0,
                                         gallery: Vec::new(),
                                         gallery_index: 0,
+                                        copy_pending_request: None,
                                     });
                                 }
                                 BubbleAction::OpenMapPopup {

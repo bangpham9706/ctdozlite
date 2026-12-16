@@ -15446,12 +15446,30 @@ impl ZaloGuiApp {
                                     .rounding(Rounding::same(6.0))
                                     .min_size(Vec2::new(78.0, 28.0));
                                     if ui
-                                        .add(copy_btn)
+                                        .add_enabled(
+                                            viewer.copy_pending_request.is_none(),
+                                            copy_btn,
+                                        )
                                         .on_hover_cursor(CursorIcon::PointingHand)
                                         .clicked()
                                     {
-                                        ui.ctx().copy_text(viewer.full_url.clone());
-                                        self.show_toast("Đã sao chép đường dẫn ảnh vào bộ nhớ tạm");
+                                        self.next_copy_request_id =
+                                            self.next_copy_request_id.wrapping_add(1).max(1);
+                                        let request_id = self.next_copy_request_id;
+                                        viewer.copy_pending_request = Some(request_id);
+                                        let dispatched = WORKER_TX.get().is_some_and(|tx| {
+                                            tx.send(WorkerCmd::CopyImageToClipboard {
+                                                request_id,
+                                                url: viewer.full_url.clone(),
+                                            })
+                                            .is_ok()
+                                        });
+                                        if !dispatched {
+                                            viewer.copy_pending_request = None;
+                                            self.show_toast(
+                                                "Không thể sao chép ảnh vào bộ nhớ tạm",
+                                            );
+                                        }
                                     }
                                 }
 
@@ -19190,6 +19208,7 @@ impl ZaloGuiApp {
                 wheel_accum: 0.0,
                 gallery: Vec::new(),
                 gallery_index: 0,
+                copy_pending_request: None,
             });
         }
     }
@@ -19336,6 +19355,7 @@ impl ZaloGuiApp {
                                 wheel_accum: 0.0,
                                 gallery: Vec::new(),
                                 gallery_index: 0,
+                                copy_pending_request: None,
                             });
                         }
                     }

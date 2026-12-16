@@ -864,6 +864,33 @@ fn next_thread_flag_op_seq() -> u64 {
     THREAD_FLAG_OP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
+/// Terminal failure of a copy-image-to-clipboard request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyImageError {
+    /// Source dimensions exceed the official copy gate (`> 8000` on either side).
+    TooLarge,
+    /// Bytes, decode, encode, or the OS clipboard write were unavailable.
+    Unavailable,
+}
+
+impl CopyImageError {
+    /// Stable wire code carried by `WireEvent::ImageCopiedToClipboard`.
+    pub(crate) fn wire_code(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// Decode a wire code; unknown codes degrade to `Unavailable` so a newer daemon never strands the viewer pending.
+    pub(crate) fn from_wire_code(code: &str) -> Self {
+        match code {
+            "too_large" => Self::TooLarge,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 pub enum GuiEvent {
     /// Result of a Settings folder/file picker run on a background thread.
     SettingsPathPicked {
@@ -1416,6 +1443,11 @@ pub enum GuiEvent {
         path: Option<std::path::PathBuf>,
         width: u32,
         height: u32,
+    },
+    /// Worker finished one copy-image-to-clipboard request off the UI thread.
+    ImageCopiedToClipboard {
+        request_id: u64,
+        result: Result<(), CopyImageError>,
     },
     /// Worker finished one `LoadThreadMediaPage` request for the thread-info drawer.
     ThreadMediaPageLoaded {
@@ -1975,6 +2007,8 @@ struct ImageViewerModal {
     gallery: Vec<GalleryPhoto>,
     /// Position of the shown photo in `gallery`.
     gallery_index: usize,
+    /// In-flight copy-to-clipboard request id for the shown photo, if any.
+    copy_pending_request: Option<u64>,
 }
 
 /// One visual document page decoded on the worker thread.
@@ -4161,6 +4195,7 @@ pub struct ZaloGuiApp {
     image_viewer: Option<ImageViewerModal>,
     image_print_modal: Option<ImagePrintModal>,
     next_print_request_id: u64,
+    next_copy_request_id: u64,
     map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
     /// In-app video player session (local ffmpeg decode; see `video_playback`).
@@ -4899,6 +4934,7 @@ impl ZaloGuiApp {
             image_viewer: None,
             image_print_modal: None,
             next_print_request_id: 0,
+            next_copy_request_id: 0,
             map_viewer: None,
             video_player: None,
             video_playback: None,
@@ -6190,6 +6226,7 @@ impl ZaloGuiApp {
             wheel_accum: 0.0,
             gallery: Vec::new(),
             gallery_index: 0,
+            copy_pending_request: None,
         });
     }
 
@@ -11943,6 +11980,22 @@ impl ZaloGuiApp {
                         );
                     }
                 },
+                GuiEvent::ImageCopiedToClipboard { request_id, result } => {
+                    if let Some(viewer) = self.image_viewer.as_mut() {
+                        if viewer.copy_pending_request == Some(request_id) {
+                            viewer.copy_pending_request = None;
+                        }
+                    }
+                    match result {
+                        Ok(()) => self.show_toast("Đã sao chép"),
+                        Err(CopyImageError::TooLarge) => self.show_toast(
+                            "Ảnh vượt quá giới hạn để copy. Vui lòng lưu ảnh và gửi trực tiếp.",
+                        ),
+                        Err(CopyImageError::Unavailable) => {
+                            self.show_toast("Không thể sao chép ảnh vào bộ nhớ tạm")
+                        }
+                    }
+                }
                 GuiEvent::ThreadMediaPageLoaded {
                     request_seq,
                     thread_id,

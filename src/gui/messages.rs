@@ -1132,6 +1132,182 @@ pub(super) fn read_clipboard_image_to_png(
     }
 }
 
+/// Source dimension above which copying is rejected, mirroring the official `limitCopyPhotoToClipboard` gate.
+pub(super) const COPY_IMAGE_MAX_SOURCE_DIM: u32 = 8000;
+
+/// Longest side of the PNG handed to the OS clipboard; raise this one bound to copy at fuller resolution, at higher RAM cost.
+pub(super) const COPY_IMAGE_PNG_MAX_DIM: u32 = 2048;
+
+/// Pure source-dimension gate for copy-image, evaluated before any thumbnail cap.
+pub(super) fn copy_image_rejection(width: u32, height: u32) -> Option<super::CopyImageError> {
+    if width > COPY_IMAGE_MAX_SOURCE_DIM || height > COPY_IMAGE_MAX_SOURCE_DIM {
+        Some(super::CopyImageError::TooLarge)
+    } else {
+        None
+    }
+}
+
+/// Encode a decoded photo as clipboard PNG, capping the longest side at [`COPY_IMAGE_PNG_MAX_DIM`] to bound RAM.
+/// Animated images encode their first decoded frame.
+pub(super) fn encode_copy_image_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    let capped = if image.width() > COPY_IMAGE_PNG_MAX_DIM
+        || image.height() > COPY_IMAGE_PNG_MAX_DIM
+    {
+        image.thumbnail(COPY_IMAGE_PNG_MAX_DIM, COPY_IMAGE_PNG_MAX_DIM)
+    } else {
+        image.clone()
+    };
+    let rgba = capped.to_rgba8();
+    let mut png = Vec::new();
+    rgba.write_with_encoder(image::codecs::png::PngEncoder::new(std::io::Cursor::new(
+        &mut png,
+    )))
+    .ok()?;
+    Some(png)
+}
+
+/// Linux clipboard writers tried in order for a PNG write.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(super) fn linux_clipboard_write_candidates() -> [&'static str; 2] {
+    ["wl-copy", "xclip"]
+}
+
+/// Write PNG bytes to the OS clipboard; runs on the worker, never the UI thread.
+///
+/// On Windows the movable allocation is filled and unlocked before ownership passes to the clipboard on success; on failure it is freed here.
+pub(super) fn write_clipboard_png(png: &[u8]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn RegisterClipboardFormatA(lpsz_format: *const u8) -> u32;
+            fn EmptyClipboard() -> i32;
+            fn SetClipboardData(
+                u_format: u32,
+                h_mem: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+            fn CloseClipboard() -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut std::ffi::c_void;
+            fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *const u8;
+            fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+            fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        unsafe {
+            let cf_png = RegisterClipboardFormatA(b"PNG\0".as_ptr());
+            if cf_png == 0 || png.is_empty() {
+                return false;
+            }
+            if !super::attachments::win::try_open_clipboard() {
+                return false;
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return false;
+            }
+            let h_mem = GlobalAlloc(GMEM_MOVEABLE, png.len());
+            if h_mem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(h_mem);
+            if ptr.is_null() {
+                GlobalFree(h_mem);
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(png.as_ptr(), ptr as *mut u8, png.len());
+            GlobalUnlock(h_mem);
+            if SetClipboardData(cf_png, h_mem).is_null() {
+                GlobalFree(h_mem);
+                CloseClipboard();
+                return false;
+            }
+            CloseClipboard();
+            true
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if png.is_empty() {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "zalo_mac_clip_write_{}_{now}.png",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, png).is_err() {
+            return false;
+        }
+        let tmp_str = tmp.to_str().unwrap_or("/tmp/zalo_mac_clip_write.png");
+        let script = format!(
+            "ObjC.import('AppKit');\
+            var pb = $.NSPasteboard.generalPasteboard;\
+            pb.clearContents;\
+            var data = $.NSData.dataWithContentsOfFile($( {tmp_str:?} ));\
+            if (data && !data.isNil() && pb.setDataForType(data, \"public.png\")) {{ 'ok'; }} else {{ 'none'; }}"
+        );
+        let ok = match std::process::Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .output()
+        {
+            Ok(out) => {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+            }
+            Err(_) => false,
+        };
+        let _ = std::fs::remove_file(&tmp);
+        ok
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        use std::io::Write as _;
+        if png.is_empty() {
+            return false;
+        }
+        for prog in linux_clipboard_write_candidates() {
+            let args: &[&str] = match prog {
+                "wl-copy" => &["--type", "image/png"],
+                _ => &["-selection", "clipboard", "-t", "image/png", "-i"],
+            };
+            let mut child = match std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => continue,
+            };
+            let wrote = match child.stdin.take() {
+                Some(mut stdin) => {
+                    let written = stdin.write_all(png);
+                    drop(stdin);
+                    written.is_ok()
+                }
+                None => false,
+            };
+            if !wrote {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+            if matches!(child.wait(), Ok(status) if status.success()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Format a URL for clean UI display by stripping tracking query strings (`?_r=1&utm_...`)
 /// and truncating to `max_chars`.
 pub(super) fn clean_display_url(url: &str, max_chars: usize) -> String {
@@ -9594,5 +9770,53 @@ mod retry_send_kind_tests {
             ..failed_msg()
         };
         assert_eq!(retry_send_kind(&delivered), None);
+    }
+}
+
+#[cfg(test)]
+mod copy_image_clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn copy_image_rejection_matrix() {
+        assert_eq!(copy_image_rejection(8000, 8000), None);
+        assert_eq!(copy_image_rejection(1, 1), None);
+        assert_eq!(
+            copy_image_rejection(8001, 100),
+            Some(crate::gui::CopyImageError::TooLarge)
+        );
+        assert_eq!(
+            copy_image_rejection(100, 9000),
+            Some(crate::gui::CopyImageError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn encode_copy_image_png_caps_longest_side_and_keeps_tiny() {
+        let wide = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            3000,
+            10,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let png = encode_copy_image_png(&wide).expect("wide image encodes");
+        let decoded = image::load_from_memory(&png).expect("encoded png decodes");
+        assert!(decoded.width() <= 2048, "width {}", decoded.width());
+        assert!(decoded.height() <= 10, "height {}", decoded.height());
+        assert!(decoded.height() >= 1);
+
+        let tiny = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            6,
+            image::Rgba([0, 255, 0, 255]),
+        ));
+        let png = encode_copy_image_png(&tiny).expect("tiny image encodes");
+        let decoded = image::load_from_memory(&png).expect("encoded png decodes");
+        assert_eq!((decoded.width(), decoded.height()), (8, 6));
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn linux_clipboard_write_candidates_order() {
+        assert_eq!(linux_clipboard_write_candidates(), ["wl-copy", "xclip"]);
     }
 }
