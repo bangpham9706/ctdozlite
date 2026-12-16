@@ -117,6 +117,36 @@ fn decode_and_bottom_up_bgra_composite_alpha_onto_white() {
     assert!(decode_printable_image(&oversized).is_err());
 }
 
+/// CRC-32 (IEEE) as used by PNG chunks, computed bitwise for fixtures.
+fn png_chunk_crc(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn decode_printable_image_rejects_header_claimed_oversize_before_decode() {
+    let mut claimed = encode_png(&RgbaImage::new(2, 2));
+    claimed[16..20].copy_from_slice(&100_000u32.to_be_bytes());
+    claimed[20..24].copy_from_slice(&100_000u32.to_be_bytes());
+    let crc = png_chunk_crc(&claimed[12..29]);
+    claimed[29..33].copy_from_slice(&crc.to_be_bytes());
+    let err = decode_printable_image(&claimed).expect_err("claimed oversize rejected");
+    assert!(err.contains("Độ phân giải ảnh quá lớn"), "{err}");
+    assert!(err.contains("100000×100000"), "{err}");
+    assert!(err.contains("12000"), "{err}");
+
+    let wide = encode_png(&RgbaImage::new(12_001, 1));
+    let err = decode_printable_image(&wide).expect_err("valid oversize rejected");
+    assert!(err.contains("Độ phân giải ảnh quá lớn"), "{err}");
+}
+
 #[test]
 fn render_page_png_bytes_applies_margins_for_fit_and_bleed_for_full_page() {
     let solid_blue = RgbaImage::from_pixel(400, 400, Rgba([20, 80, 220, 255]));
