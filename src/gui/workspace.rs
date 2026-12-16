@@ -1758,14 +1758,9 @@ impl ZaloGuiApp {
                         .on_hover_text("Tường nhà / Nhật ký bạn bè")
                         .clicked()
                     {
-                        // Remote: the feed needs an unmapped fetch; don't open an empty modal.
-                        if self.remote {
-                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                        } else {
-                            self.contacts_view_open = false;
-                            self.feed_modal_open = true;
-                            self.trigger_feed_timeline_load();
-                        }
+                        self.contacts_view_open = false;
+                        self.feed_modal_open = true;
+                        self.trigger_feed_timeline_load();
                     }
 
                     let rem_h = (ui.available_height() - 100.0).max(12.0);
@@ -5188,23 +5183,18 @@ impl ZaloGuiApp {
                                         )
                                         .clicked()
                                         {
-                                            // Remote gate: FetchSocialProfile is not wire-mapped; refuse before opening the modal or setting feed_loading_profile.
-                                            if self.remote {
-                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                                            } else {
-                                                self.feed_modal_open = true;
-                                                self.feed_modal_tab = FeedModalTab::Profile;
-                                                self.feed_target_uid = d_id.clone();
-                                                self.feed_loading_profile = true;
-                                                self.feed_profile_error = None;
-                                                self.trigger_feed_timeline_load();
-                                                if let Some(tx) = WORKER_TX.get() {
-                                                    let _ = tx.send(
-                                                        WorkerCmd::FetchSocialProfile {
-                                                            target_uid: d_id.clone(),
-                                                        },
-                                                    );
-                                                }
+                                            self.feed_modal_open = true;
+                                            self.feed_modal_tab = FeedModalTab::Profile;
+                                            self.feed_target_uid = d_id.clone();
+                                            self.feed_loading_profile = true;
+                                            self.feed_profile_error = None;
+                                            self.trigger_feed_timeline_load();
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(
+                                                    WorkerCmd::FetchSocialProfile {
+                                                        target_uid: d_id.clone(),
+                                                    },
+                                                );
                                             }
                                         }
 
@@ -7951,19 +7941,14 @@ impl ZaloGuiApp {
         }
 
         if let Some(uid) = view_profile_member {
-            // Remote gate: FetchSocialProfile is not wire-mapped; refuse before opening the modal or setting feed_loading_profile.
-            if self.remote {
-                self.show_toast(REMOTE_UNSUPPORTED_MSG);
-            } else {
-                self.feed_modal_open = true;
-                self.feed_modal_tab = FeedModalTab::Profile;
-                self.feed_target_uid = uid.clone();
-                self.feed_loading_profile = true;
-                self.feed_profile_error = None;
-                self.trigger_feed_timeline_load();
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
-                }
+            self.feed_modal_open = true;
+            self.feed_modal_tab = FeedModalTab::Profile;
+            self.feed_target_uid = uid.clone();
+            self.feed_loading_profile = true;
+            self.feed_profile_error = None;
+            self.trigger_feed_timeline_load();
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
             }
         }
 

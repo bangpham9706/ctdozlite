@@ -566,6 +566,23 @@ pub enum WireCmd {
         before: Option<(i64, String)>,
         limit: usize,
     },
+    /// Fetch one friend's social profile daemon-side; answered by
+    /// [`WireEvent::SocialProfileLoaded`].
+    FetchSocialProfile {
+        target_uid: String,
+    },
+    /// Fetch one page of the logged-in account's own social avatars
+    /// daemon-side; answered by [`WireEvent::SocialAvatarsLoaded`].
+    FetchMySocialAvatars {
+        page: u32,
+        count: u32,
+    },
+    /// Fetch the home timeline feed daemon-side; answered by
+    /// [`WireEvent::SocialTimelineLoaded`].
+    FetchTimelineFeed {
+        friend_uids: Vec<String>,
+        shared_media_by_uid: HashMap<String, Vec<crate::feed::FeedMedia>>,
+    },
     /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
     CancelUploads,
     /// Fetch one group poll (`/api/poll/detail`); answered by [`WireEvent::PollDetailLoaded`].
@@ -1188,6 +1205,23 @@ impl std::fmt::Debug for WireCmd {
                 .field("has", has)
                 .field("before", before)
                 .field("limit", limit)
+                .finish(),
+            WireCmd::FetchSocialProfile { target_uid } => f
+                .debug_struct("FetchSocialProfile")
+                .field("target_uid", target_uid)
+                .finish(),
+            WireCmd::FetchMySocialAvatars { page, count } => f
+                .debug_struct("FetchMySocialAvatars")
+                .field("page", page)
+                .field("count", count)
+                .finish(),
+            WireCmd::FetchTimelineFeed {
+                friend_uids,
+                shared_media_by_uid,
+            } => f
+                .debug_struct("FetchTimelineFeed")
+                .field("friends", &friend_uids.len())
+                .field("shared_media", &shared_media_by_uid.len())
                 .finish(),
             WireCmd::CancelUploads => write!(f, "CancelUploads"),
             WireCmd::FetchPoll { poll_id } => f
@@ -1847,6 +1881,25 @@ pub enum WireEvent {
         has_more: bool,
         error: Option<String>,
     },
+    /// Answer to [`WireCmd::FetchSocialProfile`].
+    SocialProfileLoaded {
+        result: Result<crate::feed::SocialUserProfile, String>,
+    },
+    /// Answer to [`WireCmd::FetchMySocialAvatars`].
+    SocialAvatarsLoaded {
+        result: Result<Vec<crate::feed::FeedMedia>, String>,
+    },
+    /// Answer to [`WireCmd::FetchTimelineFeed`]: the resolved friend profiles
+    /// and the rendered timeline items, or the load error.
+    SocialTimelineLoaded {
+        result: Result<
+            (
+                Vec<crate::feed::SocialUserProfile>,
+                Vec<crate::feed::FeedItem>,
+            ),
+            String,
+        >,
+    },
     /// A sticker send was accepted by the server.
     StickerSent {
         client_message_id: String,
@@ -2179,6 +2232,9 @@ impl WireEvent {
             | WireEvent::MapImageReady { .. }
             | WireEvent::MapImageFailed { .. }
             | WireEvent::MediaPageLoaded { .. }
+            | WireEvent::SocialProfileLoaded { .. }
+            | WireEvent::SocialAvatarsLoaded { .. }
+            | WireEvent::SocialTimelineLoaded { .. }
             | WireEvent::StickerSent { .. }
             | WireEvent::Reacted { .. }
             | WireEvent::StickerSearchResults { .. }
@@ -3344,6 +3400,163 @@ mod tests {
             wire_cmd_to_worker(wire),
             Some(WorkerCmd::LoadMediaPage { request_id: 42, ref thread_id, has: crate::store::SearchHas::Link, ref before, limit: 24 })
                 if thread_id == "t1" && before == &Some((100, "m9".to_string()))
+        ));
+    }
+
+    #[test]
+    fn feed_cmds_and_events_roundtrip_worker_wire_gui() {
+        let worker = WorkerCmd::FetchSocialProfile {
+            target_uid: "u1".to_string(),
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("FetchSocialProfile is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire),
+            Some(WorkerCmd::FetchSocialProfile { ref target_uid }) if target_uid == "u1"
+        ));
+
+        let worker = WorkerCmd::FetchMySocialAvatars { page: 3, count: 20 };
+        let wire = worker_cmd_to_wire(&worker).expect("FetchMySocialAvatars is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire),
+            Some(WorkerCmd::FetchMySocialAvatars { page: 3, count: 20 })
+        ));
+
+        let worker = WorkerCmd::FetchTimelineFeed {
+            friend_uids: vec!["u1".to_string(), "u2".to_string()],
+            shared_media_by_uid: HashMap::from([(
+                "u1".to_string(),
+                vec![crate::feed::FeedMedia {
+                    photo_id: "p1".to_string(),
+                    media_type: "image".to_string(),
+                    url: "https://img.invalid/1.jpg".to_string(),
+                    thumbnail: "https://img.invalid/1t.jpg".to_string(),
+                    width: 640,
+                    height: 480,
+                }],
+            )]),
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("FetchTimelineFeed is allowlisted");
+        match wire_cmd_to_worker(wire) {
+            Some(WorkerCmd::FetchTimelineFeed {
+                friend_uids,
+                shared_media_by_uid,
+            }) => {
+                assert_eq!(friend_uids, vec!["u1".to_string(), "u2".to_string()]);
+                let media = &shared_media_by_uid["u1"][0];
+                assert_eq!(media.photo_id, "p1");
+                assert_eq!(media.url, "https://img.invalid/1.jpg");
+                assert_eq!(media.width, 640);
+                assert_eq!(media.height, 480);
+            }
+            _ => panic!("expected FetchTimelineFeed worker back"),
+        }
+
+        let profile = crate::feed::SocialUserProfile {
+            uid: "u1".to_string(),
+            username: "an".to_string(),
+            display_name: "An".to_string(),
+            zalo_name: "An".to_string(),
+            avatar_url: "a.png".to_string(),
+            cover_url: "c.png".to_string(),
+            gender: 1,
+            sdob: "1990-01-01".to_string(),
+            status: "chào".to_string(),
+            is_friend: true,
+            last_action_time: Some(1_700_000_000),
+        };
+        let wire = WireEvent::from_gui_event(&GuiEvent::SocialProfileLoaded(Ok(
+            profile.clone(),
+        )))
+        .expect("SocialProfileLoaded maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::SocialProfileLoaded(Ok(back)) => {
+                assert_eq!(back.uid, "u1");
+                assert_eq!(back.display_name, "An");
+                assert_eq!(back.status, "chào");
+                assert_eq!(back.last_action_time, Some(1_700_000_000));
+            }
+            _ => panic!("expected SocialProfileLoaded ok"),
+        }
+        let wire = WireEvent::from_gui_event(&GuiEvent::SocialProfileLoaded(Err(
+            "lỗi mạng".to_string(),
+        )))
+        .expect("SocialProfileLoaded error maps to wire");
+        assert!(matches!(
+            wire.into_gui_event(),
+            GuiEvent::SocialProfileLoaded(Err(ref e)) if e == "lỗi mạng"
+        ));
+
+        let media = crate::feed::FeedMedia {
+            photo_id: "p1".to_string(),
+            media_type: "image".to_string(),
+            url: "https://img.invalid/1.jpg".to_string(),
+            thumbnail: "https://img.invalid/1t.jpg".to_string(),
+            width: 640,
+            height: 480,
+        };
+        let wire = WireEvent::from_gui_event(&GuiEvent::SocialAvatarsLoaded(Ok(vec![
+            media.clone(),
+        ])))
+        .expect("SocialAvatarsLoaded maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::SocialAvatarsLoaded(Ok(photos)) => {
+                assert_eq!(photos.len(), 1);
+                assert_eq!(photos[0].photo_id, "p1");
+                assert_eq!(photos[0].thumbnail, "https://img.invalid/1t.jpg");
+            }
+            _ => panic!("expected SocialAvatarsLoaded ok"),
+        }
+
+        let item = crate::feed::FeedItem {
+            feed_id: "f1".to_string(),
+            author: crate::feed::FeedAuthor {
+                uid: "u1".to_string(),
+                display_name: "An".to_string(),
+                avatar_url: "a.png".to_string(),
+            },
+            date_str: "hôm nay".to_string(),
+            content: "xin chào".to_string(),
+            status_badge: Some("bạn bè".to_string()),
+            media_list: vec![media],
+            reaction: crate::feed::FeedReaction {
+                like_count: 2,
+                comment_count: 1,
+                is_liked: false,
+                top_reactions: vec!["like".to_string()],
+            },
+            comments: vec![crate::feed::FeedComment {
+                comment_id: "c1".to_string(),
+                author_name: "Bình".to_string(),
+                author_uid: "u2".to_string(),
+                content: "hay quá".to_string(),
+                timestamp_str: "1 phút".to_string(),
+            }],
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let gui = GuiEvent::SocialTimelineLoaded(Ok((vec![profile], vec![item])));
+        let wire = WireEvent::from_gui_event(&gui).expect("SocialTimelineLoaded maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::SocialTimelineLoaded(Ok((profiles, items))) => {
+                assert_eq!(profiles.len(), 1);
+                assert_eq!(profiles[0].uid, "u1");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].feed_id, "f1");
+                assert_eq!(items[0].content, "xin chào");
+                assert_eq!(items[0].status_badge.as_deref(), Some("bạn bè"));
+                assert_eq!(items[0].media_list.len(), 1);
+                assert_eq!(items[0].reaction.like_count, 2);
+                assert_eq!(items[0].comments.len(), 1);
+                assert_eq!(items[0].comments[0].content, "hay quá");
+                assert_eq!(items[0].timestamp_ms, 1_700_000_000_000);
+            }
+            _ => panic!("expected SocialTimelineLoaded ok"),
+        }
+
+        let gui = GuiEvent::SocialTimelineLoaded(Err("mất kết nối".to_string()));
+        let owned = WireEvent::from_gui_event_owned(gui).expect("owned timeline maps to wire");
+        assert!(matches!(
+            owned.into_gui_event(),
+            GuiEvent::SocialTimelineLoaded(Err(ref e)) if e == "mất kết nối"
         ));
     }
 
@@ -5800,6 +6013,74 @@ mod tests {
                 is_group: false,
                 error: None,
             },
+            WireEvent::SocialProfileLoaded {
+                result: Ok(crate::feed::SocialUserProfile {
+                    uid: "u1".to_string(),
+                    username: "an".to_string(),
+                    display_name: "An".to_string(),
+                    zalo_name: "An".to_string(),
+                    avatar_url: "a.png".to_string(),
+                    cover_url: "c.png".to_string(),
+                    gender: 0,
+                    sdob: "1990-01-01".to_string(),
+                    status: "chào".to_string(),
+                    is_friend: true,
+                    last_action_time: Some(1_700_000_000),
+                }),
+            },
+            WireEvent::SocialAvatarsLoaded {
+                result: Ok(vec![crate::feed::FeedMedia {
+                    photo_id: "p1".to_string(),
+                    media_type: "image".to_string(),
+                    url: "https://img.invalid/1.jpg".to_string(),
+                    thumbnail: "https://img.invalid/1t.jpg".to_string(),
+                    width: 640,
+                    height: 480,
+                }]),
+            },
+            WireEvent::SocialTimelineLoaded {
+                result: Ok((
+                    vec![crate::feed::SocialUserProfile {
+                        uid: "u1".to_string(),
+                        username: "an".to_string(),
+                        display_name: "An".to_string(),
+                        zalo_name: "An".to_string(),
+                        avatar_url: "a.png".to_string(),
+                        cover_url: "c.png".to_string(),
+                        gender: 0,
+                        sdob: String::new(),
+                        status: String::new(),
+                        is_friend: true,
+                        last_action_time: None,
+                    }],
+                    vec![crate::feed::FeedItem {
+                        feed_id: "f1".to_string(),
+                        author: crate::feed::FeedAuthor {
+                            uid: "u1".to_string(),
+                            display_name: "An".to_string(),
+                            avatar_url: "a.png".to_string(),
+                        },
+                        date_str: "hôm nay".to_string(),
+                        content: "xin chào".to_string(),
+                        status_badge: None,
+                        media_list: vec![],
+                        reaction: crate::feed::FeedReaction {
+                            like_count: 2,
+                            comment_count: 1,
+                            is_liked: false,
+                            top_reactions: vec!["like".to_string()],
+                        },
+                        comments: vec![crate::feed::FeedComment {
+                            comment_id: "c1".to_string(),
+                            author_name: "Bình".to_string(),
+                            author_uid: "u2".to_string(),
+                            content: "hay quá".to_string(),
+                            timestamp_str: "1 phút".to_string(),
+                        }],
+                        timestamp_ms: 1_700_000_000_000,
+                    }],
+                )),
+            },
         ]
     }
 
@@ -6131,6 +6412,24 @@ mod tests {
                 group_id: "g1".to_string(),
                 silent: true,
             },
+            WireCmd::FetchSocialProfile {
+                target_uid: "u1".to_string(),
+            },
+            WireCmd::FetchMySocialAvatars { page: 1, count: 20 },
+            WireCmd::FetchTimelineFeed {
+                friend_uids: vec!["u1".to_string(), "u2".to_string()],
+                shared_media_by_uid: HashMap::from([(
+                    "u1".to_string(),
+                    vec![crate::feed::FeedMedia {
+                        photo_id: "p1".to_string(),
+                        media_type: "image".to_string(),
+                        url: "https://img.invalid/1.jpg".to_string(),
+                        thumbnail: "https://img.invalid/1t.jpg".to_string(),
+                        width: 640,
+                        height: 480,
+                    }],
+                )]),
+            },
         ]
     }
 
@@ -6171,7 +6470,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 85, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 88, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -6180,7 +6479,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 64, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 67, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
