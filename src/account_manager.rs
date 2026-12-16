@@ -797,6 +797,19 @@ pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
     }
     let raw = std::fs::read_to_string(&target_session)?;
     let opened = crate::session_vault::open_session_json(&raw)?;
+    // Same owner test as the save path before replacing the live file.
+    let val: serde_json::Value = serde_json::from_str(opened.plaintext.as_str())
+        .map_err(|e| anyhow::anyhow!("Phiên tài khoản {target_uin} không hợp lệ: {e}"))?;
+    let owner = val
+        .pointer("/login/uin")
+        .and_then(|u| u.as_str())
+        .unwrap_or_default();
+    if owner != target_uin {
+        anyhow::bail!(
+            "Phiên tài khoản {target_uin} thuộc về tài khoản khác ({})",
+            if owner.is_empty() { "không rõ" } else { owner }
+        );
+    }
     let out_bytes = if opened.was_legacy_plaintext {
         crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
     } else {

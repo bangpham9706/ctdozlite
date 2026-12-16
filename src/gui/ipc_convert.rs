@@ -202,6 +202,7 @@ impl WireEvent {
                 avatar: avatar.clone(),
             },
             GuiEvent::LoginFailed(text) => WireEvent::LoginFailed(text.clone()),
+            GuiEvent::AccountSwitchFailed(text) => WireEvent::AccountSwitchFailed(text.clone()),
             GuiEvent::SessionExpired(text) => WireEvent::SessionExpired(text.clone()),
             GuiEvent::SessionUnreachable(text) => WireEvent::SessionUnreachable(text.clone()),
             GuiEvent::LoggedOut => WireEvent::LoggedOut,
@@ -830,7 +831,6 @@ impl WireEvent {
             | GuiEvent::PhotoEditorSourceFailed { .. }
             | GuiEvent::BackgroundAccountActivity(_)
             | GuiEvent::AccountSwitched { .. }
-            | GuiEvent::AccountSwitchFailed(_)
             | GuiEvent::GroupNoteLoaded { .. }
             | GuiEvent::GroupNoteSaved { .. }
             | GuiEvent::GroupStatsReady { .. }
@@ -1121,6 +1121,7 @@ impl WireEvent {
                 GuiEvent::LoginSuccess { name, uin, avatar }
             }
             WireEvent::LoginFailed(text) => GuiEvent::LoginFailed(text),
+            WireEvent::AccountSwitchFailed(text) => GuiEvent::AccountSwitchFailed(text),
             WireEvent::SessionExpired(text) => GuiEvent::SessionExpired(text),
             WireEvent::SessionUnreachable(text) => GuiEvent::SessionUnreachable(text),
             WireEvent::LoggedOut => GuiEvent::LoggedOut,
@@ -1800,6 +1801,9 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             generation: *generation,
         },
         WorkerCmd::Logout => WireCmd::Logout,
+        WorkerCmd::SwitchAccount { target_uin } => WireCmd::SwitchAccount {
+            target_uin: target_uin.clone(),
+        },
         WorkerCmd::StartCall {
             partner_id,
             partner_name,
@@ -2195,8 +2199,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::LoadPhotoEditorSource { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
         | WorkerCmd::ExportPrintPagePng { .. }
-        | WorkerCmd::FetchVideoThumbnail { .. }
-        | WorkerCmd::SwitchAccount { .. } => return None,
+        | WorkerCmd::FetchVideoThumbnail { .. } => return None,
     })
 }
 
@@ -2319,6 +2322,7 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             WorkerCmd::SearchMessages { query, generation }
         },
         WireCmd::Logout => WorkerCmd::Logout,
+        WireCmd::SwitchAccount { target_uin } => WorkerCmd::SwitchAccount { target_uin },
         WireCmd::StartCall {
             partner_id,
             partner_name,

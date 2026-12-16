@@ -334,6 +334,7 @@ fn core_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
             starred: *starred,
             error: Some(msg.to_string()),
         }),
+        WorkerCmd::SwitchAccount { .. } => Some(GuiEvent::AccountSwitchFailed(msg.to_string())),
         _ => None,
     }
 }
@@ -1455,6 +1456,12 @@ mod tests {
                     matches!(ev, GuiEvent::MediaSaved { url, result: Err(e) }
                         if url == "https://example.invalid/photo.jpg" && e == "mất kết nối")
                 },
+            ),
+            (
+                WorkerCmd::SwitchAccount {
+                    target_uin: "123".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::AccountSwitchFailed(e) if e == "mất kết nối"),
             ),
         ];
         for (cmd, check) in &cases {

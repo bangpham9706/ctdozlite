@@ -384,24 +384,37 @@ fn main() -> Result<()> {
 
     // A remote viewer never loads the session: the daemon owns it, and
     // loading can rewrite a legacy plaintext file.
+    let mut session_load_notice: Option<String> = None;
     let session_restored = if !force_logout && !remote {
-        if let Ok(_) = s.load_from_file("session.json") {
-            if let Some(li) = &s.login {
-                let name = if li.display_name.is_empty() {
-                    "Zalo User"
+        match s.load_from_file("session.json") {
+            Ok(()) => {
+                if let Some(li) = &s.login {
+                    let name = if li.display_name.is_empty() {
+                        "Zalo User"
+                    } else {
+                        &li.display_name
+                    };
+                    user_msg!(
+                        "✓ Đã khôi phục phiên từ session.json: {name} (UIN: {})",
+                        li.uin
+                    );
+                    true
                 } else {
-                    &li.display_name
-                };
-                user_msg!(
-                    "✓ Đã khôi phục phiên từ session.json: {name} (UIN: {})",
-                    li.uin
-                );
-                true
-            } else {
+                    false
+                }
+            }
+            Err(err) => {
+                // Exists but cannot be opened (keyring, foreign machine, corrupt):
+                // say so instead of silently showing a fresh login screen.
+                if std::path::Path::new("session.json").exists() {
+                    let msg = format!(
+                        "Không mở được phiên đã lưu: {err}. Hãy đăng nhập lại (QR)."
+                    );
+                    eprintln!("⚠️ {msg}");
+                    session_load_notice = Some(msg);
+                }
                 false
             }
-        } else {
-            false
         }
     } else {
         false
@@ -466,6 +479,34 @@ fn main() -> Result<()> {
     let launch_gui = force_gui
         || hidden
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
+
+    // #21 recovery: an expired marker is a remembered verdict, not proof. One
+    // bounded probe clears it when the server still accepts the credentials
+    // (for example after a refusal caused by a second client), so it neither
+    // forces a QR login nor keeps the daemon from starting; a dead session
+    // stays marked. `--offline` never probes.
+    if launch_gui && session_restored && s.is_expired_marked() && !offline_mode {
+        let _ = run_async(async {
+            let status = match tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                s.session_status(),
+            )
+            .await
+            {
+                Ok(status) => status,
+                Err(_) => session::SessionStatus::Unreachable,
+            };
+            if status == session::SessionStatus::Valid {
+                s.clear_expired();
+                s.save_to_file("session.json")?;
+                if let Some(uin) = s.login.as_ref().map(|l| l.uin.clone()) {
+                    let _ = account_manager::save_current_account_snapshot(&uin);
+                }
+                user_msg!("✓ Phiên đã lưu vẫn được máy chủ chấp nhận; đã xóa dấu hết hạn.");
+            }
+            Ok(())
+        });
+    }
 
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
@@ -606,8 +647,15 @@ fn main() -> Result<()> {
                         single_instance::show_window(&ctx);
                     });
                 }
-                let app =
-                    gui::ZaloGuiApp::new(cc, app_session, dev_mode, Vec::new(), hidden, remote);
+                let app = gui::ZaloGuiApp::new(
+                    cc,
+                    app_session,
+                    dev_mode,
+                    Vec::new(),
+                    hidden,
+                    remote,
+                    session_load_notice,
+                );
                 Ok(Box::new(app))
             }),
         )

@@ -8367,16 +8367,13 @@ impl ZaloGuiApp {
             self.lock_now(ctx);
         }
         if let Some(target) = switch_to_uin {
-            // Remote gate: refuse before closing the modal, flushing notes, or sending.
-            if self.remote {
-                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
-            } else {
-                self.settings_modal_open = false;
+            self.settings_modal_open = false;
+            if !self.remote {
                 // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
                 self.flush_group_note_pending();
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
-                }
+            }
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
             }
         }
         if add_new_account {
@@ -13840,6 +13837,23 @@ impl ZaloGuiApp {
         max_width: f32,
         inline_in_pane: bool,
     ) {
+        if let Some(notice) = self.saved_session_notice.clone() {
+            egui::Frame::none()
+                .fill(pal.soft_tint(pal.danger))
+                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(12.0, 10.0))
+                .show(ui, |ui| {
+                    ui.set_width((max_width - 26.0).max(140.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&notice).size(11.5).color(pal.danger_text),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(10.0);
+        }
         if saved.is_empty() {
             return;
         }
@@ -14032,15 +14046,10 @@ impl ZaloGuiApp {
         }
 
         if let Some(target_uin) = switch_to_uin {
-            // Remote gate: refuse before clearing add-account state or sending SwitchAccount.
-            if self.remote {
-                self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
-            } else {
-                self.pending_add_account_uin = None;
-                self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
-                }
+            self.pending_add_account_uin = None;
+            self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
             }
         }
         if let Some(uin) = delete_uin {

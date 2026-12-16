@@ -1151,11 +1151,16 @@ fn consumer_loop(
                 }
             }
             notifier.handle(&event);
+            let account_switched = matches!(event, GuiEvent::AccountSwitched { .. });
             {
                 let mut cache = lock(&shared.cache);
                 if cache.apply(&event) {
                     publish_watch_lists(&cache);
                 }
+            }
+            if account_switched {
+                // Not on the wire: replay it as the snapshot consumed on attach.
+                push_account_snapshot(&shared);
             }
             if matches!(
                 event,
@@ -1249,6 +1254,56 @@ impl Drop for DetachGuard {
     fn drop(&mut self) {
         detach_client(&self.shared, self.id);
     }
+}
+
+/// Frames of one startup snapshot for the current account: `SnapshotBegin`
+/// with the identity, one `SnapshotThread` per cached thread, in order.
+///
+/// `SnapshotEnd` is not included because its sequence must equal the last
+/// enqueued frame's, which only the writer queue knows after the pushes.
+fn account_snapshot_frames(
+    account: Option<AccountInfo>,
+    threads: &[ThreadSummary],
+) -> Vec<ServerMsg> {
+    let mut frames = Vec::with_capacity(threads.len() + 1);
+    frames.push(ServerMsg::SnapshotBegin {
+        account,
+        total_threads: threads.len(),
+    });
+    for thread in threads {
+        frames.push(ServerMsg::SnapshotThread {
+            thread: thread.to_thread(),
+        });
+    }
+    frames
+}
+
+/// Replay the startup snapshot to the attached viewer after a daemon-side
+/// account switch.
+///
+/// The viewer consumes `SnapshotBegin`/`SnapshotThread`/`SnapshotEnd` as
+/// `GuiEvent::StartupThreadsLoaded`, the same path it uses on attach: that
+/// handler already performs a wholesale account change (identity, prefs,
+/// thread list) and validates the epoch, which `SnapshotBegin` lets the
+/// reader adopt first. The gate keeps the snapshot contiguous against live
+/// events; the snapshot frames are exempt from the queue bounds, so only a
+/// closed queue (client gone) can stop the replay.
+fn push_account_snapshot(shared: &BridgeShared) {
+    let Some(handle) = current_client(shared) else {
+        return;
+    };
+    let (account, threads) = {
+        let cache = lock(&shared.cache);
+        (cache.account.clone(), cache.threads.clone())
+    };
+    let _gate = lock(&handle.gate);
+    for frame in account_snapshot_frames(account, &threads) {
+        if !matches!(handle.enqueue_snapshot(frame), QueueOutcome::Queued(_)) {
+            return;
+        }
+    }
+    let seq = handle.queue.last_seq();
+    let _ = handle.enqueue_snapshot(ServerMsg::SnapshotEnd { seq });
 }
 
 /// Record a show request for the daemon loop to consume, oldest
@@ -2197,6 +2252,45 @@ mod tests {
         assert!(account.is_logged_in);
         assert!(!account.expired);
         assert_eq!(account.epoch, 7);
+    }
+
+    #[test]
+    fn account_snapshot_frames_replay_identity_then_threads_in_order() {
+        let account = AccountInfo {
+            uin: "123".to_string(),
+            name: "An".to_string(),
+            avatar: Some("a.png".to_string()),
+            send2me_id: "s2m".to_string(),
+            is_logged_in: true,
+            expired: false,
+            epoch: 7,
+        };
+        let threads = vec![
+            ThreadSummary::from_thread(&thread_with_preview("t1", 0)),
+            ThreadSummary::from_thread(&thread_with_preview("t2", 0)),
+        ];
+        let frames = account_snapshot_frames(Some(account), &threads);
+        assert_eq!(frames.len(), 3);
+        match &frames[0] {
+            ServerMsg::SnapshotBegin {
+                account,
+                total_threads,
+            } => {
+                let account = account.as_ref().expect("identity carried");
+                assert_eq!(account.uin, "123");
+                assert_eq!(account.epoch, 7);
+                assert_eq!(*total_threads, 2);
+            }
+            other => panic!("first frame must open the snapshot, got {other:?}"),
+        }
+        let ids: Vec<String> = frames[1..]
+            .iter()
+            .map(|frame| match frame {
+                ServerMsg::SnapshotThread { thread } => thread.id.clone(),
+                other => panic!("thread frames only, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, vec!["t1", "t2"]);
     }
 
     #[test]

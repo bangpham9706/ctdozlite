@@ -833,6 +833,19 @@ pub enum WireCmd {
         group_id: String,
         silent: bool,
     },
+    /// Switch the daemon-owned session to one saved account snapshot
+    /// (`accounts/<target_uin>.json`), executing the file swap in the daemon
+    /// (the single owner of `session.json`).
+    ///
+    /// Answered by a fresh startup snapshot for the new account (the viewer
+    /// rebuilds identity and threads through its normal snapshot path) or by
+    /// [`WireEvent::AccountSwitchFailed`]. A switch to a session the server
+    /// already refused still succeeds here and is followed by
+    /// [`WireEvent::SessionExpired`], so the viewer lands on the QR login
+    /// with an explicit message instead of pretending to be online.
+    SwitchAccount {
+        target_uin: String,
+    },
 }
 
 impl WireCmd {
@@ -1221,6 +1234,10 @@ impl std::fmt::Debug for WireCmd {
                 .field("preview_hidden", &preview_hidden_threads.len())
                 .finish_non_exhaustive(),
             WireCmd::SetProxy { .. } => write!(f, "SetProxy{{..}}"),
+            WireCmd::SwitchAccount { target_uin } => f
+                .debug_struct("SwitchAccount")
+                .field("target_uin", target_uin)
+                .finish(),
             WireCmd::RequestQr => write!(f, "RequestQr"),
             WireCmd::LoginPassword { .. } => write!(f, "LoginPassword{{..}}"),
             WireCmd::EditMessageCommit {
@@ -1957,6 +1974,10 @@ pub enum WireEvent {
         is_group: bool,
         error: Option<String>,
     },
+    /// Failure of [`WireCmd::SwitchAccount`] (no snapshot, unreadable vault,
+    /// bad uin). The success side needs no event of its own: the daemon
+    /// answers with a fresh startup snapshot of the switched account.
+    AccountSwitchFailed(String),
 }
 
 /// Raw RGBA bytes and dimensions of one QR code image on the wire.
@@ -2176,7 +2197,8 @@ impl WireEvent {
             | WireEvent::ArchivedChatStatusUpdated { .. }
             | WireEvent::ArchivedThreadUpdated { .. }
             | WireEvent::GroupLeft { .. }
-            | WireEvent::ThreadDeleted { .. } => None,
+            | WireEvent::ThreadDeleted { .. }
+            | WireEvent::AccountSwitchFailed(_) => None,
         }
     }
 }
@@ -5321,6 +5343,7 @@ mod tests {
                 avatar: Some("a.png".to_string()),
             },
             WireEvent::LoginFailed("sai".to_string()),
+            WireEvent::AccountSwitchFailed("không tìm thấy phiên".to_string()),
             WireEvent::SessionExpired("hết hạn".to_string()),
             WireEvent::SessionUnreachable("không tới được".to_string()),
             WireEvent::LoggedOut,
@@ -5940,6 +5963,9 @@ mod tests {
                 proxy_url: "http://proxy.invalid:8080".to_string(),
             },
             WireCmd::RequestQr,
+            WireCmd::SwitchAccount {
+                target_uin: "123".to_string(),
+            },
             WireCmd::LoginPassword {
                 phone: "0912345678".to_string(),
                 pass: "mật khẩu".to_string(),
@@ -6145,7 +6171,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 84, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 85, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -6154,7 +6180,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 63, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 64, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -6235,6 +6261,41 @@ mod tests {
             let back: SnapshotKind =
                 serde_json::from_value(json).expect("kind decodes");
             assert_eq!(back, kind);
+        }
+    }
+
+    #[test]
+    fn switch_account_wire_conversions_preserve_target() {
+        let worker = WorkerCmd::SwitchAccount {
+            target_uin: "69213371244506407".to_string(),
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("SwitchAccount is allowlisted");
+        match &wire {
+            WireCmd::SwitchAccount { target_uin } => {
+                assert_eq!(target_uin, "69213371244506407");
+            }
+            other => panic!("unexpected wire command: {other:?}"),
+        }
+        match wire_cmd_to_worker(wire) {
+            Some(WorkerCmd::SwitchAccount { target_uin }) => {
+                assert_eq!(target_uin, "69213371244506407");
+            }
+            _ => panic!("SwitchAccount did not map back"),
+        }
+    }
+
+    #[test]
+    fn account_switch_failed_event_converts_both_ways() {
+        let message = "⚠️ Lỗi chuyển tài khoản: không tìm thấy phiên".to_string();
+        let wire = WireEvent::from_gui_event(&GuiEvent::AccountSwitchFailed(message.clone()))
+            .expect("failure is a wire event");
+        match &wire {
+            WireEvent::AccountSwitchFailed(text) => assert_eq!(text, &message),
+            other => panic!("unexpected wire event: {other:?}"),
+        }
+        match wire.into_gui_event() {
+            GuiEvent::AccountSwitchFailed(text) => assert_eq!(text, message),
+            _ => panic!("failure did not map back"),
         }
     }
 
