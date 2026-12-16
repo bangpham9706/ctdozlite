@@ -891,7 +891,7 @@ fn screen_share_status_text(self_sharing: bool, sharer_name: &str, sharer_uid: &
 
 /// Answering a video call starts with the camera off: the user asked for
 /// default-off answer semantics and can enable it from the in-call dock.
-fn answer_cam_start_off(is_video: bool) -> bool {
+pub(crate) fn answer_cam_start_off(is_video: bool) -> bool {
     is_video
 }
 

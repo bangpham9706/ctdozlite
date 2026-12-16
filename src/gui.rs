@@ -29,7 +29,7 @@ mod ipc_bridge;
 pub(crate) mod ipc_convert;
 mod ipc_client;
 pub(crate) mod messages;
-mod modals;
+pub(crate) mod modals;
 mod poll_card;
 mod reactions_dialog;
 mod stickers;

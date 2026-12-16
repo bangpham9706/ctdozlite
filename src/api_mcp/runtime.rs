@@ -1078,10 +1078,10 @@ impl McpRuntime {
             return reject;
         }
         let accept = args.get("accept").and_then(Value::as_bool).unwrap_or(true);
-        let cam_start_off = args
-            .get("cam_start_off")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let cam_start_off = resolve_answer_cam_start_off(
+            args.get("cam_start_off").and_then(Value::as_bool),
+            None,
+        );
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
@@ -1498,6 +1498,22 @@ impl McpRuntime {
     }
 }
 
+/// Resolve the effective `cam_start_off` for an MCP `zalo_call_answer`.
+///
+/// An explicit caller value always wins, so `cam_start_off: false` remains an
+/// explicit camera-on opt-in. When omitted, the GUI's
+/// [`answer_cam_start_off`](crate::gui::modals::answer_cam_start_off) default
+/// applies exactly; `None` for `is_video` — the bridge cannot report the active
+/// call's kind yet — is treated as video, so an omitted value never starts a
+/// camera the caller did not ask for. On a voice call the flag only disables a
+/// camera that is not publishing.
+fn resolve_answer_cam_start_off(explicit: Option<bool>, is_video: Option<bool>) -> bool {
+    match explicit {
+        Some(value) => value,
+        None => crate::gui::modals::answer_cam_start_off(is_video.unwrap_or(true)),
+    }
+}
+
 /// Return `true` when `name` belongs to the call tool family owned by this slice.
 pub fn is_call_tool(name: &str) -> bool {
     matches!(
@@ -1540,7 +1556,7 @@ pub fn call_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "accept": { "type": "boolean", "description": "true để nghe, false để từ chối (mặc định true)" },
-                    "cam_start_off": { "type": "boolean", "description": "true để bật camera ở trạng thái tắt khi nghe" }
+                    "cam_start_off": { "type": "boolean", "description": "true để bật camera ở trạng thái tắt khi nghe (mặc định: tắt với cuộc gọi video như trong GUI; đặt false để bật camera ngay khi nghe)" }
                 }
             }
         }),
@@ -2145,6 +2161,64 @@ mod tests {
             assert!(names.iter().any(|name| name == expected), "{expected}");
             assert!(is_call_tool(expected));
         }
+    }
+
+    #[test]
+    fn call_answer_cam_start_off_default_mirrors_gui_answer_default() {
+        assert_eq!(
+            resolve_answer_cam_start_off(None, Some(true)),
+            crate::gui::modals::answer_cam_start_off(true)
+        );
+        assert!(resolve_answer_cam_start_off(None, Some(true)));
+        assert_eq!(
+            resolve_answer_cam_start_off(None, Some(false)),
+            crate::gui::modals::answer_cam_start_off(false)
+        );
+        assert!(resolve_answer_cam_start_off(None, None));
+        assert!(!resolve_answer_cam_start_off(Some(false), Some(true)));
+        assert!(!resolve_answer_cam_start_off(Some(false), None));
+        assert!(resolve_answer_cam_start_off(Some(true), Some(true)));
+        assert!(resolve_answer_cam_start_off(Some(true), Some(false)));
+        let answer_def = call_tool_definitions()
+            .into_iter()
+            .find(|def| def.get("name").and_then(Value::as_str) == Some("zalo_call_answer"))
+            .expect("answer definition");
+        let cam_desc =
+            answer_def["inputSchema"]["properties"]["cam_start_off"]["description"]
+                .as_str()
+                .unwrap_or_default();
+        assert!(cam_desc.contains("mặc định"), "{cam_desc}");
+        assert!(cam_desc.contains("false"), "{cam_desc}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_answer_without_cam_start_off_queues_camera_off() {
+        let runtime = runtime_with(McpConfig::default());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let gui_tx = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
+        let bridge = Arc::new(CallBridge::spawn(
+            Arc::new(Mutex::new(
+                Session::new(false, false, false).expect("session"),
+            )),
+            gui_tx,
+            eframe::egui::Context::default(),
+        ));
+        runtime.set_call_bridge(bridge);
+        let (status, payload) = runtime
+            .execute_call_tool("zalo_call_answer", &json!({ "accept": true }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 200);
+        assert_eq!(payload["cam_start_off"], json!(true));
+        let (status, payload) = runtime
+            .execute_call_tool(
+                "zalo_call_answer",
+                &json!({ "accept": true, "cam_start_off": false }),
+            )
+            .await
+            .expect("call tool");
+        assert_eq!(status, 200);
+        assert_eq!(payload["cam_start_off"], json!(false));
     }
 
     #[test]
