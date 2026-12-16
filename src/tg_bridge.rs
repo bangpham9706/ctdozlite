@@ -39,6 +39,104 @@ pub fn parse_topic_map(s: &str) -> TopicMap {
 /// Default 10 GiB buffer quota.
 pub const DEFAULT_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// Byte cap for one media file downloaded through the bridge in either direction.
+///
+/// The value reuses the forward-photo bound in `chat` (32 MiB): it stays below
+/// Telegram's 50 MB document-upload limit while keeping one bridge download
+/// from buffering an unbounded sender-controlled stream in RAM.
+pub const BRIDGE_MEDIA_MAX_BYTES: usize = crate::chat::FORWARD_PHOTO_MAX_BYTES;
+
+/// Fallback component used when an untrusted file name has no usable final component.
+pub const BRIDGE_FALLBACK_FILE_NAME: &str = "file.bin";
+
+/// Parse the raw `--tg-owner` argument value.
+///
+/// An absent or unparseable value yields `0`, which
+/// [`bridge_owner_is_configured`] rejects whenever the bridge is requested.
+pub fn tg_owner_from_arg(value: Option<&str>) -> i64 {
+    value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0)
+}
+
+/// Whether an owner id has been configured at all.
+///
+/// Telegram user ids are non-zero, so `0` (absent or unparseable) is never a
+/// configured owner.
+pub fn bridge_owner_is_configured(owner_id: i64) -> bool {
+    owner_id != 0
+}
+
+/// Whether `sender_id` may act as the configured bridge owner.
+///
+/// The gate fails closed: a missing owner (`0`) or a missing sender (`0`)
+/// never passes, and only an exact match with the configured owner does.
+pub fn owner_gate_allows(owner_id: i64, sender_id: i64) -> bool {
+    bridge_owner_is_configured(owner_id) && sender_id == owner_id
+}
+
+/// Reduce an untrusted file name to its final path component.
+///
+/// Both `/` and `\` separate components, so traversal segments and absolute
+/// prefixes are dropped; a name with no usable component falls back to
+/// [`BRIDGE_FALLBACK_FILE_NAME`].
+pub fn sanitize_bridge_file_name(name: &str) -> String {
+    let normalized = name.replace('\\', "/");
+    let component = std::path::Path::new(&normalized)
+        .file_name()
+        .and_then(|component| component.to_str())
+        .unwrap_or_default()
+        .trim();
+    if component.is_empty() || component == "." || component == ".." {
+        BRIDGE_FALLBACK_FILE_NAME.to_string()
+    } else {
+        component.to_string()
+    }
+}
+
+/// Whether a sender-controlled Zalo media URL may be fetched by the bridge.
+///
+/// Delegates to the shared external-URL gate in `chat` so the bridge never
+/// develops its own, diverging notion of a safe destination.
+pub fn bridge_media_url_allowed(url: &str) -> bool {
+    crate::chat::is_safe_external_image_url(url)
+}
+
+/// Confirmed outcome of one Telegram `getUpdates` batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeBatchAdvance {
+    /// Update ids confirmed as successfully processed, in batch order.
+    pub confirmed_update_ids: Vec<i64>,
+    /// Offset to persist and to pass to the next `getUpdates` call.
+    ///
+    /// This is the next update id Telegram should deliver, matching the
+    /// existing `tg_offset` storage semantics.
+    pub next_offset: i64,
+}
+
+/// Decide which updates of one batch may be marked seen and where the
+/// persisted offset may advance.
+///
+/// Updates are considered in order. Each success is confirmed and moves the
+/// offset to `update_id + 1`. The first failure stops the scan: the offset
+/// becomes that failed update id, so redelivery starts there, and no later
+/// update in the batch is confirmed.
+pub fn bridge_batch_advance(results: &[(i64, bool)], current_offset: i64) -> BridgeBatchAdvance {
+    let mut confirmed_update_ids = Vec::new();
+    let mut next_offset = current_offset;
+    for &(update_id, success) in results {
+        if success {
+            confirmed_update_ids.push(update_id);
+            next_offset = next_offset.max(update_id.saturating_add(1));
+        } else {
+            next_offset = next_offset.max(update_id);
+            break;
+        }
+    }
+    BridgeBatchAdvance {
+        confirmed_update_ids,
+        next_offset,
+    }
+}
+
 pub fn bridge_dir(data_dir: &std::path::Path, thread_id: &str) -> PathBuf {
     // Sanitize thread id for a directory name.
     let safe: String = thread_id
@@ -506,6 +604,9 @@ async fn run_bridge_loop_inner(
     if token.trim().is_empty() && !dry_run {
         anyhow::bail!("thiếu TELEGRAM_BOT_TOKEN (hoặc chạy --dry-run để test không gửi)");
     }
+    if !bridge_owner_is_configured(owner_id) {
+        anyhow::bail!("--tg-bridge yêu cầu --tg-owner <telegram_user_id> hợp lệ (khác 0)");
+    }
     // Reverse map: zalo tid -> tg target.
     let mut rev: HashMap<String, String> = HashMap::new();
     for (tg, zt) in &topic_map {
@@ -618,79 +719,132 @@ async fn run_bridge_loop_inner(
         }
         match tg.get_updates(tg_offset, 25).await {
             Ok(updates) => {
+                let mut batch_results: Vec<(i64, bool)> = Vec::new();
+                let mut processed_seen: Vec<(i64, String)> = Vec::new();
                 for u in updates {
-                    tg_offset = tg_offset.max(u.update_id + 1);
-                    let Some(msg) = u.message else { continue };
-                    // owner gate
-                    if owner_id != 0
-                        && msg.from.as_ref().map(|f| f.id).unwrap_or(0) != owner_id
-                    {
+                    let update_id = u.update_id;
+                    let Some(msg) = u.message else {
+                        batch_results.push((update_id, true));
+                        continue;
+                    };
+                    let sender_id = msg.from.as_ref().map(|f| f.id).unwrap_or(0);
+                    if !owner_gate_allows(owner_id, sender_id) {
+                        batch_results.push((update_id, true));
                         continue;
                     }
-                    // echo guard: our own forwarded messages start with sender line? We tag via caption; skip text starting with our marker is fragile — instead track sent ids in KV.
                     let key = format!("{}:{}", msg.chat.id, msg.message_id);
                     let already = crate::store::MessageStore::open(&db_path)
                         .ok()
                         .and_then(|st| st.thread_kv_get("__bridge", &format!("tgseen-{key}")))
                         .is_some();
                     if already {
+                        batch_results.push((update_id, true));
                         continue;
                     }
-                    // find paired zalo thread: match by chat[/topic] key then fallback chat-only
                     let full = match msg.chat.message_thread_id {
                         Some(tp) => format!("{}/{}", msg.chat.id, tp),
                         None => msg.chat.id.to_string(),
                     };
                     let ztid = topic_map.get(&full).or_else(|| topic_map.get(&msg.chat.id.to_string()));
-                    let Some(ztid) = ztid else { continue };
+                    let Some(ztid) = ztid else {
+                        batch_results.push((update_id, true));
+                        continue;
+                    };
                     let body = if !msg.text.trim().is_empty() { msg.text.clone() } else if !msg.caption.trim().is_empty() { msg.caption.clone() } else { String::new() };
-                    // attachments: download tg file → buffer → Zalo send_attachment
-                    let mut sent_ok = false;
+                    let mut media_failed = false;
+                    let mut media_sent = false;
                     if media && (msg.photo.is_some() || msg.document.is_some()) && !dry_run {
-                        // need file_path: getFile
                         let fid = msg.photo.as_ref().and_then(|p| p.last()).map(|p| p.file_id.clone())
                             .or_else(|| msg.document.as_ref().map(|d| d.file_id.clone()))
                             .unwrap_or_default();
-                        let fname = msg.document.as_ref().map(|d| if d.file_name.is_empty() { "file.bin".to_string() } else { d.file_name.clone() }).unwrap_or_else(|| "photo.jpg".to_string());
-                        if !fid.is_empty() {
-                            if let Ok(resp) = tg.client.get(tg.url("getFile")).query(&[("file_id", fid.as_str())]).send().await {
-                                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                                    if let Some(fp) = v.pointer("/result/file_path").and_then(|p| p.as_str()) {
-                                        let durl = format!("https://api.telegram.org/file/bot{}/{}", tg.token, fp);
-                                        if let Ok(by) = tg.client.get(&durl).send().await {
-                                            if let Ok(bytes) = by.bytes().await {
-                                                // quota check via temp store handle
-                                                if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
-                                                    let dir = bridge_dir(&data_dir, ztid);
-                                                    let _ = std::fs::create_dir_all(&dir);
-                                                    let dest = dir.join(format!("tg_{}_{fname}", msg.message_id));
-                                                    // rough quota: file size
-                                                    match ensure_quota(&mut store, quota_bytes, bytes.len() as u64) {
-                                                        Ok(()) => {
-                                                            if std::fs::write(&dest, &bytes).is_ok() {
-                                                                let th = threads.iter().find(|t| &t.id == ztid);
-                                                                let is_group = th.map(|t| t.is_group).unwrap_or(false);
-                                                                let cap = body.clone();
-                                                                match crate::chat::send_attachment(&session, ztid, is_group, &dest, &cap).await {
-                                                                    Ok(_) => {
-                                                                        println!("[bridge] TG->Z file {} ok", msg.message_id);
-                                                                        sent_ok = true;
+                        let raw_fname = msg.document.as_ref().map(|d| if d.file_name.is_empty() { "file.bin".to_string() } else { d.file_name.clone() }).unwrap_or_else(|| "photo.jpg".to_string());
+                        let fname = sanitize_bridge_file_name(&raw_fname);
+                        if fid.is_empty() {
+                            eprintln!("[bridge] TG->Z file FAIL: thiếu file_id");
+                            media_failed = true;
+                        } else {
+                            match tg.client.get(tg.url("getFile")).query(&[("file_id", fid.as_str())]).send().await {
+                                Ok(resp) => match resp.json::<serde_json::Value>().await {
+                                    Ok(v) => match v.pointer("/result/file_path").and_then(|p| p.as_str()) {
+                                        Some(fp) => {
+                                            let durl = format!("https://api.telegram.org/file/bot{}/{}", tg.token, fp);
+                                            match tg.client.get(&durl).send().await {
+                                                Ok(by) => match crate::media_resources::read_bounded_response(by, BRIDGE_MEDIA_MAX_BYTES).await {
+                                                    Ok(bytes) => match crate::store::MessageStore::open(&db_path) {
+                                                        Ok(mut store) => {
+                                                            let dir = bridge_dir(&data_dir, ztid);
+                                                            match std::fs::create_dir_all(&dir) {
+                                                                Ok(()) => {
+                                                                    let dest = dir.join(format!("tg_{}_{fname}", msg.message_id));
+                                                                    match ensure_quota(&mut store, quota_bytes, bytes.len() as u64) {
+                                                                        Ok(()) => match std::fs::write(&dest, &bytes) {
+                                                                            Ok(()) => {
+                                                                                let th = threads.iter().find(|t| &t.id == ztid);
+                                                                                let is_group = th.map(|t| t.is_group).unwrap_or(false);
+                                                                                let cap = body.clone();
+                                                                                match crate::chat::send_attachment(&session, ztid, is_group, &dest, &cap).await {
+                                                                                    Ok(_) => {
+                                                                                        println!("[bridge] TG->Z file {} ok", msg.message_id);
+                                                                                        media_sent = true;
+                                                                                    }
+                                                                                    Err(e) => {
+                                                                                        eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                                                                        media_failed = true;
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            Err(e) => {
+                                                                                eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                                                                media_failed = true;
+                                                                            }
+                                                                        },
+                                                                        Err(e) => {
+                                                                            eprintln!("[bridge] quota refuse: {e}");
+                                                                            media_failed = true;
+                                                                        }
                                                                     }
-                                                                    Err(e) => eprintln!("[bridge] TG->Z file FAIL: {e}"),
+                                                                }
+                                                                Err(e) => {
+                                                                    eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                                                    media_failed = true;
                                                                 }
                                                             }
                                                         }
-                                                        Err(e) => eprintln!("[bridge] quota refuse: {e}"),
+                                                        Err(e) => {
+                                                            eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                                            media_failed = true;
+                                                        }
+                                                    },
+                                                    Err(e) => {
+                                                        eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                                        media_failed = true;
                                                     }
+                                                },
+                                                Err(e) => {
+                                                    eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                                    media_failed = true;
                                                 }
                                             }
                                         }
+                                        None => {
+                                            eprintln!("[bridge] TG->Z file FAIL: thiếu file_path");
+                                            media_failed = true;
+                                        }
+                                    },
+                                    Err(e) => {
+                                        eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                        media_failed = true;
                                     }
+                                },
+                                Err(e) => {
+                                    eprintln!("[bridge] TG->Z file FAIL: {e}");
+                                    media_failed = true;
                                 }
                             }
                         }
                     }
-                    if !sent_ok && !body.trim().is_empty() && !dry_run {
+                    let mut text_failed = false;
+                    if !media_sent && !body.trim().is_empty() && !dry_run {
                         let th = threads.iter().find(|t| &t.id == ztid);
                         let is_group = th.map(|t| t.is_group).unwrap_or(false);
                         let res = if is_group {
@@ -700,16 +854,36 @@ async fn run_bridge_loop_inner(
                         };
                         match res {
                             Ok(_) => println!("[bridge] TG->Z text {} ok", msg.message_id),
-                            Err(e) => eprintln!("[bridge] TG->Z text FAIL: {e}"),
+                            Err(e) => {
+                                eprintln!("[bridge] TG->Z text FAIL: {e}");
+                                text_failed = true;
+                            }
                         }
                     }
                     if dry_run {
                         println!("[bridge dry] TG->Z chat={} topic={:?} :: {}", msg.chat.id, msg.chat.message_thread_id, body.chars().take(80).collect::<String>());
                     }
-                    if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
-                        let _ = store.thread_kv_set("__bridge", &format!("tgseen-{key}"), "1");
-                        let _ = store.thread_kv_set("__bridge", "tg_offset", &tg_offset.to_string());
+                    let processed_ok = !media_failed && !text_failed;
+                    batch_results.push((update_id, processed_ok));
+                    if processed_ok {
+                        processed_seen.push((update_id, key));
+                    } else {
+                        break;
                     }
+                }
+                let advance = bridge_batch_advance(&batch_results, tg_offset);
+                let seen_to_persist: Vec<&(i64, String)> = processed_seen
+                    .iter()
+                    .filter(|(id, _)| advance.confirmed_update_ids.contains(id))
+                    .collect();
+                if !seen_to_persist.is_empty() || advance.next_offset != tg_offset {
+                    if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
+                        for (_, key) in &seen_to_persist {
+                            let _ = store.thread_kv_set("__bridge", &format!("tgseen-{key}"), "1");
+                        }
+                        let _ = store.thread_kv_set("__bridge", "tg_offset", &advance.next_offset.to_string());
+                    }
+                    tg_offset = advance.next_offset;
                 }
             }
             Err(e) => eprintln!("[bridge] tg poll: {e}"),
@@ -755,21 +929,19 @@ pub async fn forward_zalo_to_tg(
         }]);
     }
     let url = url.unwrap();
-    // Download Zalo CDN → buffer (quota-checked).
+    if !bridge_media_url_allowed(&url) {
+        anyhow::bail!("liên kết đính kèm Zalo không an toàn");
+    }
     let dir = bridge_dir(data_dir, &thread.id);
     std::fs::create_dir_all(&dir)?;
-    let fname = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("file.bin")
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("file.bin")
-        .to_string();
+    let url_path = url.split(['?', '#']).next().unwrap_or("");
+    let fname = sanitize_bridge_file_name(url_path);
     let dest = dir.join(format!("{}_{fname}", msg.id.replace('/', "_")));
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()?;
-    let bytes = client.get(&url).send().await?.bytes().await?.to_vec();
+    let response = client.get(&url).send().await?;
+    let bytes = crate::media_resources::read_bounded_response(response, BRIDGE_MEDIA_MAX_BYTES)
+        .await
+        .map_err(|e| anyhow::anyhow!("không tải được đính kèm Zalo: {e}"))?;
     ensure_quota(store, quota_bytes, bytes.len() as u64)?;
     std::fs::write(&dest, &bytes)?;
     let is_photo = matches!(
