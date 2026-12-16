@@ -3784,17 +3784,101 @@ pub fn push_video_rtp_to_ingress_tapped(
     }
 }
 
-/// Maximum extra-SSRC video streams decoded beside the primary stream of a leg.
-const MAX_EXTRA_VIDEO_STREAMS: usize = 5;
+/// Maximum number of extra-SSRC remote video streams decoded beside the primary stream.
+/// Derived from the fallback group size: `GROUP_CALL_MAX_USERS_FALLBACK` counts the local
+/// participant, one remote publisher is the primary stream, and every remaining remote
+/// publisher gets an extra slot, so the fallback call never runs out of decoders.
+pub const EXTRA_VIDEO_STREAM_MAX: usize =
+    (crate::call::GROUP_CALL_MAX_USERS_FALLBACK as usize).saturating_sub(2);
+
+/// Idle time after which a remote video stream counts as stopped: its frozen texture is
+/// cleared, an extra stream is evicted, and a silent primary yields to an active extra.
+pub const REMOTE_VIDEO_IDLE_TIMEOUT: Duration = Duration::from_millis(1800);
+
+/// Whether `pkt_ssrc` feeds the primary queue: no primary yet, an unparsed packet, or the
+/// current primary SSRC. A demoted former primary fails this test and becomes an extra.
+fn video_ssrc_is_primary(primary_ssrc: u32, pkt_ssrc: u32) -> bool {
+    primary_ssrc == 0 || pkt_ssrc == 0 || pkt_ssrc == primary_ssrc
+}
+
+/// Lightweight view of one extra-SSRC stream for slot admission, eviction and promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExtraVideoSlotInfo {
+    /// Remote publisher SSRC owning the slot.
+    ssrc: u32,
+    /// Texture number: the stream publishes under `call_remote_video_{tex_num}`.
+    tex_num: u16,
+    /// Last packet arrival, or `None` before the first packet of a fresh slot.
+    last_rx: Option<Instant>,
+}
+
+/// Admission verdict for one inbound extra-SSRC packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtraVideoAdmission {
+    /// The SSRC already owns this slot index.
+    Existing(usize),
+    /// Admit into a free slot publishing under the given texture number.
+    Admit(u16),
+    /// Every slot is busy with an active stream; drop the packet.
+    RejectFull,
+}
+
+/// Lowest texture number in `1..=cap` not in `used_tex_nums`, or `None` when full.
+fn extra_video_next_tex_num(used_tex_nums: &[u16], cap: usize) -> Option<u16> {
+    (1..=cap)
+        .filter_map(|n| u16::try_from(n).ok())
+        .find(|n| !used_tex_nums.contains(n))
+}
+
+/// Admission for a packet whose SSRC sits at `existing` when it already owns a slot.
+fn extra_video_admission(
+    existing: Option<usize>,
+    used_tex_nums: &[u16],
+    cap: usize,
+) -> ExtraVideoAdmission {
+    match existing {
+        Some(pos) => ExtraVideoAdmission::Existing(pos),
+        None => match extra_video_next_tex_num(used_tex_nums, cap) {
+            Some(tex_num) => ExtraVideoAdmission::Admit(tex_num),
+            None => ExtraVideoAdmission::RejectFull,
+        },
+    }
+}
+
+/// Whether a stream last seen at `last_rx` has been idle for at least the idle timeout.
+fn extra_video_rx_expired(last_rx: Option<Instant>, now: Instant) -> bool {
+    last_rx.is_some_and(|t| now.saturating_duration_since(t) >= REMOTE_VIDEO_IDLE_TIMEOUT)
+}
+
+/// Index of the most recently active non-expired extra slot, for promotion to primary.
+fn extra_video_promotion_candidate(infos: &[ExtraVideoSlotInfo], now: Instant) -> Option<usize> {
+    infos
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| info.last_rx.is_some() && !extra_video_rx_expired(info.last_rx, now))
+        .max_by_key(|(_, info)| info.last_rx)
+        .map(|(idx, _)| idx)
+}
 
 struct ExtraVideoStream {
     ssrc: u32,
+    /// Texture number allocated from the free pool at admission (`call_remote_video_N`).
+    tex_num: u16,
     tex_key: String,
     ingress: ctdozlite_native_video_ingress::ingress::VideoIngress,
     queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
     last_rx: Option<std::time::Instant>,
     /// Per-stream access-unit counter carried to the remote viewer.
     au_seq: u32,
+    /// Stops only this stream's decoder thread; set on `Drop` so eviction, promotion and
+    /// media-loop exit all terminate the thread instead of leaking one per recycled slot.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for ExtraVideoStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Middle 32 bits of the NTP timestamp of the first Sender Report in a (compound) RTCP packet (the `LSR`
@@ -6948,7 +7032,7 @@ fn run_media_loop(
     let (flushed_stale_pkts, mut startup_ctrl) =
         drain_stale_udp_packets(udp_rtp_sock.as_deref(), &expected_peer_addrs);
     let mut rx_audio = PerSsrcRxStats::new(SAMPLE_RATE, AUDIO_JB_MAX_STREAMS);
-    let mut rx_video = PerSsrcRxStats::new(90_000, MAX_EXTRA_VIDEO_STREAMS + 1);
+    let mut rx_video = PerSsrcRxStats::new(90_000, EXTRA_VIDEO_STREAM_MAX + 1);
     let mut peer_ssrc: u32 = 0;
     let mut video_ssrc: u32 = 0;
     let mut logged_pli_target: u32 = 0;
@@ -7017,6 +7101,8 @@ fn run_media_loop(
     let mut primary_audio_ssrc: u32 = 0;
     let mut last_primary_vid_rx: Option<(std::time::Instant, String)> = None;
     let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
+    let mut extra_exhausted_logged: std::collections::HashSet<u32> =
+        std::collections::HashSet::new();
     let mut room_partners: Vec<u32> = Vec::new();
     let mut tx_layer_byte: u8 = 0x00;
     let mut adaptation = SenderAdaptation::new();
@@ -8073,7 +8159,7 @@ fn run_media_loop(
                     } else {
                         extract_rtp_opus_payload(inner_rtp).map(|s| s.to_vec())
                     };
-                    if primary_video_ssrc == 0 || pkt_ssrc == 0 || pkt_ssrc == primary_video_ssrc {
+                    if video_ssrc_is_primary(primary_video_ssrc, pkt_ssrc) {
                         if pkt_ssrc != 0 {
                             primary_video_ssrc = pkt_ssrc;
                         }
@@ -8098,43 +8184,65 @@ fn run_media_loop(
                         let stream_pos = extra_vid_streams
                             .iter()
                             .position(|s| s.ssrc == pkt_ssrc);
-                        let idx = if let Some(pos) = stream_pos {
-                            Some(pos)
-                        } else if extra_vid_streams.len() < MAX_EXTRA_VIDEO_STREAMS {
-                            if let (Some(tx), Some(ctx)) =
-                                (gui_tx_extra.clone(), egui_ctx_extra.clone())
-                            {
-                                let stream_num = extra_vid_streams.len() + 1;
-                                let tex_key = format!("call_remote_video_{stream_num}");
-                                let tex_key_cl = tex_key.clone();
-                                let queue_n = Arc::new(
-                                    ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default(),
-                                );
-                                let queue_n_bg = queue_n.clone();
-                                let stop_vn = stop.clone();
-                                thread::spawn(move || {
-                                    run_h264_native_decoder(
-                                        stop_vn,
-                                        queue_n_bg,
-                                        tx,
-                                        ctx,
-                                        RemoteVideoKey::Fixed(tex_key_cl),
+                        let used_tex_nums: Vec<u16> =
+                            extra_vid_streams.iter().map(|s| s.tex_num).collect();
+                        let idx = match extra_video_admission(
+                            stream_pos,
+                            &used_tex_nums,
+                            EXTRA_VIDEO_STREAM_MAX,
+                        ) {
+                            ExtraVideoAdmission::Existing(pos) => {
+                                extra_exhausted_logged.remove(&pkt_ssrc);
+                                Some(pos)
+                            }
+                            ExtraVideoAdmission::Admit(tex_num) => {
+                                if let (Some(tx), Some(ctx)) =
+                                    (gui_tx_extra.clone(), egui_ctx_extra.clone())
+                                {
+                                    let tex_key = format!("call_remote_video_{tex_num}");
+                                    let tex_key_cl = tex_key.clone();
+                                    let queue_n = Arc::new(
+                                        ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default(),
                                     );
-                                });
-                                extra_vid_streams.push(ExtraVideoStream {
-                                    ssrc: pkt_ssrc,
-                                    tex_key,
-                                    ingress: ctdozlite_native_video_ingress::ingress::VideoIngress::new(),
-                                    queue: queue_n,
-                                    last_rx: None,
-                                    au_seq: 0,
-                                });
-                                Some(extra_vid_streams.len() - 1)
-                            } else {
+                                    let queue_n_bg = queue_n.clone();
+                                    let stop_n = Arc::new(AtomicBool::new(false));
+                                    let stop_n_bg = stop_n.clone();
+                                    thread::spawn(move || {
+                                        run_h264_native_decoder(
+                                            stop_n_bg,
+                                            queue_n_bg,
+                                            tx,
+                                            ctx,
+                                            RemoteVideoKey::Fixed(tex_key_cl),
+                                        );
+                                    });
+                                    extra_vid_streams.push(ExtraVideoStream {
+                                        ssrc: pkt_ssrc,
+                                        tex_num,
+                                        tex_key,
+                                        ingress: ctdozlite_native_video_ingress::ingress::VideoIngress::new(),
+                                        queue: queue_n,
+                                        last_rx: Some(std::time::Instant::now()),
+                                        au_seq: 0,
+                                        stop: stop_n,
+                                    });
+                                    Some(extra_vid_streams.len() - 1)
+                                } else {
+                                    None
+                                }
+                            }
+                            ExtraVideoAdmission::RejectFull => {
+                                if extra_exhausted_logged.insert(pkt_ssrc) {
+                                    crate::voip_log::line(
+                                        "CALL",
+                                        format!(
+                                            "remote video extra stream rejected, all {} slots busy: ssrc={pkt_ssrc:#010x}",
+                                            EXTRA_VIDEO_STREAM_MAX
+                                        ),
+                                    );
+                                }
                                 None
                             }
-                        } else {
-                            None
                         };
                         if let Some(i) = idx {
                             if let (Some(payload), Some(ref h)) =
@@ -8157,20 +8265,79 @@ fn run_media_loop(
                 }
             }
         }
-        // Clear frozen remote video texture if a peer stops sending video RTP for > 1.8s (camera turned off)
         if let Some((t, key)) = last_primary_vid_rx.take() {
-            if t.elapsed() >= Duration::from_millis(1800) {
+            if t.elapsed() >= REMOTE_VIDEO_IDLE_TIMEOUT {
                 emit_sticker_image_failed(&gui_tx_extra, key);
+                let silent_primary_ssrc = primary_video_ssrc;
+                primary_video_ssrc = 0;
+                primary_video_ingress.reset();
+                primary_video_queue.reset();
+                pli_gap = true;
+                if owns_primary {
+                    let infos: Vec<ExtraVideoSlotInfo> = extra_vid_streams
+                        .iter()
+                        .map(|s| ExtraVideoSlotInfo {
+                            ssrc: s.ssrc,
+                            tex_num: s.tex_num,
+                            last_rx: s.last_rx,
+                        })
+                        .collect();
+                    match extra_video_promotion_candidate(&infos, Instant::now()) {
+                        Some(pos) => {
+                            let promoted = extra_vid_streams.remove(pos);
+                            let promoted_ssrc = promoted.ssrc;
+                            let promoted_tex_key = promoted.tex_key.clone();
+                            let promoted_last_rx = promoted.last_rx;
+                            promoted.queue.reset();
+                            drop(promoted);
+                            extra_exhausted_logged.remove(&promoted_ssrc);
+                            emit_sticker_image_failed(
+                                &gui_tx_extra,
+                                promoted_tex_key.clone(),
+                            );
+                            primary_video_ssrc = promoted_ssrc;
+                            last_primary_vid_rx =
+                                promoted_last_rx.map(|t| (t, primary_tap_key.clone()));
+                            crate::voip_log::line(
+                                "CALL",
+                                format!(
+                                    "remote video primary reassigned after silence: silent ssrc={silent_primary_ssrc:#010x} promoted ssrc={promoted_ssrc:#010x} tex={promoted_tex_key}"
+                                ),
+                            );
+                        }
+                        None => {
+                            crate::voip_log::line(
+                                "CALL",
+                                format!(
+                                    "remote video primary silent, next publisher becomes primary: ssrc={silent_primary_ssrc:#010x}"
+                                ),
+                            );
+                        }
+                    }
+                }
             } else {
                 last_primary_vid_rx = Some((t, key));
             }
         }
-        for stream in &mut extra_vid_streams {
-            if let Some(t) = stream.last_rx {
-                if t.elapsed() >= Duration::from_millis(1800) {
-                    stream.last_rx = None;
-                    emit_sticker_image_failed(&gui_tx_extra, stream.tex_key.clone());
-                }
+        let evict_now = Instant::now();
+        let mut evict_idx = 0;
+        while evict_idx < extra_vid_streams.len() {
+            if extra_video_rx_expired(extra_vid_streams[evict_idx].last_rx, evict_now) {
+                let evicted = extra_vid_streams.remove(evict_idx);
+                let evicted_ssrc = evicted.ssrc;
+                let evicted_tex_key = evicted.tex_key.clone();
+                evicted.queue.reset();
+                drop(evicted);
+                extra_exhausted_logged.remove(&evicted_ssrc);
+                emit_sticker_image_failed(&gui_tx_extra, evicted_tex_key.clone());
+                crate::voip_log::line(
+                    "CALL",
+                    format!(
+                        "remote video extra stream evicted after idle timeout: ssrc={evicted_ssrc:#010x} tex={evicted_tex_key}"
+                    ),
+                );
+            } else {
+                evict_idx += 1;
             }
         }
         let drain_now = Instant::now();
@@ -10349,25 +10516,29 @@ impl UploadBatchProgress {
 #[cfg(test)]
 mod ingress_routing_tests {
     use super::{
-        audio_format_is_supported, audio_report_target, bridge_mix_allowed, build_video_rtcp_report,
-        clamp_sample_rate_to_range, clear_peer_bridge_audio, discard_queued_playback_without_speaker,
-        discard_rtcp_inbox_older_than, drain_rtcp_inbox, drain_rtcp_inbox_for_peers,
-        f32_sample_to_i16, f32_sample_to_u16, group_call_tile_texture_key, i16_sample_to_f32,
-        ingress_slot_ready, live_slot, media_startup_outcome, mix_peer_bridge_audio,
-        pick_audio_config_candidate, pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox,
-        push_rtcp_inbox_for_slot, push_rtcp_inbox_for_slot_cell, push_rtcp_inbox_for_slot_cell_peer,
-        push_rtcp_inbox_peer, relay_header_token, relay_token_decision, remote_video_texture_key,
-        slot_generation_is_current, slot_owns_primary_resources, u16_sample_to_f32,
-        shared_cam_clear, shared_cam_clear_if_generation, shared_cam_current_idr,
-        shared_cam_idr_is_current, shared_cam_publish, shared_cam_pull, video_report_block,
-        video_report_target, with_camera_capture_lease, AudioConfigCandidate, BoundedAudioBuffer,
-        CamAuSender, CameraCaptureProcess, CameraLane, CameraLoopGuard, CameraOwnership,
-        CaptureKillOutcome, MediaStartup, PerSsrcRxStats, RelayTokenAction, RemoteVideoKey,
-        RxStats, SharedCamState, AUDIO_JB_MAX_STREAMS, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH,
-        FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
+        audio_format_is_supported, AUDIO_JB_MAX_STREAMS, audio_report_target, AudioConfigCandidate,
+        BoundedAudioBuffer, bridge_mix_allowed, build_video_rtcp_report, CAM_AU_QUEUE_DEPTH,
+        CamAuSender, CAMERA_OWNERSHIP, CameraCaptureProcess, CameraLane, CameraLoopGuard,
+        CameraOwnership, CaptureKillOutcome, clamp_sample_rate_to_range, clear_peer_bridge_audio,
+        discard_queued_playback_without_speaker, discard_rtcp_inbox_older_than, drain_rtcp_inbox,
+        drain_rtcp_inbox_for_peers, extra_video_admission, extra_video_next_tex_num,
+        extra_video_promotion_candidate, extra_video_rx_expired, EXTRA_VIDEO_STREAM_MAX,
+        ExtraVideoAdmission, ExtraVideoSlotInfo, f32_sample_to_i16, f32_sample_to_u16,
+        FRAME_SAMPLES, group_call_tile_texture_key, i16_sample_to_f32, ingress_slot_ready,
+        live_slot, media_startup_outcome, MediaStartup, mix_peer_bridge_audio, PEER_AUDIO_BRIDGE,
+        PerSsrcRxStats, pick_audio_config_candidate, pli_target_ssrc, push_peer_bridge_audio,
+        push_rtcp_inbox, push_rtcp_inbox_for_slot, push_rtcp_inbox_for_slot_cell,
+        push_rtcp_inbox_for_slot_cell_peer, push_rtcp_inbox_peer, relay_header_token,
+        relay_token_decision, RelayTokenAction, REMOTE_VIDEO_IDLE_TIMEOUT,
+        remote_video_texture_key, RemoteVideoKey, RTCP_INBOX, RxStats, shared_cam_clear,
+        shared_cam_clear_if_generation, shared_cam_current_idr, shared_cam_idr_is_current,
+        shared_cam_publish, shared_cam_pull, SharedCamState, slot_generation_is_current,
+        slot_owns_primary_resources, u16_sample_to_f32, video_report_block, video_report_target,
+        video_ssrc_is_primary, with_camera_capture_lease,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     static INBOX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -11060,6 +11231,187 @@ mod ingress_routing_tests {
             group_call_tile_texture_key(3, |_| false),
             "call_remote_video_2"
         );
+    }
+
+    #[test]
+    fn extra_video_cap_derives_from_the_group_fallback() {
+        assert_eq!(
+            EXTRA_VIDEO_STREAM_MAX + 2,
+            crate::call::GROUP_CALL_MAX_USERS_FALLBACK as usize,
+            "local participant plus primary plus extras must cover the fallback group size"
+        );
+        let extra_keys: Vec<String> = (1..=EXTRA_VIDEO_STREAM_MAX as u16)
+            .map(|n| format!("call_remote_video_{n}"))
+            .collect();
+        for slot in 0..=EXTRA_VIDEO_STREAM_MAX as u16 {
+            let primary_key = remote_video_texture_key(slot);
+            assert!(
+                !extra_keys.contains(&primary_key),
+                "extra key {primary_key} must not collide with a primary or leg key"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_video_rx_expired_at_the_idle_timeout() {
+        let now = Instant::now();
+        assert!(!extra_video_rx_expired(None, now));
+        assert!(!extra_video_rx_expired(Some(now), now));
+        assert!(!extra_video_rx_expired(
+            Some(now - Duration::from_millis(1799)),
+            now
+        ));
+        assert!(extra_video_rx_expired(
+            Some(now - Duration::from_millis(1800)),
+            now
+        ));
+        assert_eq!(REMOTE_VIDEO_IDLE_TIMEOUT, Duration::from_millis(1800));
+    }
+
+    #[test]
+    fn extra_video_full_with_expired_entry_frees_a_slot() {
+        let now = Instant::now();
+        let mut infos = vec![
+            ExtraVideoSlotInfo {
+                ssrc: 10,
+                tex_num: 1,
+                last_rx: Some(now),
+            },
+            ExtraVideoSlotInfo {
+                ssrc: 11,
+                tex_num: 2,
+                last_rx: Some(now - Duration::from_millis(5000)),
+            },
+        ];
+        assert_eq!(
+            extra_video_admission(None, &[1, 2], infos.len()),
+            ExtraVideoAdmission::RejectFull
+        );
+        infos.retain(|info| !extra_video_rx_expired(info.last_rx, now));
+        let used: Vec<u16> = infos.iter().map(|i| i.tex_num).collect();
+        assert_eq!(
+            extra_video_admission(None, &used, 2),
+            ExtraVideoAdmission::Admit(2),
+            "the evicted slot's texture number is reused, not skipped"
+        );
+    }
+
+    #[test]
+    fn extra_video_full_all_active_rejects_new_ssrc() {
+        let used: Vec<u16> = (1..=EXTRA_VIDEO_STREAM_MAX as u16).collect();
+        assert_eq!(
+            extra_video_admission(None, &used, EXTRA_VIDEO_STREAM_MAX),
+            ExtraVideoAdmission::RejectFull
+        );
+        assert_eq!(
+            extra_video_admission(Some(0), &used, EXTRA_VIDEO_STREAM_MAX),
+            ExtraVideoAdmission::Existing(0),
+            "an incumbent stream is never rejected by a full table"
+        );
+    }
+
+    #[test]
+    fn extra_video_admission_reuses_lowest_free_texture_number() {
+        assert_eq!(extra_video_next_tex_num(&[], 6), Some(1));
+        assert_eq!(extra_video_next_tex_num(&[1, 3], 6), Some(2));
+        assert_eq!(extra_video_next_tex_num(&[1, 2, 3], 6), Some(4));
+        assert_eq!(extra_video_next_tex_num(&[1, 2], 2), None);
+    }
+
+    #[test]
+    fn extra_video_promotion_candidate_picks_most_recent_active() {
+        let now = Instant::now();
+        let infos = vec![
+            ExtraVideoSlotInfo {
+                ssrc: 10,
+                tex_num: 1,
+                last_rx: Some(now - Duration::from_millis(900)),
+            },
+            ExtraVideoSlotInfo {
+                ssrc: 11,
+                tex_num: 2,
+                last_rx: Some(now - Duration::from_millis(100)),
+            },
+            ExtraVideoSlotInfo {
+                ssrc: 12,
+                tex_num: 3,
+                last_rx: Some(now - Duration::from_secs(30)),
+            },
+            ExtraVideoSlotInfo {
+                ssrc: 13,
+                tex_num: 4,
+                last_rx: None,
+            },
+        ];
+        assert_eq!(extra_video_promotion_candidate(&infos, now), Some(1));
+        let all_stale: Vec<ExtraVideoSlotInfo> = infos
+            .iter()
+            .map(|i| ExtraVideoSlotInfo {
+                last_rx: i.last_rx.map(|_| now - Duration::from_secs(60)),
+                ..*i
+            })
+            .collect();
+        assert_eq!(
+            extra_video_promotion_candidate(&all_stale, now),
+            None,
+            "no active extra means the primary resets for the next publisher"
+        );
+        assert_eq!(extra_video_promotion_candidate(&[], now), None);
+    }
+
+    #[test]
+    fn video_ssrc_is_primary_demotes_returning_old_primary() {
+        assert!(video_ssrc_is_primary(0, 42));
+        assert!(video_ssrc_is_primary(42, 42));
+        assert!(video_ssrc_is_primary(42, 0));
+        assert!(
+            !video_ssrc_is_primary(99, 42),
+            "after promotion to 99 the returning former primary 42 is an extra, not primary again"
+        );
+        assert_eq!(
+            extra_video_admission(None, &[1], EXTRA_VIDEO_STREAM_MAX),
+            ExtraVideoAdmission::Admit(2),
+            "the demoted SSRC re-enters through a free extra slot"
+        );
+    }
+
+    #[test]
+    fn extra_video_texture_keys_stay_unique_under_churn() {
+        let now = Instant::now();
+        let mut infos: Vec<ExtraVideoSlotInfo> = Vec::new();
+        let mut next_ssrc = 100u32;
+        for round in 0..40 {
+            if round % 3 == 2 {
+                if let Some(first) = infos.first_mut() {
+                    first.last_rx = Some(now - Duration::from_secs(60));
+                }
+                infos.retain(|info| !extra_video_rx_expired(info.last_rx, now));
+            }
+            let used: Vec<u16> = infos.iter().map(|i| i.tex_num).collect();
+            if let ExtraVideoAdmission::Admit(tex_num) =
+                extra_video_admission(None, &used, EXTRA_VIDEO_STREAM_MAX)
+            {
+                next_ssrc += 1;
+                infos.push(ExtraVideoSlotInfo {
+                    ssrc: next_ssrc,
+                    tex_num,
+                    last_rx: Some(now),
+                });
+            }
+            let mut keys: Vec<String> = infos
+                .iter()
+                .map(|i| format!("call_remote_video_{}", i.tex_num))
+                .collect();
+            keys.sort();
+            keys.dedup();
+            assert_eq!(
+                keys.len(),
+                infos.len(),
+                "texture keys must stay unique in round {round}"
+            );
+            assert!(infos.len() <= EXTRA_VIDEO_STREAM_MAX);
+        }
+        assert_eq!(infos.len(), EXTRA_VIDEO_STREAM_MAX);
     }
 
     #[cfg(unix)]
