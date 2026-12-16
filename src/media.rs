@@ -2397,6 +2397,7 @@ impl ApmRenderQueue {
 pub struct CallApm {
     apm: sonora::AudioProcessing,
     render: ApmRenderQueue,
+    bridge_render: ApmRenderQueue,
     fixed: Option<ApmOptions>,
     applied_generation: u64,
     applied_configs: u64,
@@ -2429,6 +2430,7 @@ impl CallApm {
         Self {
             apm,
             render: ApmRenderQueue::new(APM_RENDER_CAP_FRAMES),
+            bridge_render: ApmRenderQueue::new(APM_RENDER_CAP_FRAMES),
             fixed,
             applied_generation: apm_config_generation(),
             applied_configs: 1,
@@ -2447,9 +2449,48 @@ impl CallApm {
         self.render.push_samples(pcm);
     }
 
+    /// Queue sibling-leg PCM played on the local speaker as a second render reference.
+    ///
+    /// Bridge playback reaches the microphone through the sibling slot's own
+    /// speaker stream, so it is part of the local acoustic echo alongside this
+    /// slot's inbound audio. Keeping the sources on separate queues lets each
+    /// advance at its own production rate while the APM consumes the summed
+    /// references, instead of serializing both sources into one queue whose
+    /// combined push rate exceeds the capture consumption rate.
+    pub fn push_bridge_render(&mut self, pcm: &[f32]) {
+        self.bridge_render.push_samples(pcm);
+    }
+
+    /// Queue decoded far-end PCM after trimming samples dropped from playback.
+    ///
+    /// The trim runs before the append so a playback drop larger than the
+    /// queued render backlog drains only the oldest queued segments and can
+    /// never discard the newest segment, which playback still holds.
+    pub(crate) fn push_render_trimmed(&mut self, dropped: usize, pcm: &[f32]) {
+        self.trim_render(dropped);
+        self.push_render(pcm);
+    }
+
     /// Keep the render reference aligned when playback backlog is trimmed.
     fn trim_render(&mut self, samples: usize) {
         self.render.trim(samples);
+    }
+
+    /// Pop one summed render chunk from the inbound and bridge queues.
+    ///
+    /// Each queue advances by the same number of samples, pairing the oldest
+    /// queued segment of each source, and an empty source contributes the
+    /// zero padding of its underrun pop. The sum is clamped the same way the
+    /// post-APM bridge mix clamps the uplink sum.
+    fn pop_render_into(&mut self, out: &mut [f32]) {
+        debug_assert_eq!(out.len(), APM_FRAME_SAMPLES);
+        let mut inbound = [0.0f32; APM_FRAME_SAMPLES];
+        self.render.pop_into(&mut inbound);
+        let mut bridge = [0.0f32; APM_FRAME_SAMPLES];
+        self.bridge_render.pop_into(&mut bridge);
+        for (slot, (a, b)) in out.iter_mut().zip(inbound.iter().zip(bridge.iter())) {
+            *slot = (*a + *b).clamp(-1.0, 1.0);
+        }
     }
 
     /// Process one capture frame in place, as consecutive 10 ms APM frames.
@@ -2462,7 +2503,7 @@ impl CallApm {
 
     fn process_chunk(&mut self, chunk: &mut [f32]) {
         let mut render = [0.0f32; APM_FRAME_SAMPLES];
-        self.render.pop_into(&mut render);
+        self.pop_render_into(&mut render);
         let mut render_out = [0.0f32; APM_FRAME_SAMPLES];
         {
             let src: &[&[f32]] = &[&render];
@@ -5489,7 +5530,7 @@ fn run_media_loop(
             let mut bridge_frame = [0.0f32; FRAME_SAMPLES];
             let has_bridge = take_peer_bridge_audio(slot_idx, &mut bridge_frame);
             if has_bridge {
-                call_apm.push_render(&bridge_frame);
+                call_apm.push_bridge_render(&bridge_frame);
             }
             call_apm.process_frame(&mut frame);
             let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
@@ -6365,13 +6406,11 @@ fn run_media_loop(
                                 note_participant_audio(ssrc, r_peak);
                                 push_peer_bridge_audio(slot_idx, frame);
                             }
-                            call_apm.push_render(frame);
-                            if let Ok(mut b) = output_buf.lock() {
-                                let dropped = b.push_samples(frame);
-                                if dropped > 0 {
-                                    call_apm.trim_render(dropped);
-                                }
-                            }
+                            let dropped = output_buf
+                                .lock()
+                                .map(|mut b| b.push_samples(frame))
+                                .unwrap_or(0);
+                            call_apm.push_render_trimmed(dropped, frame);
                         }
                         Err(e) => {
                             if !st.logged_err {
@@ -7135,6 +7174,122 @@ mod capture_enhancement_tests {
         let mut out = [0.0f32; APM_FRAME_SAMPLES];
         queue.pop_into(&mut out);
         assert_eq!(&out[..4], &[3.0, 4.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn apm_bridge_and_inbound_render_pair_by_segment() {
+        let mut apm = test_apm(true, false, false);
+        for i in 0..4u32 {
+            apm.push_bridge_render(&[0.03 * (i + 1) as f32; APM_FRAME_SAMPLES]);
+        }
+        for i in 0..4u32 {
+            apm.push_render(&[0.02 * (i + 1) as f32; APM_FRAME_SAMPLES]);
+            let mut out = [0.0f32; APM_FRAME_SAMPLES];
+            apm.pop_render_into(&mut out);
+            let expected = 0.05 * (i + 1) as f32;
+            assert!(
+                out.iter().all(|&s| (s - expected).abs() < 1e-6),
+                "segment {i} must pair inbound and bridge segments with the sum {expected}"
+            );
+            assert_eq!(apm.render.len(), 0, "inbound segment {i} not consumed once");
+            assert_eq!(
+                apm.bridge_render.len(),
+                (3 - i as usize) * APM_FRAME_SAMPLES,
+                "bridge segment {i} not consumed once"
+            );
+        }
+        apm.push_render(&[0.25; APM_FRAME_SAMPLES]);
+        let mut out = [0.0f32; APM_FRAME_SAMPLES];
+        apm.pop_render_into(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 0.25),
+            "an empty bridge queue must leave the inbound render unchanged"
+        );
+    }
+
+    #[test]
+    fn apm_cancels_delayed_summed_inbound_and_bridge_echo() {
+        let mut apm = test_apm(true, false, false);
+        apm.set_stream_delay_ms(60);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let mut inbound_history: Vec<Vec<f32>> = Vec::new();
+        let mut bridge_history: Vec<Vec<f32>> = Vec::new();
+        let mut echo_in = Vec::new();
+        let mut echo_out = Vec::new();
+        let mut max_render_len = 0usize;
+        let mut max_bridge_len = 0usize;
+        for i in 0..400 {
+            let inbound: Vec<f32> = (0..FRAME_SAMPLES).map(|_| draw() * 0.2).collect();
+            let bridge: Vec<f32> = (0..FRAME_SAMPLES).map(|_| draw() * 0.2).collect();
+            inbound_history.push(inbound.clone());
+            bridge_history.push(bridge.clone());
+            let delayed: Vec<f32> = if i >= 3 {
+                inbound_history[i - 3]
+                    .iter()
+                    .zip(bridge_history[i - 3].iter())
+                    .map(|(a, b)| a + b)
+                    .collect()
+            } else {
+                vec![0.0; FRAME_SAMPLES]
+            };
+            let capture: Vec<f32> = delayed.iter().map(|s| s * 0.4).collect();
+            apm.push_bridge_render(&bridge);
+            max_bridge_len = max_bridge_len.max(apm.bridge_render.len());
+            max_render_len = max_render_len.max(apm.render.len());
+            assert_eq!(apm.bridge_render.len(), FRAME_SAMPLES, "iteration {i}");
+            let mut frame = capture.clone();
+            apm.process_frame(&mut frame);
+            assert_eq!(apm.render.len(), 0, "iteration {i} inbound render not consumed");
+            assert_eq!(
+                apm.bridge_render.len(),
+                0,
+                "iteration {i} bridge render not consumed"
+            );
+            apm.push_render(&inbound);
+            max_render_len = max_render_len.max(apm.render.len());
+            assert_eq!(apm.render.len(), FRAME_SAMPLES, "iteration {i}");
+            if i >= 300 {
+                echo_in.extend_from_slice(&capture);
+                echo_out.extend_from_slice(&frame);
+            }
+        }
+        assert!(
+            max_render_len <= FRAME_SAMPLES,
+            "inbound render depth grew to {max_render_len} samples"
+        );
+        assert!(
+            max_bridge_len <= FRAME_SAMPLES,
+            "bridge render depth grew to {max_bridge_len} samples"
+        );
+        let erle_db = 10.0 * (energy(&echo_in) / energy(&echo_out).max(1e-12)).log10();
+        assert!(erle_db >= 15.0, "ERLE {erle_db:.1} dB below 15 dB");
+    }
+
+    #[test]
+    fn apm_playback_trim_drops_oldest_render_not_newest() {
+        let mut apm = test_apm(true, false, false);
+        apm.push_render(&[1.0; FRAME_SAMPLES]);
+        apm.push_render_trimmed(2 * FRAME_SAMPLES, &[3.0; FRAME_SAMPLES]);
+        assert_eq!(apm.render.len(), FRAME_SAMPLES);
+        let mut out = [0.0f32; APM_FRAME_SAMPLES];
+        apm.render.pop_into(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 3.0),
+            "the newest segment must survive a playback trim larger than the queue"
+        );
+        apm.push_render_trimmed(APM_FRAME_SAMPLES, &[4.0; APM_FRAME_SAMPLES]);
+        apm.render.pop_into(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 4.0),
+            "the oldest segment must be trimmed before the newest is appended"
+        );
+        assert_eq!(apm.render.len(), 0);
     }
 
     #[test]
