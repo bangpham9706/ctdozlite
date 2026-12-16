@@ -21,7 +21,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::call::{parse_peer_codecs, CallBridge, MakeCallOutcome, CALL_IN_ANOTHER_CALL_TEXT};
 use crate::chat;
@@ -515,6 +515,9 @@ pub struct McpRuntime {
     pub log_level: Arc<StdMutex<String>>,
     download_hook: RwLock<Option<DownloadHook>>,
     call_bridge: RwLock<Option<Arc<CallBridge>>>,
+    /// Command sender of the daemon worker that owns the live session when this
+    /// MCP server is embedded in the daemon process; `None` for standalone MCP.
+    daemon_worker_tx: RwLock<Option<mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>>>,
     bound_thread_is_group: RwLock<Option<(u64, bool)>>,
     session_gen: AtomicU64,
     mcp_sessions: StdMutex<McpSessionStore>,
@@ -540,6 +543,7 @@ impl McpRuntime {
             log_level: Arc::new(StdMutex::new("info".to_string())),
             download_hook: RwLock::new(None),
             call_bridge: RwLock::new(None),
+            daemon_worker_tx: RwLock::new(None),
             bound_thread_is_group: RwLock::new(None),
             session_gen: AtomicU64::new(1),
             mcp_sessions: StdMutex::new(McpSessionStore::default()),
@@ -965,6 +969,25 @@ impl McpRuntime {
             .read()
             .ok()
             .and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
+    /// Install the command sender of the daemon worker that owns the live session.
+    ///
+    /// Only the process that owns both the session and the GUI worker may call
+    /// this; session-mutating MCP tools then request the action from the worker
+    /// instead of mutating the shared session out-of-band.
+    pub fn set_daemon_worker_tx(&self, tx: mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>) {
+        if let Ok(mut guard) = self.daemon_worker_tx.write() {
+            *guard = Some(tx);
+        }
+    }
+
+    /// Clone the daemon worker command sender, if this MCP server runs inside it.
+    pub fn daemon_worker_tx(&self) -> Option<mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>> {
+        self.daemon_worker_tx
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
     }
 
     fn call_write_denied(&self, tool: &str) -> Option<(u16, Value)> {

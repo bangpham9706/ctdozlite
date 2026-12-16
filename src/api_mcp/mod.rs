@@ -171,7 +171,7 @@ pub async fn run_local_http_server_with_app_lock(
     db_path: String,
     external_app_locked: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
-    run_local_http_server_impl(session, port, db_path, external_app_locked, None).await
+    run_local_http_server_impl(session, port, db_path, external_app_locked, None, None).await
 }
 
 /// Start the local HTTP REST & MCP server with the owner process's call engine handle
@@ -184,6 +184,12 @@ pub async fn run_local_http_server_with_app_lock(
 /// without a restart; passing `None` from GUI mode would fall back to the
 /// persisted `app_lock.json` setting and misreport the live lock state.
 ///
+/// `daemon_worker_tx` is the command sender of the daemon worker that owns the
+/// same live session; when `Some`, session-mutating MCP tools (account switch,
+/// QR login) are routed through that worker so its poll state, thread caches
+/// and attached GUI viewers stay in sync. Standalone MCP passes `None` and
+/// keeps direct session ownership.
+///
 /// # Errors
 /// Returns an error if CLI/env config is invalid, `CTDOZLITE_API_TOKEN` is missing, or binding
 /// `127.0.0.1:<port>` fails.
@@ -193,8 +199,17 @@ pub async fn run_local_http_server_with_call_bridge(
     db_path: String,
     call_bridge: Option<Arc<crate::call::CallBridge>>,
     external_app_locked: Option<Arc<AtomicBool>>,
+    daemon_worker_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>>,
 ) -> Result<()> {
-    run_local_http_server_impl(session, port, db_path, external_app_locked, call_bridge).await
+    run_local_http_server_impl(
+        session,
+        port,
+        db_path,
+        external_app_locked,
+        call_bridge,
+        daemon_worker_tx,
+    )
+    .await
 }
 
 async fn run_local_http_server_impl(
@@ -203,6 +218,7 @@ async fn run_local_http_server_impl(
     db_path: String,
     external_app_locked: Option<Arc<AtomicBool>>,
     call_bridge: Option<Arc<crate::call::CallBridge>>,
+    daemon_worker_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>>,
 ) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut cfg = McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -210,6 +226,9 @@ async fn run_local_http_server_impl(
     let runtime = McpRuntime::new(session, db_path, cfg);
     if let Some(bridge) = call_bridge {
         runtime.set_call_bridge(bridge);
+    }
+    if let Some(tx) = daemon_worker_tx {
+        runtime.set_daemon_worker_tx(tx);
     }
     let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     transport::run_local_http_server_with_runtime(runtime, port).await

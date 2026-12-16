@@ -3508,6 +3508,7 @@ pub(super) fn spawn_session_worker(
                                     String::new(),
                                     Some(cb_api),
                                     Some(app_locked_api),
+                                    WORKER_TX.get().cloned(),
                                 )
                                 .await;
                             });

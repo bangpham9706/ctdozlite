@@ -3123,6 +3123,28 @@ async fn exec_validate_session(runtime: &Arc<McpRuntime>) -> ToolResult {
     ToolResult::ok_json(json!({ "ok": status.is_valid(), "status": status_str }))
 }
 
+/// Who owns the live session for a session-mutating MCP tool.
+enum SessionRoute {
+    /// A daemon worker owns the session; the sender queues commands on it.
+    Daemon(tokio::sync::mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>),
+    /// This MCP process owns the session and mutates it directly.
+    Direct,
+}
+
+/// Pick the session route for `runtime`: a daemon worker handle means the
+/// embedded MCP server must not touch the shared session itself.
+fn session_route(runtime: &McpRuntime) -> SessionRoute {
+    match runtime.daemon_worker_tx() {
+        Some(tx) => SessionRoute::Daemon(tx),
+        None => SessionRoute::Direct,
+    }
+}
+
+/// Vietnamese refusal for MCP QR login tools inside the daemon: the daemon's
+/// own QR task requests, scans, confirms and installs the session in one flow,
+/// so a second MCP-driven flow would race it on the shared session.
+const DAEMON_QR_LOGIN_OWNED_BY_APP: &str = "Đăng nhập QR trong tiến trình nền do cửa sổ ctdozlite quản lý: hãy mở cửa sổ ứng dụng để quét mã đăng nhập, rồi dùng zalo_status để kiểm tra phiên.";
+
 /// Start a QR login flow, stash it in `runtime.pending_qr`, and return the QR image block.
 async fn exec_login_qr_start(runtime: &Arc<McpRuntime>, args: &Value) -> ToolResult {
     if runtime.config.bound_thread.is_some() {
@@ -3137,6 +3159,9 @@ async fn exec_login_qr_start(runtime: &Arc<McpRuntime>, args: &Value) -> ToolRes
     }
     if let Err(e) = runtime.config.check_write_allowed("zalo_login_qr_start") {
         return ToolResult::err(e);
+    }
+    if matches!(session_route(runtime), SessionRoute::Daemon(_)) {
+        return ToolResult::err(DAEMON_QR_LOGIN_OWNED_BY_APP);
     }
     let lang = str_arg(args, "language").unwrap_or("vi");
     let s = runtime.session.lock().await.clone();
@@ -3185,6 +3210,9 @@ async fn exec_login_qr_complete(runtime: &Arc<McpRuntime>) -> ToolResult {
     }
     if let Err(e) = runtime.config.check_write_allowed("zalo_login_qr_complete") {
         return ToolResult::err(e);
+    }
+    if matches!(session_route(runtime), SessionRoute::Daemon(_)) {
+        return ToolResult::err(DAEMON_QR_LOGIN_OWNED_BY_APP);
     }
     let Some(q) = runtime.pending_qr.lock().await.clone() else {
         return ToolResult::err("Chưa có mã QR nào được tạo — hãy gọi zalo_login_qr_start trước");
@@ -3281,6 +3309,12 @@ async fn exec_accounts(runtime: &Arc<McpRuntime>, args: &Value) -> ToolResult {
             let Some(target) = str_arg(args, "target_uin").map(str::to_string) else {
                 return ToolResult::err("Thiếu tham số bắt buộc: target_uin");
             };
+            if !crate::account_manager::is_safe_uin(&target) {
+                return ToolResult::err("Target UIN không hợp lệ");
+            }
+            if let SessionRoute::Daemon(tx) = session_route(runtime) {
+                return queue_daemon_account_switch(&tx, &target);
+            }
             let cur = current_uin.clone();
             let tgt = target.clone();
             let switch_res = tokio::task::spawn_blocking(move || {
@@ -3329,6 +3363,34 @@ async fn exec_accounts(runtime: &Arc<McpRuntime>, args: &Value) -> ToolResult {
         }
         other => ToolResult::err(format!("Hành động không hợp lệ: {other}")),
     }
+}
+
+/// Queue an account switch on the daemon worker that owns the live session.
+///
+/// The worker runs the same switch as the GUI account menu: it snapshots the
+/// current account, reloads the target session, resets poll state and thread
+/// caches and emits `AccountSwitched` (or `AccountSwitchFailed`) to attached
+/// viewers. Mutating the shared session from MCP instead would desync the
+/// worker poll loop and any attached GUI viewer, so this path only queues the
+/// request and reports it; `zalo_status` shows the active account afterwards.
+fn queue_daemon_account_switch(
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::gui::worker::WorkerCmd>,
+    target: &str,
+) -> ToolResult {
+    if tx
+        .send(crate::gui::worker::WorkerCmd::SwitchAccount {
+            target_uin: target.to_string(),
+        })
+        .is_err()
+    {
+        return ToolResult::err("Tiến trình nền đã dừng; không thể chuyển tài khoản");
+    }
+    ToolResult::ok_json(json!({
+        "ok": true,
+        "queued": true,
+        "switching_to": target,
+        "message": "Đã gửi yêu cầu chuyển tài khoản tới tiến trình nền; dùng zalo_status để kiểm tra tài khoản đang hoạt động.",
+    }))
 }
 
 /// Read buffered events (`wait=false`) or long-poll for new events (`wait=true`), scope-filtered.
