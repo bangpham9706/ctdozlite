@@ -298,6 +298,19 @@ pub const AUTOREPLY_FILE: &str = "autoreply_rules.json";
 /// Default port of the local REST/MCP HTTP server.
 pub const DEFAULT_API_PORT: u16 = 17890;
 
+/// Port the daemon hosts the local REST/MCP HTTP server on.
+///
+/// `explicit` (`--api-port`) wins over `env` (`CTDOZLITE_API_PORT`), which wins over
+/// [`DEFAULT_API_PORT`]. Without an API token the server cannot authenticate, so none is
+/// returned and the daemon leaves it off; a resolved port of 0 keeps its existing meaning
+/// of "disabled" for the session worker.
+pub fn daemon_api_port(explicit: Option<u16>, env: Option<u16>, has_token: bool) -> Option<u16> {
+    if !has_token {
+        return None;
+    }
+    Some(explicit.or(env).unwrap_or(DEFAULT_API_PORT))
+}
+
 static AUTOREPLY_IO_LOCK: StdMutex<()> = StdMutex::new(());
 
 /// Validate auto-reply rule fields (`keyword`, `reply_text`, `match_mode`, and `scope`).
@@ -2064,6 +2077,25 @@ mod tests {
             String::new(),
             config,
         )
+    }
+
+    #[test]
+    fn daemon_api_port_prefers_explicit_then_env_then_default() {
+        assert_eq!(daemon_api_port(Some(18000), Some(18001), true), Some(18000));
+        assert_eq!(daemon_api_port(None, Some(18001), true), Some(18001));
+        assert_eq!(daemon_api_port(None, None, true), Some(DEFAULT_API_PORT));
+    }
+
+    #[test]
+    fn daemon_api_port_is_off_without_token() {
+        assert_eq!(daemon_api_port(None, None, false), None);
+        assert_eq!(daemon_api_port(Some(18000), Some(18001), false), None);
+    }
+
+    #[test]
+    fn daemon_api_port_keeps_zero_as_configured() {
+        assert_eq!(daemon_api_port(Some(0), Some(18001), true), Some(0));
+        assert_eq!(daemon_api_port(None, Some(0), true), Some(0));
     }
 
     #[tokio::test]

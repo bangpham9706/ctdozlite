@@ -203,7 +203,9 @@ fn main() -> Result<()> {
         .unwrap_or(10);
     let tg_dry = args.iter().any(|a| a == "--dry-run");
     let tg_media = args.iter().any(|a| a == "--media");
-    let api_port = data_dir::api_port(&args);
+    let api_port_explicit = data_dir::api_port_arg(&args);
+    let api_port_env = data_dir::api_port_env();
+    let api_port = api_port_explicit.or(api_port_env);
     let cli_proxy: Option<String> = args
         .iter()
         .position(|a| a == "--proxy")
@@ -517,6 +519,20 @@ fn main() -> Result<()> {
             && !s.is_expired_marked()
         {
             if let Some(guard) = instance_guard.take() {
+                let has_api_token = api_mcp::McpConfig::from_cli_and_env(&args)
+                    .ok()
+                    .and_then(|cfg| cfg.api_token)
+                    .is_some();
+                match api_mcp::daemon_api_port(api_port_explicit, api_port_env, has_api_token) {
+                    Some(port) if port > 0 => {
+                        std::env::set_var("CTDOZLITE_API_PORT", port.to_string());
+                    }
+                    Some(_) => std::env::remove_var("CTDOZLITE_API_PORT"),
+                    None => {
+                        std::env::remove_var("CTDOZLITE_API_PORT");
+                        eprintln!("⚠️ MCP/REST cục bộ tắt: chưa đặt CTDOZLITE_API_TOKEN");
+                    }
+                }
                 return gui::run_daemon(s, guard);
             }
         }
