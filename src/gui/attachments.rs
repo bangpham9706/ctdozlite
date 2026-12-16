@@ -228,18 +228,110 @@ const NON_HD_MAX_EDGE: u32 = 1920;
 /// JPEG quality of the non-HD recompressed photo.
 const NON_HD_JPEG_QUALITY: u8 = 82;
 
-/// Recompress a photo for a non-HD send into a temporary JPEG.
+/// Decode dimension bound for a photo picked for a non-HD send.
+///
+/// Full-size phone photos legitimately exceed [`NON_HD_MAX_EDGE`] source
+/// dimensions before the downscale, so the bound allows those sources while
+/// rejecting header claims beyond the copy path's accepted source size.
+const NON_HD_DECODE_MAX_DIM: u32 = 8000;
+
+/// Strict `image::Limits` for the non-HD decode: [`NON_HD_DECODE_MAX_DIM`]
+/// per side and eight bytes per pixel of allocation, capped at the `image`
+/// crate's 512 MiB default allocation bound.
+fn non_hd_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(NON_HD_DECODE_MAX_DIM);
+    limits.max_image_height = Some(NON_HD_DECODE_MAX_DIM);
+    limits.max_alloc = Some(
+        (u64::from(NON_HD_DECODE_MAX_DIM) * u64::from(NON_HD_DECODE_MAX_DIM) * 8)
+            .min(512 * 1024 * 1024),
+    );
+    limits
+}
+
+/// 128 bits of OS CSPRNG entropy rendered as lowercase hex.
+fn non_hd_random_hex() -> Option<String> {
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).ok()?;
+    let mut hex = String::with_capacity(32);
+    for byte in entropy {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Private temp path for one recompressed photo inside the app cache
+/// directory: an unpredictable CSPRNG component replaces the former
+/// predictable pid-plus-timestamp name in the shared system temp directory.
+fn non_hd_temp_path(
+    cache_dir: &Path,
+    stem: &str,
+    item_id: u64,
+    random_hex: &str,
+) -> PathBuf {
+    cache_dir.join(format!("{stem}_nonhd_{item_id}_{random_hex}.jpg"))
+}
+
+/// Write one encoded JPEG to a fresh committed private file under `cache_dir`.
+///
+/// Retries with a fresh CSPRNG component when creation collides; the partial
+/// file is exclusive (`create_new`, mode `0600` on Unix) and is removed on
+/// every uncommitted drop, so no symlink in a shared directory is followed.
+fn write_non_hd_temp(
+    cache_dir: &Path,
+    stem: &str,
+    item_id: u64,
+    jpeg: &[u8],
+) -> Option<PathBuf> {
+    for _ in 0..8 {
+        let random_hex = non_hd_random_hex()?;
+        let destination = non_hd_temp_path(cache_dir, stem, item_id, &random_hex);
+        let mut file = match crate::media_resources::AtomicPrivateFile::create(
+            &destination,
+            &random_hex,
+        ) {
+            Ok(file) => file,
+            Err(_) => continue,
+        };
+        file.write_all(jpeg).ok()?;
+        file.commit().ok()?;
+        return Some(destination);
+    }
+    None
+}
+
+/// Recompress a photo for a non-HD send into a private temporary JPEG under
+/// the app media cache directory.
 ///
 /// Returns the temp path plus the before/after byte sizes, or `None` when the file is
 /// not a recompressible still photo, decoding fails, or the result would not be smaller.
 /// Blocking: call from a worker thread, and remove the temp file after the upload.
 pub fn recompress_non_hd(path: &Path, item_id: u64) -> Option<(PathBuf, u64, u64)> {
+    recompress_non_hd_in(path, item_id, &crate::account_manager::ensure_media_cache_dir())
+}
+
+/// [`recompress_non_hd`] with an explicit cache directory for its temp file.
+fn recompress_non_hd_in(
+    path: &Path,
+    item_id: u64,
+    cache_dir: &Path,
+) -> Option<(PathBuf, u64, u64)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
         return None;
     }
     let before = std::fs::metadata(path).ok()?.len();
-    let image = image::open(path).ok()?;
+    let (header_width, header_height) = image::ImageReader::open(path)
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if header_width > NON_HD_DECODE_MAX_DIM || header_height > NON_HD_DECODE_MAX_DIM {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path).ok()?;
+    reader.limits(non_hd_decode_limits());
+    let image = reader.decode().ok()?;
     let (width, height) = (image.width(), image.height());
     let long_edge = width.max(height);
     let image = if long_edge > NON_HD_MAX_EDGE {
@@ -253,24 +345,16 @@ pub fn recompress_non_hd(path: &Path, item_id: u64) -> Option<(PathBuf, u64, u64
         image
     };
     let rgb = image.to_rgb8();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
-    let out = std::env::temp_dir().join(format!(
-        "{stem}_nonhd_{}_{item_id}_{stamp}.jpg",
-        std::process::id()
-    ));
-    let file = std::fs::File::create(&out).ok()?;
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        std::io::BufWriter::new(file),
-        NON_HD_JPEG_QUALITY,
-    );
-    if encoder.encode_image(&rgb).is_err() {
-        let _ = std::fs::remove_file(&out);
-        return None;
+    let mut jpeg = Vec::new();
+    {
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            std::io::Cursor::new(&mut jpeg),
+            NON_HD_JPEG_QUALITY,
+        );
+        encoder.encode_image(&rgb).ok()?;
     }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+    let out = write_non_hd_temp(cache_dir, stem, item_id, &jpeg)?;
     let after = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     if after == 0 || after >= before {
         let _ = std::fs::remove_file(&out);
@@ -1314,11 +1398,18 @@ mod send_kind_tests {
             *px = image::Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8]);
         }
         image::DynamicImage::ImageRgb8(img).save(&src).unwrap();
-        let result = recompress_non_hd(&src, 7);
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_nonhd_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = recompress_non_hd_in(&src, 7, &dir);
         let _ = std::fs::remove_file(&src);
         let (out, before, after) = result.expect("noisy png should recompress smaller");
         let dims = image::image_dimensions(&out).unwrap();
+        assert_eq!(out.parent(), Some(dir.as_path()));
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_dir(&dir);
         assert_eq!(dims, (1920, 960));
         assert!(after < before);
     }
@@ -1328,6 +1419,82 @@ mod send_kind_tests {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Fresh fixture directory under the test temp area.
+    fn non_hd_fixture_dir() -> PathBuf {
+        let suffix = non_hd_random_hex().expect("CSPRNG hex");
+        let dir = std::env::temp_dir().join(format!("ctdozlite_nonhd_fixture_{suffix}"));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        dir
+    }
+
+    #[test]
+    fn non_hd_temp_path_inside_cache_dir_with_random_component() {
+        let cache_dir = Path::new("/app-cache/media-cache-entry");
+        let random_hex = "0123456789abcdef0123456789abcdef";
+        let path = non_hd_temp_path(cache_dir, "photo", 7, random_hex);
+        assert_eq!(path.parent(), Some(cache_dir));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("photo_nonhd_7_0123456789abcdef0123456789abcdef.jpg")
+        );
+        assert!(!path.starts_with(std::env::temp_dir()));
+        let other = non_hd_temp_path(
+            cache_dir,
+            "photo",
+            7,
+            "fedcba9876543210fedcba9876543210",
+        );
+        assert_ne!(path, other);
+        let first = non_hd_random_hex().expect("CSPRNG hex");
+        let second = non_hd_random_hex().expect("CSPRNG hex");
+        for value in [&first, &second] {
+            assert_eq!(value.len(), 32);
+            assert!(value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn write_non_hd_temp_creates_private_committed_file() {
+        let dir = non_hd_fixture_dir();
+        let written =
+            write_non_hd_temp(&dir, "photo", 7, b"jpeg-bytes").expect("write private temp");
+        assert_eq!(written.parent(), Some(dir.as_path()));
+        assert_eq!(written.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(
+            std::fs::read(&written).expect("read temp photo"),
+            b"jpeg-bytes".to_vec()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&written)
+                .expect("temp photo metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let second =
+            write_non_hd_temp(&dir, "photo", 7, b"jpeg-bytes").expect("write second temp");
+        assert_ne!(written, second);
+        let _ = std::fs::remove_file(&written);
+        let _ = std::fs::remove_file(&second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_hd_recompress_rejects_oversized_source_header() {
+        let dir = non_hd_fixture_dir();
+        let src = dir.join("wide.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(8001, 1))
+            .save(&src)
+            .unwrap();
+        assert!(recompress_non_hd_in(&src, 7, &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn shared_family_classifies_send_paths() {

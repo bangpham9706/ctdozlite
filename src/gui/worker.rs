@@ -9351,7 +9351,11 @@ pub(super) fn spawn_session_worker(
                                         ctx_clone.request_repaint();
                                         return;
                                     }
-                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint);
+                                    let decoded = decode_image_with_fallback(
+                                        &bytes,
+                                        &decode_hint,
+                                        STICKER_IMAGE_DECODE_MAX_DIM,
+                                    );
                                     let Some((mut dyn_img, transcoded_png)) = decoded else {
                                         if key.starts_with("thumb_") {
                                             crate::logger::log_sync("image preview decode failed");
@@ -12006,12 +12010,23 @@ pub(super) fn spawn_session_worker(
                                                             move || {
                                                                 let _permit_guard =
                                                                     decode_permit;
+                                                                if image_header_exceeds_max_dim(
+                                                                    &bytes,
+                                                                    None,
+                                                                    crate::gui::messages::COPY_IMAGE_MAX_SOURCE_DIM,
+                                                                ) {
+                                                                    return Err(
+                                                                        CopyImageError::TooLarge,
+                                                                    );
+                                                                }
                                                                 let Some((
                                                                     dyn_img,
                                                                     _transcoded_png,
                                                                 )) =
                                                                     decode_image_with_fallback(
-                                                                        &bytes, &hint,
+                                                                        &bytes,
+                                                                        &hint,
+                                                                        crate::gui::messages::COPY_IMAGE_MAX_SOURCE_DIM,
                                                                     )
                                                                 else {
                                                                     return Err(
@@ -12066,8 +12081,9 @@ pub(super) fn spawn_session_worker(
                             let vthumb_sem = video_thumb_sem.clone();
                             let decode_sem = media_decode_sem.clone();
                             tokio::spawn(async move {
-                                let cache_path = crate::account_manager::ensure_media_cache_dir()
-                                    .join(format!("{key}.png"));
+                                let media_cache_dir =
+                                    crate::account_manager::ensure_media_cache_dir();
+                                let cache_path = media_cache_dir.join(format!("{key}.png"));
                                 let cached_rgba = if !cache_path.is_file() {
                                     None
                                 } else if let Ok(_decode_permit) =
@@ -12078,9 +12094,12 @@ pub(super) fn spawn_session_worker(
                                         let _permit_guard = _decode_permit;
                                         match std::fs::read(&hit_path) {
                                             Ok(cached_bytes) => {
-                                                match image::load_from_memory(&cached_bytes) {
-                                                    Ok(dyn_img) => Some(dyn_img.to_rgba8()),
-                                                    Err(_) => {
+                                                match decode_image_bounded(
+                                                    &cached_bytes,
+                                                    STICKER_IMAGE_DECODE_MAX_DIM,
+                                                ) {
+                                                    Some(dyn_img) => Some(dyn_img.to_rgba8()),
+                                                    None => {
                                                         let _ = std::fs::remove_file(&hit_path);
                                                         None
                                                     }
@@ -12113,6 +12132,14 @@ pub(super) fn spawn_session_worker(
                                     ctx_clone.request_repaint();
                                     return;
                                 }
+                                if !video_thumbnail_url_allowed(&url) {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 if !crate::media::is_ffmpeg_available() {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
@@ -12129,80 +12156,88 @@ pub(super) fn spawn_session_worker(
                                     ctx_clone.request_repaint();
                                     return;
                                 };
-                                struct TempVideoGuard(std::path::PathBuf);
-                                impl Drop for TempVideoGuard {
-                                    fn drop(&mut self) {
-                                        let _ = std::fs::remove_file(&self.0);
-                                    }
-                                }
-                                static VIDEO_THUMB_SEQ: std::sync::atomic::AtomicU64 =
-                                    std::sync::atomic::AtomicU64::new(1);
-                                let seq = VIDEO_THUMB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let temp_path = std::env::temp_dir().join(format!(
-                                    "ctdozlite_vthumb_{}_{}.bin",
-                                    std::process::id(),
-                                    seq
-                                ));
-                                let temp_guard = TempVideoGuard(temp_path.clone());
+                                let Some((mut temp_file, temp_path)) =
+                                    create_video_thumb_temp(&media_cache_dir)
+                                else {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: false,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
+                                let client = {
+                                    let session_snapshot = session_clone.lock().await.clone();
+                                    image_fetch_client(&session_snapshot)
+                                };
+                                let Some(client) = client else {
+                                    drop(temp_file);
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: false,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
                                 let mut permanent_fail = false;
-                                let download_ok = {
-                                    let client = { session_clone.lock().await.clone().http };
-                                    match client
-                                        .get(&url)
-                                        .timeout(std::time::Duration::from_secs(15))
-                                        .header("Referer", "https://chat.zalo.me/")
-                                        .send()
-                                        .await
-                                    {
-                                        Ok(mut resp) if resp.status().is_success() => {
-                                            if resp
-                                                .content_length()
-                                                .is_some_and(|n| n > MAX_VIDEO_THUMB_DOWNLOAD_BYTES)
-                                            {
-                                                permanent_fail = true;
-                                                false
-                                            } else if let Ok(mut file) = std::fs::File::create(&temp_guard.0) {
-                                                use std::io::Write;
-                                                let mut written: u64 = 0;
-                                                let mut ok = true;
-                                                loop {
-                                                    match resp.chunk().await {
-                                                        Ok(Some(chunk)) => {
-                                                            written = written.saturating_add(chunk.len() as u64);
-                                                            if written > MAX_VIDEO_THUMB_DOWNLOAD_BYTES {
-                                                                permanent_fail = true;
-                                                                ok = false;
-                                                                break;
-                                                            }
-                                                            if file.write_all(&chunk).is_err() {
-                                                                ok = false;
-                                                                break;
-                                                            }
+                                let download_ok = match client
+                                    .get(&url)
+                                    .timeout(std::time::Duration::from_secs(15))
+                                    .header("Referer", "https://chat.zalo.me/")
+                                    .send()
+                                    .await
+                                {
+                                    Ok(mut resp) if resp.status().is_success() => {
+                                        if resp
+                                            .content_length()
+                                            .is_some_and(|n| n > MAX_VIDEO_THUMB_DOWNLOAD_BYTES)
+                                        {
+                                            permanent_fail = true;
+                                            false
+                                        } else {
+                                            let mut written: u64 = 0;
+                                            let mut ok = true;
+                                            loop {
+                                                match resp.chunk().await {
+                                                    Ok(Some(chunk)) => {
+                                                        written =
+                                                            written.saturating_add(chunk.len() as u64);
+                                                        if written > MAX_VIDEO_THUMB_DOWNLOAD_BYTES {
+                                                            permanent_fail = true;
+                                                            ok = false;
+                                                            break;
                                                         }
-                                                        Ok(None) => break,
-                                                        Err(_) => {
+                                                        if temp_file.write_all(&chunk).is_err() {
                                                             ok = false;
                                                             break;
                                                         }
                                                     }
+                                                    Ok(None) => break,
+                                                    Err(_) => {
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                 }
-                                                ok && written > 0
-                                            } else {
-                                                false
                                             }
+                                            ok && written > 0
                                         }
-                                        Ok(resp) => {
-                                            if matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                                                permanent_fail = true;
-                                            }
-                                            false
+                                    }
+                                    Ok(resp) => {
+                                        if matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                                            permanent_fail = true;
                                         }
-                                        Err(_) => false,
+                                        false
+                                    }
+                                    Err(err) => {
+                                        if err.is_redirect() {
+                                            permanent_fail = true;
+                                        }
+                                        false
                                     }
                                 };
                                 drop(fetch_permit);
                                 if !download_ok {
-                                    drop(temp_guard);
+                                    drop(temp_file);
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: permanent_fail,
@@ -12210,6 +12245,15 @@ pub(super) fn spawn_session_worker(
                                     ctx_clone.request_repaint();
                                     return;
                                 }
+                                if temp_file.commit().is_err() {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: false,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                let temp_guard = TempVideoGuard(temp_path);
                                 let Ok(_vthumb_permit) = vthumb_sem.acquire_owned().await else {
                                     drop(temp_guard);
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
@@ -12224,7 +12268,10 @@ pub(super) fn spawn_session_worker(
                                 let res = tokio::task::spawn_blocking(move || {
                                     let _permit = _vthumb_permit;
                                     let png_bytes = extract_first_video_frame_from_file(&path_for_block)?;
-                                    let dyn_img = image::load_from_memory(&png_bytes).ok()?;
+                                    let dyn_img = decode_image_bounded(
+                                        &png_bytes,
+                                        STICKER_IMAGE_DECODE_MAX_DIM,
+                                    )?;
                                     let _ = std::fs::write(&cache_for_block, &png_bytes);
                                     Some(dyn_img.to_rgba8())
                                 })
@@ -13543,17 +13590,111 @@ pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     }
 }
 
-/// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
-/// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
-/// decode error) so the caller can keep the fallback card.
-/// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
-/// then extension-hinted `load_from_memory_with_format` (e.g. TGA), falling back to `ffmpeg` pipe
+/// Decode dimension bound for one `FetchStickerImage` payload, enforced
+/// before any pixels are allocated.
+///
+/// The bound is the largest display cap in [`target_decode_max_dim`] (`hd_`
+/// at 2048): stickers, previews and avatars are only ever thumbnailed or
+/// cropped down from a source of at most this size, and avatar sources
+/// legitimately exceed their 128 px display size before the circular crop.
+const STICKER_IMAGE_DECODE_MAX_DIM: u32 = 2048;
+
+/// Decode dimension bound for one animation frame (GIF canvas or WebP frame).
+///
+/// Frames are displayed at [`ANIM_FRAME_MAX_DIM`] (320 px), but animated
+/// sticker canvases arrive larger and are downscaled after decoding, so the
+/// decode bound allows those sources while keeping one frame's allocation
+/// near 32 MiB.
+const ANIM_DECODE_MAX_DIM: u32 = 2048;
+
+/// Ceiling for the per-decode allocation bound, matching the `image` crate's
+/// default `max_alloc` so no decode bound here exceeds the crate default.
+const DECODE_MAX_ALLOC_CAP: u64 = 512 * 1024 * 1024;
+
+/// Strict `image::Limits` pairing a dimension cap with an allocation cap.
+///
+/// The allocation cap is eight bytes per pixel at `max_dim` squared, which
+/// covers every `DynamicImage` storage variant at the dimension cap, and it
+/// never exceeds [`DECODE_MAX_ALLOC_CAP`].
+fn decode_limits_for_max_dim(max_dim: u32) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc =
+        Some((u64::from(max_dim) * u64::from(max_dim) * 8).min(DECODE_MAX_ALLOC_CAP));
+    limits
+}
+
+/// Header dimensions of `bytes`, read without decoding any pixels.
+///
+/// The format is guessed from the signature when `format` is `None` and taken
+/// from `format` otherwise. `None` means the header could not be read
+/// (unknown signature or truncated header); callers then fall back to their
+/// existing decode attempts, which stay limit-bounded.
+fn image_header_dimensions(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+) -> Option<(u32, u32)> {
+    let reader = match format {
+        Some(format) => image::ImageReader::with_format(std::io::Cursor::new(bytes), format),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?,
+    };
+    reader.into_dimensions().ok()
+}
+
+/// True when the readable header of `bytes` claims a dimension above `max_dim`.
+fn image_header_exceeds_max_dim(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+    max_dim: u32,
+) -> bool {
+    image_header_dimensions(bytes, format)
+        .is_some_and(|(width, height)| width > max_dim || height > max_dim)
+}
+
+/// Decode `bytes` with guessed format under strict dimension and allocation
+/// limits, rejecting an oversized header before any pixel allocation.
+fn decode_image_bounded(bytes: &[u8], max_dim: u32) -> Option<image::DynamicImage> {
+    if image_header_exceeds_max_dim(bytes, None, max_dim) {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(decode_limits_for_max_dim(max_dim));
+    reader.decode().ok()
+}
+
+/// Decode `bytes` as `format` under strict dimension and allocation limits,
+/// rejecting an oversized header before any pixel allocation.
+fn decode_image_bounded_with_format(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    max_dim: u32,
+) -> Option<image::DynamicImage> {
+    if image_header_exceeds_max_dim(bytes, Some(format), max_dim) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(decode_limits_for_max_dim(max_dim));
+    reader.decode().ok()
+}
+
+/// Decode an image in memory with guessed format (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
+/// then extension-hinted format (e.g. TGA), falling back to `ffmpeg` pipe
 /// transcoding (e.g. AVIF/HEIC/JXL) when available.
+///
+/// Every path is bounded by `max_dim`: a readable header claiming a larger
+/// dimension is rejected before decoding, and no payload is handed to
+/// `ffmpeg` for a full-size transcode once its header is known oversized.
 fn decode_image_with_fallback(
     bytes: &[u8],
     hint_url_or_path: &str,
+    max_dim: u32,
 ) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
-    if let Ok(img) = image::load_from_memory(bytes) {
+    if let Some(img) = decode_image_bounded(bytes, max_dim) {
         return Some((img, None));
     }
     let clean_hint = hint_url_or_path
@@ -13565,17 +13706,77 @@ fn decode_image_with_fallback(
         .and_then(|e| e.to_str())
     {
         if let Some(fmt) = image::ImageFormat::from_extension(ext) {
-            if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) {
+            if image_header_exceeds_max_dim(bytes, Some(fmt), max_dim) {
+                return None;
+            }
+            if let Some(img) = decode_image_bounded_with_format(bytes, fmt, max_dim) {
                 return Some((img, None));
             }
         }
+    }
+    if image_header_exceeds_max_dim(bytes, None, max_dim) {
+        return None;
     }
     if !crate::media::is_ffmpeg_available() {
         return None;
     }
     let png_bytes = transcode_pipe_to_png_with_ffmpeg(bytes, None)?;
-    let img = image::load_from_memory(&png_bytes).ok()?;
+    let img = decode_image_bounded(&png_bytes, max_dim)?;
     Some((img, Some(png_bytes)))
+}
+
+/// Whether a video-thumbnail download may start for `url`: sender-controlled
+/// video URLs must pass the shared external-image gate before any fetch.
+fn video_thumbnail_url_allowed(url: &str) -> bool {
+    crate::chat::is_safe_external_image_url(url)
+}
+
+/// 128 bits of OS CSPRNG entropy rendered as lowercase hex.
+fn video_thumb_random_hex() -> Option<String> {
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).ok()?;
+    let mut hex = String::with_capacity(32);
+    for byte in entropy {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Private temp path for one downloaded video inside the app cache directory:
+/// an unpredictable CSPRNG component replaces the former predictable
+/// pid-plus-counter name in the shared system temp directory.
+fn video_thumb_temp_path(cache_dir: &std::path::Path, random_hex: &str) -> std::path::PathBuf {
+    cache_dir.join(format!("ctdozlite_vthumb_{random_hex}.bin"))
+}
+
+/// Create an exclusive private temp file for one downloaded video.
+///
+/// Retries with a fresh CSPRNG component when creation collides, mirroring
+/// the forwarded-photo temp writer; the partial file is mode `0600` on Unix
+/// and is removed on every uncommitted drop.
+fn create_video_thumb_temp(
+    cache_dir: &std::path::Path,
+) -> Option<(crate::media_resources::AtomicPrivateFile, std::path::PathBuf)> {
+    for _ in 0..8 {
+        let random_hex = video_thumb_random_hex()?;
+        let destination = video_thumb_temp_path(cache_dir, &random_hex);
+        if let Ok(file) =
+            crate::media_resources::AtomicPrivateFile::create(&destination, &random_hex)
+        {
+            return Some((file, destination));
+        }
+    }
+    None
+}
+
+/// Removes the committed video-thumbnail temp file on drop.
+struct TempVideoGuard(std::path::PathBuf);
+
+impl Drop for TempVideoGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -13753,6 +13954,9 @@ fn transcode_pipe_to_png_with_ffmpeg(bytes: &[u8], vf: Option<&str>) -> Option<V
     )
 }
 
+/// Extract the first video frame via the system `ffmpeg` into a downscaled PNG thumbnail.
+/// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
+/// decode error) so the caller can keep the fallback card.
 fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>> {
     let mut cmd = crate::media::ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
@@ -13819,16 +14023,31 @@ fn decode_animation_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u
 }
 
 fn decode_gif_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    use image::{AnimationDecoder, ImageDecoder as _};
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width > ANIM_DECODE_MAX_DIM
+        || height > ANIM_DECODE_MAX_DIM
+    {
+        return None;
+    }
+    decoder
+        .set_limits(decode_limits_for_max_dim(ANIM_DECODE_MAX_DIM))
+        .ok()?;
     let mut images = Vec::new();
     let mut delays = Vec::new();
     for frame in decoder.into_frames().take(ANIM_MAX_FRAMES) {
         let Ok(frame) = frame else { break };
+        let buffer = frame.buffer();
+        if buffer.width() > ANIM_DECODE_MAX_DIM || buffer.height() > ANIM_DECODE_MAX_DIM {
+            break;
+        }
         let (numer, denom) = frame.delay().numer_denom_ms();
         let ms = numer.checked_div(denom).unwrap_or(0);
         delays.push(anim_delay(ms));
-        images.push(anim_frame_color_image(frame.buffer()));
+        images.push(anim_frame_color_image(buffer));
     }
     (images.len() > 1).then_some((images, delays))
 }
@@ -13877,7 +14096,7 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)>
     let delays = webp_frame_delays(bytes);
     let mut images = Vec::new();
     for png in pngs.iter().take(ANIM_MAX_FRAMES) {
-        let Ok(img) = image::load_from_memory(png) else {
+        let Some(img) = decode_image_bounded(png, ANIM_DECODE_MAX_DIM) else {
             continue;
         };
         images.push(anim_frame_color_image(&img.to_rgba8()));
@@ -13989,6 +14208,208 @@ mod animation_format_tests {
         let (images, delays) = decode_gif_frames(&gif).unwrap();
         assert_eq!(images.len(), 3);
         assert_eq!(delays, vec![100, 100, 100]);
+    }
+}
+
+#[cfg(test)]
+mod video_thumb_decode_tests {
+    use super::*;
+
+    /// Encode a solid RGBA PNG of the given size.
+    fn solid_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(width, height))
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    /// CRC-32 (IEEE) as used by PNG chunks, computed bitwise for fixtures.
+    fn png_chunk_crc(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// A tiny PNG whose IHDR claims 100000x100000 with a corrected CRC, so
+    /// header readers see the claimed size while the body stays 2x2.
+    fn claimed_huge_png() -> Vec<u8> {
+        let mut png = solid_png(2, 2);
+        png[16..20].copy_from_slice(&100_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&100_000u32.to_be_bytes());
+        let crc = png_chunk_crc(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
+    }
+
+    /// Fresh fixture directory under the test temp area.
+    fn fixture_dir(tag: &str) -> std::path::PathBuf {
+        let suffix = video_thumb_random_hex().expect("CSPRNG hex");
+        let dir = std::env::temp_dir().join(format!("ctdozlite_{tag}_{suffix}"));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        dir
+    }
+
+    #[test]
+    fn video_thumbnail_url_gate_table() {
+        for allowed in [
+            "https://cdn.example.com/videos/clip.mp4",
+            "http://media.example.net/clip.mp4?token=1",
+            "https://8.8.8.8/clip.mp4",
+        ] {
+            assert!(video_thumbnail_url_allowed(allowed), "{allowed}");
+        }
+        for denied in [
+            "",
+            "not-a-url",
+            "file:///tmp/clip.mp4",
+            "ftp://cdn.example.com/clip.mp4",
+            "https://user:secret@cdn.example.com/clip.mp4",
+            "http://127.0.0.1/clip.mp4",
+            "http://10.0.0.5/clip.mp4",
+            "http://192.168.1.20/clip.mp4",
+            "http://[::1]/clip.mp4",
+            "http://localhost/clip.mp4",
+            "http://printer.local/clip.mp4",
+            "http://2130706433/clip.mp4",
+        ] {
+            assert!(!video_thumbnail_url_allowed(denied), "{denied}");
+        }
+    }
+
+    #[test]
+    fn video_thumb_temp_path_inside_cache_dir_with_random_component() {
+        let cache_dir = std::path::Path::new("/app-cache/media-cache-entry");
+        let random_hex = "0123456789abcdef0123456789abcdef";
+        let path = video_thumb_temp_path(cache_dir, random_hex);
+        assert_eq!(path.parent(), Some(cache_dir));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("ctdozlite_vthumb_0123456789abcdef0123456789abcdef.bin")
+        );
+        assert!(!path.starts_with(std::env::temp_dir()));
+        let other = video_thumb_temp_path(
+            cache_dir,
+            "fedcba9876543210fedcba9876543210",
+        );
+        assert_ne!(path, other);
+        for value in [random_hex, "fedcba9876543210fedcba9876543210"] {
+            assert_eq!(value.len(), 32);
+            assert!(value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn video_thumb_random_hex_has_expected_shape_and_varies() {
+        let first = video_thumb_random_hex().expect("CSPRNG hex");
+        let second = video_thumb_random_hex().expect("CSPRNG hex");
+        for value in [&first, &second] {
+            assert_eq!(value.len(), 32);
+            assert!(value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn video_thumb_temp_commits_private_file_and_guard_removes_it() {
+        let dir = fixture_dir("vthumb_temp_test");
+        let (mut file, destination) =
+            create_video_thumb_temp(&dir).expect("create private video temp");
+        assert_eq!(destination.parent(), Some(dir.as_path()));
+        assert!(!destination.starts_with(std::env::temp_dir().join("ctdozlite_vthumb")));
+        file.write_all(b"video-bytes").expect("write video temp");
+        file.commit().expect("commit video temp");
+        assert_eq!(
+            std::fs::read(&destination).expect("read video temp"),
+            b"video-bytes".to_vec()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&destination)
+                .expect("video temp metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let guard = TempVideoGuard(destination.clone());
+        assert!(destination.is_file());
+        drop(guard);
+        assert!(!destination.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_gate_rejects_claimed_huge_png_before_decode() {
+        let claimed = claimed_huge_png();
+        assert_eq!(
+            image_header_dimensions(&claimed, None),
+            Some((100_000, 100_000))
+        );
+        assert!(image_header_exceeds_max_dim(&claimed, None, 2048));
+        assert!(decode_image_with_fallback(
+            &claimed,
+            "https://cdn.example.invalid/clip.png",
+            2048,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn normal_png_accepted_within_cap_and_rejected_above_it() {
+        let small = solid_png(8, 8);
+        assert_eq!(image_header_dimensions(&small, None), Some((8, 8)));
+        let (img, _) = decode_image_with_fallback(&small, "x.png", 2048)
+            .expect("small png within cap");
+        assert_eq!((img.width(), img.height()), (8, 8));
+        let wide = solid_png(3000, 4);
+        assert_eq!(image_header_dimensions(&wide, None), Some((3000, 4)));
+        assert!(decode_image_with_fallback(&wide, "x.png", 2048).is_none());
+        let (img, _) = decode_image_with_fallback(&wide, "x.png", 4096)
+            .expect("3000px png within 4096 cap");
+        assert_eq!((img.width(), img.height()), (3000, 4));
+    }
+
+    #[test]
+    fn decode_limits_pair_dimension_cap_with_bounded_allocation() {
+        let limits = decode_limits_for_max_dim(2048);
+        assert_eq!(limits.max_image_width, Some(2048));
+        assert_eq!(limits.max_image_height, Some(2048));
+        assert_eq!(limits.max_alloc, Some(2048u64 * 2048 * 8));
+        let copy_limits = decode_limits_for_max_dim(8000);
+        assert_eq!(copy_limits.max_alloc, Some(8000u64 * 8000 * 8));
+        assert!(copy_limits.max_alloc.unwrap() <= 512 * 1024 * 1024);
+        let huge_limits = decode_limits_for_max_dim(1_000_000);
+        assert_eq!(huge_limits.max_alloc, Some(512 * 1024 * 1024));
+    }
+
+    #[test]
+    fn gif_canvas_above_decode_cap_is_rejected() {
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frames = (0..2).map(|_| {
+                let buf = image::RgbaImage::new(2100, 2);
+                image::Frame::from_parts(
+                    buf,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                )
+            });
+            enc.encode_frames(frames).unwrap();
+        }
+        assert!(decode_gif_frames(&gif).is_none());
     }
 }
 

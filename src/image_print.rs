@@ -886,7 +886,27 @@ pub fn effective_print_dpi(img_w: u32, img_h: u32, options: &PrintOptions) -> Op
     Some(dpi_x.min(dpi_y).round().max(1.0) as u32)
 }
 
+/// Primary printable decode under strict dimension limits.
+///
+/// The dimension cap is [`MAX_PRINT_IMAGE_DIM`] per side; the allocation cap
+/// intentionally stays at the `image` crate default (512 MiB), so every image
+/// at or below the dimension cap that decoded before keeps decoding.
+fn decode_printable_primary(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PRINT_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_PRINT_IMAGE_DIM);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)?;
+    reader.limits(limits);
+    reader.decode()
+}
+
 /// Decodes raw image bytes (including JXL backup photos) with strict size and dimension caps.
+///
+/// A readable header claiming a dimension above [`MAX_PRINT_IMAGE_DIM`] is
+/// rejected with the dimension error before any pixels are decoded; payloads
+/// whose header cannot be read keep the existing primary-then-backup flow.
 pub fn decode_printable_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     if bytes.is_empty() {
         return Err("Dữ liệu ảnh trống".to_string());
@@ -897,7 +917,18 @@ pub fn decode_printable_image(bytes: &[u8]) -> Result<image::RgbaImage, String> 
             MAX_PRINT_IMAGE_BYTES / (1024 * 1024)
         ));
     }
-    let rgba = match image::load_from_memory(bytes) {
+    let header_dimensions = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok());
+    if let Some((width, height)) = header_dimensions {
+        if width > MAX_PRINT_IMAGE_DIM || height > MAX_PRINT_IMAGE_DIM {
+            return Err(format!(
+                "Độ phân giải ảnh quá lớn ({width}×{height}, tối đa {MAX_PRINT_IMAGE_DIM}px)"
+            ));
+        }
+    }
+    let rgba = match decode_printable_primary(bytes) {
         Ok(img) => img.into_rgba8(),
         Err(primary_err) => crate::backup::decode_backup_image(bytes)
             .map_err(|_| format!("Không giải mã được ảnh để in: {primary_err}"))?,
