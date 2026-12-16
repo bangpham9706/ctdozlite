@@ -3255,22 +3255,42 @@ fn classify_inbound_codec(codecs: &CallCodecs, pt: u8, outer: u8) -> InboundCode
     InboundCodec::Other
 }
 
-/// SSRC a Picture Loss Indication should target: the inbound video SSRC once
-/// seen, otherwise the last peer SSRC (legacy behavior). Zero means nothing to
-/// ask for a keyframe yet.
-fn pli_target_ssrc(video_ssrc: u32, peer_ssrc: u32) -> u32 {
-    if video_ssrc != 0 {
+/// SSRC a Picture Loss Indication should target: the SSRC feeding the primary
+/// video queue once known, otherwise the last-seen video SSRC, otherwise the
+/// last peer SSRC (legacy behavior). Zero means nothing to ask for a keyframe
+/// yet. The primary SSRC wins even while it is silent: packets from another
+/// publisher arriving later must not redirect the request away from the queue
+/// that is actually waiting for an IDR.
+fn pli_target_ssrc(primary_video_ssrc: u32, video_ssrc: u32, peer_ssrc: u32) -> u32 {
+    if primary_video_ssrc != 0 {
+        primary_video_ssrc
+    } else if video_ssrc != 0 {
         video_ssrc
     } else {
         peer_ssrc
     }
 }
 
-/// SSRC a video RTCP report block and REMB may target: only a real inbound video
-/// SSRC. The PLI fallback to the peer SSRC is deliberately not reused here, so an
-/// audio-only SSRC never receives a video report.
-fn video_report_target(video_ssrc: u32) -> Option<u32> {
-    (video_ssrc != 0).then_some(video_ssrc)
+/// SSRC a video RTCP report block and REMB may target: the primary video SSRC
+/// once known, otherwise the last-seen video SSRC (a Sender Report hint before
+/// any video RTP). Only a real inbound video SSRC: the PLI fallback to the peer
+/// SSRC is deliberately not reused here, so an audio-only SSRC never receives a
+/// video report.
+fn video_report_target(primary_video_ssrc: u32, video_ssrc: u32) -> Option<u32> {
+    let target = if primary_video_ssrc != 0 {
+        primary_video_ssrc
+    } else {
+        video_ssrc
+    };
+    (target != 0).then_some(target)
+}
+
+/// SSRC an audio RTCP report block may target: the leg's primary audio SSRC,
+/// the first audio SSRC seen on the leg, mirroring video primacy in the same
+/// loop. `None` while no audio arrived, so an audio report is never named
+/// after a video (or other later) SSRC.
+fn audio_report_target(primary_audio_ssrc: u32) -> Option<u32> {
+    (primary_audio_ssrc != 0).then_some(primary_audio_ssrc)
 }
 
 /// Originator SSRC of an RTCP SR/RR header, used as a video SSRC hint when the
@@ -3631,6 +3651,9 @@ pub fn push_video_rtp_to_ingress_tapped(
     }
 }
 
+/// Maximum extra-SSRC video streams decoded beside the primary stream of a leg.
+const MAX_EXTRA_VIDEO_STREAMS: usize = 5;
+
 struct ExtraVideoStream {
     ssrc: u32,
     tex_key: String,
@@ -3766,6 +3789,109 @@ impl RxStats {
         b[16..20].copy_from_slice(&lsr.to_be_bytes());
         b[20..24].copy_from_slice(&dlsr.to_be_bytes());
         Some(b)
+    }
+}
+
+/// One SSRC's reception statistics inside [`PerSsrcRxStats`], with the tick of its last update for eviction.
+struct SsrcRxEntry {
+    stats: RxStats,
+    last_tick: u64,
+}
+
+/// Reception statistics keyed by inbound SSRC.
+///
+/// One leg can carry several publishers at once (the primary video SSRC plus
+/// extra SSRCs, several audio SSRCs); their sequence spaces are unrelated, so
+/// a single shared tracker would mix fraction-lost, extended sequence and
+/// jitter across streams into garbage report blocks. Each SSRC gets its own
+/// [`RxStats`]; reports read only the primary SSRC's entry, and a later
+/// promotion of another SSRC to primary simply reads that SSRC's own entry.
+/// The map is bounded: inserting a new SSRC at capacity evicts the least
+/// recently updated entry.
+struct PerSsrcRxStats {
+    clock_rate: u32,
+    max_streams: usize,
+    tick: u64,
+    streams: HashMap<u32, SsrcRxEntry>,
+}
+
+impl PerSsrcRxStats {
+    /// Create an empty tracker for `clock_rate` holding at most `max_streams` SSRCs.
+    fn new(clock_rate: u32, max_streams: usize) -> Self {
+        Self {
+            clock_rate,
+            max_streams: max_streams.max(1),
+            tick: 0,
+            streams: HashMap::new(),
+        }
+    }
+
+    /// Count one packet for `ssrc`, returning whether its sequence space shows a gap.
+    ///
+    /// SSRC 0 cannot be attributed to a stream and is ignored.
+    fn update(&mut self, ssrc: u32, seq: u16, rtp_ts: u32, arrival_ms: u64) -> bool {
+        if ssrc == 0 {
+            return false;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let clock_rate = self.clock_rate;
+        if !self.streams.contains_key(&ssrc) && self.streams.len() >= self.max_streams {
+            let oldest = self
+                .streams
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_tick)
+                .map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                self.streams.remove(&oldest);
+            }
+        }
+        let entry = self.streams.entry(ssrc).or_insert_with(|| SsrcRxEntry {
+            stats: RxStats::new(clock_rate),
+            last_tick: tick,
+        });
+        entry.last_tick = tick;
+        entry.stats.update_at(seq, rtp_ts, arrival_ms)
+    }
+
+    /// Whether any packet arrived for `ssrc`.
+    fn started_for(&self, ssrc: u32) -> bool {
+        self.streams
+            .get(&ssrc)
+            .is_some_and(|entry| entry.stats.started())
+    }
+
+    /// Real report block for `ssrc` (`None` until its first packet arrived), advancing only that entry's interval priors.
+    fn block(&mut self, ssrc: u32, lsr: u32, dlsr: u32) -> Option<[u8; 24]> {
+        self.streams
+            .get_mut(&ssrc)
+            .and_then(|entry| entry.stats.block(ssrc, lsr, dlsr))
+    }
+
+    /// Report block for `ssrc`, falling back to a zero block while nothing arrived for it. `None` only for SSRC 0.
+    fn report_block(&mut self, ssrc: u32, lsr: u32, dlsr: u32) -> Option<[u8; 24]> {
+        if ssrc == 0 {
+            return None;
+        }
+        match self.streams.get_mut(&ssrc) {
+            Some(entry) => video_report_block(&mut entry.stats, ssrc, lsr, dlsr),
+            None => Some(zero_report_block(ssrc, lsr, dlsr)),
+        }
+    }
+
+    /// Drop `ssrc`'s statistics (its stream left the demux bounds).
+    fn remove(&mut self, ssrc: u32) {
+        self.streams.remove(&ssrc);
+    }
+
+    /// Number of SSRCs currently tracked.
+    fn len(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Whether no SSRC is tracked.
+    fn is_empty(&self) -> bool {
+        self.streams.is_empty()
     }
 }
 
@@ -6632,8 +6758,8 @@ fn run_media_loop(
     }
     let (flushed_stale_pkts, mut startup_ctrl) =
         drain_stale_udp_packets(udp_rtp_sock.as_deref(), &expected_peer_addrs);
-    let mut rx_audio = RxStats::new(SAMPLE_RATE);
-    let mut rx_video = RxStats::new(90_000);
+    let mut rx_audio = PerSsrcRxStats::new(SAMPLE_RATE, AUDIO_JB_MAX_STREAMS);
+    let mut rx_video = PerSsrcRxStats::new(90_000, MAX_EXTRA_VIDEO_STREAMS + 1);
     let mut peer_ssrc: u32 = 0;
     let mut video_ssrc: u32 = 0;
     let mut logged_pli_target: u32 = 0;
@@ -6699,6 +6825,7 @@ fn run_media_loop(
     let mut logged_first_cam_tx = false;
     let mut last_shared_cam_seq: u64 = shared_cam_seq_snapshot();
     let mut primary_video_ssrc: u32 = 0;
+    let mut primary_audio_ssrc: u32 = 0;
     let mut last_primary_vid_rx: Option<(std::time::Instant, String)> = None;
     let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
@@ -7185,14 +7312,16 @@ fn run_media_loop(
                     ts,
                     audio_pkts_tx,
                     audio_octets_tx,
-                    rx_audio.block(peer_ssrc, aud_lsr, aud_dlsr),
+                    audio_report_target(primary_audio_ssrc)
+                        .and_then(|ssrc| rx_audio.block(ssrc, aud_lsr, aud_dlsr)),
                 );
                 pkts.push((0x05, aud_rtcp));
                 if is_video || cam_enabled.load(Ordering::Relaxed) {
-                    let video_report_ssrc = video_report_target(video_ssrc);
-                    let had_video_stats = rx_video.started();
+                    let video_report_ssrc = video_report_target(primary_video_ssrc, video_ssrc);
+                    let had_video_stats =
+                        video_report_ssrc.is_some_and(|ssrc| rx_video.started_for(ssrc));
                     let block = video_report_ssrc
-                        .and_then(|ssrc| video_report_block(&mut rx_video, ssrc, vid_lsr, vid_dlsr));
+                        .and_then(|ssrc| rx_video.report_block(ssrc, vid_lsr, vid_dlsr));
                     let pkt = build_video_rtcp_report(
                         vid_ssrc,
                         ntp_now(),
@@ -7218,7 +7347,7 @@ fn run_media_loop(
                         crate::voip_log::line(
                             "VSR",
                             format!(
-                                "sr={vsr_sent} interval_ms={} target={:#010x} real_blocks={vsr_real_blocks} zero_blocks={vsr_zero_blocks} video_ssrc={video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}",
+                                "sr={vsr_sent} interval_ms={} target={:#010x} real_blocks={vsr_real_blocks} zero_blocks={vsr_zero_blocks} video_ssrc={video_ssrc:#010x} primary_video_ssrc={primary_video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}",
                                 RTCP_SR_INTERVAL.as_millis(),
                                 video_report_ssrc.unwrap_or(0)
                             ),
@@ -7651,11 +7780,15 @@ fn run_media_loop(
                 if let Some(ref h) = parsed_h {
                     match inbound {
                         InboundCodec::Audio => {
-                            rx_audio.update_at(h.seq, h.ts, rx_now_ms);
+                            rx_audio.update(h.ssrc, h.seq, h.ts, rx_now_ms);
+                            if primary_audio_ssrc == 0 {
+                                primary_audio_ssrc = h.ssrc;
+                            }
                             peer_ssrc = h.ssrc;
                         }
                         InboundCodec::H264 => {
-                            if rx_video.update_at(h.seq, h.ts, rx_now_ms) {
+                            let gap = rx_video.update(h.ssrc, h.seq, h.ts, rx_now_ms);
+                            if gap && (primary_video_ssrc == 0 || h.ssrc == primary_video_ssrc) {
                                 pli_gap = true;
                             }
                             peer_ssrc = h.ssrc;
@@ -7741,7 +7874,7 @@ fn run_media_loop(
                             .position(|s| s.ssrc == pkt_ssrc);
                         let idx = if let Some(pos) = stream_pos {
                             Some(pos)
-                        } else if extra_vid_streams.len() < 5 {
+                        } else if extra_vid_streams.len() < MAX_EXTRA_VIDEO_STREAMS {
                             if let (Some(tx), Some(ctx)) =
                                 (gui_tx_extra.clone(), egui_ctx_extra.clone())
                             {
@@ -7783,7 +7916,7 @@ fn run_media_loop(
                             {
                                 let stream = &mut extra_vid_streams[i];
                                 stream.last_rx = Some(std::time::Instant::now());
-                                if push_video_rtp_to_ingress_tapped(
+                                push_video_rtp_to_ingress_tapped(
                                     &mut stream.ingress,
                                     &stream.queue,
                                     Some((&video_fanout, &stream.tex_key, &mut stream.au_seq)),
@@ -7791,9 +7924,7 @@ fn run_media_loop(
                                     h.ts,
                                     h.marker,
                                     payload,
-                                ) {
-                                    pli_gap = true;
-                                }
+                                );
                             }
                         }
                     }
@@ -7817,10 +7948,19 @@ fn run_media_loop(
             }
         }
         let drain_now = Instant::now();
+        let tracked_audio_before: Vec<u32> = audio_streams.keys().copied().collect();
         audio_streams.retain(|_, s| {
             drain_now.saturating_duration_since(s.last_rx).as_millis()
                 < AUDIO_JB_STREAM_TIMEOUT_MS as u128
         });
+        for evicted_ssrc in tracked_audio_before {
+            if !audio_streams.contains_key(&evicted_ssrc) {
+                rx_audio.remove(evicted_ssrc);
+                if primary_audio_ssrc == evicted_ssrc {
+                    primary_audio_ssrc = 0;
+                }
+            }
+        }
         if ingress_owner && !audio_streams.is_empty() {
             for (ssrc, st) in audio_streams.iter_mut() {
                 let ssrc = *ssrc;
@@ -7865,13 +8005,13 @@ fn run_media_loop(
             }
         }
         wl.tick();
-        let pli_target = pli_target_ssrc(video_ssrc, peer_ssrc);
+        let pli_target = pli_target_ssrc(primary_video_ssrc, video_ssrc, peer_ssrc);
         if pli_target != 0 && pli_target != logged_pli_target {
             logged_pli_target = pli_target;
             crate::voip_log::line(
                 "PLI",
                 format!(
-                    "target ssrc={pli_target:#010x} video_ssrc={video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}"
+                    "target ssrc={pli_target:#010x} primary_video_ssrc={primary_video_ssrc:#010x} video_ssrc={video_ssrc:#010x} peer_ssrc={peer_ssrc:#010x}"
                 ),
             );
         }
@@ -7879,7 +8019,7 @@ fn run_media_loop(
         // "non-existing PPS 0 referenced" for all of them and decoded 0 frames; we never sent a PLI back.
         if (is_video || cam_enabled.load(Ordering::Relaxed))
             && decoder_active
-            && (rx_video.started || video_ssrc != 0)
+            && (primary_video_ssrc != 0 || video_ssrc != 0)
             && pli_target != 0
             && (!video_synced.load(Ordering::Relaxed) || pli_gap)
             && last_pli.elapsed() >= Duration::from_millis(500)
@@ -9167,10 +9307,15 @@ mod tests {
     }
 
     #[test]
-    fn pli_target_prefers_video_ssrc_over_audio() {
-        assert_eq!(pli_target_ssrc(0x1234_5678, 0x9ABC_DEF0), 0x1234_5678);
-        assert_eq!(pli_target_ssrc(0, 0x9ABC_DEF0), 0x9ABC_DEF0);
-        assert_eq!(pli_target_ssrc(0, 0), 0);
+    fn pli_target_prefers_primary_video_ssrc() {
+        assert_eq!(
+            pli_target_ssrc(0xAAAA_0001, 0xBBBB_0002, 0xCCCC_0003),
+            0xAAAA_0001,
+            "primary wins even when another publisher was seen last"
+        );
+        assert_eq!(pli_target_ssrc(0, 0x1234_5678, 0x9ABC_DEF0), 0x1234_5678);
+        assert_eq!(pli_target_ssrc(0, 0, 0x9ABC_DEF0), 0x9ABC_DEF0);
+        assert_eq!(pli_target_ssrc(0, 0, 0), 0);
     }
 
     #[test]
@@ -9978,7 +10123,7 @@ impl UploadBatchProgress {
 #[cfg(test)]
 mod ingress_routing_tests {
     use super::{
-        audio_format_is_supported, bridge_mix_allowed, build_video_rtcp_report,
+        audio_format_is_supported, audio_report_target, bridge_mix_allowed, build_video_rtcp_report,
         clamp_sample_rate_to_range, clear_peer_bridge_audio, discard_queued_playback_without_speaker,
         discard_rtcp_inbox_older_than, drain_rtcp_inbox, drain_rtcp_inbox_for_peers,
         f32_sample_to_i16, f32_sample_to_u16, group_call_tile_texture_key, i16_sample_to_f32,
@@ -9991,9 +10136,9 @@ mod ingress_routing_tests {
         shared_cam_idr_is_current, shared_cam_publish, shared_cam_pull, video_report_block,
         video_report_target, with_camera_capture_lease, AudioConfigCandidate, BoundedAudioBuffer,
         CamAuSender, CameraCaptureProcess, CameraLane, CameraLoopGuard, CameraOwnership,
-        CaptureKillOutcome, MediaStartup, RelayTokenAction, RemoteVideoKey, RxStats,
-        SharedCamState, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES, PEER_AUDIO_BRIDGE,
-        RTCP_INBOX,
+        CaptureKillOutcome, MediaStartup, PerSsrcRxStats, RelayTokenAction, RemoteVideoKey,
+        RxStats, SharedCamState, AUDIO_JB_MAX_STREAMS, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH,
+        FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -10109,13 +10254,124 @@ mod ingress_routing_tests {
 
     #[test]
     fn video_rtcp_reports_only_a_known_video_ssrc() {
-        assert_eq!(video_report_target(0), None);
-        assert_eq!(video_report_target(0x0A18_0C31), Some(0x0A18_0C31));
+        assert_eq!(video_report_target(0, 0), None);
+        assert_eq!(video_report_target(0, 0x0A18_0C31), Some(0x0A18_0C31));
         assert_eq!(
-            pli_target_ssrc(0, 0x9ABC_DEF0),
+            video_report_target(0x1111_1111, 0x0A18_0C31),
+            Some(0x1111_1111),
+            "primary wins over the last-seen video SSRC"
+        );
+        assert_eq!(
+            pli_target_ssrc(0, 0, 0x9ABC_DEF0),
             0x9ABC_DEF0,
             "PLI keeps the peer-SSRC fallback"
         );
+        assert_eq!(
+            pli_target_ssrc(0x1111_1111, 0x2222_2222, 0x3333_3333),
+            0x1111_1111,
+            "PLI targets the primary even when another publisher was seen last"
+        );
+    }
+
+    #[test]
+    fn per_ssrc_rx_stats_isolate_interleaved_publishers() {
+        const A: u32 = 0x1111_1111;
+        const B: u32 = 0x2222_2222;
+        let mut rx = PerSsrcRxStats::new(90_000, 6);
+        for i in 0..10u16 {
+            let a_seq = 100 + i;
+            assert!(!rx.update(A, a_seq, a_seq as u32 * 3000, a_seq as u64 * 33));
+            match i {
+                0 => assert!(!rx.update(B, 5000, 5000 * 3000, 5000 * 33)),
+                1 => assert!(rx.update(B, 5003, 5003 * 3000, 5003 * 33)),
+                2 => assert!(!rx.update(B, 5004, 5004 * 3000, 5004 * 33)),
+                _ => {}
+            }
+        }
+        let block_a = rx.block(A, 0, 0).expect("A block");
+        assert_eq!(&block_a[0..4], &A.to_be_bytes());
+        assert_eq!(&block_a[8..12], &109u32.to_be_bytes(), "A extended seq");
+        assert_eq!(&block_a[5..8], &[0, 0, 0], "A lost total stays zero");
+        assert_eq!(block_a[4], 0, "A fraction lost stays zero");
+        let block_b = rx.block(B, 0, 0).expect("B block");
+        assert_eq!(&block_b[8..12], &5004u32.to_be_bytes(), "B extended seq");
+        assert_eq!(&block_b[5..8], &[0, 0, 2], "B lost total counts only B");
+        assert_eq!(block_b[4], 102, "B fraction lost is 2 of 5");
+        rx.update(B, 5005, 5005 * 3000, 5005 * 33);
+        rx.update(B, 5006, 5006 * 3000, 5006 * 33);
+        let block_a2 = rx.block(A, 0, 0).expect("A second block");
+        assert_eq!(&block_a2[8..12], &109u32.to_be_bytes(), "B must not advance A");
+        assert_eq!(block_a2[4], 0, "B must not enter A's interval");
+    }
+
+    #[test]
+    fn per_ssrc_rx_stats_report_follows_promoted_primary() {
+        const A: u32 = 0x1111_1111;
+        const B: u32 = 0x2222_2222;
+        let mut rx = PerSsrcRxStats::new(90_000, 6);
+        for seq in [10u16, 11, 12] {
+            rx.update(A, seq, seq as u32 * 3000, seq as u64 * 33);
+        }
+        assert!(!rx.update(B, 900, 900 * 3000, 900 * 33));
+        assert!(rx.update(B, 903, 903 * 3000, 903 * 33));
+        assert!(!rx.update(B, 904, 904 * 3000, 904 * 33));
+        let primary_a = video_report_target(A, B).expect("primary A target");
+        let block_a = rx.report_block(primary_a, 0, 0).expect("A block");
+        assert_eq!(&block_a[8..12], &12u32.to_be_bytes());
+        assert_eq!(&block_a[5..8], &[0, 0, 0]);
+        let primary_b = video_report_target(B, A).expect("promoted B target");
+        assert_eq!(primary_b, B);
+        let block_b = rx.report_block(primary_b, 0, 0).expect("B block");
+        assert_eq!(&block_b[0..4], &B.to_be_bytes());
+        assert_eq!(&block_b[8..12], &904u32.to_be_bytes());
+        assert_eq!(&block_b[5..8], &[0, 0, 2], "promoted report uses B-only stats");
+    }
+
+    #[test]
+    fn per_ssrc_rx_stats_evicts_least_recently_updated_beyond_cap() {
+        const A: u32 = 0x1111_1111;
+        const B: u32 = 0x2222_2222;
+        const C: u32 = 0x3333_3333;
+        let mut rx = PerSsrcRxStats::new(90_000, 2);
+        assert!(rx.is_empty());
+        assert!(!rx.update(0, 1, 0, 0), "SSRC 0 is unattributable");
+        assert!(!rx.started_for(0));
+        assert_eq!(rx.block(0, 0, 0), None);
+        assert_eq!(rx.report_block(0, 0, 0), None);
+        rx.update(A, 1, 0, 0);
+        rx.update(B, 1, 0, 0);
+        rx.update(A, 2, 0, 0);
+        rx.update(C, 1, 0, 0);
+        assert_eq!(rx.len(), 2);
+        assert!(rx.started_for(A));
+        assert!(!rx.started_for(B), "least recently updated entry evicted");
+        assert!(rx.started_for(C));
+        rx.remove(C);
+        assert!(!rx.started_for(C));
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn audio_report_block_uses_primary_audio_ssrc_only() {
+        const A: u32 = 0x3333_3333;
+        const B: u32 = 0x4444_4444;
+        let mut rx = PerSsrcRxStats::new(16_000, AUDIO_JB_MAX_STREAMS);
+        for seq in 1..=4u16 {
+            rx.update(A, seq, seq as u32 * 320, seq as u64 * 20);
+        }
+        rx.update(B, 100, 100 * 320, 100 * 20);
+        rx.update(B, 101, 101 * 320, 101 * 20);
+        assert!(rx.update(B, 104, 104 * 320, 104 * 20));
+        assert_eq!(audio_report_target(0), None);
+        assert_eq!(audio_report_target(A), Some(A));
+        let block = audio_report_target(A)
+            .and_then(|ssrc| rx.block(ssrc, 0, 0))
+            .expect("primary audio block");
+        assert_eq!(&block[0..4], &A.to_be_bytes(), "never named after B");
+        assert_eq!(&block[8..12], &4u32.to_be_bytes());
+        assert_eq!(&block[5..8], &[0, 0, 0], "A lost total stays zero");
+        let block_b = rx.block(B, 0, 0).expect("B block");
+        assert_eq!(&block_b[5..8], &[0, 0, 2], "B lost total counted separately");
     }
 
     #[test]
