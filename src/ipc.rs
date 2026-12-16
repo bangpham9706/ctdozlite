@@ -418,6 +418,9 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    HoldCall {
+        hold: bool,
+    },
     /// Runtime call device switching: mic/camera/speaker names ("" = system default)
     /// plus microphone gain in percent (`0..=200`).
     SetCallDevices {
@@ -700,6 +703,10 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("SetCallMediaState")
                 .field("is_on_mic", is_on_mic)
                 .field("is_on_cam", is_on_cam)
+                .finish(),
+            WireCmd::HoldCall { hold } => f
+                .debug_struct("HoldCall")
+                .field("hold", hold)
                 .finish(),
             WireCmd::SetCallDevices {
                 mic,
@@ -3776,5 +3783,27 @@ mod tests {
             wire.into_gui_event(),
             GuiEvent::ProxyUpdated(Err(ref error)) if error == "lỗi cấu hình"
         ));
+    }
+
+    #[test]
+    fn hold_call_roundtrips_worker_wire_and_serde() {
+        for hold in [true, false] {
+            let wire_cmd = worker_cmd_to_wire(&WorkerCmd::HoldCall { hold })
+                .expect("HoldCall maps to wire");
+            assert!(matches!(wire_cmd, WireCmd::HoldCall { hold: h } if h == hold));
+            match wire_cmd_to_worker(wire_cmd) {
+                Some(WorkerCmd::HoldCall { hold: back }) => assert_eq!(back, hold),
+                _ => panic!("expected HoldCall worker"),
+            }
+        }
+
+        let encoded =
+            serde_json::to_string(&WireCmd::HoldCall { hold: true }).expect("HoldCall encodes");
+        assert!(encoded.contains("\"hold_call\""), "tag missing: {encoded}");
+        assert!(encoded.contains("\"hold\":true"), "payload missing: {encoded}");
+        let decoded: WireCmd =
+            serde_json::from_str(&encoded).expect("HoldCall frame decodes");
+        assert!(matches!(decoded, WireCmd::HoldCall { hold: true }));
+        assert!(format!("{decoded:?}").contains("HoldCall"));
     }
 }

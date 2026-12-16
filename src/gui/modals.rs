@@ -833,6 +833,34 @@ fn answer_cam_start_off(is_video: bool) -> bool {
     is_video
 }
 
+/// Whether the hold toggle belongs on the active-call dock: outbound hold is
+/// a direct-call signal only, and a call the engine has not connected yet
+/// has nothing to hold.
+fn hold_dock_visible(is_group: bool, connected: bool) -> bool {
+    connected && !is_group
+}
+
+/// Apply a hold toggle to the overlay's optimistic state.
+///
+/// Holding captures the current microphone mute state and shows the mic as
+/// muted (the engine gates it locally); resuming restores the captured
+/// state. Returns the new hold value to send as [`WorkerCmd::HoldCall`].
+fn toggled_hold_state(
+    on_hold: &mut bool,
+    mic_muted: &mut bool,
+    mic_muted_before_hold: &mut bool,
+) -> bool {
+    if *on_hold {
+        *on_hold = false;
+        *mic_muted = *mic_muted_before_hold;
+    } else {
+        *mic_muted_before_hold = *mic_muted;
+        *on_hold = true;
+        *mic_muted = true;
+    }
+    *on_hold
+}
+
 /// Camera readiness for in-call toggles without spawning a probe subprocess on the UI thread.
 fn call_camera_readiness_nonblocking() -> CameraReadiness {
     if !crate::media::is_ffmpeg_available_cached() {
@@ -10372,6 +10400,7 @@ impl ZaloGuiApp {
                                             "🔇 Tắt mic"
                                         })
                                         .clicked()
+                                        && !call.on_hold
                                     {
                                         call.mic_muted = !call.mic_muted;
                                         if let Some(tx) = WORKER_TX.get() {
@@ -10379,6 +10408,29 @@ impl ZaloGuiApp {
                                                 is_on_mic: !call.mic_muted,
                                                 is_on_cam: call.cam_enabled,
                                             });
+                                        }
+                                    }
+                                    if hold_dock_visible(call.is_group, call.connected)
+                                        && ui
+                                            .button(if call.on_hold {
+                                                "▶ Bỏ giữ"
+                                            } else {
+                                                "⏸ Giữ máy"
+                                            })
+                                            .on_hover_text(if call.on_hold {
+                                                "Tiếp tục cuộc gọi — khôi phục mic như trước khi giữ"
+                                            } else {
+                                                "Giữ cuộc gọi — mic sẽ bị tắt"
+                                            })
+                                            .clicked()
+                                    {
+                                        let hold = toggled_hold_state(
+                                            &mut call.on_hold,
+                                            &mut call.mic_muted,
+                                            &mut call.mic_muted_before_hold,
+                                        );
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::HoldCall { hold });
                                         }
                                     }
                                     if call.is_video
@@ -11244,8 +11296,11 @@ impl ZaloGuiApp {
                         } else {
                             let is_multi_dock = call.is_group
                                 || self.sticker_textures.contains_key("call_remote_video_1");
-                            let n_active_btns =
-                                3 + usize::from(is_multi_dock) + usize::from(call.is_group);
+                            let hold_visible = hold_dock_visible(call.is_group, call.connected);
+                            let n_active_btns = 3
+                                + usize::from(is_multi_dock)
+                                + usize::from(call.is_group)
+                                + usize::from(hold_visible);
                             let (dock_rect, _) =
                                 ui.allocate_exact_size(Vec2::new(max_bot_w, 74.0), Sense::hover());
                             let cols = compute_call_incoming_columns(
@@ -11340,14 +11395,16 @@ impl ZaloGuiApp {
                                 } else {
                                     "Tắt Micro (M)"
                                 },
-                            ) || toggle_mic_shortcut
+                            ) || (toggle_mic_shortcut && !call.on_hold)
                             {
-                                call.mic_muted = !call.mic_muted;
-                                if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::SetCallMediaState {
-                                        is_on_mic: !call.mic_muted,
-                                        is_on_cam: call.cam_enabled,
-                                    });
+                                if !call.on_hold {
+                                    call.mic_muted = !call.mic_muted;
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(WorkerCmd::SetCallMediaState {
+                                            is_on_mic: !call.mic_muted,
+                                            is_on_cam: call.cam_enabled,
+                                        });
+                                    }
                                 }
                             }
 
@@ -11451,6 +11508,59 @@ impl ZaloGuiApp {
                                             is_on_cam: call.cam_enabled,
                                         });
                                     }
+                                }
+                            }
+
+                            if hold_visible
+                                && draw_active_slot(
+                                    ui,
+                                    &mut col_idx,
+                                    "call_act_hold",
+                                    23.0,
+                                    if call.on_hold {
+                                        pal.soft_tint(pal.warning)
+                                    } else {
+                                        pal.bg_elevated
+                                    },
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if call.on_hold {
+                                            pal.warning
+                                        } else {
+                                            pal.border
+                                        },
+                                    ),
+                                    if call.on_hold {
+                                        lucide::PHONE
+                                    } else {
+                                        lucide::PHONE_CALL
+                                    },
+                                    18.5,
+                                    if call.on_hold {
+                                        pal.warning
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                    if call.on_hold { "Bỏ giữ" } else { "Giữ máy" },
+                                    if call.on_hold {
+                                        pal.warning
+                                    } else {
+                                        pal.text_secondary
+                                    },
+                                    if call.on_hold {
+                                        "Tiếp tục cuộc gọi — khôi phục mic như trước khi giữ"
+                                    } else {
+                                        "Giữ cuộc gọi — mic sẽ bị tắt"
+                                    },
+                                )
+                            {
+                                let hold = toggled_hold_state(
+                                    &mut call.on_hold,
+                                    &mut call.mic_muted,
+                                    &mut call.mic_muted_before_hold,
+                                );
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::HoldCall { hold });
                                 }
                             }
 
@@ -21494,6 +21604,29 @@ mod call_bar_layout_tests {
         let mut ringing = overlay(true, true);
         assert!(!decline_keeps_connected_call(&mut ringing));
         assert!(ringing.is_incoming_ringing);
+    }
+
+    #[test]
+    fn hold_toggle_shows_only_for_connected_direct_calls() {
+        assert!(hold_dock_visible(false, true));
+        assert!(!hold_dock_visible(true, true));
+        assert!(!hold_dock_visible(false, false));
+        assert!(!hold_dock_visible(true, false));
+    }
+
+    #[test]
+    fn hold_toggle_captures_and_restores_mic_state() {
+        let (mut on_hold, mut mic_muted, mut before_hold) = (false, false, false);
+        assert!(toggled_hold_state(&mut on_hold, &mut mic_muted, &mut before_hold));
+        assert!(on_hold && mic_muted && !before_hold);
+        assert!(!toggled_hold_state(&mut on_hold, &mut mic_muted, &mut before_hold));
+        assert!(!on_hold && !mic_muted);
+
+        let (mut on_hold, mut mic_muted, mut before_hold) = (false, true, false);
+        assert!(toggled_hold_state(&mut on_hold, &mut mic_muted, &mut before_hold));
+        assert!(on_hold && mic_muted && before_hold);
+        assert!(!toggled_hold_state(&mut on_hold, &mut mic_muted, &mut before_hold));
+        assert!(!on_hold && mic_muted);
     }
 
     #[test]

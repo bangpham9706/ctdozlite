@@ -1,5 +1,8 @@
 use serde_json::json;
-use zalo_rust::call::{build_requestcall_401_body, format_call_init_error};
+use zalo_rust::call::{
+    build_hold_body, build_requestcall_401_body, format_call_init_error, hold_signal_command,
+    HoldMicGate,
+};
 use zalo_rust::endpoints;
 use zalo_rust::session::{redact_urls_in_text, Domains};
 
@@ -92,4 +95,60 @@ fn format_call_init_error_redacts_encrypted_params_and_summarizes_transport() {
     assert!(!redacted.contains("ZZZ"));
     assert!(redacted.contains("params=<redacted>"));
     assert!(redacted.contains("zpw_sek=<redacted>"));
+}
+
+#[test]
+fn hold_bodies_411_413_carry_exactly_to_id() {
+    let body = build_hold_body(&json!({
+        "toId": "123456",
+        "callId": 42,
+        "status": 3,
+        "imei": "test-imei",
+    }));
+    let obj = body.as_object().expect("hold body must be object");
+    assert_eq!(obj.len(), 1);
+    assert_eq!(body["toId"], json!("123456"));
+    assert!(obj.get("callId").is_none());
+    assert!(obj.get("status").is_none());
+    assert!(obj.get("imei").is_none());
+
+    let fallback = build_hold_body(&json!({}));
+    assert_eq!(fallback, json!({ "toId": "" }));
+}
+
+#[test]
+fn hold_signal_commands_are_411_then_413() {
+    assert_eq!(hold_signal_command(true), 411);
+    assert_eq!(hold_signal_command(false), 413);
+
+    let mut gate = HoldMicGate::default();
+    assert!(!gate.on_hold);
+    assert!(gate.effective_mic_on());
+    assert_eq!(gate.apply_hold(true), Some(411));
+    assert!(gate.on_hold);
+    assert!(!gate.effective_mic_on());
+    assert_eq!(gate.apply_hold(true), None);
+    assert_eq!(gate.apply_hold(false), Some(413));
+    assert!(!gate.on_hold);
+    assert_eq!(gate.apply_hold(false), None);
+}
+
+#[test]
+fn hold_gates_mic_and_resume_restores_requested_state() {
+    let mut gate = HoldMicGate::default();
+    assert_eq!(gate.apply_hold(true), Some(411));
+    assert!(!gate.effective_mic_on());
+
+    assert!(!gate.set_mic_on(true));
+    assert!(!gate.effective_mic_on());
+    assert_eq!(gate.apply_hold(false), Some(413));
+    assert!(gate.effective_mic_on());
+
+    let mut muted = HoldMicGate::default();
+    assert!(!muted.set_mic_on(false));
+    assert_eq!(muted.apply_hold(true), Some(411));
+    assert!(!muted.effective_mic_on());
+    assert_eq!(muted.apply_hold(false), Some(413));
+    assert!(!muted.mic_on);
+    assert!(!muted.effective_mic_on());
 }

@@ -599,6 +599,73 @@ pub fn build_requestcall_401_body(n: &Value, imei: &str) -> Value {
     }
 }
 
+/// Build the request JSON payload for the outbound hold signals (`411`/`413`).
+///
+/// The server contract for both endpoints is exactly `{toId}`: no `callId`,
+/// `status` or `imei` keys are sent, and any extras on `n` are dropped.
+pub fn build_hold_body(n: &Value) -> Value {
+    json!({ "toId": n.get("toId").cloned().unwrap_or(json!("")) })
+}
+
+/// Return the outbound signaling command for a hold toggle: `411` to hold the
+/// direct call, `413` to resume it.
+pub fn hold_signal_command(hold: bool) -> i64 {
+    if hold {
+        411
+    } else {
+        413
+    }
+}
+
+/// Pure hold/mic gate for one call leg.
+///
+/// Tracks the user's requested microphone state separately from the hold
+/// state so a held call keeps the local microphone gated through the same
+/// `set_mic_muted` path as the mic toggle, and resuming restores the
+/// requested state without inventing a second mute system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldMicGate {
+    /// Whether the outbound hold signal is currently in effect.
+    pub on_hold: bool,
+    /// Microphone state requested by the user, independent of the hold gate.
+    pub mic_on: bool,
+}
+
+impl Default for HoldMicGate {
+    /// A fresh call starts unheld with the microphone on, matching the media
+    /// handle's initial unmuted state.
+    fn default() -> Self {
+        Self {
+            on_hold: false,
+            mic_on: true,
+        }
+    }
+}
+
+impl HoldMicGate {
+    /// Microphone state the media loop must actually use right now.
+    pub fn effective_mic_on(&self) -> bool {
+        self.mic_on && !self.on_hold
+    }
+
+    /// Record a new requested microphone state and return the effective
+    /// state to push to the media loop (`12006` compat included).
+    pub fn set_mic_on(&mut self, mic_on: bool) -> bool {
+        self.mic_on = mic_on;
+        self.effective_mic_on()
+    }
+
+    /// Apply a hold toggle, returning the signaling command to send (`411`
+    /// or `413`) only when the hold state actually changes.
+    pub fn apply_hold(&mut self, hold: bool) -> Option<i64> {
+        if self.on_hold == hold {
+            return None;
+        }
+        self.on_hold = hold;
+        Some(hold_signal_command(hold))
+    }
+}
+
 /// Format a call initialization (`401`) error cleanly for UI banners and chat history
 /// with any URL query tokens (`params=...`) redacted and transient transport errors summarized.
 pub fn format_call_init_error(err: &anyhow::Error) -> String {
@@ -740,7 +807,7 @@ async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Res
         }
         // 411 -> cmd 11307: `/api/voicecall/holdreq`
         411 => {
-            let body = json!({ "toId": n.get("toId").cloned().unwrap_or(json!("")) });
+            let body = build_hold_body(n);
             voicecall_get(s, "/api/voicecall/holdreq", &body).await
         }
         // 412 -> cmd 11308: `/api/voicecall/holdresp`
@@ -750,7 +817,7 @@ async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Res
         }
         // 413 -> cmd 11309: `/api/voicecall/unholdreq`
         413 => {
-            let body = json!({ "toId": n.get("toId").cloned().unwrap_or(json!("")) });
+            let body = build_hold_body(n);
             voicecall_get(s, "/api/voicecall/unholdreq", &body).await
         }
         // 414 -> cmd 11310: `/api/voicecall/unholdresp`
@@ -1698,6 +1765,8 @@ struct PureRustCallState {
     peer_cam_enabled: bool,
     /// An upgrade-to-video prompt for this call is outstanding.
     video_upgrade_pending: bool,
+    /// Outbound hold state plus the requested microphone state it gates.
+    hold_gate: HoldMicGate,
 }
 
 impl PureRustCallState {
@@ -2916,6 +2985,9 @@ enum CallEngineCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    SetHold {
+        hold: bool,
+    },
     InviteGroupMembers {
         user_ids: Vec<String>,
     },
@@ -3653,6 +3725,7 @@ impl CallBridge {
                                             ringing_sent: true,
                                             peer_cam_enabled: false,
                                             video_upgrade_pending: false,
+                                            hold_gate: HoldMicGate::default(),
                                         });
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::CallStateChanged("calling".into()));
@@ -3945,6 +4018,7 @@ impl CallBridge {
                                 ringing_sent: true,
                                 peer_cam_enabled: false,
                                 video_upgrade_pending: false,
+                                hold_gate: HoldMicGate::default(),
                             });
                             let _ = gui_tx_clone.send(GuiEvent::CallStateChanged("calling".into()));
                             let status_txt = if n_ringing > 1 {
@@ -4589,6 +4663,7 @@ impl CallBridge {
                         if let Some(ref mut st) = *guard {
                             st.is_video = st.is_video || is_on_cam;
                             st.cam_enabled = is_on_cam;
+                            let effective_mic_on = st.hold_gate.set_mic_on(is_on_mic);
                             if st.media.is_none() && is_on_cam && can_upgrade_call_media(st) {
                                 let rtcp_addr = if st.rtcp_ip.trim().is_empty() {
                                     st.rtp_ip.clone()
@@ -4615,12 +4690,12 @@ impl CallBridge {
                                 .ok();
                             }
                             if let Some(media) = &st.media {
-                                media.set_mic_muted(!is_on_mic);
+                                media.set_mic_muted(!effective_mic_on);
                                 media.set_cam_enabled(is_on_cam);
                             }
                             for leg in &st.extra_legs {
                                 if let Some(media) = &leg.media {
-                                    media.set_mic_muted(!is_on_mic);
+                                    media.set_mic_muted(!effective_mic_on);
                                     media.set_cam_enabled(is_on_cam);
                                 }
                             }
@@ -4673,11 +4748,46 @@ impl CallBridge {
                                         "calleeId": pid,
                                         "callId": cid,
                                         "isOnCam": if is_on_cam { 1 } else { 0 },
-                                        "isOnMic": if is_on_mic { 1 } else { 0 },
+                                        "isOnMic": if effective_mic_on { 1 } else { 0 },
                                         "data": ""
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 12006, &req_12006).await;
                                 }
+                            });
+                        }
+                    }
+
+                    CallEngineCmd::SetHold { hold } => {
+                        let s_snap = session.lock().await.clone();
+                        let signal = {
+                            let mut guard = active_call.lock().await;
+                            match guard.as_mut() {
+                                Some(st) if !st.is_group => match st.hold_gate.apply_hold(hold) {
+                                    Some(cmd) => {
+                                        let effective = st.hold_gate.effective_mic_on();
+                                        if let Some(media) = &st.media {
+                                            media.set_mic_muted(!effective);
+                                        }
+                                        for leg in &st.extra_legs {
+                                            if let Some(media) = &leg.media {
+                                                media.set_mic_muted(!effective);
+                                            }
+                                        }
+                                        Some((cmd, st.partner_id.clone()))
+                                    }
+                                    None => None,
+                                },
+                                _ => None,
+                            }
+                        };
+                        if let Some((cmd, partner_id)) = signal {
+                            tokio::spawn(async move {
+                                let _ = dispatch_send_signal(
+                                    &s_snap,
+                                    cmd,
+                                    &build_hold_body(&json!({ "toId": partner_id })),
+                                )
+                                .await;
                             });
                         }
                     }
@@ -6051,6 +6161,7 @@ impl CallBridge {
                                             ringing_sent: false,
                                             peer_cam_enabled: false,
                                             video_upgrade_pending: false,
+                                            hold_gate: HoldMicGate::default(),
                                         });
                                         show_incoming = true;
                                     } else if let Some(st) = g.as_mut() {
@@ -6165,6 +6276,14 @@ impl CallBridge {
                 is_on_cam,
             })
             .is_ok()
+    }
+
+    /// Hold or resume a direct call (`411` holdreq / `413` unholdreq), gating
+    /// the local microphone through the media handle while held.
+    ///
+    /// Returns `true` when the command was queued to the call engine.
+    pub fn set_hold(&self, hold: bool) -> bool {
+        self.cmd_tx.send(CallEngineCmd::SetHold { hold }).is_ok()
     }
 
     /// Invite additional group members (`12435` `/api/voicecall/group/adduser`) into an active group call.
