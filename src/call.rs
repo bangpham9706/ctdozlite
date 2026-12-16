@@ -1477,6 +1477,26 @@ pub fn parse_peer_codecs(media: &Value, extend: &Value) -> CallCodecs {
     codecs
 }
 
+/// Codec map for an extra group leg answered in `ans_media` (`event_media_params(data)`).
+///
+/// Mirrors the primary answer path, which assigns
+/// `parse_peer_codecs(&ans_media, &Value::Null)`: an answer that announced any
+/// codec entry (`negotiated == true`) wins verbatim, even when it differs from
+/// the primary leg's map. Only an answer carrying no recognized codec entry
+/// falls back to `primary_codecs`, which the caller logs. Returns the resolved
+/// map and whether that primary fallback was used.
+fn extra_leg_codecs_from_answer(
+    ans_media: &Value,
+    primary_codecs: &CallCodecs,
+) -> (CallCodecs, bool) {
+    let parsed = parse_peer_codecs(ans_media, &Value::Null);
+    if parsed.negotiated {
+        (parsed, false)
+    } else {
+        (primary_codecs.clone(), true)
+    }
+}
+
 /// Extract `voip` control events from a decrypted `getControllFromPolling` payload (`_processCtrlMessages`).
 pub fn extract_voip_controls(data_node: &Value) -> Vec<Value> {
     let mut voip_events = Vec::new();
@@ -1746,6 +1766,9 @@ struct GroupMemberLeg {
     rtp_ip: String,
     rtcp_ip: String,
     extend_data: String,
+    /// Inbound codec map this leg's peer announced in its own answer; the
+    /// default map stands in until that answer has been parsed.
+    codecs: CallCodecs,
     relay_token: u32,
     relay_token_cell: Arc<std::sync::atomic::AtomicU32>,
     server_tokens: BTreeMap<String, u32>,
@@ -1847,6 +1870,7 @@ impl PureRustCallState {
         std::mem::swap(&mut self.rtp_ip, &mut leg.rtp_ip);
         std::mem::swap(&mut self.rtcp_ip, &mut leg.rtcp_ip);
         std::mem::swap(&mut self.extend_data, &mut leg.extend_data);
+        std::mem::swap(&mut self.codecs, &mut leg.codecs);
         std::mem::swap(&mut self.relay_token, &mut leg.relay_token);
         std::mem::swap(&mut self.relay_token_cell, &mut leg.relay_token_cell);
         std::mem::swap(&mut self.slot_cell, &mut leg.slot_cell);
@@ -4474,6 +4498,7 @@ impl CallBridge {
                                                         rtp_ip,
                                                         rtcp_ip,
                                                         extend_data: extend_str,
+                                                        codecs: CallCodecs::default(),
                                                         relay_token: zrtp_probe.token,
                                                         relay_token_cell: zrtp_probe
                                                             .relay_token_cell
@@ -4579,7 +4604,7 @@ impl CallBridge {
                                 rtp_ip: std::mem::take(&mut primary.rtp_ip),
                                 rtcp_ip: std::mem::take(&mut primary.rtcp_ip),
                                 extend_data: std::mem::take(&mut primary.extend_data),
-                                codecs: CallCodecs::default(),
+                                codecs: std::mem::take(&mut primary.codecs),
                                 from_uid_u32: primary.from_uid_u32,
                                 partner_uid_u32: primary.partner_uid_u32,
                                 relay_token: primary.relay_token,
@@ -6136,13 +6161,27 @@ impl CallBridge {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
                                                 let cam_now = st.cam_enabled;
-                                                let leg_codecs = st.codecs.clone();
                                                 let effective_mic_on =
                                                     st.hold_gate.effective_mic_on();
                                                 let cam_on = st.cam_enabled;
                                                 let leg_started = {
-                                                    let leg = &mut st.extra_legs[idx];
                                                     let ans_media = event_media_params(&data);
+                                                    let (leg_codecs, used_primary_fallback) =
+                                                        extra_leg_codecs_from_answer(
+                                                            &ans_media,
+                                                            &st.codecs,
+                                                        );
+                                                    if used_primary_fallback {
+                                                        trace_line(
+                                                            "MEDIA",
+                                                            format!(
+                                                                "extra leg call_id={} answer carried no codecs; using primary codecs",
+                                                                st.extra_legs[idx].call_id
+                                                            ),
+                                                        );
+                                                    }
+                                                    let leg = &mut st.extra_legs[idx];
+                                                    leg.codecs = leg_codecs;
                                                     if let Some(sel_srv) = ans_media
                                                         .get("rtpSerIp")
                                                         .or_else(|| ans_media.get("rtpIP"))
@@ -6190,7 +6229,7 @@ impl CallBridge {
                                                             is_vid,
                                                             Some(gui_tx.clone()),
                                                             Some(egui_ctx.clone()),
-                                                            leg_codecs,
+                                                            leg.codecs.clone(),
                                                             Some(leg.relay_token_cell.clone()),
                                                         );
                                                     match media_connect_decision(
@@ -7551,6 +7590,46 @@ mod tests {
         let parsed = parse_peer_codecs(&Value::Null, &Value::Null);
         assert_eq!(parsed, CallCodecs::default());
         assert!(!parsed.negotiated);
+    }
+
+    #[test]
+    fn extra_leg_codecs_come_from_its_own_answer_not_primary() {
+        let primary = parse_peer_codecs(
+            &json!({"codec": [{"name": "opus/16000/1", "payload": 112}, {"name": "h264", "payload": 97}]}),
+            &Value::Null,
+        );
+        assert_eq!(primary.audio_pt, 112);
+        assert_eq!(primary.video_pts, vec![97]);
+
+        let member2_ans = json!({
+            "rtpSerIp": "10.0.0.2:60020",
+            "codec": [
+                {"name": "opus/48000/2", "payload": 113},
+                {"name": "h264", "payload": 99}
+            ]
+        });
+        let data = json!({"params": serde_json::to_string(&member2_ans).expect("params json")});
+        let ans_media = event_media_params(&data);
+        let (leg_codecs, used_primary_fallback) =
+            extra_leg_codecs_from_answer(&ans_media, &primary);
+        assert!(!used_primary_fallback);
+        assert_eq!(leg_codecs.audio_pt, 113);
+        assert_eq!(leg_codecs.video_pts, vec![99]);
+        assert!(leg_codecs.negotiated);
+        assert_eq!(leg_codecs.audio_clock_rate(), 48000);
+        assert_eq!(primary.audio_pt, 112, "primary leg codecs stay untouched");
+        assert_eq!(primary.video_pts, vec![97]);
+
+        let no_codec_ans = json!({"rtpSerIp": "10.0.0.2:60020"});
+        let (fallback_codecs, used_primary_fallback) =
+            extra_leg_codecs_from_answer(&no_codec_ans, &primary);
+        assert!(used_primary_fallback);
+        assert_eq!(fallback_codecs, primary);
+
+        let (null_codecs, used_primary_fallback) =
+            extra_leg_codecs_from_answer(&Value::Null, &primary);
+        assert!(used_primary_fallback);
+        assert_eq!(null_codecs, primary);
     }
 
     #[test]
