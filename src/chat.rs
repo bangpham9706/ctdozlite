@@ -6065,15 +6065,23 @@ fn resolved_addrs_all_public(addrs: &[std::net::IpAddr]) -> bool {
             .all(|ip| !crate::api_mcp::tools::is_forbidden_ssrf_ip(*ip))
 }
 
-/// Resolve the parsed host of `raw_url` and require every DNS answer to be a
-/// public address, mirroring the MCP download path
-/// (`download_bytes_ssrf_safe`). IP-literal hosts skip resolution because the
-/// lexical gate already judged the literal itself; any resolution failure or
-/// timeout denies (fail closed).
-async fn external_host_resolves_public(raw_url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+/// Pure decision for one sender-fetch hop: the URL must pass the lexical
+/// public-host gate and every supplied address must be public. Split from
+/// the async resolver so the decision is testable over fake address sets.
+fn sender_fetch_hop_allowed(url: &reqwest::Url, addrs: &[std::net::IpAddr]) -> bool {
+    sender_fetch_redirect_allowed(url) && resolved_addrs_all_public(addrs)
+}
+
+/// Async gate for one sender-fetch hop: the lexical gate, then — for DNS
+/// names — resolution where every answer must be public per
+/// [`sender_fetch_hop_allowed`], mirroring the MCP download path
+/// (`download_bytes_ssrf_safe`). IP-literal hosts skip resolution because
+/// the lexical gate already judged the literal itself; any resolution
+/// failure or timeout denies (fail closed).
+async fn sender_url_hop_allowed(parsed: &reqwest::Url) -> bool {
+    if !is_safe_external_image_url(parsed.as_str()) {
         return false;
-    };
+    }
     let Some(host_raw) = parsed.host_str() else {
         return false;
     };
@@ -6083,8 +6091,8 @@ async fn external_host_resolves_public(raw_url: &str) -> bool {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_string();
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return true;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return sender_fetch_hop_allowed(parsed, &[ip]);
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
     let addrs: Vec<std::net::IpAddr> = match tokio::time::timeout(
@@ -6096,7 +6104,94 @@ async fn external_host_resolves_public(raw_url: &str) -> bool {
         Ok(Ok(iter)) => iter.map(|addr| addr.ip()).collect(),
         _ => return false,
     };
-    resolved_addrs_all_public(&addrs)
+    sender_fetch_hop_allowed(parsed, &addrs)
+}
+
+/// Resolve the parsed host of `raw_url` and require the lexical gate plus,
+/// for DNS names, every DNS answer to be a public address. Any parse,
+/// resolution, or timeout failure denies (fail closed).
+pub(crate) async fn external_host_resolves_public(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    sender_url_hop_allowed(&parsed).await
+}
+
+/// How a manual sender fetch failed, split so callers keep their existing
+/// failure handling (silent skip, permanent-failure flag, or error text).
+#[derive(Debug)]
+pub(crate) enum SenderFetchError {
+    /// A hop failed the lexical or DNS gate, the redirect chain was
+    /// malformed or exceeded the hop cap, or the URL did not parse.
+    Blocked,
+    /// The per-request timeout elapsed.
+    TimedOut,
+    /// Any other transport error, preserved for caller formatting.
+    Transport(reqwest::Error),
+}
+
+/// Maximum redirect hops followed by [`fetch_sender_url_manual_redirects`].
+const SENDER_FETCH_MAX_REDIRECTS: usize = 5;
+
+/// Fetch `raw_url` following redirects manually, re-validating every hop.
+///
+/// `client` must be built with `reqwest::redirect::Policy::none()` (see the
+/// manual-redirect builders in `session.rs`); with an auto-redirect client
+/// reqwest would follow intermediate hops before this loop could gate them.
+/// Each hop — the initial URL included — must pass the lexical gate and,
+/// for DNS names, resolve only to public addresses ([`sender_url_hop_allowed`]);
+/// a `301`/`302`/`303`/`307`/`308` response is followed via its `Location`
+/// header (relative targets resolved against the current URL) up to
+/// [`SENDER_FETCH_MAX_REDIRECTS`] hops, and any other response is returned
+/// for the caller to status-check and read bounded, as before. `timeout`
+/// applies per hop. Residual: validation precedes connection with no IP
+/// pinning, so a racing DNS swap between gate and connect is accepted on
+/// the same terms as the scrape and MCP paths.
+pub(crate) async fn fetch_sender_url_manual_redirects(
+    client: &reqwest::Client,
+    raw_url: &str,
+    timeout: std::time::Duration,
+    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+) -> Result<reqwest::Response, SenderFetchError> {
+    let mut current = match reqwest::Url::parse(raw_url.trim()) {
+        Ok(url) => url,
+        Err(_) => return Err(SenderFetchError::Blocked),
+    };
+    for hop in 0..=SENDER_FETCH_MAX_REDIRECTS {
+        if !sender_url_hop_allowed(&current).await {
+            return Err(SenderFetchError::Blocked);
+        }
+        let mut request = client.get(current.clone()).timeout(timeout);
+        for (name, value) in headers {
+            request = request.header(name.clone(), value.clone());
+        }
+        let response = request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                SenderFetchError::TimedOut
+            } else if err.is_redirect() {
+                SenderFetchError::Blocked
+            } else {
+                SenderFetchError::Transport(err)
+            }
+        })?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        if hop >= SENDER_FETCH_MAX_REDIRECTS {
+            return Err(SenderFetchError::Blocked);
+        }
+        let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+            return Err(SenderFetchError::Blocked);
+        };
+        let Ok(location) = location.to_str() else {
+            return Err(SenderFetchError::Blocked);
+        };
+        current = match current.join(location) {
+            Ok(url) => url,
+            Err(_) => return Err(SenderFetchError::Blocked),
+        };
+    }
+    Err(SenderFetchError::Blocked)
 }
 
 /// Byte cap for a link-preview scrape. OpenGraph tags live in the document
@@ -7660,7 +7755,7 @@ pub(crate) fn is_missing_or_raw_quote_text(text: Option<&str>) -> bool {
         Some(t) => {
             is_raw_json_literal(t)
                 || t == "sendBubbleMessage"
-                || is_zalo_photo_cdn_url(t)
+                || is_direct_image_url(t)
                 || is_video_url_like(t)
         }
     }
@@ -7847,7 +7942,7 @@ pub(crate) fn normalize_quote_raw_msg(raw: &str) -> Option<String> {
         let synthetic = json!({ "attach": parsed });
         return resolve_quote_text(&synthetic);
     }
-    if is_zalo_photo_cdn_url(t) {
+    if is_direct_image_url(t) {
         return Some("[Hình ảnh]".to_string());
     }
     if is_video_url_like(t) {
@@ -8620,10 +8715,15 @@ fn write_forward_photo_temp(
     ))
 }
 
-/// Download one photo to forward it through the session's redirect-validated
+/// Download one photo to forward it through the session's manual-redirect
 /// image client (session cookie jar and proxy preserved, so authenticated
-/// CDN fetches keep working) and the shared bounded response reader, which
-/// requires a success status and enforces [`FORWARD_PHOTO_MAX_BYTES`].
+/// CDN fetches keep working; every hop is re-validated lexically and by
+/// DNS) and the shared bounded response reader, which requires a success
+/// status and enforces [`FORWARD_PHOTO_MAX_BYTES`]. The forward dispatch
+/// reaches this helper for trusted CDN URLs and for explicit photo
+/// messages whose URL path carries an image extension alike, so an unsafe
+/// explicit-photo URL hard-fails here instead of downgrading to a text
+/// forward, while extensionless photo view-links still forward as text.
 ///
 /// # Errors
 /// Returns an error when the URL is unsafe, the client cannot be built, the
@@ -8633,13 +8733,28 @@ async fn fetch_forward_photo_bytes(s: &Session, photo_url: &str) -> Result<Vec<u
     if !is_safe_external_image_url(photo_url) {
         anyhow::bail!("Liên kết ảnh chuyển tiếp không an toàn");
     }
-    let client = crate::session::build_validated_image_client(&s.jar, s.proxy_url.as_deref())
-        .map_err(|e| anyhow::anyhow!("Không tạo được client tải ảnh chuyển tiếp: {e}"))?;
-    let response = client
-        .get(photo_url)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Không tải được ảnh chuyển tiếp: {e}"))?;
+    let client =
+        crate::session::build_manual_redirect_image_client(&s.jar, s.proxy_url.as_deref())
+            .map_err(|e| anyhow::anyhow!("Không tạo được client tải ảnh chuyển tiếp: {e}"))?;
+    let response = match fetch_sender_url_manual_redirects(
+        &client,
+        photo_url,
+        std::time::Duration::from_secs(35),
+        &[],
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(SenderFetchError::Blocked) => {
+            anyhow::bail!("Liên kết ảnh chuyển tiếp không an toàn");
+        }
+        Err(SenderFetchError::TimedOut) => {
+            anyhow::bail!("Không tải được ảnh chuyển tiếp: hết thời gian chờ");
+        }
+        Err(SenderFetchError::Transport(e)) => {
+            anyhow::bail!("Không tải được ảnh chuyển tiếp: {e}");
+        }
+    };
     let bytes = crate::media_resources::read_bounded_response(response, FORWARD_PHOTO_MAX_BYTES)
         .await
         .map_err(|e| anyhow::anyhow!("Không tải được ảnh chuyển tiếp: {e}"))?;
@@ -8743,11 +8858,13 @@ pub async fn forward_message_with_client_id(
         }
     }
 
-    if let Some(photo_url) = msg
-        .link_url
-        .as_deref()
-        .filter(|u| is_zalo_photo_cdn_url(u))
-    {
+    let is_explicit_photo = msg.kind == crate::message_model::MessageKind::Photo
+        || msg.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || clean_text == "[Hình ảnh]"
+        || clean_text.starts_with("[Hình ảnh] ");
+    if let Some(photo_url) = msg.link_url.as_deref().filter(|u| {
+        is_zalo_photo_cdn_url(u) || (is_explicit_photo && url_path_looks_like_image(u))
+    }) {
         let bytes = fetch_forward_photo_bytes(s, photo_url).await?;
         let uin = s
             .login
@@ -11098,52 +11215,90 @@ fn extract_gif_info(v: &Value) -> Option<(Option<String>, Option<String>, Option
     }
 }
 
-/// Check whether `url` points to an image asset (Zalo photo CDN, local photo, or direct image URL, #72).
+/// Image file extensions recognized on a parsed URL path (#72, #118).
+const IMAGE_PATH_EXTENSIONS: &[&str] = &[
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".jfif", ".tif", ".tiff", ".tga",
+    ".qoi", ".jxl", ".heic", ".heif", ".avif", ".svg",
+];
+
+/// True when `path` ends with a known image extension. The caller passes only
+/// the parsed path (or a bare file name), never a query string, so an
+/// extension spelling inside `?query` cannot qualify.
+fn image_path_has_image_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    IMAGE_PATH_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// True when a bare file name or local path ends with a known image
+/// extension, ignoring any query or fragment suffix. Used for synthetic
+/// local checks whose input is a file name, not a remote URL.
+pub(crate) fn path_looks_like_image_file(name: &str) -> bool {
+    let clean = name.trim().split(['?', '#']).next().unwrap_or("");
+    image_path_has_image_extension(clean)
+}
+
+/// True when `url` parses and its parsed path ends with a known image
+/// extension, regardless of host trust or safety. Used only to route
+/// explicit photo messages into the forward fetch, which re-gates the URL
+/// lexically and by DNS before connecting.
+fn url_path_looks_like_image(url: &str) -> bool {
+    match reqwest::Url::parse(url.trim()) {
+        Ok(parsed) => path_looks_like_image_file(parsed.path()),
+        Err(_) => false,
+    }
+}
+
+/// Check whether `url` points to a Zalo photo CDN image (#72).
+///
+/// The URL is parsed and must carry a trusted Zalo CDN host (the shared
+/// allowlist in [`crate::endpoints::is_trusted_zalo_cdn_parsed_url`]: a
+/// domain under `zalo.me`, `zdn.vn`, `zadn.vn`, or `zaloapp.com`, empty
+/// userinfo, default port for its `http`/`https` scheme), must not route
+/// through `/renewmedia`, and its parsed path must end with a known image
+/// extension. Host-looking text in userinfo, query, or path segments never
+/// qualifies, and neither do image extensions on untrusted hosts.
 pub fn is_zalo_photo_cdn_url(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
-    if (!u.starts_with("http://") && !u.starts_with("https://") && !u.starts_with("local://"))
-        || u.contains("/renewmedia")
-    {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return false;
     }
-    let path_part = u.split('?').next().unwrap_or(&u);
-    if [
-        ".doc", ".docx", ".pdf", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".7z", ".tar",
-        ".gz", ".txt", ".csv", ".mp4", ".mov", ".mkv", ".avi", ".mp3", ".m4a", ".wav", ".exe",
-        ".dmg", ".apk",
-    ]
-    .iter()
-    .any(|ext| path_part.ends_with(ext))
-    {
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !crate::endpoints::is_trusted_zalo_cdn_parsed_url(&parsed) {
         return false;
     }
-    // Direct image file extensions anywhere (kể cả jxl/heic/avif Zalo dùng, #118)
-    if [
-        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".jfif", ".tif", ".tiff",
-        ".tga", ".qoi", ".jxl", ".heic", ".heif", ".avif", ".svg",
-    ]
-    .iter()
-    .any(|ext| path_part.ends_with(ext))
-    {
-        return true;
+    let path = parsed.path().to_ascii_lowercase();
+    if path.contains("/renewmedia") {
+        return false;
     }
-    u.contains("photo-stal")
-        || u.contains("photo-zmp")
-        || u.contains("photo-aka")
-        || u.contains("photo-link-talk")
-        || u.contains("res-zalo")
-        || u.contains("zpsocial")
-        || ((u.contains("zdn.vn") || u.contains("zadn.vn"))
-            && (path_part.contains("/jpg/")
-                || path_part.contains("/png/")
-                || path_part.contains("/webp/")
-                || path_part.contains("/gif/")
-                || path_part.contains("/gr/")
-                || path_part.contains("/no/")
-                || path_part.contains("/jxl/")
-                || u.contains("zpcloud")
-                || u.contains("zpg-r")
-                || u.contains("zfcloud")))
+    image_path_has_image_extension(&path)
+}
+
+/// Check whether `url` is a direct image link on any public host: an
+/// `http`/`https` URL passing [`is_safe_external_image_url`] whose parsed
+/// path ends with a known image extension (and does not route through
+/// `/renewmedia`). This is a display classification for render picking and
+/// raw-quote labeling only; it grants no CDN trust, and fetches of such URLs
+/// still pass the lexical-plus-DNS sender-fetch gates at the fetch sites.
+pub fn is_direct_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !is_safe_external_image_url(parsed.as_str()) {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    if path.contains("/renewmedia") {
+        return false;
+    }
+    image_path_has_image_extension(&path)
 }
 
 /// Check that a remote URL does not target loopback, private RFC1918, or link-local destinations.
@@ -12688,7 +12843,7 @@ pub(crate) fn parse_chat_message_for_account(
             trimmed_c.starts_with("http://") || trimmed_c.starts_with("https://");
         let is_hash_image_filename = trimmed_c.len() >= 16
             && !trimmed_c.contains(' ')
-            && is_zalo_photo_cdn_url(&format!("https://local/{trimmed_c}"));
+            && path_looks_like_image_file(trimmed_c);
         if trimmed_c.is_empty()
             || is_raw_url_content
             || trimmed_c.starts_with("[Tập tin]")
@@ -13696,7 +13851,7 @@ pub fn resolve_thread_preview_source(raw_preview: &str, latest_msg: Option<&Chat
         }
         if let Some(file_rest) = trimmed.strip_prefix("[Tập tin] ") {
             let clean_rest = file_rest.trim();
-            let looks_img = is_zalo_photo_cdn_url(&format!("https://local/{clean_rest}"));
+            let looks_img = path_looks_like_image_file(clean_rest);
             let is_photo_src = msg.link_src.as_deref() == Some("Hình ảnh Zalo")
                 || msg.link_url.as_deref().is_some_and(is_zalo_photo_cdn_url);
             if looks_img && is_photo_src {
@@ -18892,6 +19047,116 @@ mod sender_fetch_safety_tests {
         assert!(!resolved_addrs_all_public(&[mapped_loopback]));
         assert!(!resolved_addrs_all_public(&[public_v6, ula_v6]));
         assert!(!resolved_addrs_all_public(&[]));
+    }
+
+    #[test]
+    fn zalo_photo_cdn_url_requires_trusted_host_and_parsed_image_path() {
+        for url in [
+            "https://photo-stal-30.zdn.vn/no/p1.jpg",
+            "https://f2005-zpcloud.zdn.vn/photo/abc123.jpg",
+            "https://img.zadn.vn/photo.JPG?w=100",
+            "HTTPS://IMG.ZADN.VN/PHOTO.PNG",
+            "https://img.zadn.vn:443/photo.webp",
+            "http://img.zadn.vn/photo.jpg",
+            "https://stc-chat.zdn.vn/images/stickers/default/thumb/1.png",
+            "https://img.zadn.vn/a.jpg?next=.pdf",
+            "https://s120-ava-avatar.zdn.vn/0123456789.jpg?time=111",
+            "https://f63-zpsocial.zadn.vn/photo/img101.jxl",
+        ] {
+            assert!(is_zalo_photo_cdn_url(url), "expected allowed: {url}");
+        }
+        for url in [
+            "https://zdn.vn@evil.example/x.jpg",
+            "https://img.zdn.vn@evil.example/x.jpg",
+            "https://evil.example/?zdn.vn/jpg/x",
+            "https://evil.example/x.jpg",
+            "https://evil.example/photo-stal/x.jpg",
+            "https://user@img.zdn.vn/x.jpg",
+            "https://user:pass@img.zdn.vn/x.jpg",
+            "https://img.zdn.vn/x?format=.jpg",
+            "https://img.zdn.vn/x.pdf?x=.jpg",
+            "https://img.zdn.vn/x.jpg/extra",
+            "https://img.zdn.vn/jpg/abc123",
+            "https://img.zdn.vn:8443/x.jpg",
+            "http://img.zadn.vn:8080/x.jpg",
+            "https://zdn.vn.evil.example/x.jpg",
+            "https://evilzdn.vn/x.jpg",
+            "https://img.zdn.vn./x.jpg",
+            "https://img.zdn.vn/renewmedia/x.jpg",
+            "https://img.zdn.vn/x.mp4",
+            "ftp://img.zdn.vn/x.jpg",
+            "local:///tmp/photo.jpg",
+            "https://[2606:4700:4700::1111]/x.jpg",
+            "",
+        ] {
+            assert!(!is_zalo_photo_cdn_url(url), "expected denied: {url}");
+        }
+    }
+
+    #[test]
+    fn direct_image_url_requires_public_host_and_parsed_image_path() {
+        for url in [
+            "https://example.com/cat.JPG?size=2",
+            "https://media.giphy.com/media/abc123/giphy.gif",
+            "http://cdn.example.com/a/b.webp",
+            "HTTPS://EXAMPLE.COM/IMG.PNG",
+        ] {
+            assert!(is_direct_image_url(url), "expected allowed: {url}");
+        }
+        for url in [
+            "https://example.com/cat?format=.jpg",
+            "https://127.0.0.1/cat.jpg",
+            "https://user@example.com/cat.jpg",
+            "https://example.com/cat.pdf",
+            "https://example.com/renewmedia/cat.jpg",
+            "https://localhost/cat.jpg",
+            "https://example.com/cat.jpg/extra",
+            "ftp://example.com/cat.jpg",
+            "",
+        ] {
+            assert!(!is_direct_image_url(url), "expected denied: {url}");
+        }
+    }
+
+    #[test]
+    fn image_file_helper_uses_bare_name_extension_only() {
+        assert!(path_looks_like_image_file("abc123.jpg"));
+        assert!(path_looks_like_image_file("photo.PNG?size=2"));
+        assert!(path_looks_like_image_file("dir/photo.webp#frag"));
+        assert!(!path_looks_like_image_file("report.pdf"));
+        assert!(!path_looks_like_image_file("hashname"));
+        assert!(!path_looks_like_image_file("photo.pdf.jpg.exe"));
+    }
+
+    #[test]
+    fn sender_fetch_hop_decision_uses_url_and_addr_set() {
+        let public_ip: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        let private_ip: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let public_url = reqwest::Url::parse("https://example.com/img.jpg").unwrap();
+        assert!(sender_fetch_hop_allowed(&public_url, &[public_ip]));
+        assert!(!sender_fetch_hop_allowed(
+            &public_url,
+            &[public_ip, private_ip]
+        ));
+        assert!(!sender_fetch_hop_allowed(&public_url, &[]));
+        let private_url = reqwest::Url::parse("http://192.168.1.10/img.jpg").unwrap();
+        assert!(!sender_fetch_hop_allowed(&private_url, &[private_ip]));
+        assert!(!sender_fetch_hop_allowed(&private_url, &[public_ip]));
+        let userinfo_url = reqwest::Url::parse("https://user@example.com/img.jpg").unwrap();
+        assert!(!sender_fetch_hop_allowed(&userinfo_url, &[public_ip]));
+        let localhost_url = reqwest::Url::parse("https://localhost/img.jpg").unwrap();
+        assert!(!sender_fetch_hop_allowed(&localhost_url, &[public_ip]));
+    }
+
+    #[tokio::test]
+    async fn sender_url_hop_gate_judges_ip_literals_without_dns() {
+        let public_literal = reqwest::Url::parse("https://8.8.8.8/img.jpg").unwrap();
+        assert!(sender_url_hop_allowed(&public_literal).await);
+        let private_literal = reqwest::Url::parse("http://10.0.0.5/img.jpg").unwrap();
+        assert!(!sender_url_hop_allowed(&private_literal).await);
+        assert!(external_host_resolves_public("https://8.8.8.8/img.jpg").await);
+        assert!(!external_host_resolves_public("http://127.0.0.1/img.jpg").await);
+        assert!(!external_host_resolves_public("not a url").await);
     }
 
     #[test]

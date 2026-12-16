@@ -137,6 +137,35 @@ fn is_trusted_zalo_parsed_url(parsed: &reqwest::Url) -> bool {
     host_matches_trusted_zalo_suffix(&host)
 }
 
+/// Validate a parsed `reqwest::Url` against the trusted Zalo CDN host allowlist:
+/// the same suffixes as [`is_trusted_zalo_parsed_url`], but either scheme is
+/// accepted at its default port (explicit or implicit), empty userinfo is
+/// required, and the host must be a domain (never an IP literal). Unlike the
+/// download helper this carries no cookie-safety claim: only the host is
+/// trusted, so callers must still judge scheme, path, and fetch safety.
+pub fn is_trusted_zalo_cdn_parsed_url(parsed: &reqwest::Url) -> bool {
+    let default_port = match parsed.scheme() {
+        "https" => 443,
+        "http" => 80,
+        _ => return false,
+    };
+    let port_ok = match parsed.port() {
+        None => true,
+        Some(port) => port == default_port,
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || !port_ok {
+        return false;
+    }
+    let Some(domain) = parsed.domain() else {
+        return false;
+    };
+    let host = domain.to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host_matches_trusted_zalo_suffix(&host)
+}
+
 /// Return whether `url` is a trusted HTTPS Zalo download URL (`*.zalo.me`, `*.zdn.vn`,
 /// `*.zadn.vn`, `*.zaloapp.com`, exact or subdomain) safe for authenticated sync/backup downloads.
 pub fn is_trusted_zalo_download_url(url: &str) -> bool {

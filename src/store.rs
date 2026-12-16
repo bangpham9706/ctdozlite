@@ -2115,15 +2115,7 @@ impl MessageStore {
 
                 if let Some(url) = link_url.as_deref().filter(|u| !u.is_empty()) {
                     let lower_u = url.to_ascii_lowercase();
-                    let is_photo_url = crate::chat::is_zalo_photo_cdn_url(url)
-                        || ((lower_u.contains("photo-stal")
-                            || lower_u.contains("photo-zmp")
-                            || lower_u.contains("zpc.zdn.vn"))
-                            && (lower_u.ends_with(".jpg")
-                                || lower_u.ends_with(".jpeg")
-                                || lower_u.ends_with(".png")
-                                || lower_u.ends_with(".webp")
-                                || lower_u.ends_with(".gif")));
+                    let is_photo_url = crate::chat::is_zalo_photo_cdn_url(url);
                     if text == "[Tin nhắn thoại]" && is_photo_url {
                         map.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
                         updates.push((

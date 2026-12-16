@@ -2348,7 +2348,14 @@ async fn prefetch_missing_sticker_thumbnails(
             if !crate::chat::is_safe_external_image_url(&url) {
                 return;
             }
-            if let Ok(resp) = client.get(&url).send().await {
+            if let Ok(resp) = crate::chat::fetch_sender_url_manual_redirects(
+                &client,
+                &url,
+                std::time::Duration::from_secs(35),
+                &[],
+            )
+            .await
+            {
                 if let Ok(vec) =
                     crate::media_resources::read_bounded_response(
                         resp,
@@ -13534,11 +13541,25 @@ async fn download_preview_bytes(
     if !crate::chat::is_safe_external_image_url(url) {
         return Err("Liên kết tập tin không an toàn.".to_string());
     }
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Không thể tải tập tin: {e}"))?;
+    let mut resp = match crate::chat::fetch_sender_url_manual_redirects(
+        client,
+        url,
+        std::time::Duration::from_secs(35),
+        &[],
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(crate::chat::SenderFetchError::Blocked) => {
+            return Err("Liên kết tập tin không an toàn.".to_string());
+        }
+        Err(crate::chat::SenderFetchError::TimedOut) => {
+            return Err("Không thể tải tập tin: hết thời gian chờ".to_string());
+        }
+        Err(crate::chat::SenderFetchError::Transport(e)) => {
+            return Err(format!("Không thể tải tập tin: {e}"));
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
     }
@@ -13730,11 +13751,14 @@ struct ImageFetchResult {
     timed_out: bool,
 }
 
-/// Shared redirect-validating image-fetch client for a session jar/proxy pair,
+/// Shared manual-redirect image-fetch client for a session jar/proxy pair,
 /// rebuilt only when the jar identity or proxy setting changes. Fails closed:
-/// when the validated client cannot be built this returns `None` (and caches
+/// when the client cannot be built this returns `None` (and caches
 /// nothing), so callers skip the fetch instead of silently falling back to
-/// the session client whose redirects are not site-validated.
+/// the session client whose redirects are not site-validated. The client
+/// never follows redirects itself (`Policy::none`); every consumer must
+/// fetch through [`crate::chat::fetch_sender_url_manual_redirects`], whose
+/// loop re-validates each hop lexically and by DNS before connecting.
 fn image_fetch_client(session: &crate::session::Session) -> Option<reqwest::Client> {
     static IMAGE_CLIENT_CACHE: std::sync::OnceLock<
         std::sync::Mutex<Option<(usize, Option<String>, reqwest::Client)>>,
@@ -13747,7 +13771,7 @@ fn image_fetch_client(session: &crate::session::Session) -> Option<reqwest::Clie
             return Some(client.clone());
         }
     }
-    let built = crate::session::build_validated_image_client(
+    let built = crate::session::build_manual_redirect_image_client(
         &session.jar,
         session.proxy_url.as_deref(),
     )
@@ -13756,36 +13780,45 @@ fn image_fetch_client(session: &crate::session::Session) -> Option<reqwest::Clie
     Some(built)
 }
 
-/// Fetch one image through a redirect-validating client (see
-/// [`image_fetch_client`]), re-checking the initial URL here and reading at
-/// most `cap` bytes.
+/// Fetch one image through the manual-redirect client (see
+/// [`image_fetch_client`]), validating the initial URL and every redirect
+/// hop lexically and by DNS inside
+/// [`crate::chat::fetch_sender_url_manual_redirects`], and reading at most
+/// `cap` bytes.
 async fn fetch_image_redirect_validated_bounded(
     client: &reqwest::Client,
     raw_url: &str,
     cap: usize,
 ) -> ImageFetchResult {
-    let current = match reqwest::Url::parse(raw_url) {
-        Ok(url) => url,
-        Err(_) => return ImageFetchResult { blocked: true, ..Default::default() },
-    };
-    if !crate::chat::is_safe_external_image_url(current.as_str()) {
-        return ImageFetchResult { blocked: true, ..Default::default() };
-    }
-    let response = client
-        .get(current)
-        .timeout(std::time::Duration::from_secs(12))
-        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-        .header("Referer", "https://chat.zalo.me/")
-        .send()
-        .await;
-    let response = match response {
+    let headers = [
+        (
+            reqwest::header::HeaderName::from_static("accept"),
+            reqwest::header::HeaderValue::from_static(
+                "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            ),
+        ),
+        (
+            reqwest::header::HeaderName::from_static("referer"),
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+        ),
+    ];
+    let response = match crate::chat::fetch_sender_url_manual_redirects(
+        client,
+        raw_url,
+        std::time::Duration::from_secs(12),
+        &headers,
+    )
+    .await
+    {
         Ok(resp) => resp,
-        Err(err) => {
-            return ImageFetchResult {
-                blocked: err.is_redirect(),
-                timed_out: err.is_timeout(),
-                ..Default::default()
-            };
+        Err(crate::chat::SenderFetchError::Blocked) => {
+            return ImageFetchResult { blocked: true, ..Default::default() };
+        }
+        Err(crate::chat::SenderFetchError::TimedOut) => {
+            return ImageFetchResult { timed_out: true, ..Default::default() };
+        }
+        Err(crate::chat::SenderFetchError::Transport(_)) => {
+            return ImageFetchResult::default();
         }
     };
     let status = response.status();
@@ -15222,11 +15255,25 @@ async fn download_print_image_bytes(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Không thể tải ảnh: {e}"))?;
+    let mut resp = match crate::chat::fetch_sender_url_manual_redirects(
+        client,
+        url,
+        std::time::Duration::from_secs(35),
+        &[],
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(crate::chat::SenderFetchError::Blocked) => {
+            return Err("Liên kết ảnh không an toàn để tải".to_string());
+        }
+        Err(crate::chat::SenderFetchError::TimedOut) => {
+            return Err("Không thể tải ảnh: hết thời gian chờ".to_string());
+        }
+        Err(crate::chat::SenderFetchError::Transport(e)) => {
+            return Err(format!("Không thể tải ảnh: {e}"));
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
     }

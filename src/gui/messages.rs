@@ -6253,6 +6253,10 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
         .to_string()
 }
 
+/// URL this photo bubble renders and opens with: a trusted Zalo CDN image
+/// or any direct public image link (marked photos and pasted image URLs
+/// keep working off-Zalo), picked for display only — the fetch itself is
+/// re-gated lexically and by DNS in the worker.
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
     if let Some(url) = msg
         .backup_media_ref
@@ -6261,22 +6265,20 @@ pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
     {
         return Some(url);
     }
-    if let Some(th) = msg
-        .link_thumb
-        .as_deref()
-        .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-    {
+    if let Some(th) = msg.link_thumb.as_deref().filter(|u| {
+        !u.is_empty()
+            && (crate::chat::is_zalo_photo_cdn_url(u) || crate::chat::is_direct_image_url(u))
+    }) {
         return Some(th);
     }
-    if let Some(lu) = msg
-        .link_url
-        .as_deref()
-        .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-    {
+    if let Some(lu) = msg.link_url.as_deref().filter(|u| {
+        !u.is_empty()
+            && (crate::chat::is_zalo_photo_cdn_url(u) || crate::chat::is_direct_image_url(u))
+    }) {
         return Some(lu);
     }
     let t = strip_recall_prefix(&msg.text);
-    if crate::chat::is_zalo_photo_cdn_url(t) {
+    if crate::chat::is_direct_image_url(t) {
         return Some(t);
     }
     if let Some(pos) = t.find("https://").or_else(|| t.find("http://")) {
@@ -6284,7 +6286,7 @@ pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
         let end = after.find(char::is_whitespace).unwrap_or(after.len());
         let candidate =
             after[..end].trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | ';' | '>'));
-        if crate::chat::is_zalo_photo_cdn_url(candidate) {
+        if crate::chat::is_direct_image_url(candidate) {
             return Some(candidate);
         }
     }

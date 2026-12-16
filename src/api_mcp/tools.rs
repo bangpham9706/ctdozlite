@@ -523,7 +523,7 @@ fn extract_attachment_info(msg: &StoredMessage) -> Option<AttachmentInfo> {
     let is_image = matches!(mt_low.as_str(), "chat.photo" | "photo" | "image" | "2")
         || source.as_deref() == Some("Hình ảnh Zalo")
         || msg.text.starts_with("[Hình ảnh]")
-        || (!url.is_empty() && chat::is_zalo_photo_cdn_url(&url));
+        || (!url.is_empty() && chat::is_direct_image_url(&url));
     let is_video = matches!(mt_low.as_str(), "chat.video" | "video" | "4")
         || source.as_deref() == Some("Video Zalo")
         || msg.text.starts_with("[Video]");
