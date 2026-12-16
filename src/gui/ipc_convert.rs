@@ -3,10 +3,12 @@
 //! The wire protocol lives in [`crate::ipc`]; the types it converts to and from
 //! are GUI types, so the mapping lives here in the GUI layer.
 
-use super::{CopyImageError, DownloadOutcome, GuiEvent, WorkerCmd};
+use super::{
+    BackupImageError, BackupMediaScope, CopyImageError, DownloadOutcome, GuiEvent, WorkerCmd,
+};
 use crate::ipc::{
     RedactedProxyUrl, SnapshotKind, WireCmd, WireDownloadOutcome, WireEvent,
-    color_image_raw_rgba, raw_rgba_color_image,
+    color_image_raw_rgba, decode_wire_image, encode_wire_image, raw_rgba_color_image,
 };
 
 impl From<&DownloadOutcome> for WireDownloadOutcome {
@@ -55,6 +57,25 @@ fn call_video_au_to_wire(job: &super::CallVideoAu) -> Option<WireEvent> {
         seq: job.seq,
         ts: job.ts,
     })
+}
+
+/// GUI-side permit for one wire-relayed backup image.
+///
+/// The daemon worker's decode permit cannot cross IPC, so the viewer
+/// recreates the bound locally: a semaphore sized to the pending-upload
+/// queue cap, held until the pending upload drains or is evicted like
+/// the in-process permit. `None` means the queue cap is already held,
+/// which the caller reports as a transient failure.
+fn backup_image_permit() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    static PERMITS: std::sync::OnceLock<
+        std::sync::Arc<tokio::sync::Semaphore>,
+    > = std::sync::OnceLock::new();
+    let semaphore = PERMITS.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(
+            super::MAX_PENDING_TEXTURE_UPLOADS,
+        ))
+    });
+    semaphore.clone().try_acquire_owned().ok()
 }
 
 impl WireEvent {
@@ -516,6 +537,70 @@ impl WireEvent {
                 url: url.clone(),
                 result: result.clone(),
             },
+            GuiEvent::StickerImageReady { key, image } => match encode_wire_image(image) {
+                Some(image) => WireEvent::StickerImageReady {
+                    key: key.clone(),
+                    image,
+                },
+                None => WireEvent::StickerImageFailed {
+                    key: key.clone(),
+                    permanent: true,
+                },
+            },
+            GuiEvent::StickerImageFailed { key, permanent } => {
+                WireEvent::StickerImageFailed {
+                    key: key.clone(),
+                    permanent: *permanent,
+                }
+            }
+            GuiEvent::BackupImageFetched {
+                scope,
+                key,
+                result,
+            } => {
+                let (image, error) = match result {
+                    Ok((image, _permit)) => match encode_wire_image(image) {
+                        Some(image) => (Some(image), None),
+                        None => (
+                            None,
+                            Some(BackupImageError::Permanent.wire_code().to_string()),
+                        ),
+                    },
+                    Err(error) => (None, Some(error.wire_code().to_string())),
+                };
+                WireEvent::BackupImageFetched {
+                    account_id: scope.wire_account_id().to_string(),
+                    generation: scope.wire_generation(),
+                    key: key.clone(),
+                    image,
+                    error,
+                }
+            }
+            GuiEvent::MapImageReady { key, image } => match encode_wire_image(image) {
+                Some(image) => WireEvent::MapImageReady {
+                    key: key.clone(),
+                    image,
+                },
+                None => WireEvent::MapImageFailed {
+                    key: key.clone(),
+                    error: "Dữ liệu ảnh bản đồ quá lớn".to_string(),
+                },
+            },
+            GuiEvent::MapImageFailed { key, error } => WireEvent::MapImageFailed {
+                key: key.clone(),
+                error: error.clone(),
+            },
+            GuiEvent::MediaPageLoaded {
+                request_id,
+                rows,
+                has_more,
+                error,
+            } => WireEvent::MediaPageLoaded {
+                request_id: *request_id,
+                rows: rows.clone(),
+                has_more: *has_more,
+                error: error.clone(),
+            },
             GuiEvent::ProxyUpdated(Ok(url)) => WireEvent::ProxyUpdated {
                 proxy_url: url.clone().map(RedactedProxyUrl),
                 error: None,
@@ -535,12 +620,7 @@ impl WireEvent {
             | GuiEvent::StickerSent { .. }
             | GuiEvent::ContactCardSent { .. }
             | GuiEvent::AttachmentsPrepared(_)
-            | GuiEvent::StickerImageReady { .. }
-            | GuiEvent::StickerImageFailed { .. }
-            | GuiEvent::BackupImageFetched { .. }
             | GuiEvent::ZInstantCardLoaded { .. }
-            | GuiEvent::MapImageReady { .. }
-            | GuiEvent::MapImageFailed { .. }
             | GuiEvent::StickerStoreLoaded(_)
             | GuiEvent::StickerPackItemsLoaded { .. }
             | GuiEvent::StickerSearchResults { .. }
@@ -570,7 +650,6 @@ impl WireEvent {
             | GuiEvent::PinnedSnapshotSynced { .. }
             | GuiEvent::ThreadFlagReconciled { .. }
             | GuiEvent::ThreadFlagDropped { .. }
-            | GuiEvent::MediaPageLoaded { .. }
             | GuiEvent::MuteEventsReceived { .. }
             | GuiEvent::ArchivedChatStatusSynced { .. }
             | GuiEvent::ArchivedChatStatusUpdated { .. }
@@ -1188,6 +1267,65 @@ impl WireEvent {
             WireEvent::QrScanned { name } => GuiEvent::QrScanned { name },
             WireEvent::QrFailed(err) => GuiEvent::QrFailed(err),
             WireEvent::MediaSaved { url, result } => GuiEvent::MediaSaved { url, result },
+            WireEvent::StickerImageReady { key, image } => {
+                match decode_wire_image(&image) {
+                    Some(image) => GuiEvent::StickerImageReady { key, image },
+                    None => GuiEvent::StickerImageFailed {
+                        key,
+                        permanent: true,
+                    },
+                }
+            }
+            WireEvent::StickerImageFailed { key, permanent } => {
+                GuiEvent::StickerImageFailed { key, permanent }
+            }
+            WireEvent::BackupImageFetched {
+                account_id,
+                generation,
+                key,
+                image,
+                error,
+            } => {
+                let result = if let Some(code) = error {
+                    Err(BackupImageError::from_wire_code(&code))
+                } else if let Some(image) = image.as_ref() {
+                    match decode_wire_image(image) {
+                        Some(image) => match backup_image_permit() {
+                            Some(permit) => Ok((image, permit)),
+                            None => Err(BackupImageError::Transient),
+                        },
+                        None => Err(BackupImageError::Permanent),
+                    }
+                } else {
+                    Err(BackupImageError::Transient)
+                };
+                GuiEvent::BackupImageFetched {
+                    scope: BackupMediaScope::from_wire(account_id, generation),
+                    key,
+                    result,
+                }
+            }
+            WireEvent::MapImageReady { key, image } => match decode_wire_image(&image) {
+                Some(image) => GuiEvent::MapImageReady { key, image },
+                None => GuiEvent::MapImageFailed {
+                    key,
+                    error: "Dữ liệu ảnh bản đồ quá lớn".to_string(),
+                },
+            },
+            WireEvent::MapImageFailed { key, error } => {
+                GuiEvent::MapImageFailed { key, error }
+            }
+            WireEvent::MediaPageLoaded {
+                request_id,
+                rows,
+                has_more,
+                error,
+            } => GuiEvent::MediaPageLoaded {
+                request_id,
+                rows,
+                has_more,
+                error,
+            },
             WireEvent::ProxyUpdated { proxy_url, error } => match error {
                 Some(error) => GuiEvent::ProxyUpdated(Err(error)),
                 None => GuiEvent::ProxyUpdated(Ok(proxy_url.map(|url| url.0))),
@@ -1387,6 +1525,48 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             request_id: *request_id,
             url: url.clone(),
         },
+        WorkerCmd::FetchStickerImage { key, url } => WireCmd::FetchStickerImage {
+            key: key.clone(),
+            url: url.clone(),
+        },
+        WorkerCmd::FetchBackupImage {
+            scope,
+            key,
+            media_id,
+        } => WireCmd::FetchBackupImage {
+            account_id: scope.wire_account_id().to_string(),
+            generation: scope.wire_generation(),
+            key: key.clone(),
+            media_id: media_id.clone(),
+        },
+        WorkerCmd::FetchMapPreview {
+            key,
+            lat,
+            lon,
+            zoom,
+            width,
+            height,
+        } => WireCmd::FetchMapPreview {
+            key: key.clone(),
+            lat: *lat,
+            lon: *lon,
+            zoom: *zoom,
+            width: *width,
+            height: *height,
+        },
+        WorkerCmd::LoadMediaPage {
+            request_id,
+            thread_id,
+            has,
+            before,
+            limit,
+        } => WireCmd::LoadMediaPage {
+            request_id: *request_id,
+            thread_id: thread_id.clone(),
+            has: has.clone(),
+            before: before.clone(),
+            limit: *limit,
+        },
         WorkerCmd::FetchPoll { poll_id } => WireCmd::FetchPoll {
             poll_id: poll_id.clone(),
         },
@@ -1475,10 +1655,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::TriggerScreenshot
         | WorkerCmd::SendVoice { .. }
         | WorkerCmd::SendTyping { .. }
-        | WorkerCmd::FetchStickerImage { .. }
-        | WorkerCmd::FetchBackupImage { .. }
         | WorkerCmd::FetchZInstantCard { .. }
-        | WorkerCmd::FetchMapPreview { .. }
         | WorkerCmd::FetchStickerStore
         | WorkerCmd::FetchStickerPack { .. }
         | WorkerCmd::SearchStickers { .. }
@@ -1492,7 +1669,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RejectFriend { .. }
         | WorkerCmd::UndoFriend { .. }
         | WorkerCmd::PersistThreads { .. }
-        | WorkerCmd::LoadMediaPage { .. }
         | WorkerCmd::CheckForUpdates { .. }
         | WorkerCmd::DownloadAndApplyUpdate { .. }
         | WorkerCmd::ForgetLockAndSignOutAll
@@ -1701,6 +1877,45 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
         WireCmd::CopyImageToClipboard { request_id, url } => {
             WorkerCmd::CopyImageToClipboard { request_id, url }
         }
+        WireCmd::FetchStickerImage { key, url } => WorkerCmd::FetchStickerImage { key, url },
+        WireCmd::FetchBackupImage {
+            account_id,
+            generation,
+            key,
+            media_id,
+        } => WorkerCmd::FetchBackupImage {
+            scope: BackupMediaScope::from_wire(account_id, generation),
+            key,
+            media_id,
+        },
+        WireCmd::FetchMapPreview {
+            key,
+            lat,
+            lon,
+            zoom,
+            width,
+            height,
+        } => WorkerCmd::FetchMapPreview {
+            key,
+            lat,
+            lon,
+            zoom,
+            width,
+            height,
+        },
+        WireCmd::LoadMediaPage {
+            request_id,
+            thread_id,
+            has,
+            before,
+            limit,
+        } => WorkerCmd::LoadMediaPage {
+            request_id,
+            thread_id,
+            has,
+            before,
+            limit,
+        },
         WireCmd::FetchPoll { poll_id } => WorkerCmd::FetchPoll { poll_id },
         WireCmd::VotePoll {
             poll_id,

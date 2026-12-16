@@ -154,9 +154,9 @@ impl ReaderGui {
 /// deliberately NOT silent: the user is waiting on their outcome.
 ///
 /// Enumerated additions (fix wave): the required `SendTyping`,
-/// `FetchStickerImage`, `FetchMapPreview`, `ParseLinkPreview`, plus every
+/// `ParseLinkPreview`, plus every
 /// other ambient variant found by grepping the `WorkerCmd` enum:
-/// `FetchBackupImage`, `FetchZInstantCard`, `FetchStickerStore`,
+/// `FetchZInstantCard`, `FetchStickerStore`,
 /// `FetchStickerPack`, `SearchStickers`, `SuggestComposerStickers`,
 /// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
 /// `CheckForUpdates { silent: true }`, and (fix wave r2)
@@ -183,6 +183,11 @@ impl ReaderGui {
 /// Poll commands are deliberately not silent: each sets a busy flag whose
 /// only clear is its terminal event, so a dropped poll command synthesizes
 /// that failure event instead (see [`poll_failure_event`]).
+/// Image fetch commands (`FetchStickerImage`, `FetchBackupImage`,
+/// `FetchMapPreview`) and the legacy drawer page (`LoadMediaPage`) are
+/// likewise not silent: each pins a loading or request key whose only
+/// clear is its terminal event, so a drop synthesizes that failure event
+/// instead (see [`fetch_failure_event`]).
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -196,10 +201,7 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::PersistThreads { .. }
             | WorkerCmd::SaveDraft { .. }
             | WorkerCmd::SendTyping { .. }
-            | WorkerCmd::FetchStickerImage { .. }
-            | WorkerCmd::FetchMapPreview { .. }
             | WorkerCmd::ParseLinkPreview { .. }
-            | WorkerCmd::FetchBackupImage { .. }
             | WorkerCmd::FetchZInstantCard { .. }
             | WorkerCmd::FetchStickerStore
             | WorkerCmd::FetchStickerPack { .. }
@@ -309,6 +311,41 @@ fn core_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
         _ => None,
     }
 }
+/// Terminal failure event synthesized for an image fetch or legacy drawer
+/// page command that cannot reach the daemon.
+///
+/// Each command pins a key before it is sent (`loading_stickers`,
+/// `loading_maps`, or `media_page_requests`) whose only clear is its
+/// terminal event, so a drop must answer with that event or the key
+/// wedges for the whole session. Sticker and backup failures stay
+/// transient (retryable after the existing cooldown, like a worker-side
+/// transient failure); the map and page arms carry the drop message.
+fn fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::FetchStickerImage { key, .. } => Some(GuiEvent::StickerImageFailed {
+            key: key.clone(),
+            permanent: false,
+        }),
+        WorkerCmd::FetchBackupImage { scope, key, .. } => {
+            Some(GuiEvent::BackupImageFetched {
+                scope: scope.clone(),
+                key: key.clone(),
+                result: Err(super::BackupImageError::Transient),
+            })
+        }
+        WorkerCmd::FetchMapPreview { key, .. } => Some(GuiEvent::MapImageFailed {
+            key: key.clone(),
+            error: msg.to_string(),
+        }),
+        WorkerCmd::LoadMediaPage { request_id, .. } => Some(GuiEvent::MediaPageLoaded {
+            request_id: *request_id,
+            rows: Vec::new(),
+            has_more: false,
+            error: Some(msg.to_string()),
+        }),
+        _ => None,
+    }
+}
 
 fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unmapped: bool) {
     let flag = match cmd {
@@ -363,6 +400,10 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         return;
     }
     if let Some(event) = core_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = fetch_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
         return;
     }
@@ -1103,6 +1144,77 @@ mod tests {
             assert!(check(&event), "synthesized event must match the command");
         }
         assert!(core_failure_event(
+            &WorkerCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            "mất kết nối",
+        )
+        .is_none());
+    }
+
+    /// Every image fetch and the legacy drawer page must synthesize the
+    /// terminal failure event that clears its pinned key, and none may
+    /// be silent.
+    #[test]
+    fn image_fetch_drops_synthesize_failure_events() {
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::FetchStickerImage {
+                    key: "stk_1_2".to_string(),
+                    url: "https://example.invalid/s.png".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StickerImageFailed { key, permanent: false } if key == "stk_1_2")
+                },
+            ),
+            (
+                WorkerCmd::FetchBackupImage {
+                    scope: super::super::BackupMediaScope::from_wire(
+                        "123".to_string(),
+                        3,
+                    ),
+                    key: "thumb_backup_3_x".to_string(),
+                    media_id: "m1".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::BackupImageFetched { key, result: Err(super::super::BackupImageError::Transient), .. } if key == "thumb_backup_3_x")
+                },
+            ),
+            (
+                WorkerCmd::FetchMapPreview {
+                    key: "map_1".to_string(),
+                    lat: 10.0,
+                    lon: 106.0,
+                    zoom: 15,
+                    width: 300,
+                    height: 170,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::MapImageFailed { key, error } if key == "map_1" && error == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::LoadMediaPage {
+                    request_id: 42,
+                    thread_id: "t1".to_string(),
+                    has: crate::store::SearchHas::Image,
+                    before: None,
+                    limit: 24,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::MediaPageLoaded { request_id: 42, rows, has_more: false, error: Some(e) } if rows.is_empty() && e == "mất kết nối")
+                },
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "image fetch commands must not be silent");
+            let event =
+                fetch_failure_event(cmd, "mất kết nối").expect("image fetch drop synthesizes");
+            assert!(check(&event), "synthesized event must match the command");
+        }
+        assert!(fetch_failure_event(
             &WorkerCmd::SendSeen {
                 thread_id: "t1".to_string(),
                 last_msg_id: "m1".to_string(),

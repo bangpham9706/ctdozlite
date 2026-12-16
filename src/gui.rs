@@ -762,6 +762,32 @@ impl BackupMediaScope {
         !self.retired.load(std::sync::atomic::Ordering::SeqCst)
             && self.account_id == crate::account_manager::active_uin()
     }
+
+    /// Rebuild a scope from its wire-carried account and generation.
+    ///
+    /// The daemon cannot receive this process's `Arc`, so the remote path
+    /// carries the two identity fields; the rebuilt scope starts unretired
+    /// and `is_current` still rejects it once the active account changes.
+    pub(crate) fn from_wire(
+        account_id: String,
+        generation: u64,
+    ) -> std::sync::Arc<BackupMediaScope> {
+        std::sync::Arc::new(BackupMediaScope {
+            account_id,
+            generation,
+            retired: Default::default(),
+        })
+    }
+
+    /// Account id carried on the wire for this scope.
+    pub(crate) fn wire_account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// Cache generation carried on the wire for this scope.
+    pub(crate) fn wire_generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 struct PendingTextureUpload {
@@ -774,6 +800,26 @@ pub enum BackupImageError {
     Stale,
     Transient,
     Permanent,
+}
+
+impl BackupImageError {
+    /// Stable wire code carried by `WireEvent::BackupImageFetched`.
+    pub(crate) fn wire_code(&self) -> &'static str {
+        match self {
+            Self::Stale => "stale",
+            Self::Transient => "transient",
+            Self::Permanent => "permanent",
+        }
+    }
+
+    /// Decode a wire code; unknown codes degrade to `Transient` so a newer daemon never strands the viewer pending.
+    pub(crate) fn from_wire_code(code: &str) -> Self {
+        match code {
+            "stale" => Self::Stale,
+            "permanent" => Self::Permanent,
+            _ => Self::Transient,
+        }
+    }
 }
 
 pub use crate::ipc::LocalHistoryRequest;
