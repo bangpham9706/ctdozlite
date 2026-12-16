@@ -640,6 +640,7 @@ impl Notifier {
                 caller_name,
                 is_video,
                 is_group,
+                ..
             } => {
                 CURRENT_RINGING_CALL_ID.store(*call_id, Ordering::Release);
                 let now_unix = crate::login::unix_now();

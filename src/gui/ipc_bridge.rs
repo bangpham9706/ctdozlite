@@ -419,6 +419,8 @@ struct SnapshotCache {
     /// viewer attaching mid-call rebuilds the overlay (with the cached
     /// incoming-call params) instead of receiving video with no call state.
     call_state: Option<WireEvent>,
+    /// Latest screen-share state, replayed with the cached call events.
+    screen_share: Option<WireEvent>,
     unread_total: usize,
 }
 
@@ -658,6 +660,7 @@ impl SnapshotCache {
                 caller_name,
                 is_video,
                 is_group,
+                show_share_screen_btn,
             } => {
                 self.incoming_call = Some(WireEvent::IncomingCall {
                     call_id: *call_id,
@@ -665,6 +668,25 @@ impl SnapshotCache {
                     caller_name: caller_name.clone(),
                     is_video: *is_video,
                     is_group: *is_group,
+                    show_share_screen_btn: *show_share_screen_btn,
+                });
+                false
+            }
+            GuiEvent::CallScreenShareChanged {
+                sharing,
+                self_sharing,
+                sharer_uid,
+                sharer_name,
+                show_share_screen_btn,
+                cam_enabled,
+            } => {
+                self.screen_share = Some(WireEvent::CallScreenShareChanged {
+                    sharing: *sharing,
+                    self_sharing: *self_sharing,
+                    sharer_uid: sharer_uid.clone(),
+                    sharer_name: sharer_name.clone(),
+                    show_share_screen_btn: *show_share_screen_btn,
+                    cam_enabled: *cam_enabled,
                 });
                 false
             }
@@ -672,6 +694,7 @@ impl SnapshotCache {
                 if call_state_is_terminal(state) {
                     self.incoming_call = None;
                     self.call_state = None;
+                    self.screen_share = None;
                 } else {
                     self.call_state = Some(WireEvent::CallStateChanged(state.clone()));
                 }
@@ -680,11 +703,13 @@ impl SnapshotCache {
             GuiEvent::CallRejected { .. } => {
                 self.incoming_call = None;
                 self.call_state = None;
+                self.screen_share = None;
                 false
             }
             GuiEvent::LoggedOut => {
-                self.epoch_floor =
-                    self.epoch_floor.max(crate::account_manager::account_epoch());
+                self.epoch_floor = self
+                    .epoch_floor
+                    .max(crate::account_manager::account_epoch());
                 self.reset_threads();
                 self.account = None;
                 self.logged_out = true;
@@ -752,6 +777,7 @@ impl SnapshotCache {
         self.mute = None;
         self.incoming_call = None;
         self.call_state = None;
+        self.screen_share = None;
         self.unread_total = 0;
         super::attachments::reset_upload_registry();
     }
@@ -907,14 +933,19 @@ impl SnapshotCache {
             .sum();
     }
 
-    /// Call events replayed after the snapshot, in order: incoming params then
-    /// the latest non-terminal call state. Empty once the call reached a
-    /// terminal state, so a later attach cannot ring for a finished call.
+    /// Call events replayed after the snapshot, in order: incoming params,
+    /// the latest non-terminal call state, then the latest screen-share
+    /// state. Empty once the call reached a terminal state, so a later
+    /// attach cannot ring for a finished call.
     fn cached_call_events(&self) -> Vec<WireEvent> {
-        [self.incoming_call.clone(), self.call_state.clone()]
-            .into_iter()
-            .flatten()
-            .collect()
+        [
+            self.incoming_call.clone(),
+            self.call_state.clone(),
+            self.screen_share.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 
@@ -2771,9 +2802,13 @@ mod tests {
             caller_name: "An".to_string(),
             is_video: true,
             is_group: false,
+            show_share_screen_btn: true,
         });
         cache.apply(&GuiEvent::CallStateChanged("incall".to_string()));
-        assert!(cache.incoming_call.is_some(), "incoming params kept for replay");
+        assert!(
+            cache.incoming_call.is_some(),
+            "incoming params kept for replay"
+        );
         assert!(matches!(
             &cache.call_state,
             Some(WireEvent::CallStateChanged(state)) if state == "incall"
@@ -2797,6 +2832,7 @@ mod tests {
             caller_name: "Binh".to_string(),
             is_video: false,
             is_group: false,
+            show_share_screen_btn: true,
         });
         cache.apply(&GuiEvent::CallStateChanged("ended".to_string()));
         assert!(cache.incoming_call.is_none());

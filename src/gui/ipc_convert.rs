@@ -325,12 +325,29 @@ impl WireEvent {
                 caller_name,
                 is_video,
                 is_group,
+                show_share_screen_btn,
             } => WireEvent::IncomingCall {
                 call_id: *call_id,
                 caller_id: caller_id.clone(),
                 caller_name: caller_name.clone(),
                 is_video: *is_video,
                 is_group: *is_group,
+                show_share_screen_btn: *show_share_screen_btn,
+            },
+            GuiEvent::CallScreenShareChanged {
+                sharing,
+                self_sharing,
+                sharer_uid,
+                sharer_name,
+                show_share_screen_btn,
+                cam_enabled,
+            } => WireEvent::CallScreenShareChanged {
+                sharing: *sharing,
+                self_sharing: *self_sharing,
+                sharer_uid: sharer_uid.clone(),
+                sharer_name: sharer_name.clone(),
+                show_share_screen_btn: *show_share_screen_btn,
+                cam_enabled: *cam_enabled,
             },
             GuiEvent::CallStateChanged(text) => WireEvent::CallStateChanged(text.clone()),
             GuiEvent::CallRejected { code, reason } => WireEvent::CallRejected {
@@ -673,12 +690,29 @@ impl WireEvent {
                 caller_name,
                 is_video,
                 is_group,
+                show_share_screen_btn,
             } => WireEvent::IncomingCall {
                 call_id,
                 caller_id,
                 caller_name,
                 is_video,
                 is_group,
+                show_share_screen_btn,
+            },
+            GuiEvent::CallScreenShareChanged {
+                sharing,
+                self_sharing,
+                sharer_uid,
+                sharer_name,
+                show_share_screen_btn,
+                cam_enabled,
+            } => WireEvent::CallScreenShareChanged {
+                sharing,
+                self_sharing,
+                sharer_uid,
+                sharer_name,
+                show_share_screen_btn,
+                cam_enabled,
             },
             GuiEvent::AttachmentSent { thread_id, msg } => WireEvent::AttachmentSent {
                 thread_id,
@@ -941,12 +975,29 @@ impl WireEvent {
                 caller_name,
                 is_video,
                 is_group,
+                show_share_screen_btn,
             } => GuiEvent::IncomingCall {
                 call_id,
                 caller_id,
                 caller_name,
                 is_video,
                 is_group,
+                show_share_screen_btn,
+            },
+            WireEvent::CallScreenShareChanged {
+                sharing,
+                self_sharing,
+                sharer_uid,
+                sharer_name,
+                show_share_screen_btn,
+                cam_enabled,
+            } => GuiEvent::CallScreenShareChanged {
+                sharing,
+                self_sharing,
+                sharer_uid,
+                sharer_name,
+                show_share_screen_btn,
+                cam_enabled,
             },
             WireEvent::CallStateChanged(text) => GuiEvent::CallStateChanged(text),
             WireEvent::CallRejected { code, reason } => GuiEvent::CallRejected { code, reason },
@@ -1232,6 +1283,10 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_cam: *is_on_cam,
         },
         WorkerCmd::HoldCall { hold } => WireCmd::HoldCall { hold: *hold },
+        WorkerCmd::SetCallScreenShare { sharing, is_on_mic } => WireCmd::SetCallScreenShare {
+            sharing: *sharing,
+            is_on_mic: *is_on_mic,
+        },
         WorkerCmd::SetCallDevices {
             mic,
             camera,
@@ -1495,6 +1550,9 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             is_on_cam,
         },
         WireCmd::HoldCall { hold } => WorkerCmd::HoldCall { hold },
+        WireCmd::SetCallScreenShare { sharing, is_on_mic } => {
+            WorkerCmd::SetCallScreenShare { sharing, is_on_mic }
+        }
         WireCmd::SetCallDevices {
             mic,
             camera,
