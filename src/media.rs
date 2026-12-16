@@ -1296,6 +1296,7 @@ pub struct MediaHandle {
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
+    is_video: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 impl MediaHandle {
@@ -1355,6 +1356,7 @@ impl MediaHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let mic_muted = Arc::new(AtomicBool::new(start_state.mic_muted));
         let cam_enabled = Arc::new(AtomicBool::new(start_state.cam_enabled));
+        let is_video = Arc::new(AtomicBool::new(is_video));
         let relay_token = match relay_token_cell {
             Some(cell) => {
                 if cell.load(Ordering::Relaxed) == 0 && relay_token != 0 {
@@ -1388,6 +1390,7 @@ impl MediaHandle {
         let stop_t = stop.clone();
         let mute_t = mic_muted.clone();
         let cam_t = cam_enabled.clone();
+        let video_t = is_video.clone();
         let token_t = relay_token.clone();
         let (startup_tx, startup_rx) =
             std::sync::mpsc::channel::<Result<MediaStartup, String>>();
@@ -1409,7 +1412,7 @@ impl MediaHandle {
                 slot_assigned,
                 slot_cell,
                 slot_generation,
-                is_video,
+                video_t,
                 gui_tx,
                 egui_ctx,
                 codecs,
@@ -1444,6 +1447,7 @@ impl MediaHandle {
             stop,
             mic_muted,
             cam_enabled,
+            is_video,
             threads,
         })
     }
@@ -1454,6 +1458,13 @@ impl MediaHandle {
 
     pub fn set_cam_enabled(&self, enabled: bool) {
         self.cam_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Mark this leg as carrying video (or not) while its loop keeps running,
+    /// so a voice-to-video upgrade engages video RTCP, PLI and negotiation
+    /// without restarting the media threads.
+    pub fn set_video(&self, is_video: bool) {
+        self.is_video.store(is_video, Ordering::Relaxed);
     }
 }
 
@@ -6804,6 +6815,13 @@ fn ingress_slot_ready(slot_cell: Option<&Arc<AtomicU16>>, slot: u16, assigned: b
     assigned && slot_cell.is_none_or(|cell| live_slot(cell) == Some(slot))
 }
 
+/// Whether the video media path (RTCP SR/REMB, in-call negotiate, PLI) must
+/// run for this loop turn: a video call keeps it on even while the local
+/// camera is off, so remote video is still reported and keyframe-requested.
+fn video_path_active(is_video: bool, cam_on: bool) -> bool {
+    is_video || cam_on
+}
+
 /// Run one media slot's audio/video loop.
 ///
 /// `slot_cell`, when given, is the leg's live slot: a promotion or removal renumbers it,
@@ -6843,7 +6861,7 @@ fn run_media_loop(
     mut slot_assigned: bool,
     slot_cell: Option<Arc<AtomicU16>>,
     mut slot_generation: u64,
-    is_video: bool,
+    is_video: Arc<AtomicBool>,
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
     codecs: CallCodecs,
@@ -7075,7 +7093,8 @@ fn run_media_loop(
     crate::voip_log::line(
         "CALL",
         format!(
-            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_audio_pts={:?} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts} degraded_no_mic={degraded_no_mic} degraded_no_speaker={degraded_no_speaker}",
+            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_audio_pts={:?} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts} degraded_no_mic={degraded_no_mic} degraded_no_speaker={degraded_no_speaker}",
+                is_video.load(Ordering::Relaxed),
             relay_token.load(Ordering::Relaxed) != 0,
             codecs.audio_pt,
             codecs.audio_pts,
@@ -7419,7 +7438,7 @@ fn run_media_loop(
             sent_first_live_idr = false;
             logged_first_cam_tx = false;
         }
-        if is_video || cam_on {
+        if video_path_active(is_video.load(Ordering::Relaxed), cam_on) {
             if cam_on {
                 while let Ok(au) = cam_au_rx.try_recv() {
                     let keyframe = au_has_idr(&au);
@@ -7628,7 +7647,10 @@ fn run_media_loop(
                         .and_then(|ssrc| rx_audio.block(ssrc, aud_lsr, aud_dlsr)),
                 );
                 pkts.push((0x05, aud_rtcp));
-                if is_video || cam_enabled.load(Ordering::Relaxed) {
+                if video_path_active(
+                    is_video.load(Ordering::Relaxed),
+                    cam_enabled.load(Ordering::Relaxed),
+                ) {
                     let video_report_ssrc = video_report_target(primary_video_ssrc, video_ssrc);
                     let had_video_stats =
                         video_report_ssrc.is_some_and(|ssrc| rx_video.started_for(ssrc));
@@ -7667,8 +7689,10 @@ fn run_media_loop(
                     }
                     pkts.push((0x0F, pkt));
                 }
-                if (is_video || cam_enabled.load(Ordering::Relaxed))
-                    && relay_token != 0
+                if video_path_active(
+                    is_video.load(Ordering::Relaxed),
+                    cam_enabled.load(Ordering::Relaxed),
+                ) && relay_token != 0
                     && last_nego.elapsed() >= Duration::from_secs(2)
                 {
                     last_nego = std::time::Instant::now();
@@ -8410,8 +8434,10 @@ fn run_media_loop(
         }
         // Live log (call at 18:28 UTC): the peer sent only P frames, no SPS/IDR ever arrived, ffmpeg printed
         // "non-existing PPS 0 referenced" for all of them and decoded 0 frames; we never sent a PLI back.
-        if (is_video || cam_enabled.load(Ordering::Relaxed))
-            && decoder_active
+        if video_path_active(
+            is_video.load(Ordering::Relaxed),
+            cam_enabled.load(Ordering::Relaxed),
+        ) && decoder_active
             && (primary_video_ssrc != 0 || video_ssrc != 0)
             && pli_target != 0
             && (!video_synced.load(Ordering::Relaxed) || pli_gap)
@@ -10533,8 +10559,8 @@ mod ingress_routing_tests {
         remote_video_texture_key, RemoteVideoKey, RTCP_INBOX, RxStats, shared_cam_clear,
         shared_cam_clear_if_generation, shared_cam_current_idr, shared_cam_idr_is_current,
         shared_cam_publish, shared_cam_pull, SharedCamState, slot_generation_is_current,
-        slot_owns_primary_resources, u16_sample_to_f32, video_report_block, video_report_target,
-        video_ssrc_is_primary, with_camera_capture_lease,
+        slot_owns_primary_resources, u16_sample_to_f32, video_path_active, video_report_block,
+        video_report_target, video_ssrc_is_primary, with_camera_capture_lease,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -10668,6 +10694,17 @@ mod ingress_routing_tests {
             0x1111_1111,
             "PLI targets the primary even when another publisher was seen last"
         );
+    }
+
+    #[test]
+    fn video_path_stays_active_on_an_upgraded_call_with_camera_off() {
+        assert!(!video_path_active(false, false), "audio-only loop stays quiet");
+        assert!(
+            video_path_active(true, false),
+            "voice-to-video upgrade keeps RTCP/PLI/negotiate on with the camera off"
+        );
+        assert!(video_path_active(false, true), "local camera engages the path");
+        assert!(video_path_active(true, true));
     }
 
     #[test]

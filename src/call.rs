@@ -680,6 +680,9 @@ pub struct HoldMicGate {
     pub on_hold: bool,
     /// Microphone state requested by the user, independent of the hold gate.
     pub mic_on: bool,
+    /// Whether a `12006` push during hold told the peer the microphone was
+    /// off; resuming then owes the peer the corrected effective state.
+    peer_told_mic_off: bool,
 }
 
 impl Default for HoldMicGate {
@@ -689,6 +692,7 @@ impl Default for HoldMicGate {
         Self {
             on_hold: false,
             mic_on: true,
+            peer_told_mic_off: false,
         }
     }
 }
@@ -701,8 +705,33 @@ impl HoldMicGate {
 
     /// Record a new requested microphone state and return the effective
     /// state to push to the media loop (`12006` compat included).
+    ///
+    /// While held the requested intent is preserved: a media-state push (for
+    /// example a camera toggle, which carries the forced muted display state)
+    /// must not overwrite what the user asked for before the hold.
     pub fn set_mic_on(&mut self, mic_on: bool) -> bool {
-        self.mic_on = mic_on;
+        if !self.on_hold {
+            self.mic_on = mic_on;
+        }
+        self.effective_mic_on()
+    }
+
+    /// Note the `isOnMic` value of a `12006` media-state push just sent, so a
+    /// resume can correct the peer when it was told the microphone was off.
+    pub fn note_mic_announced(&mut self, is_on_mic: bool) {
+        if self.on_hold && !is_on_mic {
+            self.peer_told_mic_off = true;
+        }
+    }
+
+    /// Whether a resume must re-announce the microphone as on (`12006`) to
+    /// correct a mute the peer was told during hold. Consumes the pending
+    /// correction, and only reports it when the effective state is on.
+    pub fn take_resume_unmute_announcement(&mut self) -> bool {
+        if self.on_hold || !self.peer_told_mic_off {
+            return false;
+        }
+        self.peer_told_mic_off = false;
         self.effective_mic_on()
     }
 
@@ -4905,12 +4934,16 @@ impl CallBridge {
                                             st.is_video = true;
                                             st.cam_enabled = !cam_start_off;
                                             st.video_upgrade_pending = false;
+                                            let effective_mic_on = st.hold_gate.effective_mic_on();
+                                            st.hold_gate.note_mic_announced(effective_mic_on);
                                             if let Some(media) = &st.media {
                                                 media.set_cam_enabled(!cam_start_off);
+                                                media.set_video(true);
                                             }
                                             for leg in &st.extra_legs {
                                                 if let Some(media) = &leg.media {
                                                     media.set_cam_enabled(!cam_start_off);
+                                                    media.set_video(true);
                                                 }
                                             }
                                         } else {
@@ -5224,6 +5257,14 @@ impl CallBridge {
                                     if st.peer_cam_enabled && !st.is_video {
                                         st.is_video = true;
                                         is_video = true;
+                                        if let Some(media) = &st.media {
+                                            media.set_video(true);
+                                        }
+                                        for leg in &st.extra_legs {
+                                            if let Some(media) = &leg.media {
+                                                media.set_video(true);
+                                            }
+                                        }
                                     }
                                     let was_connected = st.is_connected;
                                     st.is_connected = true;
@@ -5488,6 +5529,7 @@ impl CallBridge {
                             st.cam_enabled = is_on_cam;
                             let mut media_failed = false;
                             let effective_mic_on = st.hold_gate.set_mic_on(is_on_mic);
+                            st.hold_gate.note_mic_announced(effective_mic_on);
                             if st.media.is_none() && is_on_cam && can_upgrade_call_media(st) {
                                 let rtcp_addr = if st.rtcp_ip.trim().is_empty() {
                                     st.rtp_ip.clone()
@@ -5549,11 +5591,13 @@ impl CallBridge {
                             if let Some(media) = &st.media {
                                 media.set_mic_muted(!effective_mic_on);
                                 media.set_cam_enabled(is_on_cam);
+                                media.set_video(st.is_video);
                             }
                             for leg in &st.extra_legs {
                                 if let Some(media) = &leg.media {
                                     media.set_mic_muted(!effective_mic_on);
                                     media.set_cam_enabled(is_on_cam);
+                                    media.set_video(st.is_video);
                                 }
                             }
                             let is_group = st.is_group;
@@ -5630,21 +5674,36 @@ impl CallBridge {
                                                 media.set_mic_muted(!effective);
                                             }
                                         }
-                                        Some((cmd, st.partner_id.clone()))
+                                        let resume_announce = st
+                                            .hold_gate
+                                            .take_resume_unmute_announcement()
+                                            .then_some((st.call_id, st.cam_enabled));
+                                        Some((cmd, st.partner_id.clone(), resume_announce))
                                     }
                                     None => None,
                                 },
                                 _ => None,
                             }
                         };
-                        if let Some((cmd, partner_id)) = signal {
+                        if let Some((cmd, partner_id, resume_announce)) = signal {
                             tokio::spawn(async move {
                                 let _ = dispatch_send_signal(
                                     &s_snap,
                                     cmd,
-                                    &build_hold_body(&json!({ "toId": partner_id })),
+                                    &build_hold_body(&json!({ "toId": partner_id.clone() })),
                                 )
                                 .await;
+                                if let Some((call_id, cam_on)) = resume_announce {
+                                    let req_12006 = json!({
+                                        "calleeId": partner_id,
+                                        "callId": call_id,
+                                        "isOnCam": if cam_on { 1 } else { 0 },
+                                        "isOnMic": 1,
+                                        "data": ""
+                                    });
+                                    let _ =
+                                        dispatch_send_signal(&s_snap, 12006, &req_12006).await;
+                                }
                             });
                         }
                     }
@@ -6560,6 +6619,7 @@ impl CallBridge {
                                         let is_vid_now = st.is_video;
                                         let cam_now = st.cam_enabled;
                                         let mic_on_now = st.hold_gate.effective_mic_on();
+                                        st.hold_gate.note_mic_announced(mic_on_now);
                                         let group_host_now = st.group_host_call.clone();
                                         let self_uid32_now = st.from_uid_u32;
                                         if !media_failed && is_group_call {
