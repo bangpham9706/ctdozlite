@@ -179,7 +179,10 @@ pub async fn run_local_http_server_with_app_lock(
 ///
 /// Only the GUI/worker owner that spawned the [`crate::call::CallBridge`] may call this;
 /// standalone `--mcp`/`--api-only` processes have no bridge and keep the honest
-/// unavailable answer from the runtime.
+/// unavailable answer from the runtime. GUI-hosted callers must also pass the
+/// live GUI App Lock flag as `external_app_locked` so lock/unlock takes effect
+/// without a restart; passing `None` from GUI mode would fall back to the
+/// persisted `app_lock.json` setting and misreport the live lock state.
 ///
 /// # Errors
 /// Returns an error if CLI/env config is invalid, `CTDOZLITE_API_TOKEN` is missing, or binding
@@ -189,8 +192,9 @@ pub async fn run_local_http_server_with_call_bridge(
     port: u16,
     db_path: String,
     call_bridge: Option<Arc<crate::call::CallBridge>>,
+    external_app_locked: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
-    run_local_http_server_impl(session, port, db_path, None, call_bridge).await
+    run_local_http_server_impl(session, port, db_path, external_app_locked, call_bridge).await
 }
 
 async fn run_local_http_server_impl(

@@ -431,6 +431,12 @@ fn tool_result_to_http(res: tools::ToolResult) -> (u16, Value) {
 ///
 /// The route table of the legacy server stays stable; mutating routes are denied under
 /// `--mcp-read-only` and every route goes through the same tool/runtime seams as MCP.
+///
+/// App Lock gates the whole REST surface at this shared entry (HTTP 423 with the
+/// standard `app_locked:` text, matching the SSE gate), covering the routes that
+/// read state directly instead of dispatching through `execute_tool`. The legacy
+/// `POST /api/v1/mcp` JSON-RPC route is exempt here so its denial keeps the
+/// protocol `app_locked` error envelope from `handle_mcp_message`.
 pub async fn handle_rest_request_with_runtime(
     runtime: &Arc<McpRuntime>,
     method: &str,
@@ -439,6 +445,13 @@ pub async fn handle_rest_request_with_runtime(
 ) -> (u16, Value) {
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     let query_params = parse_query_params(query_str);
+
+    let is_legacy_mcp_post = method == "POST" && path == "/api/v1/mcp";
+    if !is_legacy_mcp_post {
+        if let Err(e) = runtime.check_app_unlocked() {
+            return (423, json!({ "error": e }));
+        }
+    }
 
     match (method, path) {
         ("GET", "/api/v1/status") | ("GET", "/health") | ("GET", "/api/v1/health") => {

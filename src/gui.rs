@@ -4524,6 +4524,9 @@ pub struct ZaloGuiApp {
     pub(super) app_lock_config: crate::app_lock::AppLockConfig,
     /// Whether the lock screen gate currently hides workspace and login content.
     pub(super) app_locked: bool,
+    /// Live mirror of `app_locked` shared with the embedded REST/MCP server worker,
+    /// so App Lock lock/unlock gates or reopens those surfaces without a restart.
+    pub(super) app_locked_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Ephemeral UI state for passcode entry, activity tracking, and settings drafts.
     pub(super) app_lock_ui: AppLockUiState,
     pub(super) unlocked_hidden_threads: HashSet<String>,
@@ -5170,6 +5173,9 @@ impl ZaloGuiApp {
             win_resize_drag: None,
             app_lock_config,
             app_locked: start_locked,
+            app_locked_shared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                start_locked,
+            )),
             app_lock_ui: AppLockUiState {
                 focus_requested: start_locked,
                 corrupted_config: corrupted,
@@ -5217,7 +5223,12 @@ impl ZaloGuiApp {
             crate::os_notify::set_os_banners_suppressed(true);
             ipc_client::install(gui_tx.clone(), cc.egui_ctx.clone());
         } else {
-            spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
+            spawn_session_worker(
+                session,
+                gui_tx,
+                cc.egui_ctx.clone(),
+                app.app_locked_shared.clone(),
+            );
         }
         app.sync_daemon_prefs();
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
@@ -7131,9 +7142,17 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Update the lock-screen state and mirror it to the live flag shared with
+    /// the embedded REST/MCP server, so App Lock takes effect there immediately.
+    pub(super) fn set_app_locked(&mut self, locked: bool) {
+        self.app_locked = locked;
+        self.app_locked_shared
+            .store(locked, std::sync::atomic::Ordering::Release);
+    }
+
     /// Activate the application lock screen and close transient modals, popovers, and viewers.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
-        self.app_locked = true;
+        self.set_app_locked(true);
         self.incoming_popup = None;
         self.toast_notice = None;
         self.toast_reveal_path = None;
@@ -12049,7 +12068,7 @@ impl ZaloGuiApp {
                     self.has_saved_credentials_cached = false;
                     self.active_call = None;
                     self.app_lock_config = crate::app_lock::AppLockConfig::default();
-                    self.app_locked = false;
+                    self.set_app_locked(false);
                     let now_ui = ctx.input(|i| i.time);
                     self.app_lock_ui = AppLockUiState {
                         last_activity_ui_time: now_ui,
