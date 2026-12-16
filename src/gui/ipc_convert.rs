@@ -820,6 +820,87 @@ impl WireEvent {
             GuiEvent::SocialTimelineLoaded(result) => WireEvent::SocialTimelineLoaded {
                 result: result.clone(),
             },
+            GuiEvent::QuoteSent {
+                client_message_id,
+                thread_id,
+                text,
+                msg_id,
+                quoted,
+            } => WireEvent::QuoteSent {
+                client_message_id: client_message_id.clone(),
+                thread_id: thread_id.clone(),
+                text: text.clone(),
+                msg_id: msg_id.clone(),
+                quoted: quoted.clone(),
+            },
+            GuiEvent::ContactCardSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                contact_uid,
+            } => WireEvent::ContactCardSent {
+                client_message_id: client_message_id.clone(),
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                contact_uid: contact_uid.clone(),
+            },
+            GuiEvent::GroupMembersLoaded { group_id, members } => {
+                WireEvent::GroupMembersLoaded {
+                    group_id: group_id.clone(),
+                    members: members.clone(),
+                }
+            }
+            GuiEvent::FriendStatusChecked {
+                user_id,
+                status,
+                online,
+                is_oa,
+            } => WireEvent::FriendStatusChecked {
+                user_id: user_id.clone(),
+                status: *status,
+                online: online.clone(),
+                is_oa: *is_oa,
+            },
+            GuiEvent::BoardPinsUpdated {
+                thread_id,
+                topics,
+                error,
+            } => WireEvent::BoardPinsUpdated {
+                thread_id: thread_id.clone(),
+                topics: topics.clone(),
+                error: error.clone(),
+            },
+            GuiEvent::LinkPreviewReady(meta) => WireEvent::LinkPreviewReady(meta.clone()),
+            GuiEvent::ComposerStickerSuggestions { keyword, items } => {
+                WireEvent::ComposerStickerSuggestions {
+                    keyword: keyword.clone(),
+                    items: items.clone(),
+                }
+            }
+            GuiEvent::StickerSuggestKeywordsLoaded(keywords) => {
+                WireEvent::StickerSuggestKeywordsLoaded(keywords.clone())
+            }
+            GuiEvent::ArchivedChatStatusSynced {
+                uin,
+                activation_gen,
+                enabled,
+            } => WireEvent::ArchivedChatStatusSynced {
+                uin: uin.clone(),
+                activation_gen: *activation_gen,
+                enabled: *enabled,
+            },
+            GuiEvent::ArchivedChatListSynced {
+                uin,
+                activation_gen,
+                items,
+                version,
+            } => WireEvent::ArchivedChatListSynced {
+                uin: uin.clone(),
+                activation_gen: *activation_gen,
+                items: items.clone(),
+                version: *version,
+            },
+            GuiEvent::ScheduledListUpdated => WireEvent::ScheduledListUpdated,
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -828,16 +909,8 @@ impl WireEvent {
             | GuiEvent::BackupProgress { .. }
             | GuiEvent::BackupImportFinished { .. }
             | GuiEvent::OwnBackupImported { .. }
-            | GuiEvent::ContactCardSent { .. }
-            | GuiEvent::StickerSuggestKeywordsLoaded(_)
-            | GuiEvent::ComposerStickerSuggestions { .. }
-            | GuiEvent::LinkPreviewReady(_)
-            | GuiEvent::GroupMembersLoaded { .. }
-            | GuiEvent::FriendStatusChecked { .. }
-            | GuiEvent::QuoteSent { .. }
             | GuiEvent::ScreenshotCaptured { .. }
             | GuiEvent::LocalDataWiped
-            | GuiEvent::ScheduledListUpdated
             | GuiEvent::SyncFinished { .. }
             | GuiEvent::UpdateCheckFinished { .. }
             | GuiEvent::UpdateDownloadStatus { .. }
@@ -846,11 +919,8 @@ impl WireEvent {
             | GuiEvent::PinnedSnapshotSynced { .. }
             | GuiEvent::ThreadFlagReconciled { .. }
             | GuiEvent::ThreadFlagDropped { .. }
-            | GuiEvent::ArchivedChatStatusSynced { .. }
-            | GuiEvent::ArchivedChatListSynced { .. }
             | GuiEvent::PhoneSyncProgress { .. }
             | GuiEvent::PhoneSyncFinished { .. }
-            | GuiEvent::BoardPinsUpdated { .. }
             | GuiEvent::PrintImageReady { .. }
             | GuiEvent::PrintImageFailed { .. }
             | GuiEvent::ImagePrintFinished { .. }
@@ -1728,6 +1798,81 @@ impl WireEvent {
             WireEvent::SocialProfileLoaded { result } => GuiEvent::SocialProfileLoaded(result),
             WireEvent::SocialAvatarsLoaded { result } => GuiEvent::SocialAvatarsLoaded(result),
             WireEvent::SocialTimelineLoaded { result } => GuiEvent::SocialTimelineLoaded(result),
+            WireEvent::QuoteSent {
+                client_message_id,
+                thread_id,
+                text,
+                msg_id,
+                quoted,
+            } => GuiEvent::QuoteSent {
+                client_message_id,
+                thread_id,
+                text,
+                msg_id,
+                quoted,
+            },
+            WireEvent::ContactCardSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                contact_uid,
+            } => GuiEvent::ContactCardSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                contact_uid,
+            },
+            WireEvent::GroupMembersLoaded { group_id, members } => {
+                GuiEvent::GroupMembersLoaded { group_id, members }
+            }
+            WireEvent::FriendStatusChecked {
+                user_id,
+                status,
+                online,
+                is_oa,
+            } => GuiEvent::FriendStatusChecked {
+                user_id,
+                status,
+                online,
+                is_oa,
+            },
+            WireEvent::BoardPinsUpdated {
+                thread_id,
+                topics,
+                error,
+            } => GuiEvent::BoardPinsUpdated {
+                thread_id,
+                topics,
+                error,
+            },
+            WireEvent::LinkPreviewReady(meta) => GuiEvent::LinkPreviewReady(meta),
+            WireEvent::ComposerStickerSuggestions { keyword, items } => {
+                GuiEvent::ComposerStickerSuggestions { keyword, items }
+            }
+            WireEvent::StickerSuggestKeywordsLoaded(keywords) => {
+                GuiEvent::StickerSuggestKeywordsLoaded(keywords)
+            }
+            WireEvent::ArchivedChatStatusSynced {
+                uin,
+                activation_gen,
+                enabled,
+            } => GuiEvent::ArchivedChatStatusSynced {
+                uin,
+                activation_gen,
+                enabled,
+            },
+            WireEvent::ArchivedChatListSynced {
+                uin,
+                activation_gen,
+                items,
+                version,
+            } => GuiEvent::ArchivedChatListSynced {
+                uin,
+                activation_gen,
+                items,
+                version,
+            },
+            WireEvent::ScheduledListUpdated => GuiEvent::ScheduledListUpdated,
         }
     }
 }
@@ -2243,6 +2388,105 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             friend_uids: friend_uids.clone(),
             shared_media_by_uid: shared_media_by_uid.clone(),
         },
+        WorkerCmd::SendTyping {
+            thread_id,
+            is_group,
+        } => WireCmd::SendTyping {
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+        },
+        WorkerCmd::SendVoice {
+            to_id,
+            is_group,
+            voice_path,
+            voice_dir,
+            mime,
+            duration_secs,
+        } => WireCmd::SendVoice {
+            to_id: to_id.clone(),
+            is_group: *is_group,
+            voice_path: voice_path.to_string_lossy().into_owned(),
+            voice_dir: voice_dir
+                .as_ref()
+                .map(|dir| dir.to_string_lossy().into_owned()),
+            mime: mime.clone(),
+            duration_secs: *duration_secs,
+        },
+        WorkerCmd::SendQuote {
+            to_id,
+            text,
+            quoted,
+            is_group,
+            client_message_id,
+        } => WireCmd::SendQuote {
+            to_id: to_id.clone(),
+            text: text.clone(),
+            quoted: quoted.clone(),
+            is_group: *is_group,
+            client_message_id: client_message_id.clone(),
+        },
+        WorkerCmd::SendContactCard {
+            to_id,
+            contact_uid,
+            contact_name,
+            is_group,
+        } => WireCmd::SendContactCard {
+            to_id: to_id.clone(),
+            contact_uid: contact_uid.clone(),
+            contact_name: contact_name.clone(),
+            is_group: *is_group,
+        },
+        WorkerCmd::FetchGroupMembers { group_id } => WireCmd::FetchGroupMembers {
+            group_id: group_id.clone(),
+        },
+        WorkerCmd::CheckFriendStatus { user_id } => WireCmd::CheckFriendStatus {
+            user_id: user_id.clone(),
+        },
+        WorkerCmd::AddFriend {
+            user_id,
+            user_name,
+        } => WireCmd::AddFriend {
+            user_id: user_id.clone(),
+            user_name: user_name.clone(),
+        },
+        WorkerCmd::AcceptFriend {
+            user_id,
+            user_name,
+        } => WireCmd::AcceptFriend {
+            user_id: user_id.clone(),
+            user_name: user_name.clone(),
+        },
+        WorkerCmd::RejectFriend {
+            user_id,
+            user_name,
+        } => WireCmd::RejectFriend {
+            user_id: user_id.clone(),
+            user_name: user_name.clone(),
+        },
+        WorkerCmd::UndoFriend {
+            user_id,
+            user_name,
+        } => WireCmd::UndoFriend {
+            user_id: user_id.clone(),
+            user_name: user_name.clone(),
+        },
+        WorkerCmd::RefreshBoardPins {
+            thread_id,
+            is_group,
+        } => WireCmd::RefreshBoardPins {
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+        },
+        WorkerCmd::ParseLinkPreview { url } => WireCmd::ParseLinkPreview { url: url.clone() },
+        WorkerCmd::SuggestComposerStickers { keyword } => {
+            WireCmd::SuggestComposerStickers {
+                keyword: keyword.clone(),
+            }
+        }
+        WorkerCmd::FetchVideoThumbnail { key, url } => WireCmd::FetchVideoThumbnail {
+            key: key.clone(),
+            url: url.clone(),
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -2256,38 +2500,24 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RequestNotificationAuthorization { .. }
         | WorkerCmd::PollMessages { .. }
         | WorkerCmd::SyncHistory { .. }
-        | WorkerCmd::SendQuote { .. }
         | WorkerCmd::FlushDrafts { .. }
-        | WorkerCmd::SendContactCard { .. }
         | WorkerCmd::PickAttachments { .. }
         | WorkerCmd::TriggerScreenshot
-        | WorkerCmd::SendVoice { .. }
-        | WorkerCmd::SendTyping { .. }
-        | WorkerCmd::SuggestComposerStickers { .. }
-        | WorkerCmd::ParseLinkPreview { .. }
-        | WorkerCmd::AddFriend { .. }
-        | WorkerCmd::CheckFriendStatus { .. }
-        | WorkerCmd::AcceptFriend { .. }
-        | WorkerCmd::RejectFriend { .. }
-        | WorkerCmd::UndoFriend { .. }
         | WorkerCmd::PersistThreads { .. }
         | WorkerCmd::CheckForUpdates { .. }
         | WorkerCmd::DownloadAndApplyUpdate { .. }
         | WorkerCmd::ForgetLockAndSignOutAll
         | WorkerCmd::WipeLocalData
         | WorkerCmd::PinThread { .. }
-        | WorkerCmd::RefreshBoardPins { .. }
         | WorkerCmd::MarkThreadUnread { .. }
         | WorkerCmd::HideThread { .. }
-        | WorkerCmd::FetchGroupMembers { .. }
         | WorkerCmd::SyncPhoneMessages { .. }
         | WorkerCmd::ConfirmSyncMsg { .. }
         | WorkerCmd::ResendPhoneSyncRequest { .. }
         | WorkerCmd::LoadPrintPreview { .. }
         | WorkerCmd::LoadPhotoEditorSource { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
-        | WorkerCmd::ExportPrintPagePng { .. }
-        | WorkerCmd::FetchVideoThumbnail { .. } => return None,
+        | WorkerCmd::ExportPrintPagePng { .. } => return None,
     })
 }
 
@@ -2770,6 +3000,94 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             friend_uids,
             shared_media_by_uid,
         },
+        WireCmd::SendTyping {
+            thread_id,
+            is_group,
+        } => WorkerCmd::SendTyping {
+            thread_id,
+            is_group,
+        },
+        WireCmd::SendVoice {
+            to_id,
+            is_group,
+            voice_path,
+            voice_dir,
+            mime,
+            duration_secs,
+        } => WorkerCmd::SendVoice {
+            to_id,
+            is_group,
+            voice_path: voice_path.into(),
+            voice_dir: voice_dir.map(Into::into),
+            mime,
+            duration_secs,
+        },
+        WireCmd::SendQuote {
+            to_id,
+            text,
+            quoted,
+            is_group,
+            client_message_id,
+        } => WorkerCmd::SendQuote {
+            to_id,
+            text,
+            quoted,
+            is_group,
+            client_message_id,
+        },
+        WireCmd::SendContactCard {
+            to_id,
+            contact_uid,
+            contact_name,
+            is_group,
+        } => WorkerCmd::SendContactCard {
+            to_id,
+            contact_uid,
+            contact_name,
+            is_group,
+        },
+        WireCmd::FetchGroupMembers { group_id } => WorkerCmd::FetchGroupMembers { group_id },
+        WireCmd::CheckFriendStatus { user_id } => WorkerCmd::CheckFriendStatus { user_id },
+        WireCmd::AddFriend {
+            user_id,
+            user_name,
+        } => WorkerCmd::AddFriend {
+            user_id,
+            user_name,
+        },
+        WireCmd::AcceptFriend {
+            user_id,
+            user_name,
+        } => WorkerCmd::AcceptFriend {
+            user_id,
+            user_name,
+        },
+        WireCmd::RejectFriend {
+            user_id,
+            user_name,
+        } => WorkerCmd::RejectFriend {
+            user_id,
+            user_name,
+        },
+        WireCmd::UndoFriend {
+            user_id,
+            user_name,
+        } => WorkerCmd::UndoFriend {
+            user_id,
+            user_name,
+        },
+        WireCmd::RefreshBoardPins {
+            thread_id,
+            is_group,
+        } => WorkerCmd::RefreshBoardPins {
+            thread_id,
+            is_group,
+        },
+        WireCmd::ParseLinkPreview { url } => WorkerCmd::ParseLinkPreview { url },
+        WireCmd::SuggestComposerStickers { keyword } => {
+            WorkerCmd::SuggestComposerStickers { keyword }
+        }
+        WireCmd::FetchVideoThumbnail { key, url } => WorkerCmd::FetchVideoThumbnail { key, url },
         WireCmd::SyncDaemonPrefs { .. } => return None,
     })
 }

@@ -906,6 +906,102 @@ pub enum WireCmd {
     SwitchAccount {
         target_uin: String,
     },
+    /// Send a typing indicator for one conversation. Fire-and-forget: the
+    /// worker reports nothing back, so there is no answer event.
+    SendTyping {
+        thread_id: String,
+        is_group: bool,
+    },
+    /// Upload and send one recorded voice message. The daemon shares the
+    /// viewer's filesystem, so `voice_path` (and its owner-only
+    /// `voice_dir`) name the same files; the worker deletes both once the
+    /// send settles. Answered by [`WireEvent::AttachmentSent`] or
+    /// [`WireEvent::SendFailed`].
+    SendVoice {
+        to_id: String,
+        is_group: bool,
+        voice_path: String,
+        voice_dir: Option<String>,
+        mime: String,
+        duration_secs: u64,
+    },
+    /// Send a reply quoting one message; answered by
+    /// [`WireEvent::QuoteSent`] or [`WireEvent::SendFailed`].
+    ///
+    /// The text and the quoted message cross only the `0600` daemon socket;
+    /// the manual `Debug` below omits them.
+    SendQuote {
+        to_id: String,
+        text: String,
+        quoted: ChatMessage,
+        is_group: bool,
+        /// Same carried-id contract as [`WireCmd::SendMessage`].
+        #[serde(default)]
+        client_message_id: String,
+    },
+    /// Send one native contact card; answered by
+    /// [`WireEvent::ContactCardSent`] or [`WireEvent::SendFailed`].
+    SendContactCard {
+        to_id: String,
+        contact_uid: String,
+        contact_name: String,
+        is_group: bool,
+    },
+    /// Fetch one group's member list daemon-side; answered by
+    /// [`WireEvent::GroupMembersLoaded`].
+    FetchGroupMembers {
+        group_id: String,
+    },
+    /// Read one user's friendship status; answered by
+    /// [`WireEvent::FriendStatusChecked`] (a failed lookup answers a
+    /// `Toast` instead).
+    CheckFriendStatus {
+        user_id: String,
+    },
+    /// Send a friend request; the daemon reports through `Toast` /
+    /// `StatusUpdate` plus [`WireEvent::FriendStatusChecked`].
+    AddFriend {
+        user_id: String,
+        user_name: String,
+    },
+    /// Accept an incoming friend request; like [`WireCmd::AddFriend`].
+    AcceptFriend {
+        user_id: String,
+        user_name: String,
+    },
+    /// Reject an incoming friend request; like [`WireCmd::AddFriend`].
+    RejectFriend {
+        user_id: String,
+        user_name: String,
+    },
+    /// Undo an outgoing friend request; like [`WireCmd::AddFriend`].
+    UndoFriend {
+        user_id: String,
+        user_name: String,
+    },
+    /// Reload the pinned board items of one conversation daemon-side;
+    /// answered by [`WireEvent::BoardPinsUpdated`].
+    RefreshBoardPins {
+        thread_id: String,
+        is_group: bool,
+    },
+    /// Parse one link's preview metadata daemon-side; answered by
+    /// [`WireEvent::LinkPreviewReady`].
+    ParseLinkPreview {
+        url: String,
+    },
+    /// Ask for composer sticker suggestions of one keyword daemon-side;
+    /// answered by [`WireEvent::ComposerStickerSuggestions`].
+    SuggestComposerStickers {
+        keyword: String,
+    },
+    /// Fetch one video's thumbnail daemon-side; answered by
+    /// [`WireEvent::StickerImageReady`] or [`WireEvent::StickerImageFailed`]
+    /// keyed by `key`.
+    FetchVideoThumbnail {
+        key: String,
+        url: String,
+    },
 }
 
 impl WireCmd {
@@ -1498,6 +1594,62 @@ impl std::fmt::Debug for WireCmd {
             WireCmd::FetchZInstantCard { msg_id, .. } => f
                 .debug_struct("FetchZInstantCard")
                 .field("msg_id", msg_id)
+                .field("url", &"..")
+                .finish_non_exhaustive(),
+            WireCmd::SendTyping {
+                thread_id,
+                is_group,
+            } => f
+                .debug_struct("SendTyping")
+                .field("thread_id", thread_id)
+                .field("is_group", is_group)
+                .finish(),
+            WireCmd::SendVoice {
+                to_id,
+                is_group,
+                mime,
+                duration_secs,
+                ..
+            } => f
+                .debug_struct("SendVoice")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .field("mime", mime)
+                .field("duration_secs", duration_secs)
+                .field("voice_path", &"..")
+                .finish_non_exhaustive(),
+            WireCmd::SendQuote { .. } => write!(f, "SendQuote{{..}}"),
+            WireCmd::SendContactCard {
+                to_id, is_group, ..
+            } => f
+                .debug_struct("SendContactCard")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .finish_non_exhaustive(),
+            WireCmd::FetchGroupMembers { group_id } => f
+                .debug_struct("FetchGroupMembers")
+                .field("group_id", group_id)
+                .finish(),
+            WireCmd::CheckFriendStatus { .. } => write!(f, "CheckFriendStatus{{..}}"),
+            WireCmd::AddFriend { .. } => write!(f, "AddFriend{{..}}"),
+            WireCmd::AcceptFriend { .. } => write!(f, "AcceptFriend{{..}}"),
+            WireCmd::RejectFriend { .. } => write!(f, "RejectFriend{{..}}"),
+            WireCmd::UndoFriend { .. } => write!(f, "UndoFriend{{..}}"),
+            WireCmd::RefreshBoardPins {
+                thread_id,
+                is_group,
+            } => f
+                .debug_struct("RefreshBoardPins")
+                .field("thread_id", thread_id)
+                .field("is_group", is_group)
+                .finish(),
+            WireCmd::ParseLinkPreview { .. } => write!(f, "ParseLinkPreview{{..}}"),
+            WireCmd::SuggestComposerStickers { .. } => {
+                write!(f, "SuggestComposerStickers{{..}}")
+            }
+            WireCmd::FetchVideoThumbnail { key, .. } => f
+                .debug_struct("FetchVideoThumbnail")
+                .field("key", key)
                 .field("url", &"..")
                 .finish_non_exhaustive(),
         }
@@ -2100,6 +2252,75 @@ pub enum WireEvent {
     /// bad uin). The success side needs no event of its own: the daemon
     /// answers with a fresh startup snapshot of the switched account.
     AccountSwitchFailed(String),
+    /// A quote reply was accepted; answer to [`WireCmd::SendQuote`].
+    QuoteSent {
+        client_message_id: String,
+        thread_id: String,
+        text: String,
+        msg_id: String,
+        quoted: ChatMessage,
+    },
+    /// A contact card was accepted; answer to
+    /// [`WireCmd::SendContactCard`].
+    ContactCardSent {
+        client_message_id: String,
+        thread_id: String,
+        msg_id: String,
+        contact_uid: String,
+    },
+    /// One group's member list daemon-side; answer to
+    /// [`WireCmd::FetchGroupMembers`].
+    GroupMembersLoaded {
+        group_id: String,
+        members: Vec<crate::chat::SidebarMember>,
+    },
+    /// Friendship status daemon-side; answer to
+    /// [`WireCmd::CheckFriendStatus`] and the friend mutations.
+    FriendStatusChecked {
+        user_id: String,
+        status: crate::chat::FriendshipStatus,
+        online: Option<(bool, String)>,
+        is_oa: bool,
+    },
+    /// Server-side pinned board items for one conversation; answer to
+    /// [`WireCmd::RefreshBoardPins`]. `error` keeps the read-back failure
+    /// explicit so the viewer can leave its cached list in place.
+    BoardPinsUpdated {
+        thread_id: String,
+        topics: Vec<crate::chat::BoardTopic>,
+        error: Option<String>,
+    },
+    /// Parsed link metadata daemon-side; answer to
+    /// [`WireCmd::ParseLinkPreview`].
+    LinkPreviewReady(crate::chat::LinkMetadata),
+    /// Composer sticker suggestions daemon-side; answer to
+    /// [`WireCmd::SuggestComposerStickers`]. An empty list also answers a
+    /// failed search, clearing the viewer's per-keyword loading entry.
+    ComposerStickerSuggestions {
+        keyword: String,
+        items: Vec<crate::chat::StickerItem>,
+    },
+    /// Suggestion keywords for the composer sticker tray, fetched once
+    /// after login.
+    StickerSuggestKeywordsLoaded(Vec<String>),
+    /// Split-priority-inbox setting read back from the server; the viewer
+    /// applies it when no optimistic toggle is in flight.
+    ArchivedChatStatusSynced {
+        uin: String,
+        activation_gen: u64,
+        enabled: bool,
+    },
+    /// One account's archived conversation list, or `None` when the list
+    /// could not be read (the viewer keeps its current state).
+    ArchivedChatListSynced {
+        uin: String,
+        activation_gen: u64,
+        items: Option<Vec<crate::chat::ArchivedChatItem>>,
+        version: i64,
+    },
+    /// A scheduled send ran or the scheduled list changed; the viewer
+    /// re-reads its local list.
+    ScheduledListUpdated,
 }
 
 /// Raw RGBA bytes and dimensions of one QR code image on the wire.
@@ -2316,8 +2537,18 @@ impl WireEvent {
             | WireEvent::StickerStoreLoaded(_)
             | WireEvent::StickerPackItemsLoaded { .. }
             | WireEvent::ZInstantCardLoaded { .. }
-            | WireEvent::ProxyUpdated { .. } => None,
             | WireEvent::ProxyUpdated { .. }
+            | WireEvent::QuoteSent { .. }
+            | WireEvent::ContactCardSent { .. }
+            | WireEvent::GroupMembersLoaded { .. }
+            | WireEvent::FriendStatusChecked { .. }
+            | WireEvent::BoardPinsUpdated { .. }
+            | WireEvent::LinkPreviewReady(_)
+            | WireEvent::ComposerStickerSuggestions { .. }
+            | WireEvent::StickerSuggestKeywordsLoaded(_)
+            | WireEvent::ArchivedChatStatusSynced { .. }
+            | WireEvent::ArchivedChatListSynced { .. }
+            | WireEvent::ScheduledListUpdated
             | WireEvent::ReactionEventsReceived(_)
             | WireEvent::VanishSettingChanged { .. }
             | WireEvent::ArchivedChatStatusUpdated { .. }
@@ -6243,6 +6474,78 @@ mod tests {
                     }],
                 )),
             },
+            WireEvent::QuoteSent {
+                client_message_id: "c7".to_string(),
+                thread_id: "t1".to_string(),
+                text: "trả lời".to_string(),
+                msg_id: "m8".to_string(),
+                quoted: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "gốc".to_string(),
+                    ..Default::default()
+                },
+            },
+            WireEvent::ContactCardSent {
+                client_message_id: "c8".to_string(),
+                thread_id: "t1".to_string(),
+                msg_id: "m9".to_string(),
+                contact_uid: "u9".to_string(),
+            },
+            WireEvent::GroupMembersLoaded {
+                group_id: "g1".to_string(),
+                members: vec![crate::chat::SidebarMember {
+                    id: "u1".to_string(),
+                    name: "An".to_string(),
+                    avatar: Some("a.png".to_string()),
+                    role: "member".to_string(),
+                }],
+            },
+            WireEvent::FriendStatusChecked {
+                user_id: "u1".to_string(),
+                status: crate::chat::FriendshipStatus::Friend,
+                online: Some((true, "5 phút".to_string())),
+                is_oa: false,
+            },
+            WireEvent::BoardPinsUpdated {
+                thread_id: "t1".to_string(),
+                topics: vec![crate::chat::BoardTopic {
+                    id: "b1".to_string(),
+                    msg_ids: vec!["m1".to_string()],
+                }],
+                error: None,
+            },
+            WireEvent::LinkPreviewReady(crate::chat::LinkMetadata {
+                url: "https://example.invalid/a".to_string(),
+                title: "Ví dụ".to_string(),
+                desc: String::new(),
+                thumb: String::new(),
+                src: String::new(),
+            }),
+            WireEvent::ComposerStickerSuggestions {
+                keyword: "mèo".to_string(),
+                items: vec![crate::chat::StickerItem {
+                    sticker_id: 1,
+                    cate_id: 2,
+                    sticker_type: 1,
+                    label: "mèo".to_string(),
+                }],
+            },
+            WireEvent::StickerSuggestKeywordsLoaded(vec!["mèo".to_string()]),
+            WireEvent::ArchivedChatStatusSynced {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                enabled: true,
+            },
+            WireEvent::ArchivedChatListSynced {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                items: Some(vec![crate::chat::ArchivedChatItem {
+                    id: "1".to_string(),
+                    item_type: 1,
+                }]),
+                version: 9,
+            },
+            WireEvent::ScheduledListUpdated,
         ]
     }
 
@@ -6606,6 +6909,71 @@ mod tests {
                     }],
                 )]),
             },
+            WireCmd::SendTyping {
+                thread_id: "t1".to_string(),
+                is_group: false,
+            },
+            WireCmd::SendVoice {
+                to_id: "t1".to_string(),
+                is_group: false,
+                voice_path: "/tmp/voice.m4a".to_string(),
+                voice_dir: Some("/tmp/voice".to_string()),
+                mime: "audio/mp4".to_string(),
+                duration_secs: 7,
+            },
+            WireCmd::SendQuote {
+                to_id: "t1".to_string(),
+                text: "trả lời".to_string(),
+                quoted: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "gốc".to_string(),
+                    ..Default::default()
+                },
+                is_group: false,
+                client_message_id: "c7".to_string(),
+            },
+            WireCmd::SendContactCard {
+                to_id: "t1".to_string(),
+                contact_uid: "u9".to_string(),
+                contact_name: "Bình".to_string(),
+                is_group: false,
+            },
+            WireCmd::FetchGroupMembers {
+                group_id: "g1".to_string(),
+            },
+            WireCmd::CheckFriendStatus {
+                user_id: "u1".to_string(),
+            },
+            WireCmd::AddFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::AcceptFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::RejectFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::UndoFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::RefreshBoardPins {
+                thread_id: "t1".to_string(),
+                is_group: true,
+            },
+            WireCmd::ParseLinkPreview {
+                url: "https://example.invalid/a".to_string(),
+            },
+            WireCmd::SuggestComposerStickers {
+                keyword: "mèo".to_string(),
+            },
+            WireCmd::FetchVideoThumbnail {
+                key: "v1".to_string(),
+                url: "https://example.invalid/v.mp4".to_string(),
+            },
         ]
     }
 
@@ -6646,7 +7014,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 89, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 100, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -6655,9 +7023,205 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 69, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 83, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
+        }
+    }
+
+    /// The sample lists cover every wire variant exactly once: a duplicated
+    /// entry would otherwise keep the length assert green while a variant
+    /// silently misses its roundtrip test.
+    #[test]
+    fn wire_sample_lists_have_no_duplicates() {
+        use crate::gui::ipc_convert::wire_cmd_to_worker;
+        let mut cmd_tags: Vec<String> = all_wire_cmds()
+            .iter()
+            .map(|cmd| {
+                serde_json::to_value(cmd).expect("cmd to value")["type"]
+                    .as_str()
+                    .expect("cmd tag")
+                    .to_string()
+            })
+            .collect();
+        cmd_tags.sort();
+        cmd_tags.dedup();
+        assert_eq!(cmd_tags.len(), 83, "all_wire_cmds has duplicates");
+        for cmd in all_wire_cmds() {
+            assert!(
+                matches!(cmd, WireCmd::SyncDaemonPrefs { .. })
+                    || wire_cmd_to_worker(cmd).is_some(),
+                "every wire cmd except SyncDaemonPrefs converts back"
+            );
+        }
+        let mut event_tags: Vec<String> = all_wire_events()
+            .iter()
+            .map(|ev| {
+                serde_json::to_value(ev).expect("event to value")["type"]
+                    .as_str()
+                    .expect("event tag")
+                    .to_string()
+            })
+            .collect();
+        event_tags.sort();
+        event_tags.dedup();
+        assert_eq!(event_tags.len(), 100, "all_wire_events has duplicates");
+    }
+
+    /// Every variant added by the IPC-completeness wave survives
+    /// wire → worker → wire (and wire event → GUI → wire), so the daemon and
+    /// the viewer agree on the exact payload.
+    #[test]
+    fn new_wire_variants_convert_both_ways() {
+        use crate::gui::ipc_convert::{wire_cmd_to_worker, worker_cmd_to_wire};
+        let cmds = vec![
+            WireCmd::SendTyping {
+                thread_id: "t1".to_string(),
+                is_group: true,
+            },
+            WireCmd::SendVoice {
+                to_id: "t1".to_string(),
+                is_group: false,
+                voice_path: "/tmp/voice.m4a".to_string(),
+                voice_dir: Some("/tmp/voice".to_string()),
+                mime: "audio/mp4".to_string(),
+                duration_secs: 7,
+            },
+            WireCmd::SendQuote {
+                to_id: "t1".to_string(),
+                text: "trả lời".to_string(),
+                quoted: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "gốc".to_string(),
+                    ..Default::default()
+                },
+                is_group: false,
+                client_message_id: "c7".to_string(),
+            },
+            WireCmd::SendContactCard {
+                to_id: "t1".to_string(),
+                contact_uid: "u9".to_string(),
+                contact_name: "Bình".to_string(),
+                is_group: false,
+            },
+            WireCmd::FetchGroupMembers {
+                group_id: "g1".to_string(),
+            },
+            WireCmd::CheckFriendStatus {
+                user_id: "u1".to_string(),
+            },
+            WireCmd::AddFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::AcceptFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::RejectFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::UndoFriend {
+                user_id: "u1".to_string(),
+                user_name: "An".to_string(),
+            },
+            WireCmd::RefreshBoardPins {
+                thread_id: "t1".to_string(),
+                is_group: true,
+            },
+            WireCmd::ParseLinkPreview {
+                url: "https://example.invalid/a".to_string(),
+            },
+            WireCmd::SuggestComposerStickers {
+                keyword: "mèo".to_string(),
+            },
+            WireCmd::FetchVideoThumbnail {
+                key: "v1".to_string(),
+                url: "https://example.invalid/v.mp4".to_string(),
+            },
+        ];
+        for cmd in cmds {
+            let worker = wire_cmd_to_worker(cmd.clone()).expect("new wire cmd maps back");
+            let back = worker_cmd_to_wire(&worker).expect("new worker cmd maps forward");
+            assert_eq!(
+                serde_json::to_value(&back).expect("back to value"),
+                serde_json::to_value(&cmd).expect("original to value"),
+            );
+        }
+        let events = vec![
+            WireEvent::QuoteSent {
+                client_message_id: "c7".to_string(),
+                thread_id: "t1".to_string(),
+                text: "trả lời".to_string(),
+                msg_id: "m8".to_string(),
+                quoted: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "gốc".to_string(),
+                    ..Default::default()
+                },
+            },
+            WireEvent::ContactCardSent {
+                client_message_id: "c8".to_string(),
+                thread_id: "t1".to_string(),
+                msg_id: "m9".to_string(),
+                contact_uid: "u9".to_string(),
+            },
+            WireEvent::GroupMembersLoaded {
+                group_id: "g1".to_string(),
+                members: vec![crate::chat::SidebarMember {
+                    id: "u1".to_string(),
+                    name: "An".to_string(),
+                    avatar: None,
+                    role: String::new(),
+                }],
+            },
+            WireEvent::FriendStatusChecked {
+                user_id: "u1".to_string(),
+                status: crate::chat::FriendshipStatus::IncomingPending,
+                online: Some((true, "5 phút".to_string())),
+                is_oa: false,
+            },
+            WireEvent::BoardPinsUpdated {
+                thread_id: "t1".to_string(),
+                topics: vec![crate::chat::BoardTopic {
+                    id: "b1".to_string(),
+                    msg_ids: vec!["m1".to_string()],
+                }],
+                error: Some("lỗi".to_string()),
+            },
+            WireEvent::LinkPreviewReady(crate::chat::LinkMetadata {
+                url: "https://example.invalid/a".to_string(),
+                title: "Ví dụ".to_string(),
+                desc: String::new(),
+                thumb: String::new(),
+                src: String::new(),
+            }),
+            WireEvent::ComposerStickerSuggestions {
+                keyword: "mèo".to_string(),
+                items: vec![],
+            },
+            WireEvent::StickerSuggestKeywordsLoaded(vec!["mèo".to_string()]),
+            WireEvent::ArchivedChatStatusSynced {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                enabled: true,
+            },
+            WireEvent::ArchivedChatListSynced {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                items: None,
+                version: 9,
+            },
+            WireEvent::ScheduledListUpdated,
+        ];
+        for wire in events {
+            let gui = wire.clone().into_gui_event();
+            let back = WireEvent::from_gui_event(&gui).expect("new GUI event maps to wire");
+            assert_eq!(
+                serde_json::to_value(&back).expect("back to value"),
+                serde_json::to_value(&wire).expect("original to value"),
+            );
         }
     }
 
