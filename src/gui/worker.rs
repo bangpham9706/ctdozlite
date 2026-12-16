@@ -2733,6 +2733,10 @@ fn send_client_id(retry_cli: Option<&str>) -> u64 {
 /// its retry replays as a quote, and a forward keeps its source identity in a
 /// `history_source` marker (see [`forward_source_marker`]) so its retry
 /// replays as a forward instead of sending the key text as a plain message.
+/// Edit rows surface only after their recall was recorded, stripped to the
+/// replacement body so the retry sends it plain under the same client id;
+/// a still-pending edit row surfaces nothing, because its recall never
+/// completed and a plain resend would duplicate the original.
 fn append_failed_send_bubbles(store: &crate::store::MessageStore, thread: &mut Thread) {
     let Ok(rows) = store.failed_pending_sends_for_thread(&thread.id) else {
         return;
@@ -2740,6 +2744,9 @@ fn append_failed_send_bubbles(store: &crate::store::MessageStore, thread: &mut T
     let ts = crate::login::unix_now() * 1000;
     for row in rows {
         if row.kind != crate::store::PendingSendKind::Text {
+            continue;
+        }
+        if is_edit_pending_outbox_text(&row.text) {
             continue;
         }
         let (text, reply_to_id, history_source) = match parse_outbox_retry_key(&row.text) {
@@ -2755,6 +2762,8 @@ fn append_failed_send_bubbles(store: &crate::store::MessageStore, thread: &mut T
                 None,
                 Some(forward_source_marker(&source_id, source_ts)),
             ),
+            Some(OutboxRetryKey::EditPending { .. }) => continue,
+            Some(OutboxRetryKey::EditRecalled { body, .. }) => (body, None, None),
             None => (row.text.clone(), None, None),
         };
         thread.messages.push(ChatMessage {
@@ -2831,6 +2840,22 @@ async fn outbox_finish(db: Option<&String>, cli_msg_id: &str, error: Option<&str
     .await;
 }
 
+/// Record that an edit's recall succeeded by retargeting its staged row.
+///
+/// After this rewrite the row's body may be retried as a plain send; before
+/// it, the row is inert. A missing database simply skips persistence.
+async fn outbox_mark_edit_recalled(db: Option<&String>, cli_msg_id: &str, recalled_key: &str) {
+    let Some(db) = db else {
+        return;
+    };
+    let cli_msg_id = cli_msg_id.to_string();
+    let recalled_key = recalled_key.to_string();
+    let _ = outbox_store(db.clone(), move |store| {
+        store.retarget_pending_send_text(&cli_msg_id, &recalled_key)
+    })
+    .await;
+}
+
 /// Retry key stored as a quote's outbox text.
 ///
 /// The quoted id and timestamp keep the row distinct from a plain text row with
@@ -2845,6 +2870,58 @@ fn quote_outbox_key(quoted: &ChatMessage, text: &str) -> String {
 /// apart even when their text is identical.
 fn forward_outbox_key(msg: &ChatMessage) -> String {
     format!("[forward {} {}] {}", msg.id, msg.ts, msg.text)
+}
+
+/// Retry key staged before an edit's recall runs, carrying the new text.
+///
+/// The row exists before the network recall so the replacement text is
+/// durable from the start, but while it carries this prefix it is not a
+/// resendable message: the original still exists until the recall succeeds,
+/// and a plain retry would duplicate the text. The recall-failure path
+/// deletes the row; the success path retargets it to
+/// [`edit_recalled_outbox_key`].
+fn edit_pending_outbox_key(old: &ChatMessage, new_text: &str) -> String {
+    format!("[edit-pending {} {}] {new_text}", old.id, old.ts)
+}
+
+/// Retry key recorded once an edit's original message was recalled.
+///
+/// From this point a retry sends the body as a plain new message with the
+/// same client id and must not recall again: the original is already gone.
+fn edit_recalled_outbox_key(old: &ChatMessage, new_text: &str) -> String {
+    format!("[edit-recalled {} {}] {new_text}", old.id, old.ts)
+}
+
+/// True when a stored outbox text is an edit row whose recall never completed.
+///
+/// Such rows surface no Failed bubble and no startup retry: until the recall
+/// is recorded the body must not be resent as a plain message.
+pub(super) fn is_edit_pending_outbox_text(text: &str) -> bool {
+    matches!(
+        parse_outbox_retry_key(text),
+        Some(OutboxRetryKey::EditPending { .. })
+    )
+}
+
+/// What the edit handler may do once the recall attempt has settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditRecallDecision {
+    /// The recall failed: delete the staged row, send nothing, touch no bubble.
+    Abort,
+    /// The original is gone (or was local-only): send the replacement text.
+    Proceed,
+}
+
+/// Decide an edit's next step from the recall outcome.
+///
+/// A failed recall aborts the whole edit so the sender and the recipient
+/// never diverge into an edited bubble here and the original there.
+pub(super) fn edit_recall_decision(recall_failed: bool) -> EditRecallDecision {
+    if recall_failed {
+        EditRecallDecision::Abort
+    } else {
+        EditRecallDecision::Proceed
+    }
 }
 
 /// Parsed durable retry key stored as a quote or forward outbox row's text.
@@ -2862,6 +2939,20 @@ pub(super) enum OutboxRetryKey {
         source_ts: i64,
         body: String,
     },
+    /// `[edit-pending <old id> <old ts>] <body>`: staged before the recall,
+    /// never resendable as plain text.
+    EditPending {
+        old_id: String,
+        old_ts: i64,
+        body: String,
+    },
+    /// `[edit-recalled <old id> <old ts>] <body>`: the recall succeeded, so a
+    /// retry sends the body as a plain new message under the same client id.
+    EditRecalled {
+        old_id: String,
+        old_ts: i64,
+        body: String,
+    },
 }
 
 /// Parse a stored outbox retry key, or `None` for a plain text row.
@@ -2869,9 +2960,16 @@ pub(super) enum OutboxRetryKey {
 /// The quoted/source id is the text before the last space inside the bracket
 /// and the timestamp is the trailing integer, mirroring [`quote_outbox_key`]
 /// and [`forward_outbox_key`]; a bracketed prefix without a numeric timestamp
-/// stays plain text so a user-typed lookalike is shown verbatim.
+/// stays plain text so a user-typed lookalike is shown verbatim. The edit
+/// prefixes parse the same way: pending rows are never plain-resendable,
+/// recalled rows retry as a plain send of the body.
 pub(super) fn parse_outbox_retry_key(text: &str) -> Option<OutboxRetryKey> {
-    for (prefix, is_quote) in [("[quote ", true), ("[forward ", false)] {
+    for (prefix, tag) in [
+        ("[quote ", 0_u8),
+        ("[forward ", 1_u8),
+        ("[edit-pending ", 2_u8),
+        ("[edit-recalled ", 3_u8),
+    ] {
         let Some(rest) = text.strip_prefix(prefix) else {
             continue;
         };
@@ -2889,18 +2987,27 @@ pub(super) fn parse_outbox_retry_key(text: &str) -> Option<OutboxRetryKey> {
         if id.is_empty() {
             continue;
         }
-        return Some(if is_quote {
-            OutboxRetryKey::Quote {
+        return Some(match tag {
+            0 => OutboxRetryKey::Quote {
                 quoted_id: id.to_string(),
                 quoted_ts: ts,
                 body: body.to_string(),
-            }
-        } else {
-            OutboxRetryKey::Forward {
+            },
+            1 => OutboxRetryKey::Forward {
                 source_id: id.to_string(),
                 source_ts: ts,
                 body: body.to_string(),
-            }
+            },
+            2 => OutboxRetryKey::EditPending {
+                old_id: id.to_string(),
+                old_ts: ts,
+                body: body.to_string(),
+            },
+            _ => OutboxRetryKey::EditRecalled {
+                old_id: id.to_string(),
+                old_ts: ts,
+                body: body.to_string(),
+            },
         });
     }
     None
@@ -3631,6 +3738,7 @@ pub(super) fn spawn_session_worker(
                                     .iter()
                                     .filter(|row| {
                                         row.kind == crate::store::PendingSendKind::Text
+                                            && !is_edit_pending_outbox_text(&row.text)
                                     })
                                     .count();
                                 if surface_count > 0 {
@@ -3641,7 +3749,9 @@ pub(super) fn spawn_session_worker(
                                         surface_count
                                     )));
                                     for row in &unresolved {
-                                        if row.kind != crate::store::PendingSendKind::Text {
+                                        if row.kind != crate::store::PendingSendKind::Text
+                                            || is_edit_pending_outbox_text(&row.text)
+                                        {
                                             continue;
                                         }
                                         let _ = gui_tx_sched.send(GuiEvent::SendFailed {
@@ -8590,18 +8700,57 @@ pub(super) fn spawn_session_worker(
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
+                                let uin = s
+                                    .login
+                                    .as_ref()
+                                    .map(|l| l.uin.clone())
+                                    .unwrap_or_default();
+                                let db = outbox_db(&uin);
                                 let old_id = old_msg.id.clone();
                                 let old_text = old_msg.text.clone();
-                                // 1. Recall tin cũ (local-only thì bỏ qua gọi mạng).
+                                let client_id = crate::chat::next_client_message_id();
+                                let cli = client_id.to_string();
+                                let staged = crate::store::PendingSend {
+                                    thread_id: to_id.clone(),
+                                    kind: crate::store::PendingSendKind::Text,
+                                    text: edit_pending_outbox_key(&old_msg, &new_text),
+                                    cli_msg_id: cli.clone(),
+                                    is_group,
+                                    ..Default::default()
+                                };
+                                outbox_begin(db.as_ref(), staged).await;
                                 let local_only = old_id.is_empty()
                                     || old_id.starts_with("out_")
                                     || old_id.starts_with("local_");
+                                let mut recall_failed = false;
+                                let mut recall_err = String::new();
                                 if !local_only {
-                                    let _ =
-                                        crate::chat::recall_message(&s, &to_id, is_group, &old_msg)
-                                            .await;
+                                    if let Err(e) = crate::chat::recall_message(
+                                        &s, &to_id, is_group, &old_msg,
+                                    )
+                                    .await
+                                    {
+                                        recall_failed = true;
+                                        recall_err = e.to_string();
+                                    }
                                 }
-                                let client_id = crate::chat::next_client_message_id();
+                                if edit_recall_decision(recall_failed)
+                                    == EditRecallDecision::Abort
+                                {
+                                    outbox_finish(db.as_ref(), &cli, None).await;
+                                    crate::logger::log_error("gui::edit", &recall_err);
+                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                        "Sửa tin nhắn thất bại: {recall_err}"
+                                    )));
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                outbox_mark_edit_recalled(
+                                    db.as_ref(),
+                                    &cli,
+                                    &edit_recalled_outbox_key(&old_msg, &new_text),
+                                )
+                                .await;
                                 let res = if is_group {
                                     crate::chat::send_group_message_with_client_id(
                                         &s, &to_id, &new_text, client_id,
@@ -8615,6 +8764,7 @@ pub(super) fn spawn_session_worker(
                                 };
                                 match res {
                                     Ok(resp) if resp_error_code(&resp).is_none() => {
+                                        outbox_finish(db.as_ref(), &cli, None).await;
                                         let msg_id = extract_msg_id(&resp);
                                         let final_id = if msg_id.is_empty() {
                                             format!("out_{client_id}")
@@ -8636,15 +8786,24 @@ pub(super) fn spawn_session_worker(
                                             resp_error_code(&resp).unwrap_or(0)
                                         );
                                         crate::logger::log_error("gui::edit", &err_s);
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "Sửa tin nhắn thất bại: {err_s}"
-                                        )));
+                                        outbox_finish(db.as_ref(), &cli, Some(&err_s)).await;
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            thread_id: to_id,
+                                            text: new_text,
+                                            error: err_s,
+                                            client_message_id: Some(cli),
+                                        });
                                     }
                                     Err(e) => {
-                                        crate::logger::log_error("gui::edit", &e.to_string());
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "Sửa tin nhắn thất bại: {e}"
-                                        )));
+                                        let err_s = e.to_string();
+                                        crate::logger::log_error("gui::edit", &err_s);
+                                        outbox_finish(db.as_ref(), &cli, Some(&err_s)).await;
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            thread_id: to_id,
+                                            text: new_text,
+                                            error: err_s,
+                                            client_message_id: Some(cli),
+                                        });
                                     }
                                 }
                                 ctx_clone.request_repaint();
@@ -15308,6 +15467,128 @@ mod outbox_tests {
         assert_eq!(parse_outbox_retry_key("plain body"), None);
         assert_eq!(parse_outbox_retry_key("[quote m1 soon] hi"), None);
         assert_eq!(parse_outbox_retry_key("[quote  5] hi"), None);
+    }
+
+    /// Edit keys round-trip and only the recalled form is plain-resendable.
+    #[test]
+    fn edit_outbox_keys_parse_and_pending_is_never_plain_resendable() {
+        let old = ChatMessage {
+            id: "m9".into(),
+            ts: 42,
+            text: "cũ".into(),
+            ..Default::default()
+        };
+        let pending = edit_pending_outbox_key(&old, "mới");
+        assert_eq!(pending, "[edit-pending m9 42] mới");
+        assert_eq!(
+            parse_outbox_retry_key(&pending),
+            Some(OutboxRetryKey::EditPending {
+                old_id: "m9".into(),
+                old_ts: 42,
+                body: "mới".into(),
+            })
+        );
+        assert!(is_edit_pending_outbox_text(&pending));
+        let recalled = edit_recalled_outbox_key(&old, "mới");
+        assert_eq!(recalled, "[edit-recalled m9 42] mới");
+        assert_eq!(
+            parse_outbox_retry_key(&recalled),
+            Some(OutboxRetryKey::EditRecalled {
+                old_id: "m9".into(),
+                old_ts: 42,
+                body: "mới".into(),
+            })
+        );
+        assert!(!is_edit_pending_outbox_text(&recalled));
+        assert!(!is_edit_pending_outbox_text("mới"));
+    }
+
+    /// Only a failed recall aborts the edit; a settled recall proceeds to send.
+    #[test]
+    fn edit_recall_decision_aborts_only_on_recall_failure() {
+        assert_eq!(
+            edit_recall_decision(true),
+            EditRecallDecision::Abort,
+            "a rejected recall must stop the edit before any send"
+        );
+        assert_eq!(
+            edit_recall_decision(false),
+            EditRecallDecision::Proceed,
+            "a completed or skipped recall proceeds to the replacement send"
+        );
+    }
+
+    /// Recall failure deletes the staged row; after a recorded recall a failed
+    /// send keeps the recalled row claimable under the same client id.
+    #[tokio::test]
+    async fn edit_outbox_row_lifecycle_aborts_on_recall_failure_and_retries_after_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("edit-outbox.db").to_string_lossy().to_string();
+        let old = ChatMessage {
+            id: "m9".into(),
+            ts: 42,
+            text: "cũ".into(),
+            ..Default::default()
+        };
+        let staged = |cli: &str| crate::store::PendingSend {
+            thread_id: "thread-1".into(),
+            kind: crate::store::PendingSendKind::Text,
+            text: edit_pending_outbox_key(&old, "mới"),
+            cli_msg_id: cli.into(),
+            ..Default::default()
+        };
+        outbox_begin(Some(&db), staged("555")).await;
+        outbox_finish(Some(&db), "555", None).await;
+        let after_abort = outbox_store(db.clone(), |store| {
+            store.failed_pending_sends_for_thread("thread-1")
+        })
+        .await
+        .expect("rows list after abort");
+        assert!(after_abort.is_empty(), "recall failure removes the staged row");
+        let claim_after_abort = outbox_store(db.clone(), |store| {
+            store.claim_pending_send_for_retry_by_client_id("thread-1", "555")
+        })
+        .await
+        .flatten();
+        assert!(
+            claim_after_abort.is_none(),
+            "an aborted edit can never be flushed as plain text"
+        );
+
+        outbox_begin(Some(&db), staged("556")).await;
+        outbox_mark_edit_recalled(
+            Some(&db),
+            "556",
+            &edit_recalled_outbox_key(&old, "mới"),
+        )
+        .await;
+        outbox_finish(Some(&db), "556", Some("boom")).await;
+        let failed = outbox_store(db.clone(), |store| {
+            store.failed_pending_sends_for_thread("thread-1")
+        })
+        .await
+        .expect("failed rows list after send failure");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].cli_msg_id, "556");
+        assert_eq!(failed[0].text, "[edit-recalled m9 42] mới");
+        assert_eq!(failed[0].error, "boom");
+        let claimed = outbox_store(db.clone(), |store| {
+            store.claim_pending_send_for_retry_by_client_id("thread-1", "556")
+        })
+        .await
+        .flatten()
+        .expect("the recalled row is claimable for retry");
+        assert_eq!(
+            claimed.cli_msg_id, "556",
+            "the retry reuses the staged client id"
+        );
+        assert_eq!(claimed.text, "[edit-recalled m9 42] mới");
+        let claimed_again = outbox_store(db, |store| {
+            store.claim_pending_send_for_retry_by_client_id("thread-1", "556")
+        })
+        .await
+        .flatten();
+        assert!(claimed_again.is_none(), "one retry claim owns the row");
     }
 
     /// A forward marker round-trips through a surfaced Failed bubble.

@@ -11019,7 +11019,9 @@ impl ZaloGuiApp {
                     {
                         self.input_message = match worker::parse_outbox_retry_key(&text) {
                             Some(worker::OutboxRetryKey::Quote { body, .. })
-                            | Some(worker::OutboxRetryKey::Forward { body, .. }) => body,
+                            | Some(worker::OutboxRetryKey::Forward { body, .. })
+                            | Some(worker::OutboxRetryKey::EditPending { body, .. })
+                            | Some(worker::OutboxRetryKey::EditRecalled { body, .. }) => body,
                             None => text.clone(),
                         };
                     }
@@ -12930,6 +12932,8 @@ impl ZaloGuiApp {
     /// surfaces stripped: quotes keep `reply_to_id` and forwards keep their source
     /// marker, mirroring the thread-open append in the worker, so either retry
     /// replays its original command type. An empty body never pushes a blank bubble.
+    /// A still-pending edit row pushes nothing: its recall never completed, so
+    /// resending the body plain would duplicate the original message.
     fn push_failed_bubble_if_absent(
         &mut self,
         thread_id: &str,
@@ -12963,6 +12967,8 @@ impl ZaloGuiApp {
                 None,
                 Some(worker::forward_source_marker(&source_id, source_ts)),
             ),
+            Some(worker::OutboxRetryKey::EditPending { .. }) => return false,
+            Some(worker::OutboxRetryKey::EditRecalled { body, .. }) => (body, None, None),
             None => (text.to_string(), None, None),
         };
         if body.trim().is_empty() {
