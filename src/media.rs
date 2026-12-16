@@ -3334,6 +3334,22 @@ const RTCP_SR_INTERVAL: Duration = Duration::from_secs(1);
 const VIDEO_SR_LOG_EVERY: u32 = 10;
 /// Target outbound video frame interval (~24 fps) in milliseconds.
 pub const VIDEO_TX_INTERVAL_MS: u64 = 41;
+
+/// Outbound video TX pacing interval in milliseconds for the given ladder state.
+///
+/// With adaptation on, the interval follows the ladder frame rate (never
+/// faster than [`VIDEO_TX_INTERVAL_MS`]); with adaptation off it is always
+/// the base interval, matching the nominal 24 fps capture rate. Pacing is
+/// applied in both modes so a queued backlog drains at capture cadence with
+/// accurate RTP timestamp steps instead of bursting one frame per loop
+/// iteration.
+pub fn video_tx_interval_ms(adapt_on: bool, fps: u32) -> u64 {
+    if adapt_on {
+        (1000 / fps.max(1) as u64).max(VIDEO_TX_INTERVAL_MS)
+    } else {
+        VIDEO_TX_INTERVAL_MS
+    }
+}
 /// Receiver-estimated max video bitrate advertised via RTCP REMB.
 pub const VIDEO_REMB_BITRATE_BPS: u32 = 2_500_000;
 
@@ -3509,11 +3525,28 @@ fn next_outbound_video_au(
     }
 }
 
-/// Bounded FIFO queue for outbound H.264 Annex-B access units that never drops P-frames
-/// mid-GOP and fast-forwards only when a newer IDR keyframe is queued.
+/// Maximum outbound frames allowed to sit queued before the live-edge
+/// policy discards the stale backlog instead of sending it late.
+///
+/// At 24 fps this is about 170 ms of queueing; a deeper queue means the
+/// sender has fallen behind live capture and every queued frame is stale.
+/// Sending the backlog in order would keep that latency for the rest of
+/// the call because capture and TX run at the same nominal rate, so the
+/// backlog can never drain on its own.
+pub const OUTBOUND_VIDEO_LIVE_EDGE_MAX: usize = 4;
+
+/// Bounded FIFO queue for outbound H.264 Annex-B access units with a
+/// live-edge latency policy: a backlog deeper than
+/// [`OUTBOUND_VIDEO_LIVE_EDGE_MAX`] is dropped back to the newest queued
+/// IDR when one exists, or dropped entirely (and held until the next IDR)
+/// when none exists, because later P-frames reference the dropped ones
+/// and cannot be decoded until a fresh keyframe arrives.
 pub struct OutboundVideoQueue {
     queue: std::collections::VecDeque<Vec<u8>>,
     max_len: usize,
+    awaiting_idr: bool,
+    dropped_stale: u64,
+    keyframe_requested: bool,
 }
 
 impl OutboundVideoQueue {
@@ -3523,34 +3556,93 @@ impl OutboundVideoQueue {
         Self {
             queue: std::collections::VecDeque::with_capacity(cap),
             max_len: cap,
+            awaiting_idr: false,
+            dropped_stale: 0,
+            keyframe_requested: false,
         }
     }
 
     /// Enqueue one Annex-B access unit, replacing any stale backlog when a fresh IDR arrives.
+    ///
+    /// While awaiting an IDR after a stale-backlog drop, non-IDR units are
+    /// discarded on arrival: they reference frames the peer never received.
     pub fn push(&mut self, au: Vec<u8>) {
         if au.is_empty() {
             return;
         }
-        if au_has_idr(&au) && !self.queue.is_empty() {
-            self.queue.clear();
-        }
-        while self.queue.len() >= self.max_len {
-            if let Some(idx) = self
+        let is_idr = au_has_idr(&au);
+        if self.queue.len() >= self.max_len {
+            match self
                 .queue
                 .iter()
                 .rposition(|item| au_has_idr(item))
                 .filter(|&idx| idx > 0)
             {
-                self.queue.drain(..idx);
-            } else {
-                let _ = self.queue.pop_front();
+                Some(idx) => {
+                    self.dropped_stale = self.dropped_stale.saturating_add(idx as u64);
+                    self.queue.drain(..idx);
+                }
+                None => {
+                    self.dropped_stale = self
+                        .dropped_stale
+                        .saturating_add(self.queue.len() as u64);
+                    self.queue.clear();
+                    self.awaiting_idr = true;
+                    self.keyframe_requested = true;
+                }
             }
+        }
+        if self.awaiting_idr {
+            if is_idr {
+                self.awaiting_idr = false;
+                self.queue.clear();
+            } else {
+                self.dropped_stale = self.dropped_stale.saturating_add(1);
+                return;
+            }
+        }
+        if is_idr && !self.queue.is_empty() {
+            self.queue.clear();
         }
         self.queue.push_back(au);
     }
 
     /// Pop the next access unit in FIFO order, fast-forwarding directly to a newer queued IDR if present.
+    ///
+    /// When the backlog exceeds [`OUTBOUND_VIDEO_LIVE_EDGE_MAX`], frames
+    /// before the newest queued IDR are dropped as stale; when the queued
+    /// backlog holds no IDR beyond the head, the whole backlog is dropped,
+    /// the queue enters the awaiting-IDR state, and a keyframe request is
+    /// raised for the caller to consume. A head IDR in an over-deep queue
+    /// is still sent: it is decodable and current.
     pub fn pop_next(&mut self) -> Option<Vec<u8>> {
+        if self.awaiting_idr {
+            return None;
+        }
+        if self.queue.len() > OUTBOUND_VIDEO_LIVE_EDGE_MAX {
+            match self
+                .queue
+                .iter()
+                .rposition(|au| au_has_idr(au))
+            {
+                Some(idx) if idx > 0 => {
+                    self.dropped_stale = self.dropped_stale.saturating_add(idx as u64);
+                    self.queue.drain(..idx);
+                }
+                Some(_) => {
+                    return self.queue.pop_front();
+                }
+                None => {
+                    self.dropped_stale = self
+                        .dropped_stale
+                        .saturating_add(self.queue.len() as u64);
+                    self.queue.clear();
+                    self.awaiting_idr = true;
+                    self.keyframe_requested = true;
+                    return None;
+                }
+            }
+        }
         if let Some(idx) = self.queue.iter().rposition(|au| au_has_idr(au)) {
             if idx > 0 {
                 self.queue.drain(..idx);
@@ -3560,8 +3652,28 @@ impl OutboundVideoQueue {
     }
 
     /// Drop all queued access units.
+    ///
+    /// An awaiting-IDR state survives the clear, so delta units captured
+    /// after the clear are not sent undecodable before the next IDR.
     pub fn clear(&mut self) {
         self.queue.clear();
+    }
+
+    /// Number of frames discarded by the live-edge and capacity policies.
+    pub fn dropped_stale(&self) -> u64 {
+        self.dropped_stale
+    }
+
+    /// Whether the queue is holding for the next IDR after a stale drop.
+    pub fn awaiting_idr(&self) -> bool {
+        self.awaiting_idr
+    }
+
+    /// Take the pending keyframe-request flag raised by a stale drop.
+    pub fn take_keyframe_request(&mut self) -> bool {
+        let requested = self.keyframe_requested;
+        self.keyframe_requested = false;
+        requested
     }
 
     /// Number of queued access units waiting for transmission.
@@ -4397,6 +4509,31 @@ pub fn build_camera_ffmpeg_output_args_for_bitrate(bps: u32) -> Vec<String> {
     args
 }
 
+/// Camera encoder args for a ladder-selected bitrate and frame rate.
+///
+/// The `750_000` bps / 24 fps combination keeps the base defaults exactly.
+/// Any other ladder frame rate rewrites the `fps=` filter and scales the
+/// GOP (`keyint` with `min-keyint` at half the rate) so periodic IDRs stay
+/// about one second apart at every ladder level. Production must follow
+/// the TX pacing rate: capturing at 24 fps while TX is paced at 12 fps
+/// would grow the outbound queue without bound.
+pub fn build_camera_ffmpeg_output_args_for_bitrate_fps(bps: u32, fps: u32) -> Vec<String> {
+    let mut args = build_camera_ffmpeg_output_args_for_bitrate(bps);
+    let fps = fps.clamp(1, 30);
+    if fps == 24 {
+        return args;
+    }
+    for arg in &mut args {
+        if let Some(rest) = arg.strip_prefix("fps=24,") {
+            *arg = format!("fps={fps},{rest}");
+        } else if let Some(rest) = arg.strip_prefix("keyint=24:min-keyint=12:") {
+            let min_keyint = (fps / 2).max(1);
+            *arg = format!("keyint={fps}:min-keyint={min_keyint}:{rest}");
+        }
+    }
+    args
+}
+
 /// Depth of the capture-to-media-loop access-unit queue.
 const CAM_AU_QUEUE_DEPTH: usize = 32;
 
@@ -4809,6 +4946,7 @@ fn spawn_camera_capture_thread(
 
         let mut current_dev = String::new();
         let mut current_bps = 0u32;
+        let mut current_fps = 0u32;
         let mut child_stdout: Option<std::process::ChildStdout> = None;
         let mut failed_devs: Vec<String> = Vec::new();
         let mut last_good_dev = String::new();
@@ -4906,11 +5044,21 @@ fn spawn_camera_capture_thread(
             }
 
             let target_bps = video_target_bps();
-            if child_stdout.is_none() || current_dev != desired || current_bps != target_bps {
+            let target_fps = if call_adaptation_enabled() {
+                video_target_fps()
+            } else {
+                24
+            };
+            if child_stdout.is_none()
+                || current_dev != desired
+                || current_bps != target_bps
+                || current_fps != target_fps
+            {
                 capture.take_and_reap();
                 child_stdout = None;
                 current_dev = desired.clone();
                 current_bps = target_bps;
+                current_fps = target_fps;
                 stream_acc.clear();
 
                 let mut cmd = ffmpeg_command();
@@ -4935,7 +5083,10 @@ fn spawn_camera_capture_thread(
                 ]);
                 #[cfg(target_os = "linux")]
                 cmd.args(["-f", "v4l2", "-i", &current_dev]);
-                cmd.args(build_camera_ffmpeg_output_args_for_bitrate(current_bps))
+                cmd.args(build_camera_ffmpeg_output_args_for_bitrate_fps(
+                    current_bps,
+                    current_fps,
+                ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -5068,7 +5219,9 @@ fn stop_native_camera(camera: &mut Option<ctdozlite_native_video_capture::Camera
 /// itself still disables the camera. The encoder stays at its
 /// `VideoEncoder::new()` 260 kbit/s rate while the adaptation ladder is off
 /// (bit-identical to the unadapted path); with the ladder on it is recreated
-/// at the ladder bitrate target whenever that target changes.
+/// at the ladder bitrate target whenever that target changes. The ladder
+/// frame rate is likewise applied, capped at the native 15 fps design
+/// point, so production never outruns the paced TX rate.
 fn spawn_native_camera_capture_thread(
     stop: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
@@ -5094,6 +5247,7 @@ fn spawn_native_camera_capture_thread(
         let mut camera: Option<ctdozlite_native_video_capture::CameraProcess> = None;
         let mut encoder: Option<ctdozlite_native_video_codec::VideoEncoder> = None;
         let mut encoder_bps: u32 = 260_000;
+        let mut encoder_fps: f32 = 15.0;
         let mut selected = String::new();
         let mut current_device_id = String::new();
         let mut current_requested = String::new();
@@ -5233,6 +5387,7 @@ fn spawn_native_camera_capture_thread(
                         camera = Some(process);
                         encoder = Some(codec);
                         encoder_bps = 260_000;
+                        encoder_fps = 15.0;
                         current_device_id = device_id.clone();
                         current_requested = effective_requested;
                         selected = requested;
@@ -5292,6 +5447,7 @@ fn spawn_native_camera_capture_thread(
                             camera = Some(process);
                             encoder = Some(codec);
                             encoder_bps = 260_000;
+                            encoder_fps = 15.0;
                             current_device_id = last_good_id.clone();
                             current_requested = last_good_requested.clone();
                             selected = requested;
@@ -5386,6 +5542,7 @@ fn spawn_native_camera_capture_thread(
                     camera = Some(process);
                     encoder = Some(codec);
                     encoder_bps = 260_000;
+                    encoder_fps = 15.0;
                     current_device_id = last_good_id.clone();
                     current_requested = last_good_requested.clone();
                     selected = selected_camera_device();
@@ -5416,24 +5573,34 @@ fn spawn_native_camera_capture_thread(
             } else {
                 260_000
             };
-            if encoder.is_some() && effective_bps != encoder_bps {
+            let effective_fps = if call_adaptation_enabled() {
+                video_target_fps().clamp(1, 15) as f32
+            } else {
+                15.0
+            };
+            if encoder.is_some() && (effective_bps != encoder_bps || effective_fps != encoder_fps)
+            {
                 match ctdozlite_native_video_codec::VideoEncoder::with_config(
                     320,
                     240,
-                    15.0,
+                    effective_fps,
                     effective_bps,
                 ) {
                     Ok(codec) => {
                         encoder = Some(codec);
                         encoder_bps = effective_bps;
+                        encoder_fps = effective_fps;
                         needs_first_idr = true;
                         crate::voip_log::line(
                             "VCAM",
-                            format!("native webcam encoder recreated at {effective_bps} bps"),
+                            format!(
+                                "native webcam encoder recreated at {effective_bps} bps fps={effective_fps}"
+                            ),
                         );
                     }
                     Err(error) => {
                         encoder_bps = effective_bps;
+                        encoder_fps = effective_fps;
                         crate::voip_log::line(
                             "VCAM",
                             format!(
@@ -5516,6 +5683,7 @@ fn spawn_native_camera_capture_thread(
                         camera = Some(process);
                         encoder = Some(codec);
                         encoder_bps = 260_000;
+                        encoder_fps = 15.0;
                         current_device_id = last_good_id.clone();
                         current_requested = last_good_requested.clone();
                         selected = selected_camera_device();
@@ -7215,13 +7383,10 @@ fn run_media_loop(
             }
             let adapt_on = call_adaptation_enabled();
             let video_tx_allowed = !adapt_on || applied_profile.video_tx;
-            let video_interval = if adapt_on {
-                Duration::from_millis(
-                    (1000 / applied_profile.video_fps.max(1) as u64).max(VIDEO_TX_INTERVAL_MS),
-                )
-            } else {
-                Duration::from_millis(VIDEO_TX_INTERVAL_MS)
-            };
+            let video_interval = Duration::from_millis(video_tx_interval_ms(
+                adapt_on,
+                applied_profile.video_fps,
+            ));
             let vid_elapsed = last_video_tx.elapsed();
             let live_au = if !video_tx_allowed {
                 while let Ok(au) = cam_au_rx.try_recv() {
@@ -7231,11 +7396,27 @@ fn run_media_loop(
                 }
                 outbound_cam_queue.clear();
                 None
-            } else if cam_on && (!adapt_on || vid_elapsed >= video_interval) {
+            } else if cam_on && vid_elapsed >= video_interval {
                 outbound_cam_queue.pop_next()
             } else {
                 None
             };
+            if outbound_cam_queue.take_keyframe_request() {
+                let granted = request_keyframe_restart(
+                    &want_keyframe,
+                    &mut last_keyframe_request,
+                    std::time::Instant::now(),
+                );
+                crate::voip_log::line(
+                    "VCAM",
+                    format!(
+                        "outbound video queue dropped stale frames dropped_stale={} awaiting_idr={} keyframe_granted={}",
+                        outbound_cam_queue.dropped_stale(),
+                        outbound_cam_queue.awaiting_idr(),
+                        granted as u8
+                    ),
+                );
+            }
             let au_opt = next_outbound_video_au(live_au, &mut sent_first_live_idr);
 
             if let Some(au_bytes) = au_opt {
@@ -7245,6 +7426,8 @@ fn run_media_loop(
                 let last = payloads.len().saturating_sub(1);
                 let pic_id = (vid_frame_no as u16).wrapping_add(1);
                 let cur_ntp = ntp_now();
+                let would_block_before = txs.would_block;
+                let mut sent_frags = 0usize;
                 for (i, (vpt, payload)) in payloads.iter().enumerate() {
                     let mut vpkt = if is_group_sfu {
                         build_group_video_rtp_packet(
@@ -7296,6 +7479,28 @@ fn run_media_loop(
                             video_nack_cache.insert(pkt_seq, vpkt);
                         }
                     }
+                    sent_frags += 1;
+                    if txs.would_block > would_block_before {
+                        break;
+                    }
+                }
+                if txs.would_block > would_block_before {
+                    let granted = request_keyframe_restart(
+                        &want_keyframe,
+                        &mut last_keyframe_request,
+                        std::time::Instant::now(),
+                    );
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!(
+                            "outbound video AU aborted after send WouldBlock sent_frags={} frags={} bytes={} would_block={} keyframe_granted={}",
+                            sent_frags,
+                            payloads.len(),
+                            au_bytes.len(),
+                            txs.would_block,
+                            granted as u8
+                        ),
+                    );
                 }
                 if cam_on && last_cam_idr.is_some() && !logged_first_cam_tx {
                     logged_first_cam_tx = true;

@@ -4,8 +4,9 @@ use ctdozlite_native_video_codec::{VideoDecoder, VideoEncoder};
 use ctdozlite_native_video_ingress::decode_queue::DecodeQueue;
 use ctdozlite_native_video_ingress::ingress::VideoIngress;
 use zalo_rust::media::{
-    build_camera_ffmpeg_output_args, push_video_rtp_to_ingress, OutboundVideoQueue,
-    VIDEO_REMB_BITRATE_BPS, VIDEO_TX_INTERVAL_MS,
+    build_camera_ffmpeg_output_args, build_camera_ffmpeg_output_args_for_bitrate_fps,
+    push_video_rtp_to_ingress, video_tx_interval_ms, OutboundVideoQueue,
+    OUTBOUND_VIDEO_LIVE_EDGE_MAX, VIDEO_REMB_BITRATE_BPS, VIDEO_TX_INTERVAL_MS,
 };
 
 fn solid_rgb(width: usize, height: usize, color: [u8; 3]) -> Vec<u8> {
@@ -174,6 +175,97 @@ fn outbound_video_queue_fast_forwards_only_to_newer_idr() {
     assert_eq!(queue.pop_next(), Some(idr2));
     assert_eq!(queue.pop_next(), Some(p3));
     assert_eq!(queue.pop_next(), None);
+}
+
+#[test]
+fn outbound_video_queue_drops_stale_backlog_without_idr_and_waits_for_next_idr() {
+    let idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x01];
+    let mut queue = OutboundVideoQueue::new(32);
+    queue.push(idr.clone());
+    assert_eq!(queue.pop_next(), Some(idr));
+
+    let backlog = OUTBOUND_VIDEO_LIVE_EDGE_MAX + 2;
+    for i in 0..backlog {
+        queue.push(vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, i as u8]);
+    }
+    assert_eq!(queue.len(), backlog);
+    assert_eq!(
+        queue.pop_next(),
+        None,
+        "a stale P-only backlog must be dropped, not sent late"
+    );
+    assert!(queue.awaiting_idr());
+    assert_eq!(queue.dropped_stale(), backlog as u64);
+    assert!(queue.take_keyframe_request());
+    assert!(!queue.take_keyframe_request());
+
+    queue.push(vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0xEE]);
+    assert_eq!(queue.len(), 0, "deltas are discarded while awaiting IDR");
+    assert_eq!(queue.dropped_stale(), backlog as u64 + 1);
+    assert_eq!(queue.pop_next(), None);
+
+    let fresh_idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x77];
+    queue.push(fresh_idr.clone());
+    assert!(!queue.awaiting_idr());
+    assert_eq!(queue.pop_next(), Some(fresh_idr));
+}
+
+#[test]
+fn outbound_video_queue_sends_head_idr_from_overdeep_backlog_then_drops_stale_deltas() {
+    let idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x21];
+    let mut queue = OutboundVideoQueue::new(32);
+    queue.push(idr.clone());
+    for i in 0..OUTBOUND_VIDEO_LIVE_EDGE_MAX + 1 {
+        queue.push(vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x30 + i as u8]);
+    }
+    assert_eq!(
+        queue.pop_next(),
+        Some(idr),
+        "a head IDR is decodable and current even in an over-deep queue"
+    );
+    assert_eq!(
+        queue.pop_next(),
+        None,
+        "remaining stale deltas are dropped once the live edge is exceeded"
+    );
+    assert!(queue.awaiting_idr());
+}
+
+#[test]
+fn video_tx_interval_ms_paces_both_ladder_modes_at_capture_rate() {
+    assert_eq!(video_tx_interval_ms(false, 24), VIDEO_TX_INTERVAL_MS);
+    assert_eq!(video_tx_interval_ms(false, 12), VIDEO_TX_INTERVAL_MS);
+    assert_eq!(video_tx_interval_ms(true, 24), VIDEO_TX_INTERVAL_MS);
+    assert_eq!(video_tx_interval_ms(true, 18), 55);
+    assert_eq!(video_tx_interval_ms(true, 12), 83);
+    assert_eq!(video_tx_interval_ms(true, 30), VIDEO_TX_INTERVAL_MS);
+}
+
+#[test]
+fn camera_ffmpeg_args_follow_ladder_fps_and_keep_one_second_gop() {
+    let base: Vec<String> = build_camera_ffmpeg_output_args()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        build_camera_ffmpeg_output_args_for_bitrate_fps(750_000, 24),
+        base,
+        "the base bitrate/fps combination keeps the exact default args"
+    );
+
+    let low = build_camera_ffmpeg_output_args_for_bitrate_fps(300_000, 12);
+    assert!(
+        low.iter().any(|a| a.starts_with("fps=12,")),
+        "fps filter must follow the ladder rate: {low:?}"
+    );
+    assert!(
+        low.iter().any(|a| a.contains("keyint=12:min-keyint=6:")),
+        "GOP must stay about one second at 12 fps: {low:?}"
+    );
+    assert!(
+        low.windows(2).any(|w| w[0] == "-b:v" && w[1] == "300k"),
+        "bitrate scaling must be preserved: {low:?}"
+    );
 }
 
 #[test]
