@@ -47,7 +47,7 @@ const ZERO_IV: [u8; 16] = [0u8; 16];
 
 /// Cap sent only in the first group-call create request, before the server
 /// reports its own `maxUsers`; every later group request uses the server value.
-const GROUP_CALL_MAX_USERS_FALLBACK: u64 = 8;
+pub(crate) const GROUP_CALL_MAX_USERS_FALLBACK: u64 = 8;
 
 /// Seconds an outgoing call may ring unanswered before it is cancelled.
 ///
