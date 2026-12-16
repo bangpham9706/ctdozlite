@@ -10628,9 +10628,7 @@ impl ZaloGuiApp {
                                                 .unwrap_or_default()
                                                 .trim()
                                                 .to_string();
-                                            if self.remote {
-                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                                            } else if cuid.is_empty() {
+                                            if cuid.is_empty() {
                                                 self.show_toast(
                                                     "Không gửi lại được danh thiếp này vì dữ liệu gốc không còn trong bộ nhớ.",
                                                 );
@@ -10713,9 +10711,7 @@ impl ZaloGuiApp {
                                             }
                                         }
                                         Some(RetrySendKind::Quote) => {
-                                            if self.remote {
-                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                                            } else if m.text.trim().is_empty() {
+                                            if m.text.trim().is_empty() {
                                                 self.show_toast(
                                                     "Không gửi lại được tin nhắn này vì nội dung gốc không còn trong bộ nhớ.",
                                                 );

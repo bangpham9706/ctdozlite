@@ -14746,7 +14746,7 @@ pub async fn unpin_message(
 }
 
 /// One pinned board item as the server reports it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BoardTopic {
     pub id: String,
     /// Message ids from `topic.params` (`global_msg_id` / `client_msg_id`), used to match the

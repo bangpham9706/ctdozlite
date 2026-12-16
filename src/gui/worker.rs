@@ -1431,6 +1431,12 @@ pub(super) fn set_idle_lock_timeout_secs(secs: u64) {
     IDLE_LOCK_TIMEOUT_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Current idle auto-lock timeout (`0` = disabled), for the viewer-local
+/// watchdog in remote mode.
+pub(crate) fn idle_lock_timeout_secs() -> u64 {
+    IDLE_LOCK_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Monotonic generation counter bumped whenever poll cursors are reset or a new login starts.
 static POLL_RESET_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -14039,7 +14045,7 @@ fn push_capture_snip(ctx: &egui::Context, rgba: image::RgbaImage) {
 }
 
 /// Cancel an in-flight Windows clipboard watch. Always false on other platforms.
-fn cancel_screenshot_watch() -> bool {
+pub(crate) fn cancel_screenshot_watch() -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::sync::atomic::Ordering;

@@ -156,12 +156,14 @@ impl ReaderGui {
 /// Enumerated additions (fix wave): the required `SendTyping`,
 /// `ParseLinkPreview`, plus every
 /// other ambient variant found by grepping the `WorkerCmd` enum:
-/// `SuggestComposerStickers`,
-/// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
+/// `ReadNotificationAuthorization`,
 /// `CheckForUpdates { silent: true }`, and (fix wave r2)
 /// `CheckFriendStatus` (auto-sent once
-/// per thread header render) and `FetchGroupMembers` (auto-sent per group
-/// header render when the members map misses). `SearchMessages` is ambient
+/// per thread header render). `SuggestComposerStickers`,
+/// `FetchVideoThumbnail`, `RefreshBoardPins` and `FetchGroupMembers` were
+/// listed here before the IPC-completeness wave: each pins a loading key or
+/// set entry whose only clear is its terminal event, so they now synthesize
+/// that event instead (see [`ambient_fetch_failure_event`]). `SearchMessages` is ambient
 /// too: it is dispatched automatically (debounced) while the user types, and
 /// the sidebar's in-RAM matches still answer when the daemon is unreachable.
 /// `FetchZInstantCard`, `FetchStickerStore` and `FetchStickerPack` were
@@ -221,12 +223,8 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::SendTyping { .. }
             | WorkerCmd::ParseLinkPreview { .. }
             | WorkerCmd::SearchMessages { .. }
-            | WorkerCmd::SuggestComposerStickers { .. }
-            | WorkerCmd::FetchVideoThumbnail { .. }
-            | WorkerCmd::RefreshBoardPins { .. }
             | WorkerCmd::ReadNotificationAuthorization { .. }
             | WorkerCmd::CheckFriendStatus { .. }
-            | WorkerCmd::FetchGroupMembers { .. }
             | WorkerCmd::SendSeen { .. }
             | WorkerCmd::LoadLocalHistory(..)
             | WorkerCmd::LoadThreadMediaPage { .. }
@@ -619,6 +617,130 @@ fn send_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
             error: msg.to_string(),
             client_message_id: preserved_cli(client_message_id),
         }),
+        WorkerCmd::SendContactCard {
+            to_id,
+            contact_uid,
+            ..
+        } => Some(GuiEvent::SendFailed {
+            thread_id: to_id.clone(),
+            text: String::new(),
+            error: msg.to_string(),
+            client_message_id: crate::chat::take_send_client_id(
+                to_id,
+                &crate::chat::send_reservation_key_contact(contact_uid),
+            )
+            .map(|id| id.to_string()),
+        }),
+        _ => None,
+    }
+}
+
+/// Terminal event synthesized for a Desktop/own-format backup command that
+/// cannot reach the daemon.
+///
+/// Every backup command stores its `Arc<BackupOperation>` in the modal and
+/// clears it only on its terminal event, so a drop must answer with that
+/// event or the modal spins for the whole session. `ExportOwnBackup` is
+/// answered by its caller with `BackupFileSelected` plus a toast, the same
+/// pair its success path uses.
+fn backup_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::PickDesktopBackup { operation }
+        | WorkerCmd::PickOwnBackupDest { operation }
+        | WorkerCmd::PickOwnBackupSource { operation } => Some(GuiEvent::BackupFileSelected {
+            operation: operation.clone(),
+            path: None,
+        }),
+        WorkerCmd::RecoverDesktopBackupKey { operation, .. } => {
+            Some(GuiEvent::BackupKeyRecovered {
+                operation: operation.clone(),
+                result: Err(msg.to_string()),
+            })
+        }
+        WorkerCmd::ImportDesktopBackup { operation, .. } => {
+            Some(GuiEvent::BackupImportFinished {
+                operation: operation.clone(),
+                result: Err(msg.to_string()),
+            })
+        }
+        WorkerCmd::ImportOwnBackup { operation, .. } => Some(GuiEvent::OwnBackupImported {
+            operation: operation.clone(),
+            result: Err(msg.to_string()),
+        }),
+        _ => None,
+    }
+}
+
+/// Terminal event synthesized for a print / photo-editor command that cannot
+/// reach the daemon.
+///
+/// Each request id pins a modal flag (`loading`, `printing`, `exporting`, or
+/// `photo_editor_loading`) whose only clear is its terminal event, so a drop
+/// must answer with that event or the modal spins forever.
+fn print_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::LoadPrintPreview { request_id, .. } => Some(GuiEvent::PrintImageFailed {
+            request_id: *request_id,
+            printers: Vec::new(),
+            error: msg.to_string(),
+        }),
+        WorkerCmd::LoadPhotoEditorSource { request_id, .. } => {
+            Some(GuiEvent::PhotoEditorSourceFailed {
+                request_id: *request_id,
+                error: msg.to_string(),
+            })
+        }
+        WorkerCmd::ExecuteImagePrint { request_id, .. } => Some(GuiEvent::ImagePrintFinished {
+            request_id: *request_id,
+            result: Err(msg.to_string()),
+        }),
+        WorkerCmd::ExportPrintPagePng { request_id, .. } => Some(GuiEvent::PrintPageExported {
+            request_id: *request_id,
+            result: Err(msg.to_string()),
+        }),
+        _ => None,
+    }
+}
+
+/// Terminal event synthesized for an update command that cannot reach the
+/// daemon: `update_checking` and `update_downloading` clear only on these.
+fn update_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::CheckForUpdates { silent } => Some(GuiEvent::UpdateCheckFinished {
+            result: Err(msg.to_string()),
+            silent: *silent,
+        }),
+        WorkerCmd::DownloadAndApplyUpdate { .. } => Some(GuiEvent::UpdateDownloadStatus {
+            downloading: false,
+            message: format!("Lỗi cập nhật: {msg}"),
+        }),
+        _ => None,
+    }
+}
+
+/// Terminal event synthesized for an ambient fetch whose loading key or set
+/// entry clears only on its answer event.
+fn ambient_fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::RefreshBoardPins { thread_id, .. } => Some(GuiEvent::BoardPinsUpdated {
+            thread_id: thread_id.clone(),
+            topics: Vec::new(),
+            error: Some(msg.to_string()),
+        }),
+        WorkerCmd::FetchGroupMembers { group_id } => Some(GuiEvent::GroupMembersLoaded {
+            group_id: group_id.clone(),
+            members: Vec::new(),
+        }),
+        WorkerCmd::SuggestComposerStickers { keyword } => {
+            Some(GuiEvent::ComposerStickerSuggestions {
+                keyword: keyword.clone(),
+                items: Vec::new(),
+            })
+        }
+        WorkerCmd::FetchVideoThumbnail { key, .. } => Some(GuiEvent::StickerImageFailed {
+            key: key.clone(),
+            permanent: false,
+        }),
         _ => None,
     }
 }
@@ -703,6 +825,30 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         let _ = gui_tx.send(event);
         return;
     }
+    if let WorkerCmd::ExportOwnBackup { operation, .. } = cmd {
+        let _ = gui_tx.send(GuiEvent::BackupFileSelected {
+            operation: operation.clone(),
+            path: None,
+        });
+        let _ = gui_tx.send(GuiEvent::Toast(msg.to_string()));
+        return;
+    }
+    if let Some(event) = backup_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = print_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = update_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = ambient_fetch_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
     if let Some(event) = send_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
         return;
@@ -744,6 +890,59 @@ fn adopt_event_account(uin: &str, epoch: u64) {
     }
 }
 
+/// Drive the app-lock watchdog from the viewer process.
+///
+/// The session worker's watchdog runs in the daemon in remote mode and its
+/// `SystemWakeDetected`/`LockWatchdogTick` events are not on the wire, so an
+/// idle or post-sleep viewer would not repaint and could miss its auto-lock.
+/// The GUI already re-checks sleep jump and idle expiry every frame
+/// (`gui.rs` update loop); this thread only supplies the periodic repaint
+/// that makes those checks run while the window is idle, mirroring the
+/// worker's 5 s cadence and its sleep-jump detection.
+fn spawn_local_lock_watchdog(gui_tx: GuiTx, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let mut last_wall = crate::login::unix_now();
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let now_wall = crate::login::unix_now();
+            if let Some(jump_secs) =
+                crate::app_lock::classify_sleep_jump(last_wall, now_wall, true)
+            {
+                let _ = gui_tx.send(GuiEvent::SystemWakeDetected { jump_secs });
+                ctx.request_repaint();
+            } else if super::worker::idle_lock_timeout_secs() > 0 {
+                let _ = gui_tx.send(GuiEvent::LockWatchdogTick);
+                ctx.request_repaint();
+            }
+            last_wall = now_wall;
+        }
+    });
+}
+
+/// Run one notification-authorization query/request off the UI thread and
+/// answer with the usual terminal `GuiEvent`.
+///
+/// The OS permission is an app-level property, and the viewer is the
+/// process with a window, so the daemon never needs to answer this.
+fn spawn_notification_authorization(request_id: u64, request: bool, gui_tx: GuiTx) {
+    std::thread::spawn(move || {
+        let result = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(async {
+                if request {
+                    crate::native_notifications::request_if_user_action(true).await
+                } else {
+                    crate::native_notifications::status().await
+                }
+            }),
+            Err(_) => Err(crate::native_notifications::NotificationError::Io),
+        };
+        let _ = gui_tx.send(GuiEvent::NotificationAuthorization { request_id, result });
+    });
+}
+
 /// Install the remote `WORKER_TX` and start the IPC manager thread.
 ///
 /// Called from `ZaloGuiApp::new` instead of `spawn_session_worker` in remote
@@ -759,10 +958,35 @@ pub fn install(gui_tx: GuiTx, ctx: egui::Context) {
     }
 
     let (pump_tx, pump_rx) = std::sync::mpsc::channel::<WorkerCmd>();
+    let pump_gui = gui_tx.clone();
+    let pump_ctx = ctx.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-ipc-pump".into())
         .spawn(move || {
             while let Some(cmd) = cmd_rx.blocking_recv() {
+                match &cmd {
+                    WorkerCmd::ReadNotificationAuthorization { request_id } => {
+                        spawn_notification_authorization(*request_id, false, pump_gui.clone());
+                        continue;
+                    }
+                    WorkerCmd::RequestNotificationAuthorization { request_id } => {
+                        spawn_notification_authorization(*request_id, true, pump_gui.clone());
+                        continue;
+                    }
+                    _ => {}
+                }
+                if matches!(&cmd, WorkerCmd::TriggerScreenshot) {
+                    if super::worker::cancel_screenshot_watch() {
+                        pump_ctx.request_repaint();
+                    } else {
+                        let gui = pump_gui.clone();
+                        let ctx = pump_ctx.clone();
+                        std::thread::spawn(move || {
+                            super::worker::capture_screen_interactive(gui, ctx)
+                        });
+                    }
+                    continue;
+                }
                 if pump_tx.send(cmd).is_err() {
                     break;
                 }
@@ -777,6 +1001,8 @@ pub fn install(gui_tx: GuiTx, ctx: egui::Context) {
     *PREFS_TX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prefs_tx);
+
+    spawn_local_lock_watchdog(gui_tx.clone(), ctx.clone());
 
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-ipc-client".into())
@@ -1936,5 +2162,152 @@ mod tests {
         cleanup_dropped_voice(&path, Some(&dir));
         assert!(!path.exists(), "dropped voice file is removed");
         assert!(!dir.exists(), "dropped voice dir is removed");
+    }
+
+    /// Backup, print, update and ambient drops answer the terminal event
+    /// that clears their modal flag or loading key; none of them is silent.
+    #[test]
+    fn modal_drops_synthesize_terminal_events() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gui_tx = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
+        let operation = std::sync::Arc::new(crate::gui::BackupOperation {
+            account_id: "123".to_string(),
+            cancelled: Default::default(),
+        });
+        let scope = std::sync::Arc::new(crate::gui::BackupMediaScope {
+            account_id: "123".to_string(),
+            generation: 4,
+            retired: Default::default(),
+        });
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::PickDesktopBackup {
+                    operation: operation.clone(),
+                },
+                |ev| matches!(ev, GuiEvent::BackupFileSelected { path: None, .. }),
+            ),
+            (
+                WorkerCmd::RecoverDesktopBackupKey {
+                    path: std::path::PathBuf::from("/tmp/backup"),
+                    operation: operation.clone(),
+                },
+                |ev| matches!(ev, GuiEvent::BackupKeyRecovered { result: Err(e), .. } if e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::ImportDesktopBackup {
+                    path: std::path::PathBuf::from("/tmp/backup"),
+                    key: zeroize::Zeroizing::new("k".to_string()),
+                    operation: operation.clone(),
+                },
+                |ev| matches!(ev, GuiEvent::BackupImportFinished { result: Err(e), .. } if e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::ImportOwnBackup {
+                    path: std::path::PathBuf::from("/tmp/backup.ctdozlite-backup"),
+                    password: zeroize::Zeroizing::new("p".to_string()),
+                    operation: operation.clone(),
+                },
+                |ev| matches!(ev, GuiEvent::OwnBackupImported { result: Err(e), .. } if e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::LoadPrintPreview {
+                    request_id: 7,
+                    url: "https://example.invalid/p.jpg".to_string(),
+                    fallback_url: None,
+                    backup_scope: scope.clone(),
+                },
+                |ev| matches!(ev, GuiEvent::PrintImageFailed { request_id: 7, error, .. } if error == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::LoadPhotoEditorSource {
+                    request_id: 8,
+                    url: "https://example.invalid/p.jpg".to_string(),
+                    fallback_url: None,
+                    backup_scope: scope.clone(),
+                },
+                |ev| matches!(ev, GuiEvent::PhotoEditorSourceFailed { request_id: 8, error } if error == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::ExecuteImagePrint {
+                    request_id: 9,
+                    image_bytes: std::sync::Arc::new(Vec::new()),
+                    doc_name: "anh".to_string(),
+                    options: Default::default(),
+                },
+                |ev| matches!(ev, GuiEvent::ImagePrintFinished { request_id: 9, result: Err(e) } if e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::ExportPrintPagePng {
+                    request_id: 10,
+                    image_bytes: std::sync::Arc::new(Vec::new()),
+                    doc_name: "anh".to_string(),
+                    options: Default::default(),
+                    download_dir: "/tmp".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::PrintPageExported { request_id: 10, result: Err(e) } if e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::CheckForUpdates { silent: false },
+                |ev| matches!(ev, GuiEvent::UpdateCheckFinished { result: Err(e), silent: false } if e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::DownloadAndApplyUpdate {
+                    download_url: "https://example.invalid/app".to_string(),
+                    asset_name: "app".to_string(),
+                    target_version: "2.0".to_string(),
+                    expected_sha256: None,
+                },
+                |ev| matches!(ev, GuiEvent::UpdateDownloadStatus { downloading: false, message } if message.contains(DROPPED_MSG)),
+            ),
+            (
+                WorkerCmd::RefreshBoardPins {
+                    thread_id: "t1".to_string(),
+                    is_group: false,
+                },
+                |ev| matches!(ev, GuiEvent::BoardPinsUpdated { thread_id, topics, error: Some(e) } if thread_id == "t1" && topics.is_empty() && e == DROPPED_MSG),
+            ),
+            (
+                WorkerCmd::FetchGroupMembers {
+                    group_id: "g1".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::GroupMembersLoaded { group_id, members } if group_id == "g1" && members.is_empty()),
+            ),
+            (
+                WorkerCmd::SuggestComposerStickers {
+                    keyword: "mèo".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::ComposerStickerSuggestions { keyword, items } if keyword == "mèo" && items.is_empty()),
+            ),
+            (
+                WorkerCmd::FetchVideoThumbnail {
+                    key: "v1".to_string(),
+                    url: "https://example.invalid/v.mp4".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::StickerImageFailed { key, permanent: false } if key == "v1"),
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "modal commands must not be silent");
+            drop_cmd(&gui_tx, cmd);
+            let event = rx
+                .try_recv()
+                .expect("modal drop synthesizes exactly one event");
+            assert!(check(&event), "synthesized event must match the command");
+            assert!(
+                rx.try_recv().is_err(),
+                "one dropped command must not synthesize a second event"
+            );
+        }
+        let export = WorkerCmd::ExportOwnBackup {
+            dest: std::path::PathBuf::from("/tmp/out.ctdozlite-backup"),
+            password: zeroize::Zeroizing::new("p".to_string()),
+            operation,
+        };
+        drop_cmd(&gui_tx, &export);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GuiEvent::BackupFileSelected { path: None, .. })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(GuiEvent::Toast(msg)) if msg == DROPPED_MSG));
     }
 }
