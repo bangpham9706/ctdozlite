@@ -999,6 +999,12 @@ pub enum GuiEvent {
         cate_id: u64,
         sticker_type: u32,
     },
+    ContactCardSent {
+        client_message_id: String,
+        thread_id: String,
+        msg_id: String,
+        contact_uid: String,
+    },
     AttachmentSent {
         thread_id: String,
         msg: ChatMessage,
@@ -4406,6 +4412,11 @@ pub struct ZaloGuiApp {
     contacts_view_open: bool,
     contacts_sub_tab: ContactsSubTab,
     contacts_search_query: String,
+    /// Contact-card picker (composer attach menu): open flag, search text, and
+    /// the selected `(contact_uid, display name)` pairs (capped at 9 by the UI).
+    contact_card_picker_open: bool,
+    contact_card_picker_search: String,
+    contact_card_picker_selected: Vec<(String, String)>,
     schedule_modal_open: bool,
     schedule_custom_input: String,
     schedule_editing_id: Option<i64>,
@@ -5084,6 +5095,9 @@ impl ZaloGuiApp {
             contacts_view_open: false,
             contacts_sub_tab: ContactsSubTab::Friends,
             contacts_search_query: String::new(),
+            contact_card_picker_open: false,
+            contact_card_picker_search: String::new(),
+            contact_card_picker_selected: Vec::new(),
             schedule_modal_open: false,
             schedule_custom_input: String::new(),
             schedule_editing_id: None,
@@ -9586,6 +9600,47 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                     self.status_msg = format!("Đã gửi nhãn dán lúc {}", crate::ui::clock());
+                }
+                GuiEvent::ContactCardSent {
+                    client_message_id,
+                    thread_id,
+                    msg_id,
+                    contact_uid,
+                } => {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        let text = t
+                            .messages
+                            .iter()
+                            .find(|m| m.client_message_id == client_message_id)
+                            .map(|m| m.text.clone())
+                            .filter(|x| x.starts_with("[Danh thiếp]"))
+                            .unwrap_or_else(|| "[Danh thiếp]".to_string());
+                        t.preview = text.clone();
+                        let now = crate::ui::clock();
+                        t.time = now.clone();
+                        let final_id = if msg_id.is_empty() {
+                            format!("out_{client_message_id}")
+                        } else {
+                            msg_id
+                        };
+                        merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: final_id,
+                                client_message_id,
+                                sender: "Tôi".into(),
+                                text,
+                                time: now,
+                                is_outgoing: true,
+                                ts: (crate::login::unix_now() * 1000) as i64,
+                                kind: crate::message_model::MessageKind::Contact,
+                                contact_uid: Some(contact_uid),
+                                ..Default::default()
+                            },
+                        );
+                        self.persist_threads_async();
+                    }
+                    self.status_msg = format!("Đã gửi danh thiếp lúc {}", crate::ui::clock());
                 }
                 GuiEvent::AttachmentSent { thread_id, msg } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {

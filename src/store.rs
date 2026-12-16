@@ -5927,6 +5927,7 @@ impl MessageStore {
                 let mut photo_original_url = None;
                 let mut link_src = None;
                 let mut location: Option<crate::location::LocationData> = None;
+                let mut contact_uid: Option<String> = None;
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
@@ -6111,6 +6112,10 @@ impl MessageStore {
                         media_duration_ms = val
                             .get("media_duration_ms")
                             .and_then(|v| v.as_u64());
+                        contact_uid = val
+                            .get("contact_uid")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
                         let is_location_tombstone =
                             crate::chat::is_location_tombstone_text(&sm.text);
                         if !is_location_tombstone {
@@ -6234,6 +6239,7 @@ impl MessageStore {
                     photo_original_url,
                     link_src,
                     location,
+                    contact_uid,
                     oa_card,
                     media_group,
                     media_size,
@@ -6308,6 +6314,12 @@ impl MessageStore {
                         existing.sticker_id = cm.sticker_id;
                         existing.sticker_cate_id = cm.sticker_cate_id;
                         existing.sticker_type = cm.sticker_type;
+                    }
+                    if existing.contact_uid.is_none() && cm.contact_uid.is_some() {
+                        existing.contact_uid = cm.contact_uid.clone();
+                        if existing.kind == crate::message_model::MessageKind::Text {
+                            existing.kind = cm.kind;
+                        }
                     }
                     if existing.reply_to_thumb.is_none() && cm.reply_to_thumb.is_some() {
                         existing.reply_to_thumb = cm.reply_to_thumb.clone();
@@ -6427,6 +6439,13 @@ impl From<&ChatMessage> for StoredMessage {
             meta.insert("cateId".into(), serde_json::json!(cid));
             meta.insert("type".into(), serde_json::json!(st));
             "chat.sticker".to_string()
+        } else if m.kind == crate::message_model::MessageKind::Contact
+            || m.contact_uid.is_some()
+        {
+            if let Some(ref cuid) = m.contact_uid {
+                meta.insert("contact_uid".into(), serde_json::json!(cuid));
+            }
+            "chat.contact".to_string()
         } else if let Some(ref loc) = m.location {
             if let Ok(loc_val) = serde_json::to_value(loc) {
                 meta.insert("location".into(), loc_val);

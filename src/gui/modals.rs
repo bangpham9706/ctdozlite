@@ -13646,6 +13646,226 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Picker for sending contact cards to the open conversation: multi-select
+    /// up to 9 friends (search folds Vietnamese diacritics), then one native
+    /// `SendContactCard` per selected contact with an optimistic bubble each.
+    pub(super) fn render_contact_card_picker(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.contact_card_picker_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.contact_card_picker_open = false;
+            self.contact_card_picker_search.clear();
+            self.contact_card_picker_selected.clear();
+            return;
+        }
+        let Some((target_id, target_is_group)) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| (t.id.clone(), t.is_group))
+        else {
+            self.contact_card_picker_open = false;
+            return;
+        };
+        let q_low = self.contact_card_picker_search.trim().to_lowercase();
+        let q_fold = fold_vn_search(&q_low);
+        let mut candidates: Vec<(String, String, Option<String>)> = self
+            .threads
+            .iter()
+            .filter(|t| self.contacts_page_is_friend_thread(t))
+            .filter_map(|t| {
+                let uid = crate::feed::clean_feed_uid(&t.id);
+                if uid.is_empty() || uid == "0" {
+                    return None;
+                }
+                if !q_low.is_empty()
+                    && !matches_vn_query(&t.name, &q_low, &q_fold)
+                    && !uid.to_lowercase().contains(&q_low)
+                {
+                    return None;
+                }
+                Some((uid, t.name.clone(), t.avatar.clone()))
+            })
+            .collect();
+        candidates.sort_by(|a, b| fold_vn_search(&a.1).cmp(&fold_vn_search(&b.1)));
+
+        let screen = ctx.screen_rect();
+        let win_w = (screen.width() - 24.0).clamp(320.0, 440.0);
+        let win_h = (screen.height() - 32.0).clamp(380.0, 520.0);
+        let mut close_picker = false;
+        let mut confirm_picker = false;
+        egui::Window::new("contact_card_picker")
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(win_w, win_h))
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(Rounding::same(12.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 14.0),
+                        blur: 36.0,
+                        spread: 4.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 160 } else { 45 }),
+                    })
+                    .inner_margin(Margin::symmetric(18.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (win_w - 36.0).max(240.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.label(
+                    RichText::new("Gửi danh thiếp")
+                        .size(16.0)
+                        .color(pal.text_primary)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Chọn tối đa 9 bạn bè để gửi danh thiếp vào cuộc trò chuyện này.")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(10.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.contact_card_picker_search)
+                        .id(Id::new("contact_card_picker_search"))
+                        .hint_text("Tìm kiếm bạn bè…")
+                        .desired_width(inner_w),
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("contact_card_picker_scroll")
+                    .max_height(win_h - 170.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if candidates.is_empty() {
+                            ui.label(
+                                RichText::new("Không tìm thấy bạn bè phù hợp.")
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                            );
+                        }
+                        for (uid, name, avatar) in &candidates {
+                            let mut checked = self
+                                .contact_card_picker_selected
+                                .iter()
+                                .any(|(u, _)| u == uid);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        if self.contact_card_picker_selected.len() >= 9 {
+                                            self.show_toast(
+                                                "Chỉ gửi được tối đa 9 danh thiếp mỗi lần.",
+                                            );
+                                        } else if !self
+                                            .contact_card_picker_selected
+                                            .iter()
+                                            .any(|(u, _)| u == uid)
+                                        {
+                                            self.contact_card_picker_selected
+                                                .push((uid.clone(), name.clone()));
+                                        }
+                                    } else {
+                                        self.contact_card_picker_selected
+                                            .retain(|(u, _)| u != uid);
+                                    }
+                                }
+                                let (av_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                paint_user_avatar(
+                                    ui.painter(),
+                                    av_rect.center(),
+                                    17.0,
+                                    name,
+                                    false,
+                                    avatar.as_deref(),
+                                    &self.sticker_textures,
+                                    &mut self.loading_stickers,
+                                );
+                                ui.label(
+                                    RichText::new(name)
+                                        .size(13.5)
+                                        .color(pal.text_primary),
+                                );
+                            });
+                            ui.add_space(2.0);
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Hủy").clicked() {
+                        close_picker = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_send = !self.contact_card_picker_selected.is_empty();
+                        if ui
+                            .add_enabled(can_send, egui::Button::new("Gửi"))
+                            .clicked()
+                        {
+                            confirm_picker = true;
+                        }
+                    });
+                });
+            });
+
+        if close_picker {
+            self.contact_card_picker_open = false;
+            self.contact_card_picker_search.clear();
+            self.contact_card_picker_selected.clear();
+            return;
+        }
+        if confirm_picker {
+            let selected = std::mem::take(&mut self.contact_card_picker_selected);
+            self.contact_card_picker_open = false;
+            self.contact_card_picker_search.clear();
+            if self.remote {
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                return;
+            }
+            for (uid, name) in selected {
+                let display_name = if name.trim().is_empty() {
+                    uid.clone()
+                } else {
+                    name.trim().to_string()
+                };
+                let id = self.reserve_send_bubble_id(
+                    &target_id,
+                    &crate::chat::send_reservation_key_contact(&uid),
+                );
+                let (ts, time) = Self::local_bubble_time();
+                self.queue_pending_send(
+                    &target_id,
+                    crate::chat::ChatMessage {
+                        id: format!("out_{id}"),
+                        client_message_id: id.to_string(),
+                        sender: "Tôi".into(),
+                        text: format!("[Danh thiếp] {display_name}"),
+                        time,
+                        is_outgoing: true,
+                        ts,
+                        kind: crate::message_model::MessageKind::Contact,
+                        contact_uid: Some(uid.clone()),
+                        delivery: crate::message_model::DeliveryState::Pending,
+                        ..Default::default()
+                    },
+                );
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::SendContactCard {
+                        to_id: target_id.clone(),
+                        contact_uid: uid,
+                        contact_name: display_name,
+                        is_group: target_is_group,
+                    });
+                }
+            }
+        }
+    }
+
     pub(super) fn render_forward_dialog(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let Some(ref fwd_msg) = self.forward_msg else {
             return;
@@ -14352,6 +14572,7 @@ impl ZaloGuiApp {
         let mut action_open_dm = false;
         let mut action_call_free = false;
         let mut action_insert_mention = false;
+        let mut action_share_contact = false;
         let mut action_retry_profile = false;
         let mut avatar_view: Option<String> = None;
         let mut cover_view: Option<(String, String, String)> = None;
@@ -14360,6 +14581,8 @@ impl ZaloGuiApp {
         let can_view_profile = !sheet.uid.is_empty();
         let can_dm_or_call = !sheet.uid.is_empty() && !is_self_account;
         let can_tag = sheet.is_group_context && !sheet.name.is_empty();
+        let can_share_contact = can_dm_or_call
+            && self.threads.get(self.selected_thread_index).is_some();
 
         let sheet_uid = crate::feed::clean_feed_uid(&sheet.uid);
         let sheet_profile = if sheet_uid.is_empty() {
@@ -14663,6 +14886,9 @@ impl ZaloGuiApp {
                         if can_tag && draw_row("Nhắc tên trong nhóm") {
                             action_insert_mention = true;
                         }
+                        if can_share_contact && draw_row("Chia sẻ danh thiếp") {
+                            action_share_contact = true;
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -14776,6 +15002,54 @@ impl ZaloGuiApp {
                 self.input_message.push_str(&tag);
             }
             self.composer_focus_pending = true;
+            close_sheet = true;
+        } else if action_share_contact {
+            if self.remote {
+                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+            } else if let Some(target) = self
+                .threads
+                .get(self.selected_thread_index)
+                .map(|t| (t.id.clone(), t.is_group))
+            {
+                let cuid = crate::feed::clean_feed_uid(&sheet.uid);
+                if !cuid.is_empty() {
+                    let (target_id, target_is_group) = target;
+                    let display_name = if sheet.name.trim().is_empty() {
+                        cuid.clone()
+                    } else {
+                        sheet.name.trim().to_string()
+                    };
+                    let id = self.reserve_send_bubble_id(
+                        &target_id,
+                        &crate::chat::send_reservation_key_contact(&cuid),
+                    );
+                    let (ts, time) = Self::local_bubble_time();
+                    self.queue_pending_send(
+                        &target_id,
+                        crate::chat::ChatMessage {
+                            id: format!("out_{id}"),
+                            client_message_id: id.to_string(),
+                            sender: "Tôi".into(),
+                            text: format!("[Danh thiếp] {display_name}"),
+                            time,
+                            is_outgoing: true,
+                            ts,
+                            kind: crate::message_model::MessageKind::Contact,
+                            contact_uid: Some(cuid.clone()),
+                            delivery: crate::message_model::DeliveryState::Pending,
+                            ..Default::default()
+                        },
+                    );
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::SendContactCard {
+                            to_id: target_id,
+                            contact_uid: cuid,
+                            contact_name: display_name,
+                            is_group: target_is_group,
+                        });
+                    }
+                }
+            }
             close_sheet = true;
         }
 

@@ -790,3 +790,173 @@ async fn test_rich_link_forward_priority_over_photo_cdn() {
         path
     );
 }
+
+#[tokio::test]
+async fn test_contact_card_forward_dispatch_direct_group_and_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind test listener");
+    let addr = listener.local_addr().expect("Failed to get local addr");
+    let host = format!("http://{}", addr);
+
+    let server_handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("Failed to accept connection");
+            let mut buf = vec![0u8; 16384];
+            let mut read_bytes = 0;
+            let mut header_end = None;
+            let mut expected_total = None;
+            loop {
+                let n = stream.read(&mut buf[read_bytes..]).unwrap();
+                if n == 0 {
+                    break;
+                }
+                read_bytes += n;
+                if header_end.is_none() {
+                    if let Some(pos) = buf[..read_bytes].windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        let header_str = String::from_utf8_lossy(&buf[..pos]);
+                        let mut clen = 0usize;
+                        for line in header_str.lines() {
+                            if let Some(val) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                clen = val.trim().parse::<usize>().unwrap_or(0);
+                                break;
+                            }
+                        }
+                        expected_total = Some(pos + 4 + clen);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if read_bytes >= total {
+                        break;
+                    }
+                }
+            }
+            let req_str = String::from_utf8_lossy(&buf[..read_bytes]);
+            let first_line = req_str.lines().next().unwrap_or_default();
+            let path = first_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let body_part = if let Some(pos) = req_str.find("\r\n\r\n") {
+                &req_str[pos + 4..]
+            } else {
+                ""
+            };
+            requests.push((path, body_part.to_string()));
+            let response = r#"{"error_code":0,"data":{"msgId":"server_contact_msg"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+        }
+        requests
+    });
+
+    let mut session = Session::new(false, false, false).unwrap();
+    session.login = Some(LoginInfo {
+        uin: "test_user_owner".into(),
+        display_name: "Test User".into(),
+        avatar: "".into(),
+        zpw_enk: "".into(),
+        zpw_sek: "1111222233334444".into(),
+        send2me_id: "".into(),
+        phone: "".into(),
+    });
+    session.imei = "test-imei-contact".into();
+    session.secret_key = Some(b"1111222233334444".to_vec());
+    session.domains.chat = host.clone();
+    session.domains.group = host.clone();
+    session.domains.file = host.clone();
+
+    let base = 1_700_000_100_000_u64;
+    let contact_msg = ChatMessage {
+        id: "orig_contact_1".into(),
+        text: "[Danh thiếp] Nguyễn Văn An".into(),
+        kind: MessageKind::Contact,
+        contact_uid: Some("300003".into()),
+        ..Default::default()
+    };
+    forward_message_with_client_id(&session, "200002", false, &contact_msg, base + 1)
+        .await
+        .expect("Direct contact forward failed");
+    forward_message_with_client_id(&session, "group_100", true, &contact_msg, base + 2)
+        .await
+        .expect("Group contact forward failed");
+
+    let no_uid_msg = ChatMessage {
+        id: "orig_contact_2".into(),
+        text: "[Danh thiếp] Nguyễn Văn An".into(),
+        kind: MessageKind::Contact,
+        contact_uid: None,
+        ..Default::default()
+    };
+    forward_message_with_client_id(&session, "200002", false, &no_uid_msg, base + 3)
+        .await
+        .expect("Contact fallback forward failed");
+
+    let requests = server_handle.join().expect("Mock server panicked");
+    assert_eq!(requests.len(), 3, "Must make 3 forward requests");
+    assert!(
+        requests[0].0.contains("/api/message/forward"),
+        "Direct path must be the file-host forward core, got: {}",
+        requests[0].0
+    );
+    assert!(
+        requests[1].0.contains("/api/group/forward"),
+        "Group path must be the file-host group forward core, got: {}",
+        requests[1].0
+    );
+    assert!(
+        requests[2].0.contains("/api/message/sms"),
+        "Missing uid must keep the plain-text fallback, got: {}",
+        requests[2].0
+    );
+
+    let key = session.session_key_bytes();
+    let decode = |body_str: &str| -> serde_json::Value {
+        assert!(body_str.starts_with("params="));
+        let params_b64_vec = percent_decode(&body_str[7..]);
+        let params_b64 = String::from_utf8(params_b64_vec).expect("valid utf-8");
+        let decrypted =
+            zalo_rust::crypto::decode_aes(key, &params_b64).expect("Failed to decode AES params");
+        serde_json::from_str(&decrypted).expect("Invalid decrypted JSON")
+    };
+
+    let direct = decode(&requests[0].1);
+    assert_eq!(
+        direct,
+        serde_json::json!({
+            "toId": "200002",
+            "imei": "test-imei-contact",
+            "msgType": 6,
+            "clientId": (base + 1).to_string(),
+            "msgInfo": "{\"contactUid\":\"300003\"}",
+        })
+    );
+
+    let group = decode(&requests[1].1);
+    assert_eq!(
+        group,
+        serde_json::json!({
+            "grid": "100",
+            "visibility": 0,
+            "msgType": 6,
+            "clientId": (base + 2).to_string(),
+            "msgInfo": "{\"contactUid\":\"300003\"}",
+        })
+    );
+
+    let fallback = decode(&requests[2].1);
+    assert_eq!(
+        fallback.get("message").and_then(|v| v.as_str()),
+        Some("[Danh thiếp] Nguyễn Văn An")
+    );
+    assert!(fallback.get("msgType").is_none());
+    assert!(fallback.get("msgInfo").is_none());
+}

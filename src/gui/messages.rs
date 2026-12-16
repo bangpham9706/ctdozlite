@@ -7510,6 +7510,7 @@ pub(super) enum RetrySendKind {
     Text,
     Quote,
     Sticker,
+    Contact,
     Attachment,
 }
 
@@ -7523,7 +7524,7 @@ pub(super) enum RetrySendKind {
 /// of inventing a send. A bubble with no client id never qualifies, Pending
 /// or Failed: without the id the resend cannot be deduplicated against the
 /// original send, so it gets no menu entry. Classification order is sticker,
-/// then quote, then attachment, then plain text.
+/// then contact card, then quote, then attachment, then plain text.
 pub(super) fn retry_send_kind(msg: &ChatMessage) -> Option<RetrySendKind> {
     if !crate::chat::is_unacked_local_send(msg) {
         return None;
@@ -7533,6 +7534,14 @@ pub(super) fn retry_send_kind(msg: &ChatMessage) -> Option<RetrySendKind> {
     }
     if msg.sticker_id.is_some_and(|id| id > 0) {
         return Some(RetrySendKind::Sticker);
+    }
+    if msg.kind == crate::message_model::MessageKind::Contact
+        && msg
+            .contact_uid
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    {
+        return Some(RetrySendKind::Contact);
     }
     if msg
         .reply_to_id
@@ -9512,6 +9521,23 @@ mod retry_send_kind_tests {
             ..failed_msg()
         };
         assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Sticker));
+    }
+
+    #[test]
+    fn contact_card_classifies_before_quote() {
+        let msg = ChatMessage {
+            kind: crate::message_model::MessageKind::Contact,
+            contact_uid: Some("300003".to_string()),
+            reply_to_id: Some("quoted-1".to_string()),
+            text: "[Danh thiếp] Nguyễn Văn An".to_string(),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Contact));
+        let no_uid = ChatMessage {
+            contact_uid: None,
+            ..msg.clone()
+        };
+        assert_ne!(retry_send_kind(&no_uid), Some(RetrySendKind::Contact));
     }
 
     #[test]

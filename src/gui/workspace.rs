@@ -10496,6 +10496,51 @@ impl ZaloGuiApp {
                                                 self.show_toast("Đang gửi lại nhãn dán…");
                                             }
                                         }
+                                        Some(RetrySendKind::Contact) => {
+                                            let cuid = m
+                                                .contact_uid
+                                                .as_deref()
+                                                .unwrap_or_default()
+                                                .trim()
+                                                .to_string();
+                                            if self.remote {
+                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                            } else if cuid.is_empty() {
+                                                self.show_toast(
+                                                    "Không gửi lại được danh thiếp này vì dữ liệu gốc không còn trong bộ nhớ.",
+                                                );
+                                            } else {
+                                                let cname = m
+                                                    .text
+                                                    .strip_prefix("[Danh thiếp]")
+                                                    .map(str::trim)
+                                                    .filter(|n| !n.is_empty())
+                                                    .map(str::to_string)
+                                                    .unwrap_or_else(|| cuid.clone());
+                                                let id = client_id.unwrap_or_else(|| {
+                                                    let id = crate::chat::next_client_message_id();
+                                                    self.set_bubble_client_id(&thread_id, idx, id);
+                                                    id
+                                                });
+                                                crate::chat::reserve_send_client_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_contact(
+                                                        &cuid,
+                                                    ),
+                                                    id,
+                                                );
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::SendContactCard {
+                                                        to_id: thread_id.clone(),
+                                                        contact_uid: cuid,
+                                                        contact_name: cname,
+                                                        is_group,
+                                                    });
+                                                }
+                                                self.mark_bubble_pending(&thread_id, idx);
+                                                self.show_toast("Đang gửi lại danh thiếp…");
+                                            }
+                                        }
                                         Some(RetrySendKind::Quote) => {
                                             if self.remote {
                                                 self.show_toast(REMOTE_UNSUPPORTED_MSG);
@@ -11933,6 +11978,7 @@ impl ZaloGuiApp {
                                     ui.memory_mut(|m| m.toggle_popup(attach_menu_id));
                                 }
                                 let mut pick_mode: Option<super::attachments::PickMode> = None;
+                                let mut open_contact_picker = false;
                                 egui::popup::popup_above_or_below_widget(
                                     ui,
                                     attach_menu_id,
@@ -11953,11 +11999,26 @@ impl ZaloGuiApp {
                                         {
                                             pick_mode = Some(super::attachments::PickMode::Folder);
                                         }
+                                        if ui
+                                            .button(format!("{}  Danh thiếp", lucide::USER))
+                                            .clicked()
+                                        {
+                                            open_contact_picker = true;
+                                        }
                                     },
                                 );
                                 if let Some(mode) = pick_mode {
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::PickAttachments { mode });
+                                    }
+                                }
+                                if open_contact_picker {
+                                    if self.remote {
+                                        self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                    } else {
+                                        self.contact_card_picker_open = true;
+                                        self.contact_card_picker_search.clear();
+                                        self.contact_card_picker_selected.clear();
                                     }
                                 }
 
@@ -12809,6 +12870,7 @@ impl ZaloGuiApp {
         self.render_logout_confirm(ctx, pal);
         self.render_toast_overlay(ctx, pal);
         self.render_forward_dialog(ctx, pal);
+        self.render_contact_card_picker(ctx, pal);
         self.render_mention_profile_sheet(ctx, pal);
         self.render_reactions_dialog(ctx, pal);
         self.render_call_overlay(ctx, pal);
@@ -13832,6 +13894,7 @@ fn chat_message_from_stored(sm: crate::store::StoredMessage) -> ChatMessage {
         link_thumb: s("link_thumb"),
         photo_original_url: s("photo_original_url"),
         link_src: s("link_src"),
+        contact_uid: s("contact_uid"),
         ..Default::default()
     }
 }
@@ -14230,7 +14293,7 @@ impl ZaloGuiApp {
     ///
     /// The bubble is RAM-only (stripped from persistence snapshots) and is
     /// resolved by the send acknowledgement, or marked Failed by `SendFailed`.
-    fn queue_pending_send(&mut self, thread_id: &str, msg: crate::chat::ChatMessage) {
+    pub(super) fn queue_pending_send(&mut self, thread_id: &str, msg: crate::chat::ChatMessage) {
         let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
             return;
         };
@@ -14245,7 +14308,7 @@ impl ZaloGuiApp {
     /// acknowledgement dedupes onto it instead of double-sending. Remote
     /// mode reserves and carries it the same way: the daemon honours the
     /// carried id verbatim instead of relying on this process's reservation.
-    fn reserve_send_bubble_id(&self, thread_id: &str, payload_key: &str) -> u64 {
+    pub(super) fn reserve_send_bubble_id(&self, thread_id: &str, payload_key: &str) -> u64 {
         let id = crate::chat::next_client_message_id();
         crate::chat::reserve_send_client_id(thread_id, payload_key, id);
         id
