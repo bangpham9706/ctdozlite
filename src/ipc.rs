@@ -493,6 +493,38 @@ pub enum WireCmd {
     },
     /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
     CancelUploads,
+    /// Fetch one group poll (`/api/poll/detail`); answered by [`WireEvent::PollDetailLoaded`].
+    FetchPoll {
+        poll_id: String,
+    },
+    /// Submit the full new selection for a poll, then re-read it; answered by
+    /// [`WireEvent::PollVoted`], followed by [`WireEvent::PollDetailLoaded`]
+    /// when the vote succeeded.
+    VotePoll {
+        poll_id: String,
+        option_ids: Vec<i64>,
+    },
+    /// Create a poll in a group thread; answered by [`WireEvent::PollCreated`].
+    CreatePoll {
+        thread_id: String,
+        draft: crate::poll::PollCreateDraft,
+    },
+    /// Share a poll to the group board; answered by [`WireEvent::PollShared`].
+    SharePoll {
+        poll_id: String,
+    },
+    /// Close a poll the user created; answered by [`WireEvent::PollLocked`],
+    /// followed by [`WireEvent::PollDetailLoaded`] when the close succeeded.
+    LockPoll {
+        poll_id: String,
+    },
+    /// Add one option to a poll; answered by [`WireEvent::PollOptionAdded`],
+    /// followed by [`WireEvent::PollDetailLoaded`] when the add succeeded.
+    AddPollOption {
+        poll_id: String,
+        content: String,
+        voted_option_ids: Vec<i64>,
+    },
     /// Replace the daemon-owner preferences wholesale (notifications, mutes,
     /// hidden/preview-hidden threads, privacy blockers, lock masking, DND).
     ///
@@ -808,6 +840,30 @@ impl std::fmt::Debug for WireCmd {
                 .field("url", &"..")
                 .finish(),
             WireCmd::CancelUploads => write!(f, "CancelUploads"),
+            WireCmd::FetchPoll { poll_id } => f
+                .debug_struct("FetchPoll")
+                .field("poll_id", poll_id)
+                .finish(),
+            WireCmd::VotePoll { poll_id, .. } => f
+                .debug_struct("VotePoll")
+                .field("poll_id", poll_id)
+                .finish_non_exhaustive(),
+            WireCmd::CreatePoll { thread_id, .. } => f
+                .debug_struct("CreatePoll")
+                .field("thread_id", thread_id)
+                .finish_non_exhaustive(),
+            WireCmd::SharePoll { poll_id } => f
+                .debug_struct("SharePoll")
+                .field("poll_id", poll_id)
+                .finish(),
+            WireCmd::LockPoll { poll_id } => f
+                .debug_struct("LockPoll")
+                .field("poll_id", poll_id)
+                .finish(),
+            WireCmd::AddPollOption { poll_id, .. } => f
+                .debug_struct("AddPollOption")
+                .field("poll_id", poll_id)
+                .finish_non_exhaustive(),
             WireCmd::SyncDaemonPrefs {
                 epoch,
                 enable_notifications,
@@ -1156,6 +1212,37 @@ pub enum WireEvent {
         proxy_url: Option<RedactedProxyUrl>,
         error: Option<String>,
     },
+    /// Detail of one group poll, or why it could not be read; terminal answer
+    /// to [`WireCmd::FetchPoll`].
+    PollDetailLoaded {
+        poll_id: String,
+        result: Result<crate::poll::PollDetail, String>,
+    },
+    /// Outcome of [`WireCmd::VotePoll`]: the reply's options, or the error.
+    PollVoted {
+        poll_id: String,
+        result: Result<Vec<crate::poll::PollOption>, String>,
+    },
+    /// Outcome of [`WireCmd::CreatePoll`]: the created poll's detail, or the error.
+    PollCreated {
+        thread_id: String,
+        result: Result<crate::poll::PollDetail, String>,
+    },
+    /// Outcome of [`WireCmd::SharePoll`].
+    PollShared {
+        poll_id: String,
+        result: Result<(), String>,
+    },
+    /// Outcome of [`WireCmd::LockPoll`], before the detail re-read.
+    PollLocked {
+        poll_id: String,
+        result: Result<(), String>,
+    },
+    /// Outcome of [`WireCmd::AddPollOption`], before the detail re-read.
+    PollOptionAdded {
+        poll_id: String,
+        result: Result<(), String>,
+    },
 }
 
 /// One decoded document page on the wire: index, raw RGBA bytes, width,
@@ -1284,6 +1371,12 @@ impl WireEvent {
             | WireEvent::ForwardFinished { .. }
             | WireEvent::DraftRestored { .. }
             | WireEvent::ThreadSearchResults { .. }
+            | WireEvent::PollDetailLoaded { .. }
+            | WireEvent::PollVoted { .. }
+            | WireEvent::PollCreated { .. }
+            | WireEvent::PollShared { .. }
+            | WireEvent::PollLocked { .. }
+            | WireEvent::PollOptionAdded { .. }
             | WireEvent::ProxyUpdated { .. } => None,
         }
     }
@@ -2836,6 +2929,266 @@ mod tests {
         }
     }
 
+    #[test]
+    fn poll_wire_conversions_preserve_every_field() {
+        let draft = crate::poll::PollCreateDraft {
+            question: "Ăn gì?".to_string(),
+            options: vec!["Phở".to_string(), "Cơm".to_string()],
+            allow_multi_choices: true,
+            allow_add_new_option: false,
+            is_anonymous: true,
+            is_hide_vote_preview: true,
+            expired_time: 1_700_000_000_000,
+        };
+        let workers = [
+            WorkerCmd::FetchPoll {
+                poll_id: "p1".to_string(),
+            },
+            WorkerCmd::VotePoll {
+                poll_id: "p1".to_string(),
+                option_ids: vec![11, 12],
+            },
+            WorkerCmd::CreatePoll {
+                thread_id: "g1".to_string(),
+                draft: draft.clone(),
+            },
+            WorkerCmd::SharePoll {
+                poll_id: "p1".to_string(),
+            },
+            WorkerCmd::LockPoll {
+                poll_id: "p1".to_string(),
+            },
+            WorkerCmd::AddPollOption {
+                poll_id: "p1".to_string(),
+                content: "Bún".to_string(),
+                voted_option_ids: vec![11],
+            },
+        ];
+        for worker in &workers {
+            let wire = worker_cmd_to_wire(worker).expect("poll cmd maps to wire");
+            let back = wire_cmd_to_worker(wire).expect("poll wire maps back");
+            match (worker, &back) {
+                (
+                    WorkerCmd::FetchPoll { poll_id: a },
+                    WorkerCmd::FetchPoll { poll_id: b },
+                ) => assert_eq!(a, b),
+                (
+                    WorkerCmd::VotePoll {
+                        poll_id: a,
+                        option_ids: x,
+                    },
+                    WorkerCmd::VotePoll {
+                        poll_id: b,
+                        option_ids: y,
+                    },
+                ) => {
+                    assert_eq!(a, b);
+                    assert_eq!(x, y);
+                }
+                (
+                    WorkerCmd::CreatePoll {
+                        thread_id: a,
+                        draft: x,
+                    },
+                    WorkerCmd::CreatePoll {
+                        thread_id: b,
+                        draft: y,
+                    },
+                ) => {
+                    assert_eq!(a, b);
+                    assert_eq!(x, y);
+                }
+                (
+                    WorkerCmd::SharePoll { poll_id: a },
+                    WorkerCmd::SharePoll { poll_id: b },
+                ) => assert_eq!(a, b),
+                (
+                    WorkerCmd::LockPoll { poll_id: a },
+                    WorkerCmd::LockPoll { poll_id: b },
+                ) => assert_eq!(a, b),
+                (
+                    WorkerCmd::AddPollOption {
+                        poll_id: a,
+                        content: x,
+                        voted_option_ids: p,
+                    },
+                    WorkerCmd::AddPollOption {
+                        poll_id: b,
+                        content: y,
+                        voted_option_ids: q,
+                    },
+                ) => {
+                    assert_eq!(a, b);
+                    assert_eq!(x, y);
+                    assert_eq!(p, q);
+                }
+                _ => panic!("poll worker variant changed across the wire"),
+            }
+        }
+        assert!(matches!(
+            worker_cmd_to_wire(&workers[2]),
+            Some(WireCmd::CreatePoll { .. })
+        ));
+
+        let detail = sample_poll_detail();
+        let guis = [
+            GuiEvent::PollDetailLoaded {
+                poll_id: "p1".to_string(),
+                result: Ok(detail.clone()),
+            },
+            GuiEvent::PollDetailLoaded {
+                poll_id: "p1".to_string(),
+                result: Err("lỗi mạng".to_string()),
+            },
+            GuiEvent::PollVoted {
+                poll_id: "p1".to_string(),
+                result: Ok(detail.options.clone()),
+            },
+            GuiEvent::PollVoted {
+                poll_id: "p1".to_string(),
+                result: Err("đã đóng".to_string()),
+            },
+            GuiEvent::PollCreated {
+                thread_id: "g1".to_string(),
+                result: Ok(detail.clone()),
+            },
+            GuiEvent::PollCreated {
+                thread_id: "g1".to_string(),
+                result: Err("nhóm sai".to_string()),
+            },
+            GuiEvent::PollShared {
+                poll_id: "p1".to_string(),
+                result: Ok(()),
+            },
+            GuiEvent::PollShared {
+                poll_id: "p1".to_string(),
+                result: Err("lỗi".to_string()),
+            },
+            GuiEvent::PollLocked {
+                poll_id: "p1".to_string(),
+                result: Ok(()),
+            },
+            GuiEvent::PollLocked {
+                poll_id: "p1".to_string(),
+                result: Err("lỗi".to_string()),
+            },
+            GuiEvent::PollOptionAdded {
+                poll_id: "p1".to_string(),
+                result: Ok(()),
+            },
+            GuiEvent::PollOptionAdded {
+                poll_id: "p1".to_string(),
+                result: Err("lỗi".to_string()),
+            },
+        ];
+        for (index, gui) in guis.iter().enumerate() {
+            {
+                let wire =
+                    WireEvent::from_gui_event(gui).expect("poll event maps to wire");
+                assert_eq!(wire.account_epoch(), None, "poll events are epoch-less");
+                let back = wire.into_gui_event();
+                match (gui, &back) {
+                    (
+                        GuiEvent::PollDetailLoaded {
+                            poll_id: a,
+                            result: x,
+                        },
+                        GuiEvent::PollDetailLoaded {
+                            poll_id: b,
+                            result: y,
+                        },
+                    ) => {
+                        assert_eq!(a, b, "index {index}");
+                        assert_eq!(x, y, "index {index}");
+                    }
+                    (
+                        GuiEvent::PollVoted {
+                            poll_id: a,
+                            result: x,
+                        },
+                        GuiEvent::PollVoted {
+                            poll_id: b,
+                            result: y,
+                        },
+                    ) => {
+                        assert_eq!(a, b, "index {index}");
+                        assert_eq!(x, y, "index {index}");
+                    }
+                    (
+                        GuiEvent::PollCreated {
+                            thread_id: a,
+                            result: x,
+                        },
+                        GuiEvent::PollCreated {
+                            thread_id: b,
+                            result: y,
+                        },
+                    ) => {
+                        assert_eq!(a, b, "index {index}");
+                        assert_eq!(x, y, "index {index}");
+                    }
+                    (
+                        GuiEvent::PollShared {
+                            poll_id: a,
+                            result: x,
+                        },
+                        GuiEvent::PollShared {
+                            poll_id: b,
+                            result: y,
+                        },
+                    ) => {
+                        assert_eq!(a, b, "index {index}");
+                        assert_eq!(x, y, "index {index}");
+                    }
+                    (
+                        GuiEvent::PollLocked {
+                            poll_id: a,
+                            result: x,
+                        },
+                        GuiEvent::PollLocked {
+                            poll_id: b,
+                            result: y,
+                        },
+                    ) => {
+                        assert_eq!(a, b, "index {index}");
+                        assert_eq!(x, y, "index {index}");
+                    }
+                    (
+                        GuiEvent::PollOptionAdded {
+                            poll_id: a,
+                            result: x,
+                        },
+                        GuiEvent::PollOptionAdded {
+                            poll_id: b,
+                            result: y,
+                        },
+                    ) => {
+                        assert_eq!(a, b, "index {index}");
+                        assert_eq!(x, y, "index {index}");
+                    }
+                    _ => panic!("poll gui variant changed across the wire at {index}"),
+                }
+            }
+        }
+        let owned_gui = GuiEvent::PollDetailLoaded {
+            poll_id: "p1".to_string(),
+            result: Ok(detail.clone()),
+        };
+        match WireEvent::from_gui_event_owned(owned_gui)
+            .expect("poll event maps owned")
+            .into_gui_event()
+        {
+            GuiEvent::PollDetailLoaded {
+                poll_id,
+                result: Ok(back),
+            } => {
+                assert_eq!(poll_id, "p1");
+                assert_eq!(back, detail);
+            }
+            _ => panic!("owned poll event changed variant"),
+        }
+    }
+
     fn sample_gif_item() -> crate::chat::GifItem {
         crate::chat::GifItem {
             id: "abc123".to_string(),
@@ -2879,6 +3232,31 @@ mod tests {
         let wire = worker_cmd_to_wire(&trending).expect("FetchGifTrending is allowlisted");
         let back = wire_cmd_to_worker(wire).expect("FetchGifTrending maps back");
         assert!(matches!(back, WorkerCmd::FetchGifTrending { offset: 24 }));
+    }
+
+    fn sample_poll_detail() -> crate::poll::PollDetail {
+        crate::poll::PollDetail {
+            poll_id: "p1".to_string(),
+            question: "Ăn gì?".to_string(),
+            creator: "u1".to_string(),
+            options: vec![crate::poll::PollOption {
+                id: 11,
+                content: "Phở".to_string(),
+                votes: 3,
+                voted: true,
+                voters: vec!["u1".to_string()],
+            }],
+            joined: true,
+            closed: false,
+            allow_multi_choices: false,
+            allow_add_new_option: true,
+            is_anonymous: false,
+            is_hide_vote_preview: false,
+            group_id: "g1".to_string(),
+            poll_type: 0,
+            expired_time: 0,
+            num_vote: Some(3),
+        }
     }
 
     fn sample_thread(id: &str) -> Thread {
@@ -2960,6 +3338,22 @@ mod tests {
                 thread_id: "t1".to_string(),
                 text: "chào".to_string(),
                 msg_id: "m1".to_string(),
+            },
+            WireEvent::GifSent {
+                client_message_id: "c2".to_string(),
+                thread_id: "t1".to_string(),
+                msg_id: "m9".to_string(),
+                gif_id: "abc123".to_string(),
+                gif: sample_gif_item(),
+            },
+            WireEvent::GifSearchResults {
+                keyword: "mèo".to_string(),
+                offset: 48,
+                items: vec![sample_gif_item()],
+            },
+            WireEvent::GifTrendingLoaded {
+                offset: 24,
+                items: vec![sample_gif_item()],
             },
             WireEvent::AttachmentSent {
                 thread_id: "t1".to_string(),
@@ -3043,6 +3437,14 @@ mod tests {
                 is_video: true,
                 is_group: false,
                 show_share_screen_btn: true,
+            },
+            WireEvent::CallScreenShareChanged {
+                sharing: true,
+                self_sharing: false,
+                sharer_uid: "u1".to_string(),
+                sharer_name: "Bình".to_string(),
+                show_share_screen_btn: true,
+                cam_enabled: true,
             },
             WireEvent::CallStateChanged("đang đổ chuông".to_string()),
             WireEvent::CallRejected {
@@ -3155,6 +3557,30 @@ mod tests {
                 proxy_url: Some(RedactedProxyUrl("http://proxy.invalid:8080".to_string())),
                 error: None,
             },
+            WireEvent::PollDetailLoaded {
+                poll_id: "p1".to_string(),
+                result: Ok(sample_poll_detail()),
+            },
+            WireEvent::PollVoted {
+                poll_id: "p1".to_string(),
+                result: Ok(sample_poll_detail().options.clone()),
+            },
+            WireEvent::PollCreated {
+                thread_id: "g1".to_string(),
+                result: Ok(sample_poll_detail()),
+            },
+            WireEvent::PollShared {
+                poll_id: "p1".to_string(),
+                result: Ok(()),
+            },
+            WireEvent::PollLocked {
+                poll_id: "p1".to_string(),
+                result: Err("không đóng được".to_string()),
+            },
+            WireEvent::PollOptionAdded {
+                poll_id: "p1".to_string(),
+                result: Ok(()),
+            },
         ]
     }
 
@@ -3188,6 +3614,17 @@ mod tests {
                 is_group: false,
                 client_message_id: "c1".to_string(),
             },
+            WireCmd::SendGif {
+                to_id: "t1".to_string(),
+                gif: sample_gif_item(),
+                is_group: false,
+                client_message_id: "c2".to_string(),
+            },
+            WireCmd::SearchGifs {
+                keyword: "mèo".to_string(),
+                offset: 48,
+            },
+            WireCmd::FetchGifTrending { offset: 24 },
             WireCmd::ForwardMany {
                 target_id: "t2".to_string(),
                 target_is_group: false,
@@ -3234,6 +3671,11 @@ mod tests {
                 is_on_mic: true,
                 is_on_cam: false,
             },
+            WireCmd::HoldCall { hold: true },
+            WireCmd::SetCallScreenShare {
+                sharing: true,
+                is_on_mic: false,
+            },
             WireCmd::SearchMessages {
                 query: "from:An".to_string(),
                 generation: 3,
@@ -3260,6 +3702,36 @@ mod tests {
                 url: "https://example.invalid/photo.jpg".to_string(),
             },
             WireCmd::CancelUploads,
+            WireCmd::FetchPoll {
+                poll_id: "p1".to_string(),
+            },
+            WireCmd::VotePoll {
+                poll_id: "p1".to_string(),
+                option_ids: vec![11, 12],
+            },
+            WireCmd::CreatePoll {
+                thread_id: "g1".to_string(),
+                draft: crate::poll::PollCreateDraft {
+                    question: "Ăn gì?".to_string(),
+                    options: vec!["Phở".to_string(), "Cơm".to_string()],
+                    allow_multi_choices: false,
+                    allow_add_new_option: true,
+                    is_anonymous: false,
+                    is_hide_vote_preview: false,
+                    expired_time: 0,
+                },
+            },
+            WireCmd::SharePoll {
+                poll_id: "p1".to_string(),
+            },
+            WireCmd::LockPoll {
+                poll_id: "p1".to_string(),
+            },
+            WireCmd::AddPollOption {
+                poll_id: "p1".to_string(),
+                content: "Bún".to_string(),
+                voted_option_ids: vec![11],
+            },
             sample_prefs().to_wire_cmd(7),
             WireCmd::SetProxy {
                 proxy_url: "http://proxy.invalid:8080".to_string(),
@@ -3304,7 +3776,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 45, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 55, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -3313,7 +3785,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 25, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 36, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
