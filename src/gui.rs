@@ -4621,6 +4621,8 @@ pub struct ZaloGuiApp {
     sticker_tab: StickerTab,
     sticker_picker_expanded: bool,
     sticker_emoji_category: usize,
+    /// Local filter text for the emoji tab, matched against category names, keywords and glyphs.
+    emoji_picker_filter: String,
     sticker_dock_scroll_delta: f32,
     sticker_picker_last_rect: Option<Rect>,
     sticker_textures: HashMap<String, TextureHandle>,
@@ -5384,6 +5386,7 @@ impl ZaloGuiApp {
             sticker_tab: StickerTab::Popular,
             sticker_picker_expanded: false,
             sticker_emoji_category: 0,
+            emoji_picker_filter: String::new(),
             sticker_dock_scroll_delta: 0.0,
             sticker_picker_last_rect: None,
             pending_emoji_insert: None,
