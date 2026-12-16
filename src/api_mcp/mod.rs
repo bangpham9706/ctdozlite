@@ -28,7 +28,7 @@ pub use config::{
 pub use events::{McpEvent, McpEventBus};
 pub use protocol::handle_mcp_message;
 pub use runtime::{
-    autoreply_rules_path_for_account, call_tool_definitions, edit_autoreply_rules,
+    autoreply_rules_path_for_account, call_tool_definitions, daemon_api_port, edit_autoreply_rules,
     edit_autoreply_rules_at, is_call_tool, load_account_threads, load_account_threads_for_export,
     load_account_threads_for_export_on_store, load_account_threads_on_store, load_autoreply_rules,
     load_autoreply_rules_strict, load_autoreply_rules_strict_from, match_autoreply_rule,
