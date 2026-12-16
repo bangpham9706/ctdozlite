@@ -45,9 +45,10 @@ const WATCHDOG_TICK: Duration = Duration::from_secs(5);
 /// 32 MiB wire cap, so lists split into same-kind frames under this size.
 const MAX_THREAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Whether a GUI viewer currently has the snapshot attached. The call ring
-/// is daemon-owned regardless: an attached viewer never plays a call
-/// ringtone (ADR 0005, D7).
+/// Whether a GUI viewer currently has the snapshot attached. Call sounds
+/// are daemon-owned regardless (ADR 0005, D7 as amended): the daemon
+/// plays them whether or not a viewer is attached, and the viewer never
+/// plays call sounds in IPC mode.
 static GUI_ATTACHED: AtomicBool = AtomicBool::new(false);
 
 /// Next attach generation; lets a stale reader/writer avoid detaching a
@@ -241,7 +242,7 @@ impl SharedDaemonPrefs {
         if stored {
             prefs.apply_process_state();
             if !prefs.notifications_active() || !prefs.sound {
-                super::daemon::stop_ringing();
+                crate::media::stop_call_sounds();
             }
         }
         true
@@ -305,14 +306,6 @@ impl SharedDaemonPrefs {
         state.tray_epoch = None;
     }
 
-    /// Whether an incoming call may ring right now (notifications and sound
-    /// enabled, no do-not-disturb).
-    pub(crate) fn ring_enabled(&self) -> bool {
-        let state = lock(&self.state);
-        state.applied.as_ref().is_some_and(|prefs| {
-            prefs.sound && prefs.notifications_active()
-        })
-    }
 }
 
 /// Start the bridge: consumer thread over `rx`, plus (Unix) the accept loop
@@ -1117,21 +1110,6 @@ fn consumer_loop(
             {
                 enqueue_pending_show(&shared, None);
             }
-            if matches!(
-                &event,
-                GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. }
-            ) {
-                super::daemon::stop_ringing();
-            }
-            if matches!(&event, GuiEvent::IncomingCall { .. })
-                && shared.shared_prefs.ring_enabled()
-                && !gui_attached()
-            {
-                super::daemon::start_ringing();
-                if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
-                    super::daemon::stop_ringing();
-                }
-            }
             let Some(wire) = WireEvent::from_gui_event_owned(event) else {
                 continue;
             };
@@ -1190,16 +1168,6 @@ fn detach_client(shared: &BridgeShared, id: u64) {
     if let Some(slot) = detached {
         slot.queue.close();
         let _ = slot.stream.shutdown(std::net::Shutdown::Both);
-        // The viewer rung in-app and attach stopped the ring: resume it if a
-        // call is still incoming. The recheck after starting also stops when
-        // the call ended or a new viewer attached in between (it rings
-        // in-app from then on), so no double ring survives the race.
-        if shared.shared_prefs.ring_enabled() && lock(&shared.cache).incoming_call.is_some() {
-            super::daemon::start_ringing();
-            if lock(&shared.cache).incoming_call.is_none() || gui_attached() {
-                super::daemon::stop_ringing();
-            }
-        }
     }
 }
 
@@ -1963,7 +1931,6 @@ fn attach_connection(
     shared.shared_prefs.reset_epoch();
     // From here every path out detaches through the guard.
     let _detach_guard = DetachGuard::new(shared.clone(), id);
-    super::daemon::stop_ringing();
 
     let activity = Arc::new(ClientActivity::new());
     let writer_shared = shared.clone();

@@ -138,7 +138,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
         let show = show_requested.clone();
         let clicked_thread = open_thread.clone();
         crate::os_notify::set_open_callback(move |tag| {
-            stop_ringing();
+            crate::media::stop_call_sounds();
             if let Some(tag) = tag {
                 *clicked_thread
                     .lock()
@@ -462,7 +462,7 @@ fn register_banner_actions(
             }
             BannerAction::AnswerCall { .. } | BannerAction::RejectCall { .. } => {
                 if action_call_id.is_some_and(ringing_call_matches) {
-                    stop_ringing();
+                    crate::media::stop_call_sounds();
                     if let (Some(tx), Some(command)) =
                         (super::WORKER_TX.get(), call_command)
                     {
@@ -498,38 +498,10 @@ fn banner_call_command(action: &crate::os_notify::BannerAction) -> Option<super:
     }
 }
 
-/// Generation of the call ring: a new ring invalidates the previous one.
-static RING_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Ring for an incoming call until the call state changes. Also called by
-/// the IPC bridge when the last viewer detaches mid-call (the viewer rung
-/// in-app, so the daemon ring resumes on detach).
-pub(super) fn start_ringing() {
-    let generation = RING_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    let spawned = std::thread::Builder::new()
-        .name("os-call-ring".into())
-        .spawn(move || {
-            while RING_GENERATION.load(Ordering::Acquire) == generation {
-                crate::media::play_notification_chime();
-                for _ in 0..30 {
-                    if RING_GENERATION.load(Ordering::Acquire) != generation {
-                        return;
-                    }
-                    crate::ipc::idle_wait(Duration::from_millis(100));
-                }
-            }
-        });
-    if let Err(err) = spawned {
-        crate::logger::log_error("gui::daemon::ring", &err.to_string());
-    }
-}
-
-/// Stop the ring once the call is no longer incoming. Also called by the
-/// IPC bridge when a viewer attaches (it rings in-app from then on).
-pub(super) fn stop_ringing() {
-    RING_GENERATION.fetch_add(1, Ordering::AcqRel);
-}
+/// Call sounds are daemon-owned in IPC mode (ADR 0005, D7 as amended):
+/// the notifier feeds every call event to a
+/// [`crate::media::CallSoundTracker`] and applies the decision to the
+/// shared synthesized-tone player, whether or not a viewer is attached.
 
 /// Turns worker events into desktop notifications. Owned by the IPC bridge
 /// consumer thread, which calls `handle` per event before caching/forwarding.
@@ -554,6 +526,8 @@ pub(super) struct Notifier {
     /// Whether the first snapshot has been recorded. Startup unread history is
     /// not news, so it only fills `seen` and `baseline_ts`.
     primed: bool,
+    /// Call-sound decision state for the in-flight call (if any).
+    call_sounds: crate::media::CallSoundTracker,
     /// Newest message timestamp seen at priming (server time, so no clock
     /// skew): anything at or below it is startup catch-up.
     baseline_ts: i64,
@@ -579,6 +553,7 @@ impl Notifier {
             prefs_revision_seen: None,
             seen: HashMap::new(),
             primed: false,
+            call_sounds: crate::media::CallSoundTracker::new(),
             baseline_ts: 0,
             baselined: false,
             since_ms: std::time::SystemTime::now()
@@ -622,7 +597,8 @@ impl Notifier {
             Ordering::Release,
         );
         if !accepted.notifications_active() || !accepted.sound {
-            stop_ringing();
+            self.call_sounds.silence_loops();
+            crate::media::stop_call_sounds();
         }
     }
 
@@ -674,15 +650,18 @@ impl Notifier {
                     now_unix,
                 )
                 .is_some();
+                let dnd_active = self.dnd_active_at(now_unix);
+                let sound_action = self.call_sounds.on_event(
+                    crate::media::CallSoundTrigger::IncomingCall,
+                    self.prefs.sound && self.prefs.enable_notifications,
+                    dnd_active,
+                    caller_muted,
+                );
+                crate::media::apply_call_sound_action(sound_action);
                 if !caller_muted
                     && self.prefs.enable_notifications
                     && !self.dnd_active_at(now_unix)
                 {
-                    // Ring unless a viewer is attached and rings in-app; the
-                    // OS call banner still sends (ADR 0005, D7).
-                    if self.prefs.sound && !super::ipc_bridge::gui_attached() {
-                        start_ringing();
-                    }
                     let is_video = *is_video;
                     let kind = if is_video { "gọi video" } else { "gọi thoại" };
                     let caller_hidden = self.prefs.hidden_threads.contains(caller_id);
@@ -709,9 +688,31 @@ impl Notifier {
                     );
                 }
             }
-            GuiEvent::CallStateChanged(_) | GuiEvent::CallRejected { .. } => {
+            GuiEvent::CallRejected { .. } => {
                 CURRENT_RINGING_CALL_ID.store(0, Ordering::Release);
-                stop_ringing();
+                let now_unix = crate::login::unix_now();
+                let dnd_active = self.dnd_active_at(now_unix);
+                let sound_action = self.call_sounds.on_event(
+                    crate::media::CallSoundTrigger::Rejected,
+                    self.prefs.sound && self.prefs.enable_notifications,
+                    dnd_active,
+                    false,
+                );
+                crate::media::apply_call_sound_action(sound_action);
+            }
+            GuiEvent::CallStateChanged(state) => {
+                CURRENT_RINGING_CALL_ID.store(0, Ordering::Release);
+                if let Some(trigger) = crate::media::call_sound_trigger_for_state(state) {
+                    let now_unix = crate::login::unix_now();
+                    let dnd_active = self.dnd_active_at(now_unix);
+                    let sound_action = self.call_sounds.on_event(
+                        trigger,
+                        self.prefs.sound && self.prefs.enable_notifications,
+                        dnd_active,
+                        false,
+                    );
+                    crate::media::apply_call_sound_action(sound_action);
+                }
             }
             GuiEvent::ReminderDue(items) if self.prefs.enable_notifications && !items.is_empty() => {
                 let first = &items[0];

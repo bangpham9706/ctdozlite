@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{
     atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -7572,6 +7572,884 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+/// Synthesized call tone kinds played by [`play_call_sound`].
+///
+/// Every tone is synthesized in-process from sine partials; no recorded
+/// audio asset is embedded or played. The patterns are original simple
+/// cadences per call phase, so behavioral parity does not depend on any
+/// proprietary sound asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSound {
+    /// Outgoing call being set up (soft periodic blip).
+    Connecting,
+    /// Outgoing call ringing at the peer (dual-tone cadence).
+    Ringback,
+    /// Incoming call ringing locally (double-burst cadence).
+    Ringtone,
+    /// Peer busy or the call was rejected.
+    Busy,
+    /// A connected call ended.
+    EndCall,
+}
+
+impl CallSound {
+    /// Whether the tone loops until superseded or stopped.
+    fn is_loop(self) -> bool {
+        matches!(self, Self::Connecting | Self::Ringback | Self::Ringtone)
+    }
+
+    /// Code stored in the player current-loop atomic (`0` means none).
+    fn code(self) -> u32 {
+        match self {
+            Self::Connecting => 1,
+            Self::Ringback => 2,
+            Self::Ringtone => 3,
+            Self::Busy => 4,
+            Self::EndCall => 5,
+        }
+    }
+}
+
+/// One call-lifecycle trigger the sound decision consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSoundTrigger {
+    /// A fresh incoming-call invite (replays must not re-ring).
+    IncomingCall,
+    /// Outgoing dial started.
+    Calling,
+    /// Outgoing call is ringing at the peer.
+    Ringing,
+    /// The call connected (`connected` or `incall`).
+    Connected,
+    /// The call ended without a rejection (`free`, `ended` and peers).
+    Ended,
+    /// The call was rejected or the peer is busy.
+    Rejected,
+    /// The call timed out before anyone answered.
+    Timeout,
+}
+
+/// What a [`CallSoundTrigger`] asks the player to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSoundAction {
+    /// Play nothing.
+    None,
+    /// Stop any looping tone.
+    StopLoops,
+    /// Play one tone; a loop supersedes the previous loop and a one-shot
+    /// supersedes any loop (the player bumps its generation first).
+    Play(CallSound),
+}
+
+/// Map an engine call-state string to its sound trigger.
+///
+/// States with no sound row (`connecting`, `incoming_ringing`, unknown
+/// strings) return `None` and leave any sounding loop untouched.
+pub fn call_sound_trigger_for_state(state: &str) -> Option<CallSoundTrigger> {
+    match state {
+        "calling" => Some(CallSoundTrigger::Calling),
+        "ringing" => Some(CallSoundTrigger::Ringing),
+        "connected" | "incall" => Some(CallSoundTrigger::Connected),
+        "ended" | "free" | "failed" | "cancelled" | "canceled" => Some(CallSoundTrigger::Ended),
+        "busy" | "rejected" | "no_answer" | "unresponsive" => Some(CallSoundTrigger::Rejected),
+        "timeout" => Some(CallSoundTrigger::Timeout),
+        _ => None,
+    }
+}
+
+/// Per-call sound decision state.
+///
+/// Remembers the call direction, whether the call ever connected, which
+/// loop is sounding and whether a terminal tone already played, so
+/// replays and late duplicate terminal events stay silent. One tracker
+/// per trigger owner: the daemon notifier in IPC mode, the GUI app in
+/// single-process mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallSoundTracker {
+    /// A call lifecycle is in progress (started, not yet terminated).
+    active: bool,
+    /// The active call came in rather than going out.
+    incoming: bool,
+    /// The active call reached a connected state.
+    was_connected: bool,
+    /// Loop the tracker believes is sounding.
+    loop_playing: Option<CallSound>,
+    /// A terminal one-shot (busy or end) already sounded for this call.
+    terminal_sounded: bool,
+}
+
+impl CallSoundTracker {
+    /// A fresh tracker with no call in progress.
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            incoming: false,
+            was_connected: false,
+            loop_playing: None,
+            terminal_sounded: false,
+        }
+    }
+
+    /// Forget any sounding loop without ending the call lifecycle.
+    ///
+    /// Used when sound or notification prefs turn off mid-ring; the
+    /// caller stops the player itself.
+    pub fn silence_loops(&mut self) {
+        self.loop_playing = None;
+    }
+
+    /// Feed one trigger and decide the player action.
+    ///
+    /// `sound_on` folds the owner sound and notification prefs, `dnd`
+    /// is the do-not-disturb gate, and `caller_muted` gates only the
+    /// incoming ringtone (mirroring the daemon banner mute precedent).
+    /// While gated, no tone starts; a sounding loop is asked to stop.
+    pub fn on_event(
+        &mut self,
+        trigger: CallSoundTrigger,
+        sound_on: bool,
+        dnd: bool,
+        caller_muted: bool,
+    ) -> CallSoundAction {
+        let gated = !sound_on || dnd;
+        let loop_was = self.loop_playing;
+        let action = match trigger {
+            CallSoundTrigger::IncomingCall => {
+                if self.active {
+                    CallSoundAction::None
+                } else {
+                    self.active = true;
+                    self.incoming = true;
+                    self.was_connected = false;
+                    self.terminal_sounded = false;
+                    if caller_muted {
+                        self.loop_playing = None;
+                        CallSoundAction::None
+                    } else {
+                        self.loop_playing = Some(CallSound::Ringtone);
+                        CallSoundAction::Play(CallSound::Ringtone)
+                    }
+                }
+            }
+            CallSoundTrigger::Calling => {
+                if self.active && self.incoming {
+                    CallSoundAction::None
+                } else {
+                    if !self.active {
+                        self.active = true;
+                        self.incoming = false;
+                        self.was_connected = false;
+                        self.terminal_sounded = false;
+                    }
+                    if self.loop_playing == Some(CallSound::Connecting) {
+                        CallSoundAction::None
+                    } else {
+                        self.loop_playing = Some(CallSound::Connecting);
+                        CallSoundAction::Play(CallSound::Connecting)
+                    }
+                }
+            }
+            CallSoundTrigger::Ringing => {
+                if (self.active && self.incoming) || self.was_connected {
+                    CallSoundAction::None
+                } else {
+                    if !self.active {
+                        self.active = true;
+                        self.incoming = false;
+                        self.was_connected = false;
+                        self.terminal_sounded = false;
+                    }
+                    if self.loop_playing == Some(CallSound::Ringback) {
+                        CallSoundAction::None
+                    } else {
+                        self.loop_playing = Some(CallSound::Ringback);
+                        CallSoundAction::Play(CallSound::Ringback)
+                    }
+                }
+            }
+            CallSoundTrigger::Connected => {
+                self.active = true;
+                self.was_connected = true;
+                self.loop_playing = None;
+                if loop_was.is_some() {
+                    CallSoundAction::StopLoops
+                } else {
+                    CallSoundAction::None
+                }
+            }
+            CallSoundTrigger::Ended => {
+                let was_connected = self.was_connected;
+                let sounded = self.terminal_sounded;
+                self.active = false;
+                self.incoming = false;
+                self.was_connected = false;
+                self.loop_playing = None;
+                if was_connected && !sounded {
+                    self.terminal_sounded = true;
+                    CallSoundAction::Play(CallSound::EndCall)
+                } else if loop_was.is_some() {
+                    CallSoundAction::StopLoops
+                } else {
+                    CallSoundAction::None
+                }
+            }
+            CallSoundTrigger::Rejected => {
+                if !self.active && self.terminal_sounded {
+                    CallSoundAction::None
+                } else {
+                    self.active = false;
+                    self.incoming = false;
+                    self.was_connected = false;
+                    self.loop_playing = None;
+                    self.terminal_sounded = true;
+                    CallSoundAction::Play(CallSound::Busy)
+                }
+            }
+            CallSoundTrigger::Timeout => {
+                if self.was_connected && !self.terminal_sounded {
+                    self.active = false;
+                    self.incoming = false;
+                    self.was_connected = false;
+                    self.loop_playing = None;
+                    self.terminal_sounded = true;
+                    CallSoundAction::Play(CallSound::EndCall)
+                } else if !self.active && self.terminal_sounded {
+                    CallSoundAction::None
+                } else {
+                    self.active = false;
+                    self.incoming = false;
+                    self.was_connected = false;
+                    self.loop_playing = None;
+                    self.terminal_sounded = true;
+                    CallSoundAction::Play(CallSound::Busy)
+                }
+            }
+        };
+        if gated {
+            self.loop_playing = None;
+            return match action {
+                CallSoundAction::Play(_) if loop_was.is_some() => CallSoundAction::StopLoops,
+                CallSoundAction::Play(_) => CallSoundAction::None,
+                other => other,
+            };
+        }
+        action
+    }
+}
+
+/// One synthesized tone segment: sine partials over `[start, start + dur)`.
+struct CallToneSegment {
+    /// Segment start in seconds from the buffer start.
+    start: f32,
+    /// Segment length in seconds.
+    dur: f32,
+    /// Sine partial frequencies in Hz.
+    freqs: &'static [f32],
+    /// Per-partial gain; summed partials stay within the 0.20 ceiling.
+    gain: f32,
+    /// Whether the segment decays linearly instead of holding level.
+    decay: bool,
+}
+
+/// Total buffer length and segments for one tone kind.
+fn call_tone_segments(kind: CallSound) -> (f32, &'static [CallToneSegment]) {
+    match kind {
+        CallSound::Connecting => (
+            2.0,
+            &[
+                CallToneSegment {
+                    start: 0.0,
+                    dur: 0.25,
+                    freqs: &[660.0],
+                    gain: 0.16,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 1.0,
+                    dur: 0.25,
+                    freqs: &[660.0],
+                    gain: 0.16,
+                    decay: false,
+                },
+            ],
+        ),
+        CallSound::Ringback => (
+            4.0,
+            &[CallToneSegment {
+                start: 0.0,
+                dur: 2.0,
+                freqs: &[440.0, 480.0],
+                gain: 0.10,
+                decay: false,
+            }],
+        ),
+        CallSound::Ringtone => (
+            4.0,
+            &[
+                CallToneSegment {
+                    start: 0.0,
+                    dur: 1.0,
+                    freqs: &[784.0, 988.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 2.0,
+                    dur: 1.0,
+                    freqs: &[784.0, 988.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+            ],
+        ),
+        CallSound::Busy => (
+            2.5,
+            &[
+                CallToneSegment {
+                    start: 0.0,
+                    dur: 0.25,
+                    freqs: &[480.0, 620.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 0.5,
+                    dur: 0.25,
+                    freqs: &[480.0, 620.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 1.0,
+                    dur: 0.25,
+                    freqs: &[480.0, 620.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 1.5,
+                    dur: 0.25,
+                    freqs: &[480.0, 620.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 2.0,
+                    dur: 0.25,
+                    freqs: &[480.0, 620.0],
+                    gain: 0.10,
+                    decay: false,
+                },
+            ],
+        ),
+        CallSound::EndCall => (
+            0.7,
+            &[
+                CallToneSegment {
+                    start: 0.0,
+                    dur: 0.15,
+                    freqs: &[880.0],
+                    gain: 0.16,
+                    decay: false,
+                },
+                CallToneSegment {
+                    start: 0.15,
+                    dur: 0.4,
+                    freqs: &[587.0],
+                    gain: 0.16,
+                    decay: true,
+                },
+            ],
+        ),
+    }
+}
+
+/// Render one original synthesized tone buffer at `sample_rate`.
+///
+/// Loop kinds return a seamless cycle: every segment ends before the
+/// buffer end and all partials complete integer cycles per buffer, so
+/// wrapping never clicks. One-shots return a single gesture. Peak stays
+/// within the notification-chime amplitude precedent (0.20).
+fn synthesize_call_tone(kind: CallSound, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate.max(1) as f32;
+    let (total_secs, segments) = call_tone_segments(kind);
+    let mut buffer = vec![0.0f32; (total_secs * sr) as usize];
+    for seg in segments {
+        let start = (seg.start * sr) as usize;
+        let len = (seg.dur * sr) as usize;
+        for (i, out) in buffer.iter_mut().skip(start).take(len).enumerate() {
+            let t = i as f32 / sr;
+            let fade_in = (t / 0.005).min(1.0);
+            let envelope = if seg.decay {
+                fade_in * (1.0 - t / seg.dur)
+            } else {
+                fade_in * ((seg.dur - t) / 0.005).min(1.0)
+            };
+            let mut sample = 0.0f32;
+            for &freq in seg.freqs {
+                sample += (2.0 * std::f32::consts::PI * freq * t).sin();
+            }
+            *out += sample * seg.gain * envelope;
+        }
+    }
+    buffer
+}
+
+/// Shared call-sound player state.
+///
+/// The pending slot coalesces to the newest request, so a superseding
+/// play always replaces a still-queued older one instead of being
+/// dropped behind it. The generation counter invalidates queued and
+/// sounding requests; checking it per callback block silences a stale
+/// stream within one block.
+struct CallSoundState {
+    /// Newest requested tone and its generation, if not yet taken.
+    pending: Mutex<Option<(CallSound, u64)>>,
+    /// Signalled whenever the pending slot changes.
+    ready: Condvar,
+    /// Request generation; a new ring invalidates the previous one.
+    generation: Arc<AtomicU64>,
+    /// Code of the loop currently sounding (`0` when none).
+    current_loop: AtomicU32,
+}
+
+static CALL_SOUND_STATE: std::sync::OnceLock<Arc<CallSoundState>> = std::sync::OnceLock::new();
+
+/// The shared player state, spawning the player thread on first use.
+///
+/// The player thread owns the cpal stream because it is not `Send`; the
+/// caller threads only share the atomics above.
+fn call_sound_state() -> Arc<CallSoundState> {
+    CALL_SOUND_STATE
+        .get_or_init(|| {
+            let state = Arc::new(CallSoundState {
+                pending: Mutex::new(None),
+                ready: Condvar::new(),
+                generation: Arc::new(AtomicU64::new(0)),
+                current_loop: AtomicU32::new(0),
+            });
+            let player = state.clone();
+            thread::spawn(move || run_call_sound_player(player));
+            state
+        })
+        .clone()
+}
+
+/// Play `kind` on the default output device without blocking the caller.
+///
+/// Starting a tone supersedes any sounding or queued tone. Re-starting
+/// the loop that is already sounding is a no-op. With no output device
+/// the request is a silent no-op, mirroring the notification chime.
+pub fn play_call_sound(kind: CallSound) {
+    let state = call_sound_state();
+    if kind.is_loop() && state.current_loop.load(Ordering::Acquire) == kind.code() {
+        return;
+    }
+    let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    if kind.is_loop() {
+        state.current_loop.store(kind.code(), Ordering::Release);
+    } else {
+        state.current_loop.store(0, Ordering::Release);
+    }
+    {
+        let mut pending = state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some((kind, generation));
+    }
+    state.ready.notify_one();
+}
+
+/// Stop any sounding or queued call tone without blocking the caller.
+pub fn stop_call_sounds() {
+    let Some(state) = CALL_SOUND_STATE.get() else {
+        return;
+    };
+    state.generation.fetch_add(1, Ordering::AcqRel);
+    state.current_loop.store(0, Ordering::Release);
+    {
+        let mut pending = state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = None;
+    }
+    state.ready.notify_one();
+}
+
+/// Apply one decision action to the shared player.
+pub fn apply_call_sound_action(action: CallSoundAction) {
+    match action {
+        CallSoundAction::None => {}
+        CallSoundAction::StopLoops => stop_call_sounds(),
+        CallSoundAction::Play(kind) => play_call_sound(kind),
+    }
+}
+
+/// Player thread loop: take the newest request and sound it to completion
+/// or supersession before taking the next one.
+fn run_call_sound_player(state: Arc<CallSoundState>) {
+    loop {
+        let (kind, generation) = {
+            let mut pending = state
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while pending.is_none() {
+                pending = state
+                    .ready
+                    .wait(pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            match pending.take() {
+                Some(request) => request,
+                None => continue,
+            }
+        };
+        if state.generation.load(Ordering::Acquire) != generation {
+            continue;
+        }
+        play_call_tone_blocking(&state, kind, generation);
+    }
+}
+
+/// Sound one tone on a fresh stream until it ends or its generation is
+/// superseded. A missing device or non-f32 output format stays silent.
+fn play_call_tone_blocking(state: &Arc<CallSoundState>, kind: CallSound, generation: u64) {
+    let host = cpal::default_host();
+    let Some(out_dev) = host.default_output_device() else {
+        return;
+    };
+    let Ok(cfg) = out_dev.default_output_config() else {
+        return;
+    };
+    if cfg.sample_format() != cpal::SampleFormat::F32 {
+        return;
+    }
+    let sample_rate = cfg.sample_rate().0;
+    let channels = cfg.channels() as usize;
+    let stream_cfg: cpal::StreamConfig = cfg.into();
+    let buffer = Arc::new(synthesize_call_tone(kind, sample_rate));
+    let position = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pos_cl = position.clone();
+    let buf_cl = buffer.clone();
+    let generation_counter = state.generation.clone();
+    let looping = kind.is_loop();
+    let Ok(stream) = out_dev.build_output_stream(
+        &stream_cfg,
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            let stale = generation_counter.load(Ordering::Acquire) != generation;
+            for frame in data.chunks_mut(channels.max(1)) {
+                let idx = pos_cl.fetch_add(1, Ordering::Relaxed);
+                let val = if stale || buf_cl.is_empty() {
+                    0.0
+                } else if looping {
+                    buf_cl[idx % buf_cl.len()]
+                } else if idx < buf_cl.len() {
+                    buf_cl[idx]
+                } else {
+                    0.0
+                };
+                for s in frame.iter_mut() {
+                    *s = val;
+                }
+            }
+        },
+        |_| {},
+        None,
+    ) else {
+        return;
+    };
+    if stream.play().is_err() {
+        return;
+    }
+    let total_ms = (buffer.len() as u64 * 1000) / sample_rate.max(1) as u64;
+    let mut waited_ms = 0u64;
+    loop {
+        if state.generation.load(Ordering::Acquire) != generation {
+            break;
+        }
+        if !looping && waited_ms >= total_ms {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        waited_ms += 10;
+    }
+}
+
+#[cfg(test)]
+mod call_sound_tests {
+    use super::CallSound::*;
+    use super::CallSoundAction::{Play, StopLoops};
+    use super::CallSoundTrigger::*;
+    use super::*;
+
+    /// Feed one trigger with sound on, no DND and no mute.
+    fn on(tracker: &mut CallSoundTracker, trigger: CallSoundTrigger) -> CallSoundAction {
+        tracker.on_event(trigger, true, false, false)
+    }
+
+    #[test]
+    fn fresh_incoming_starts_ringtone() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, IncomingCall), Play(Ringtone));
+    }
+
+    #[test]
+    fn replayed_incoming_does_not_restart_ringtone() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, IncomingCall), Play(Ringtone));
+        assert_eq!(on(&mut tracker, IncomingCall), CallSoundAction::None);
+        assert_eq!(on(&mut tracker, IncomingCall), CallSoundAction::None);
+    }
+
+    #[test]
+    fn muted_caller_never_rings_but_marks_the_call_active() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(
+            tracker.on_event(IncomingCall, true, false, true),
+            CallSoundAction::None
+        );
+        assert_eq!(on(&mut tracker, IncomingCall), CallSoundAction::None);
+    }
+
+    #[test]
+    fn mute_does_not_gate_outgoing_tones() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(
+            tracker.on_event(Calling, true, false, true),
+            Play(Connecting)
+        );
+        assert_eq!(tracker.on_event(Ringing, true, false, true), Play(Ringback));
+    }
+
+    #[test]
+    fn sound_off_and_dnd_start_no_tone() {
+        let mut off = CallSoundTracker::new();
+        assert_eq!(
+            off.on_event(IncomingCall, false, false, false),
+            CallSoundAction::None
+        );
+        assert_eq!(
+            off.on_event(Calling, false, false, false),
+            CallSoundAction::None
+        );
+        let mut dnd = CallSoundTracker::new();
+        assert_eq!(
+            dnd.on_event(IncomingCall, true, true, false),
+            CallSoundAction::None
+        );
+        assert_eq!(
+            dnd.on_event(Calling, true, true, false),
+            CallSoundAction::None
+        );
+        assert_eq!(
+            dnd.on_event(Ringing, true, true, false),
+            CallSoundAction::None
+        );
+    }
+
+    #[test]
+    fn calling_ringing_connected_sequence_ends_with_endcall() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, Calling), Play(Connecting));
+        assert_eq!(on(&mut tracker, Calling), CallSoundAction::None);
+        assert_eq!(on(&mut tracker, Ringing), Play(Ringback));
+        assert_eq!(on(&mut tracker, Ringing), CallSoundAction::None);
+        assert_eq!(on(&mut tracker, Connected), StopLoops);
+        assert_eq!(on(&mut tracker, Ended), Play(EndCall));
+        assert_eq!(on(&mut tracker, Ended), CallSoundAction::None);
+    }
+
+    #[test]
+    fn ended_after_connected_sounds_endcall_once() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, Connected), CallSoundAction::None);
+        assert_eq!(on(&mut tracker, Ended), Play(EndCall));
+        assert_eq!(on(&mut tracker, Ended), CallSoundAction::None);
+    }
+
+    #[test]
+    fn free_while_ringback_or_ringtone_sounds_no_oneshot() {
+        let mut outgoing = CallSoundTracker::new();
+        assert_eq!(on(&mut outgoing, Calling), Play(Connecting));
+        assert_eq!(on(&mut outgoing, Ringing), Play(Ringback));
+        assert_eq!(on(&mut outgoing, Ended), StopLoops);
+        let mut incoming = CallSoundTracker::new();
+        assert_eq!(on(&mut incoming, IncomingCall), Play(Ringtone));
+        assert_eq!(on(&mut incoming, Ended), StopLoops);
+    }
+
+    #[test]
+    fn rejected_sounds_busy_once_and_suppresses_following_end() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, Calling), Play(Connecting));
+        assert_eq!(on(&mut tracker, Ringing), Play(Ringback));
+        assert_eq!(on(&mut tracker, Rejected), Play(Busy));
+        assert_eq!(on(&mut tracker, Ended), CallSoundAction::None);
+        assert_eq!(on(&mut tracker, Rejected), CallSoundAction::None);
+    }
+
+    #[test]
+    fn rejected_with_sound_off_stops_loop_without_oneshot() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, Calling), Play(Connecting));
+        assert_eq!(tracker.on_event(Rejected, false, false, false), StopLoops);
+        assert_eq!(on(&mut tracker, Ended), CallSoundAction::None);
+    }
+
+    #[test]
+    fn timeout_before_connect_sounds_busy_after_connect_sounds_end() {
+        let mut early = CallSoundTracker::new();
+        assert_eq!(on(&mut early, Calling), Play(Connecting));
+        assert_eq!(on(&mut early, Timeout), Play(Busy));
+        assert_eq!(on(&mut early, Ended), CallSoundAction::None);
+        let mut late = CallSoundTracker::new();
+        assert_eq!(on(&mut late, Calling), Play(Connecting));
+        assert_eq!(on(&mut late, Connected), StopLoops);
+        assert_eq!(on(&mut late, Timeout), Play(EndCall));
+        assert_eq!(on(&mut late, Ended), CallSoundAction::None);
+    }
+
+    #[test]
+    fn gates_turned_off_mid_ring_stop_the_loop() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, Calling), Play(Connecting));
+        assert_eq!(tracker.on_event(Ringing, false, false, false), StopLoops);
+        let mut dnd_ring = CallSoundTracker::new();
+        assert_eq!(on(&mut dnd_ring, IncomingCall), Play(Ringtone));
+        assert_eq!(dnd_ring.on_event(Connected, true, true, false), StopLoops);
+    }
+
+    #[test]
+    fn a_new_call_after_a_terminal_tone_rings_again() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, Calling), Play(Connecting));
+        assert_eq!(on(&mut tracker, Rejected), Play(Busy));
+        assert_eq!(on(&mut tracker, IncomingCall), Play(Ringtone));
+        assert_eq!(on(&mut tracker, Connected), StopLoops);
+        assert_eq!(on(&mut tracker, Ended), Play(EndCall));
+    }
+
+    #[test]
+    fn ringing_state_does_not_clobber_an_incoming_ringtone() {
+        let mut tracker = CallSoundTracker::new();
+        assert_eq!(on(&mut tracker, IncomingCall), Play(Ringtone));
+        assert_eq!(on(&mut tracker, Ringing), CallSoundAction::None);
+        assert_eq!(on(&mut tracker, Connected), StopLoops);
+    }
+
+    #[test]
+    fn state_strings_map_to_their_trigger_row() {
+        use super::CallSoundTrigger as T;
+        assert_eq!(call_sound_trigger_for_state("calling"), Some(T::Calling));
+        assert_eq!(call_sound_trigger_for_state("ringing"), Some(T::Ringing));
+        assert_eq!(
+            call_sound_trigger_for_state("connected"),
+            Some(T::Connected)
+        );
+        assert_eq!(call_sound_trigger_for_state("incall"), Some(T::Connected));
+        assert_eq!(call_sound_trigger_for_state("free"), Some(T::Ended));
+        assert_eq!(call_sound_trigger_for_state("ended"), Some(T::Ended));
+        assert_eq!(call_sound_trigger_for_state("failed"), Some(T::Ended));
+        assert_eq!(call_sound_trigger_for_state("cancelled"), Some(T::Ended));
+        assert_eq!(call_sound_trigger_for_state("canceled"), Some(T::Ended));
+        assert_eq!(call_sound_trigger_for_state("busy"), Some(T::Rejected));
+        assert_eq!(call_sound_trigger_for_state("rejected"), Some(T::Rejected));
+        assert_eq!(call_sound_trigger_for_state("no_answer"), Some(T::Rejected));
+        assert_eq!(
+            call_sound_trigger_for_state("unresponsive"),
+            Some(T::Rejected)
+        );
+        assert_eq!(call_sound_trigger_for_state("timeout"), Some(T::Timeout));
+        assert_eq!(call_sound_trigger_for_state("connecting"), None);
+        assert_eq!(call_sound_trigger_for_state("incoming_ringing"), None);
+        assert_eq!(call_sound_trigger_for_state("disconnect"), None);
+        assert_eq!(call_sound_trigger_for_state(""), None);
+    }
+
+    #[test]
+    fn synthesized_tones_are_bounded_and_sized_per_kind() {
+        let rate = 8000u32;
+        let expected_secs = [
+            (Connecting, 2.0f32),
+            (Ringback, 4.0),
+            (Ringtone, 4.0),
+            (Busy, 2.5),
+            (EndCall, 0.7),
+        ];
+        for (kind, secs) in expected_secs {
+            let buffer = synthesize_call_tone(kind, rate);
+            assert_eq!(
+                buffer.len(),
+                (secs * rate as f32) as usize,
+                "{kind:?} length"
+            );
+            assert!(
+                buffer.iter().all(|s| s.is_finite() && s.abs() <= 0.2001),
+                "{kind:?} stays within the chime amplitude ceiling"
+            );
+            assert!(
+                buffer.iter().any(|s| s.abs() > 0.01),
+                "{kind:?} is not silent"
+            );
+        }
+    }
+
+    #[test]
+    fn synthesized_cadences_match_their_patterns() {
+        let rate = 8000usize;
+        let window_peak = |buffer: &[f32], start: f32, end: f32| {
+            let lo = (start * rate as f32) as usize;
+            let hi = ((end * rate as f32) as usize).min(buffer.len());
+            buffer[lo..hi]
+                .iter()
+                .fold(0.0f32, |peak, s| peak.max(s.abs()))
+        };
+        let ringback = synthesize_call_tone(Ringback, rate as u32);
+        assert!(
+            window_peak(&ringback, 0.2, 0.8) > 0.01,
+            "ringback sounds in its first half"
+        );
+        assert!(
+            window_peak(&ringback, 2.2, 2.8) < 0.001,
+            "ringback rests in its second half"
+        );
+        let ringtone = synthesize_call_tone(Ringtone, rate as u32);
+        assert!(
+            window_peak(&ringtone, 0.2, 0.8) > 0.01,
+            "ringtone first burst sounds"
+        );
+        assert!(
+            window_peak(&ringtone, 1.2, 1.8) < 0.001,
+            "ringtone rests between bursts"
+        );
+        assert!(
+            window_peak(&ringtone, 2.2, 2.8) > 0.01,
+            "ringtone second burst sounds"
+        );
+        let busy = synthesize_call_tone(Busy, rate as u32);
+        assert!(
+            window_peak(&busy, 0.05, 0.2) > 0.01,
+            "busy first pulse sounds"
+        );
+        assert!(
+            window_peak(&busy, 0.3, 0.45) < 0.001,
+            "busy rests between pulses"
+        );
+        let connecting = synthesize_call_tone(Connecting, rate as u32);
+        assert!(
+            window_peak(&connecting, 0.05, 0.2) > 0.01,
+            "connecting first blip sounds"
+        );
+        assert!(
+            window_peak(&connecting, 0.3, 0.9) < 0.001,
+            "connecting rests between blips"
+        );
+    }
 }
 
 #[cfg(test)]
