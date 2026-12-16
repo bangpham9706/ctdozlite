@@ -5889,15 +5889,26 @@ pub(super) fn spawn_session_worker(
                             last_cli_msg_id,
                         } => {
                             let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::delete_conversation(
-                                    &s,
-                                    &thread_id,
+                                let error =
+                                    crate::chat::delete_conversation(
+                                        &s,
+                                        &thread_id,
+                                        is_group,
+                                        &last_cli_msg_id,
+                                    )
+                                    .await
+                                    .err()
+                                    .map(|e| e.to_string());
+                                let _ = gui_tx_clone.send(GuiEvent::ThreadDeleted {
+                                    thread_id,
                                     is_group,
-                                    &last_cli_msg_id,
-                                )
-                                .await;
+                                    error,
+                                });
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::LeaveGroup {

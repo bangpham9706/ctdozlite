@@ -15103,7 +15103,11 @@ pub async fn get_mute_conversations(s: &Session) -> Result<Value> {
 }
 
 /// Real-time mute/unmute control notification (`act_type: "mute"`, `act: "set" | "unset"`, #67).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serde derives (all fields defaulted) let the event cross the daemon IPC
+/// wire inside `MuteEventsReceived`; decoding stays additive for older frames.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MuteControlEvent {
     /// Canonical thread ID (`g<id>` for groups, `<id>` for 1-1 peers).
     pub thread_id: String,

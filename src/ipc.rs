@@ -734,6 +734,68 @@ pub enum WireCmd {
         #[serde(default)]
         backup_generation: u64,
     },
+    /// Mute or unmute one conversation on the server
+    /// (`/api/social/profile/setmute`); answered by
+    /// [`WireEvent::MuteSnapshotSynced`] on success (the reconciled mute
+    /// snapshot) or a `StatusUpdate` failure event from the worker.
+    MuteThread {
+        thread_id: String,
+        is_group: bool,
+        duration_sec: i64,
+        mute: bool,
+    },
+    /// Toggle `archivedChatStatus` (`split_priority_inbox`) via
+    /// `/api/setting/update`; answered by
+    /// [`WireEvent::ArchivedChatStatusUpdated`].
+    SetSplitPriorityInbox {
+        uin: String,
+        activation_gen: u64,
+        enabled: bool,
+        previous: bool,
+        op_seq: u64,
+    },
+    /// Move a conversation between "Ưu tiên" and "Khác" via
+    /// `/api/archivedchat/update`; answered by
+    /// [`WireEvent::ArchivedThreadUpdated`].
+    UpdateArchivedThread {
+        uin: String,
+        activation_gen: u64,
+        thread_id: String,
+        is_group: bool,
+        archive: bool,
+        previous_archived: bool,
+        version: i64,
+        op_seq: u64,
+    },
+    /// Turn the local-only auto-delete timer on or off for one thread
+    /// (`duration_sec <= 0` = off); answered by
+    /// [`WireEvent::VanishSettingChanged`].
+    SetThreadVanish {
+        thread_id: String,
+        duration_sec: i64,
+    },
+    /// Delete the conversation history for the local account on the server;
+    /// answered by [`WireEvent::ThreadDeleted`].
+    ///
+    /// The viewer must not remove its local thread rows before this command
+    /// is acknowledged: a drop or server rejection has to leave the thread
+    /// intact (apply-on-ack).
+    DeleteThread {
+        thread_id: String,
+        is_group: bool,
+        last_cli_msg_id: String,
+    },
+    /// Leave a Zalo group (endpoint `/api/group/leave`, cmd 11189); answered
+    /// by [`WireEvent::GroupLeft`].
+    ///
+    /// Like [`WireCmd::DeleteThread`], the viewer defers its local thread
+    /// removal until the ack: a failed leave keeps the group.
+    LeaveGroup {
+        uin: String,
+        activation_gen: u64,
+        group_id: String,
+        silent: bool,
+    },
 }
 
 impl WireCmd {
@@ -1210,6 +1272,62 @@ impl std::fmt::Debug for WireCmd {
                 .field("url", &"..")
                 .field("file_name", file_name)
                 .finish_non_exhaustive(),
+            WireCmd::MuteThread {
+                thread_id,
+                is_group,
+                duration_sec,
+                mute,
+            } => f
+                .debug_struct("MuteThread")
+                .field("thread_id", thread_id)
+                .field("is_group", is_group)
+                .field("duration_sec", duration_sec)
+                .field("mute", mute)
+                .finish(),
+            WireCmd::SetSplitPriorityInbox {
+                enabled, op_seq, ..
+            } => f
+                .debug_struct("SetSplitPriorityInbox")
+                .field("enabled", enabled)
+                .field("op_seq", op_seq)
+                .finish_non_exhaustive(),
+            WireCmd::UpdateArchivedThread {
+                thread_id,
+                is_group,
+                archive,
+                op_seq,
+                ..
+            } => f
+                .debug_struct("UpdateArchivedThread")
+                .field("thread_id", thread_id)
+                .field("is_group", is_group)
+                .field("archive", archive)
+                .field("op_seq", op_seq)
+                .finish_non_exhaustive(),
+            WireCmd::SetThreadVanish {
+                thread_id,
+                duration_sec,
+            } => f
+                .debug_struct("SetThreadVanish")
+                .field("thread_id", thread_id)
+                .field("duration_sec", duration_sec)
+                .finish(),
+            WireCmd::DeleteThread {
+                thread_id,
+                is_group,
+                ..
+            } => f
+                .debug_struct("DeleteThread")
+                .field("thread_id", thread_id)
+                .field("is_group", is_group)
+                .finish_non_exhaustive(),
+            WireCmd::LeaveGroup {
+                group_id, silent, ..
+            } => f
+                .debug_struct("LeaveGroup")
+                .field("group_id", group_id)
+                .field("silent", silent)
+                .finish_non_exhaustive(),
             WireCmd::SetCallScreenShare { .. } => write!(f, "SetCallScreenShare{{..}}"),
         }
     }
@@ -1304,6 +1422,14 @@ pub enum WireEvent {
         account: String,
         epoch: u64,
         mute_map: HashMap<String, i64>,
+    },
+    /// Live mute/unmute of one or more threads controlled from another
+    /// device (`act_type: "mute"` socket controls). Mirrors the
+    /// `GuiEvent::MuteEventsReceived` payload exactly.
+    MuteEventsReceived {
+        account: String,
+        epoch: u64,
+        events: Vec<crate::chat::MuteControlEvent>,
     },
     HistoryThreadsLoaded {
         threads: Vec<Thread>,
@@ -1681,6 +1807,59 @@ pub enum WireEvent {
     FileDownloaded {
         result: Result<(String, String), String>,
     },
+    /// Per-message reaction counts from the `chat.reaction` socket channel.
+    ///
+    /// Counts-only by design: the socket frame carries no message text and
+    /// no actor display name, so the daemon cannot build a banner from it —
+    /// attached viewers heal counts through their own reaction handler.
+    ReactionEventsReceived(Vec<crate::reactions::ReactionEvent>),
+    /// Worker persisted a vanish-timer change for one thread; the viewer
+    /// applies the new `VanishSetting` on ack.
+    VanishSettingChanged {
+        thread_id: String,
+        duration_sec: i64,
+        started_at_sec: i64,
+    },
+    /// Completion of [`WireCmd::SetSplitPriorityInbox`]; `error` is `Some`
+    /// when the server rejected the toggle.
+    ArchivedChatStatusUpdated {
+        uin: String,
+        activation_gen: u64,
+        enabled: bool,
+        previous: bool,
+        op_seq: u64,
+        error: Option<String>,
+    },
+    /// Completion of [`WireCmd::UpdateArchivedThread`]; `error` is `Some`
+    /// when the server rejected the move.
+    ArchivedThreadUpdated {
+        uin: String,
+        activation_gen: u64,
+        thread_id: String,
+        is_group: bool,
+        archived: bool,
+        previous_archived: bool,
+        op_seq: u64,
+        version: i64,
+        synced_snapshot: Option<(Vec<crate::chat::ArchivedChatItem>, i64)>,
+        error: Option<String>,
+    },
+    /// Result of leaving a group ([`WireCmd::LeaveGroup`]); `success: false`
+    /// keeps the viewer's group intact.
+    GroupLeft {
+        uin: String,
+        activation_gen: u64,
+        group_id: String,
+        success: bool,
+        error: Option<String>,
+    },
+    /// Terminal result of [`WireCmd::DeleteThread`]: `error` is `Some` when
+    /// the server rejected the deletion, so the viewer keeps the thread.
+    ThreadDeleted {
+        thread_id: String,
+        is_group: bool,
+        error: Option<String>,
+    },
 }
 
 /// Raw RGBA bytes and dimensions of one QR code image on the wire.
@@ -1815,6 +1994,9 @@ impl WireEvent {
             WireEvent::FriendsLoaded { account, epoch, .. } => Some((account.clone(), *epoch)),
             WireEvent::RosterUpdated { account, epoch, .. } => Some((account.clone(), *epoch)),
             WireEvent::MuteSnapshotSynced { account, epoch, .. } => Some((account.clone(), *epoch)),
+            WireEvent::MuteEventsReceived { account, epoch, .. } => {
+                Some((account.clone(), *epoch))
+            }
             WireEvent::HistoryThreadsLoaded {
                 account_uin, epoch, ..
             } => Some((account_uin.clone(), *epoch)),
@@ -1884,7 +2066,13 @@ impl WireEvent {
             | WireEvent::StickerSearchResults { .. }
             | WireEvent::MessagePinResult { .. }
             | WireEvent::FileDownloaded { .. }
-            | WireEvent::ProxyUpdated { .. } => None,
+            | WireEvent::ProxyUpdated { .. }
+            | WireEvent::ReactionEventsReceived(_)
+            | WireEvent::VanishSettingChanged { .. }
+            | WireEvent::ArchivedChatStatusUpdated { .. }
+            | WireEvent::ArchivedThreadUpdated { .. }
+            | WireEvent::GroupLeft { .. }
+            | WireEvent::ThreadDeleted { .. } => None,
         }
     }
 }
@@ -1961,6 +2149,22 @@ impl ThreadSummary {
         }
         self.0.preview = crate::chat::VANISH_EXPIRED_TEXT.to_string();
         true
+    }
+
+    /// Fold one live mute control event into this shell: matching threads
+    /// (same alias rules as the GUI) flip their presentation/unread mute
+    /// fields, so a viewer attaching later replays the current state.
+    pub(crate) fn apply_mute_event(&mut self, ev: &crate::chat::MuteControlEvent) {
+        if self.0.is_group != ev.is_group
+            || !crate::unread::mute_key_matches(&ev.thread_id, &self.0.id, self.0.is_group)
+        {
+            return;
+        }
+        self.0.presentation.muted = ev.muted;
+        self.0.unread.muted = ev.muted;
+        self.0.unread.muted_until = ev.muted_until;
+        self.0.unread.settings_fresh = true;
+        self.0.unread.fresh = true;
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -4143,6 +4347,58 @@ mod tests {
                 error: Some("lỗi".to_string()),
             },
             GuiEvent::FileDownloaded(Err("hết chỗ".to_string())),
+            GuiEvent::ReactionEventsReceived(vec![crate::reactions::ReactionEvent {
+                message_id: "m1".to_string(),
+                client_message_id: "c1".to_string(),
+                thread_id: "t1".to_string(),
+                sender_id: "u2".to_string(),
+                event_id: "901".to_string(),
+                client_event_id: "ce1".to_string(),
+                r_type: -1,
+                emoji: "❤".to_string(),
+                ts: 1234,
+                historical: false,
+            }]),
+            GuiEvent::VanishSettingChanged {
+                thread_id: "t1".to_string(),
+                duration_sec: 86400,
+                started_at_sec: 1_700_000_000,
+            },
+            GuiEvent::ArchivedChatStatusUpdated {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                enabled: true,
+                previous: false,
+                op_seq: 2,
+                error: Some("lỗi".to_string()),
+            },
+            GuiEvent::ArchivedThreadUpdated {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                thread_id: "g1".to_string(),
+                is_group: true,
+                archived: true,
+                previous_archived: false,
+                op_seq: 3,
+                version: 9,
+                synced_snapshot: Some((vec![crate::chat::ArchivedChatItem {
+                    id: "1".to_string(),
+                    item_type: 1,
+                }], 9)),
+                error: None,
+            },
+            GuiEvent::GroupLeft {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                group_id: "g1".to_string(),
+                success: false,
+                error: Some("lỗi".to_string()),
+            },
+            GuiEvent::ThreadDeleted {
+                thread_id: "t1".to_string(),
+                is_group: false,
+                error: Some("lỗi".to_string()),
+            },
         ];
         for gui in gui_cases {
             let wire = WireEvent::from_gui_event(&gui).expect("remote action event maps to wire");
@@ -4157,6 +4413,189 @@ mod tests {
                 expected,
                 "remote action event survives every conversion direction"
             );
+        }
+    }
+
+    #[test]
+    fn mute_events_received_wire_conversion_preserves_every_field() {
+        let gui = GuiEvent::MuteEventsReceived {
+            account: "123".to_string(),
+            epoch: 4,
+            events: vec![crate::chat::MuteControlEvent {
+                thread_id: "g1".to_string(),
+                is_group: true,
+                muted: true,
+                muted_until: Some(1_700_000_100),
+                settings_until: Some(-1),
+            }],
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("MuteEventsReceived maps to wire");
+        assert_eq!(
+            wire.account_epoch(),
+            Some(("123".to_string(), 4)),
+            "mute events carry the account generation like their snapshot sibling"
+        );
+        let expected = serde_json::to_value(&wire).expect("original wire serializes");
+        let back = wire.into_gui_event();
+        let back_wire = WireEvent::from_gui_event(&back).expect("converted gui maps back to wire");
+        assert_eq!(
+            serde_json::to_value(&back_wire).expect("back wire serializes"),
+            expected,
+            "mute events survive every conversion direction"
+        );
+    }
+
+    #[test]
+    fn thread_state_wire_conversions_preserve_every_field() {
+        let workers = [
+            WorkerCmd::MuteThread {
+                thread_id: "t1".to_string(),
+                is_group: false,
+                duration_sec: -1,
+                mute: true,
+            },
+            WorkerCmd::SetSplitPriorityInbox {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                enabled: true,
+                previous: false,
+                op_seq: 2,
+            },
+            WorkerCmd::UpdateArchivedThread {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                thread_id: "g1".to_string(),
+                is_group: true,
+                archive: true,
+                previous_archived: false,
+                version: 9,
+                op_seq: 3,
+            },
+            WorkerCmd::SetThreadVanish {
+                thread_id: "t1".to_string(),
+                duration_sec: 86400,
+            },
+            WorkerCmd::DeleteThread {
+                thread_id: "t1".to_string(),
+                is_group: false,
+                last_cli_msg_id: "c9".to_string(),
+            },
+            WorkerCmd::LeaveGroup {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                group_id: "g1".to_string(),
+                silent: true,
+            },
+        ];
+        for worker in &workers {
+            let wire = worker_cmd_to_wire(worker).expect("thread-state cmd maps to wire");
+            let back = wire_cmd_to_worker(wire).expect("thread-state wire maps back");
+            match (worker, &back) {
+                (
+                    WorkerCmd::MuteThread {
+                        thread_id: a,
+                        is_group: ag,
+                        duration_sec: ad,
+                        mute: am,
+                    },
+                    WorkerCmd::MuteThread {
+                        thread_id: b,
+                        is_group: bg,
+                        duration_sec: bd,
+                        mute: bm,
+                    },
+                ) => {
+                    assert_eq!((a, ag, ad, am), (b, bg, bd, bm));
+                }
+                (
+                    WorkerCmd::SetSplitPriorityInbox {
+                        uin: au,
+                        activation_gen: agen,
+                        enabled: ae,
+                        previous: ap,
+                        op_seq: aop,
+                    },
+                    WorkerCmd::SetSplitPriorityInbox {
+                        uin: bu,
+                        activation_gen: bgen,
+                        enabled: be,
+                        previous: bp,
+                        op_seq: bop,
+                    },
+                ) => {
+                    assert_eq!((au, agen, ae, ap, aop), (bu, bgen, be, bp, bop));
+                }
+                (
+                    WorkerCmd::UpdateArchivedThread {
+                        uin: au,
+                        activation_gen: agen,
+                        thread_id: at,
+                        is_group: ag,
+                        archive: aar,
+                        previous_archived: apr,
+                        version: av,
+                        op_seq: aop,
+                    },
+                    WorkerCmd::UpdateArchivedThread {
+                        uin: bu,
+                        activation_gen: bgen,
+                        thread_id: bt,
+                        is_group: bg,
+                        archive: bar,
+                        previous_archived: bpr,
+                        version: bv,
+                        op_seq: bop,
+                    },
+                ) => {
+                    assert_eq!(
+                        (au, agen, at, ag, aar, apr, av, aop),
+                        (bu, bgen, bt, bg, bar, bpr, bv, bop)
+                    );
+                }
+                (
+                    WorkerCmd::SetThreadVanish {
+                        thread_id: at,
+                        duration_sec: ad,
+                    },
+                    WorkerCmd::SetThreadVanish {
+                        thread_id: bt,
+                        duration_sec: bd,
+                    },
+                ) => {
+                    assert_eq!((at, ad), (bt, bd));
+                }
+                (
+                    WorkerCmd::DeleteThread {
+                        thread_id: at,
+                        is_group: ag,
+                        last_cli_msg_id: al,
+                    },
+                    WorkerCmd::DeleteThread {
+                        thread_id: bt,
+                        is_group: bg,
+                        last_cli_msg_id: bl,
+                    },
+                ) => {
+                    assert_eq!((at, ag, al), (bt, bg, bl));
+                }
+                (
+                    WorkerCmd::LeaveGroup {
+                        uin: au,
+                        activation_gen: agen,
+                        group_id: agid,
+                        silent: asil,
+                    },
+                    WorkerCmd::LeaveGroup {
+                        uin: bu,
+                        activation_gen: bgen,
+                        group_id: bgid,
+                        silent: bsil,
+                    },
+                ) => {
+                    assert_eq!((au, agen, agid, asil), (bu, bgen, bgid, bsil));
+                }
+                _ => panic!("thread-state wire did not map back to the same worker command"),
+            }
         }
     }
 
@@ -4545,6 +4984,17 @@ mod tests {
                 epoch: 4,
                 mute_map: [("t1".to_string(), -1)].into_iter().collect(),
             },
+            WireEvent::MuteEventsReceived {
+                account: "123".to_string(),
+                epoch: 4,
+                events: vec![crate::chat::MuteControlEvent {
+                    thread_id: "g1".to_string(),
+                    is_group: true,
+                    muted: true,
+                    muted_until: Some(1_700_000_100),
+                    settings_until: Some(-1),
+                }],
+            },
             WireEvent::HistoryThreadsLoaded {
                 threads: vec![sample_thread("t2")],
                 account_uin: "123".to_string(),
@@ -4927,6 +5377,58 @@ mod tests {
                     "/home/user/Downloads/doc.pdf".to_string(),
                 )),
             },
+            WireEvent::ReactionEventsReceived(vec![crate::reactions::ReactionEvent {
+                message_id: "m1".to_string(),
+                client_message_id: "c1".to_string(),
+                thread_id: "t1".to_string(),
+                sender_id: "u2".to_string(),
+                event_id: "901".to_string(),
+                client_event_id: "ce1".to_string(),
+                r_type: 1,
+                emoji: "❤".to_string(),
+                ts: 1234,
+                historical: false,
+            }]),
+            WireEvent::VanishSettingChanged {
+                thread_id: "t1".to_string(),
+                duration_sec: 86400,
+                started_at_sec: 1_700_000_000,
+            },
+            WireEvent::ArchivedChatStatusUpdated {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                enabled: true,
+                previous: false,
+                op_seq: 2,
+                error: None,
+            },
+            WireEvent::ArchivedThreadUpdated {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                thread_id: "g1".to_string(),
+                is_group: true,
+                archived: true,
+                previous_archived: false,
+                op_seq: 3,
+                version: 9,
+                synced_snapshot: Some((vec![crate::chat::ArchivedChatItem {
+                    id: "1".to_string(),
+                    item_type: 1,
+                }], 9)),
+                error: None,
+            },
+            WireEvent::GroupLeft {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                group_id: "g1".to_string(),
+                success: true,
+                error: None,
+            },
+            WireEvent::ThreadDeleted {
+                thread_id: "t1".to_string(),
+                is_group: false,
+                error: None,
+            },
         ]
     }
 
@@ -5193,6 +5695,44 @@ mod tests {
                 backup_account: "123".to_string(),
                 backup_generation: 3,
             },
+            WireCmd::MuteThread {
+                thread_id: "t1".to_string(),
+                is_group: false,
+                duration_sec: -1,
+                mute: true,
+            },
+            WireCmd::SetSplitPriorityInbox {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                enabled: true,
+                previous: false,
+                op_seq: 2,
+            },
+            WireCmd::UpdateArchivedThread {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                thread_id: "g1".to_string(),
+                is_group: true,
+                archive: true,
+                previous_archived: false,
+                version: 9,
+                op_seq: 3,
+            },
+            WireCmd::SetThreadVanish {
+                thread_id: "t1".to_string(),
+                duration_sec: 86400,
+            },
+            WireCmd::DeleteThread {
+                thread_id: "t1".to_string(),
+                is_group: false,
+                last_cli_msg_id: "c9".to_string(),
+            },
+            WireCmd::LeaveGroup {
+                uin: "123".to_string(),
+                activation_gen: 4,
+                group_id: "g1".to_string(),
+                silent: true,
+            },
         ]
     }
 
@@ -5233,7 +5773,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 71, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 78, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -5242,7 +5782,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 52, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 58, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }

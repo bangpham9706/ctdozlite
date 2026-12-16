@@ -4271,10 +4271,12 @@ impl ZaloGuiApp {
                         ThreadCtxAction::ToggleArchive(tid, is_group, archive) => {
                             let (previous_archived, op_seq) =
                                 self.begin_archived_thread_toggle(&tid, is_group, archive);
-                            if archive {
-                                self.show_toast("Đã chuyển sang mục Khác");
-                            } else {
-                                self.show_toast("Đã chuyển sang mục Ưu tiên");
+                            if !self.remote {
+                                if archive {
+                                    self.show_toast("Đã chuyển sang mục Khác");
+                                } else {
+                                    self.show_toast("Đã chuyển sang mục Ưu tiên");
+                                }
                             }
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::UpdateArchivedThread {
@@ -4407,6 +4409,7 @@ impl ZaloGuiApp {
                             }
                             self.settings.save();
                             self.persist_threads_async();
+                            self.sync_daemon_prefs();
                             self.show_toast(toast_txt);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MuteThread {
@@ -5073,6 +5076,7 @@ impl ZaloGuiApp {
                                             }
                                             self.settings.save();
                                             self.persist_threads_async();
+                                            self.sync_daemon_prefs();
                                             self.show_toast(if new_mute {
                                                 "🔕 Đã tắt thông báo hội thoại"
                                             } else {
@@ -8618,8 +8622,10 @@ impl ZaloGuiApp {
                                                                 )
                                                                 .clicked()
                                                             {
-                                                                self.vanish_user_disabled
-                                                                    .remove(&thread_id);
+                                                                if !self.remote {
+                                                                    self.vanish_user_disabled
+                                                                        .remove(&thread_id);
+                                                                }
                                                                 if let Some(tx) = WORKER_TX.get() {
                                                                     let _ = tx.send(
                                                                         WorkerCmd::SetThreadVanish {
@@ -8647,8 +8653,10 @@ impl ZaloGuiApp {
                                                                 )
                                                                 .clicked()
                                                         {
-                                                            self.vanish_user_disabled
-                                                                .insert(thread_id.clone());
+                                                            if !self.remote {
+                                                                self.vanish_user_disabled
+                                                                    .insert(thread_id.clone());
+                                                            }
                                                             if let Some(tx) = WORKER_TX.get() {
                                                                 let _ = tx.send(
                                                                     WorkerCmd::SetThreadVanish {
@@ -13145,25 +13153,27 @@ impl ZaloGuiApp {
                     });
                 });
             if confirmed_delete {
-                let uin = self.user_uin.clone();
-                let tid_bg = del_tid.clone();
-                std::thread::spawn(move || {
-                    let db = crate::store::db_path_for_account(&uin);
-                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                        let _ = store.delete_thread(&tid_bg);
-                    }
-                });
-                if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
-                    if del_idx < self.threads.len() {
-                        Some(del_idx)
-                    } else {
-                        None
-                    }
-                }) {
-                    self.threads.remove(pos);
-                    if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty()
-                    {
-                        self.selected_thread_index = self.threads.len() - 1;
+                if !self.remote {
+                    let uin = self.user_uin.clone();
+                    let tid_bg = del_tid.clone();
+                    std::thread::spawn(move || {
+                        let db = crate::store::db_path_for_account(&uin);
+                        if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                            let _ = store.delete_thread(&tid_bg);
+                        }
+                    });
+                    if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
+                        if del_idx < self.threads.len() {
+                            Some(del_idx)
+                        } else {
+                            None
+                        }
+                    }) {
+                        self.threads.remove(pos);
+                        if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty()
+                        {
+                            self.selected_thread_index = self.threads.len() - 1;
+                        }
                     }
                 }
                 if let Some(tx) = WORKER_TX.get() {
@@ -13173,8 +13183,10 @@ impl ZaloGuiApp {
                         last_cli_msg_id: del_last_id,
                     });
                 }
-                self.persist_threads_async();
-                self.show_toast(format!("Đã xoá hội thoại \"{}\"", del_name));
+                if !self.remote {
+                    self.persist_threads_async();
+                    self.show_toast(format!("Đã xoá hội thoại \"{}\"", del_name));
+                }
             }
             if close_confirm || ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.pending_delete_thread = None;
@@ -13259,24 +13271,29 @@ impl ZaloGuiApp {
                     });
                 });
             if confirmed_leave {
-                let uin = self.user_uin.clone();
-                let tid_bg = del_tid.clone();
-                std::thread::spawn(move || {
-                    let db = crate::store::db_path_for_account(&uin);
-                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                        let _ = store.delete_thread(&tid_bg);
-                    }
-                });
-                if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
-                    if del_idx < self.threads.len() {
-                        Some(del_idx)
-                    } else {
-                        None
-                    }
-                }) {
-                    self.threads.remove(pos);
-                    if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty() {
-                        self.selected_thread_index = self.threads.len() - 1;
+                if !self.remote {
+                    let uin = self.user_uin.clone();
+                    let tid_bg = del_tid.clone();
+                    std::thread::spawn(move || {
+                        let db = crate::store::db_path_for_account(&uin);
+                        if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                            let _ = store.delete_thread(&tid_bg);
+                        }
+                    });
+                    if let Some(pos) =
+                        self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
+                            if del_idx < self.threads.len() {
+                                Some(del_idx)
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        self.threads.remove(pos);
+                        if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty()
+                        {
+                            self.selected_thread_index = self.threads.len() - 1;
+                        }
                     }
                 }
                 if let Some(tx) = WORKER_TX.get() {
@@ -13287,7 +13304,9 @@ impl ZaloGuiApp {
                         silent,
                     });
                 }
-                self.persist_threads_async();
+                if !self.remote {
+                    self.persist_threads_async();
+                }
                 self.show_toast(format!("Đang rời nhóm \"{}\"…", del_name));
             }
             if close_confirm || ctx.input(|i| i.key_pressed(Key::Escape)) {
