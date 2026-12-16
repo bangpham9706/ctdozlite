@@ -194,6 +194,32 @@ impl WireEvent {
                 text: text.clone(),
                 msg_id: msg_id.clone(),
             },
+            GuiEvent::GifSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                gif_id,
+                gif,
+            } => WireEvent::GifSent {
+                client_message_id: client_message_id.clone(),
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                gif_id: gif_id.clone(),
+                gif: gif.clone(),
+            },
+            GuiEvent::GifSearchResults {
+                keyword,
+                offset,
+                items,
+            } => WireEvent::GifSearchResults {
+                keyword: keyword.clone(),
+                offset: *offset,
+                items: items.clone(),
+            },
+            GuiEvent::GifTrendingLoaded { offset, items } => WireEvent::GifTrendingLoaded {
+                offset: *offset,
+                items: items.clone(),
+            },
             GuiEvent::AttachmentSent { thread_id, msg } => WireEvent::AttachmentSent {
                 thread_id: thread_id.clone(),
                 msg: Box::new(msg.clone()),
@@ -775,6 +801,31 @@ impl WireEvent {
                 text,
                 msg_id,
             },
+            WireEvent::GifSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                gif_id,
+                gif,
+            } => GuiEvent::GifSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                gif_id,
+                gif,
+            },
+            WireEvent::GifSearchResults {
+                keyword,
+                offset,
+                items,
+            } => GuiEvent::GifSearchResults {
+                keyword,
+                offset,
+                items,
+            },
+            WireEvent::GifTrendingLoaded { offset, items } => {
+                GuiEvent::GifTrendingLoaded { offset, items }
+            }
             WireEvent::AttachmentSent { thread_id, msg } => GuiEvent::AttachmentSent {
                 thread_id,
                 msg: *msg,
@@ -1054,6 +1105,22 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_group: *is_group,
             client_message_id: client_message_id.clone(),
         },
+        WorkerCmd::SendGif {
+            to_id,
+            gif,
+            is_group,
+            client_message_id,
+        } => WireCmd::SendGif {
+            to_id: to_id.clone(),
+            gif: gif.clone(),
+            is_group: *is_group,
+            client_message_id: client_message_id.clone(),
+        },
+        WorkerCmd::SearchGifs { keyword, offset } => WireCmd::SearchGifs {
+            keyword: keyword.clone(),
+            offset: *offset,
+        },
+        WorkerCmd::FetchGifTrending { offset } => WireCmd::FetchGifTrending { offset: *offset },
         WorkerCmd::Forward {
             target_id,
             target_is_group,
@@ -1301,6 +1368,19 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             is_group,
             client_message_id,
         },
+        WireCmd::SendGif {
+            to_id,
+            gif,
+            is_group,
+            client_message_id,
+        } => WorkerCmd::SendGif {
+            to_id,
+            gif,
+            is_group,
+            client_message_id,
+        },
+        WireCmd::SearchGifs { keyword, offset } => WorkerCmd::SearchGifs { keyword, offset },
+        WireCmd::FetchGifTrending { offset } => WorkerCmd::FetchGifTrending { offset },
         WireCmd::ForwardMany {
             target_id,
             target_is_group,

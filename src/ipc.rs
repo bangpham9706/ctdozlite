@@ -361,6 +361,27 @@ pub enum WireCmd {
         #[serde(default)]
         client_message_id: String,
     },
+    /// Send one tray GIF; `client_message_id` is serde-defaulted so frames
+    /// from a GUI predating the carried id still decode (`PROTOCOL_V` 1).
+    SendGif {
+        to_id: String,
+        gif: crate::chat::GifItem,
+        is_group: bool,
+        #[serde(default)]
+        client_message_id: String,
+    },
+    /// Search GIFs by keyword; answered by [`WireEvent::GifSearchResults`].
+    SearchGifs {
+        keyword: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    /// Fetch one trending GIF page; answered by
+    /// [`WireEvent::GifTrendingLoaded`].
+    FetchGifTrending {
+        #[serde(default)]
+        offset: u32,
+    },
     /// Forward several messages to one target, one request per message.
     ///
     /// The frame carries every message, so a huge selection can approach
@@ -628,6 +649,18 @@ impl std::fmt::Debug for WireCmd {
                 .field("request_seq", request_seq)
                 .finish(),
             WireCmd::SendMessage { .. } => write!(f, "SendMessage{{..}}"),
+            WireCmd::SendGif { to_id, .. } => f
+                .debug_struct("SendGif")
+                .field("to_id", to_id)
+                .finish_non_exhaustive(),
+            WireCmd::SearchGifs { offset, .. } => f
+                .debug_struct("SearchGifs")
+                .field("offset", offset)
+                .finish_non_exhaustive(),
+            WireCmd::FetchGifTrending { offset } => f
+                .debug_struct("FetchGifTrending")
+                .field("offset", offset)
+                .finish(),
             WireCmd::SearchMessages { generation, .. } => f
                 .debug_struct("SearchMessages")
                 .field("generation", generation)
@@ -874,6 +907,22 @@ pub enum WireEvent {
         thread_id: String,
         text: String,
         msg_id: String,
+    },
+    GifSent {
+        client_message_id: String,
+        thread_id: String,
+        msg_id: String,
+        gif_id: String,
+        gif: crate::chat::GifItem,
+    },
+    GifSearchResults {
+        keyword: String,
+        offset: u32,
+        items: Vec<crate::chat::GifItem>,
+    },
+    GifTrendingLoaded {
+        offset: u32,
+        items: Vec<crate::chat::GifItem>,
     },
     AttachmentSent {
         thread_id: String,
@@ -1138,6 +1187,9 @@ impl WireEvent {
             | WireEvent::SessionUnreachable(_)
             | WireEvent::LoggedOut
             | WireEvent::MessageSent { .. }
+            | WireEvent::GifSent { .. }
+            | WireEvent::GifSearchResults { .. }
+            | WireEvent::GifTrendingLoaded { .. }
             | WireEvent::AttachmentSent { .. }
             | WireEvent::SendFailed { .. }
             | WireEvent::MessageEdited { .. }
@@ -2662,6 +2714,51 @@ mod tests {
         }
     }
 
+    fn sample_gif_item() -> crate::chat::GifItem {
+        crate::chat::GifItem {
+            id: "abc123".to_string(),
+            thumb: "https://media.giphy.com/n.gif".to_string(),
+            href: "https://media.giphy.com/o.gif".to_string(),
+            width: 480,
+            height: 270,
+            preview_url: Some("https://media.giphy.com/p.gif".to_string()),
+            hd_url: None,
+        }
+    }
+
+    #[test]
+    fn gif_worker_commands_roundtrip_the_wire() {
+        let send = WorkerCmd::SendGif {
+            to_id: "t1".to_string(),
+            gif: sample_gif_item(),
+            is_group: true,
+            client_message_id: "c9".to_string(),
+        };
+        let wire = worker_cmd_to_wire(&send).expect("SendGif is allowlisted");
+        let back = wire_cmd_to_worker(wire).expect("SendGif maps back");
+        assert!(matches!(
+            back,
+            WorkerCmd::SendGif { ref to_id, ref gif, is_group: true, ref client_message_id }
+                if to_id == "t1" && gif.id == "abc123" && gif.width == 480 && client_message_id == "c9"
+        ));
+
+        let search = WorkerCmd::SearchGifs {
+            keyword: "mèo".to_string(),
+            offset: 48,
+        };
+        let wire = worker_cmd_to_wire(&search).expect("SearchGifs is allowlisted");
+        let back = wire_cmd_to_worker(wire).expect("SearchGifs maps back");
+        assert!(matches!(
+            back,
+            WorkerCmd::SearchGifs { ref keyword, offset: 48 } if keyword == "mèo"
+        ));
+
+        let trending = WorkerCmd::FetchGifTrending { offset: 24 };
+        let wire = worker_cmd_to_wire(&trending).expect("FetchGifTrending is allowlisted");
+        let back = wire_cmd_to_worker(wire).expect("FetchGifTrending maps back");
+        assert!(matches!(back, WorkerCmd::FetchGifTrending { offset: 24 }));
+    }
+
     fn sample_thread(id: &str) -> Thread {
         Thread {
             id: id.to_string(),
@@ -3467,6 +3564,22 @@ mod tests {
             thread_id: "t1".to_string(),
             text: "hi".to_string(),
             msg_id: "m1".to_string(),
+        });
+        assert_parity(|| GuiEvent::GifSent {
+            client_message_id: "c9".to_string(),
+            thread_id: "t1".to_string(),
+            msg_id: "m9".to_string(),
+            gif_id: "abc123".to_string(),
+            gif: sample_gif_item(),
+        });
+        assert_parity(|| GuiEvent::GifSearchResults {
+            keyword: "mèo".to_string(),
+            offset: 24,
+            items: vec![sample_gif_item()],
+        });
+        assert_parity(|| GuiEvent::GifTrendingLoaded {
+            offset: 0,
+            items: vec![sample_gif_item()],
         });
         assert_parity(|| GuiEvent::MessageSearchResults {
             generation: 5,

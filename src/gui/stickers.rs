@@ -12,6 +12,7 @@ pub(super) enum StickerTab {
     Pack(u64),
     Search,
     Store,
+    Gif,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -988,7 +989,12 @@ impl ZaloGuiApp {
 
                         let is_store_mode = self.sticker_tab == StickerTab::Store;
                         let is_emoji_mode = self.sticker_tab == StickerTab::Emoji;
-                        let footer_h = if !is_store_mode && !is_emoji_mode { 46.0 } else { 0.0 };
+                        let is_gif_mode = self.sticker_tab == StickerTab::Gif;
+                        let footer_h = if !is_store_mode && !is_emoji_mode && !is_gif_mode {
+                            46.0
+                        } else {
+                            0.0
+                        };
                         let body_h = (ui.available_height() - footer_h).max(120.0);
 
                         ui.allocate_ui_with_layout(
@@ -1004,6 +1010,8 @@ impl ZaloGuiApp {
                                             self.render_sticker_store_panel(ui, layout.rect.width(), pal);
                                         } else if is_emoji_mode {
                                             self.render_emoji_tab_panel(ui, layout.rect.width(), pal);
+                                        } else if is_gif_mode {
+                                            self.render_gif_tab_panel(ui, thread_id, is_group, pal);
                                         } else {
                                             self.render_sticker_body_panel(
                                                 ui,
@@ -1017,7 +1025,7 @@ impl ZaloGuiApp {
                             },
                         );
 
-                        if !is_store_mode && !is_emoji_mode {
+                        if !is_store_mode && !is_emoji_mode && !is_gif_mode {
                             self.render_sticker_bottom_dock(ui, popover_w, pal);
                         }
                     });
@@ -1050,6 +1058,7 @@ impl ZaloGuiApp {
                     );
                     let emoji_active = self.sticker_tab == StickerTab::Emoji;
                     let store_active = self.sticker_tab == StickerTab::Store;
+                    let gif_active = self.sticker_tab == StickerTab::Gif;
 
                     if sticker_mode_tab_btn(
                         ui,
@@ -1066,6 +1075,9 @@ impl ZaloGuiApp {
                     if sticker_mode_tab_btn(ui, lucide::SMILE, "Emoji", emoji_active, pal).clicked()
                     {
                         self.sticker_tab = StickerTab::Emoji;
+                    }
+                    if sticker_mode_tab_btn(ui, lucide::FILM, "GIF", gif_active, pal).clicked() {
+                        self.sticker_tab = StickerTab::Gif;
                     }
                     let store_lbl = if self.sticker_store_packs.is_empty() {
                         "Kho nhãn".to_string()
@@ -1447,7 +1459,7 @@ impl ZaloGuiApp {
                     });
                 }
             }
-            StickerTab::Store | StickerTab::Emoji => {}
+            StickerTab::Store | StickerTab::Emoji | StickerTab::Gif => {}
         }
     }
 
@@ -2521,6 +2533,316 @@ impl ZaloGuiApp {
     }
 
 
+    /// Preview-thumb grid for one GIF section; returns the clicked item.
+    fn render_gif_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: &[crate::chat::GifItem],
+        pal: &ThemePalette,
+    ) -> Option<crate::chat::GifItem> {
+        let mut chosen = None;
+        let avail_w = ui.available_width().max(160.0);
+        let cols = ((avail_w / 88.0).floor() as usize).clamp(2, 6);
+        let gap = 8.0_f32;
+        let cell_size = (((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(52.0, 84.0))
+            .min(avail_w);
+        for row in items.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for item in row {
+                    let url = item
+                        .preview_url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                        .unwrap_or(&item.thumb);
+                    let key = format!("gifprev_{}", crate::crypto::md5_hex(url));
+                    self.request_sticker_image(key.clone(), url.to_string());
+                    let (cell_rect, cell_resp) =
+                        ui.allocate_exact_size(Vec2::splat(cell_size), Sense::click());
+                    if cell_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(cell_rect, Rounding::same(8.0), pal.bg_hover);
+                    }
+                    if let Some(tex) = self.sticker_textures.get(&key) {
+                        crate::gui::mark_texture_used(&key);
+                        let max_side =
+                            (cell_size - if cell_resp.hovered() { 4.0 } else { 8.0 }).max(24.0);
+                        paint_aspect_texture(ui.painter(), tex, cell_rect, max_side);
+                    } else {
+                        ui.painter().rect_filled(
+                            cell_rect.shrink(8.0),
+                            Rounding::same(8.0),
+                            pal.bg_input_track,
+                        );
+                    }
+                    if cell_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Bấm để gửi GIF")
+                        .clicked()
+                    {
+                        chosen = Some(item.clone());
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+        chosen
+    }
+
+    /// GIF tab body: keyword search (debounced at 2+ characters), local
+    /// recents, then trending, each as a preview-thumb grid.
+    fn render_gif_tab_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        thread_id: &str,
+        is_group: bool,
+        pal: &ThemePalette,
+    ) {
+        if !self.gif_trending_attempted && !self.gif_trending_loading {
+            self.gif_trending_attempted = true;
+            self.gif_trending_loading = true;
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::FetchGifTrending { offset: 0 });
+            }
+        }
+
+        let mut trigger_kw: Option<String> = None;
+        let search_outer_w = ui.available_width();
+        egui::Frame::none()
+            .fill(pal.bg_input)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(9.0, 5.0))
+            .show(ui, |ui| {
+                ui.set_width((search_outer_w - 18.0).max(120.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    draw_lucide_icon(ui.painter(), ic_r.center(), lucide::SEARCH, 13.0, pal.text_muted);
+                    let edit_w = (ui.available_width() - 4.0).max(80.0);
+                    let te = egui::TextEdit::singleline(&mut self.gif_search_query)
+                        .frame(false)
+                        .hint_text("Tìm GIF")
+                        .text_color(pal.text_primary)
+                        .font(FontId::proportional(12.5))
+                        .desired_width(edit_w);
+                    let resp = ui.add(te);
+                    if resp.changed() {
+                        self.last_gif_search_edit_at = std::time::Instant::now();
+                        if self.gif_search_query.trim().is_empty() {
+                            self.gif_search_results.clear();
+                            self.last_gif_search_dispatched.clear();
+                            self.gif_search_loading = false;
+                            self.gif_search_offset = 0;
+                        }
+                    }
+                    let enter = (resp.lost_focus() || resp.has_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter && self.gif_search_query.trim().chars().count() >= 2 {
+                        trigger_kw = Some(self.gif_search_query.trim().to_string());
+                    }
+                });
+            });
+
+        let q_trimmed = self.gif_search_query.trim().to_string();
+        let searching = q_trimmed.chars().count() >= 2;
+        if searching && trigger_kw.is_none() && q_trimmed != self.last_gif_search_dispatched {
+            let elapsed = self.last_gif_search_edit_at.elapsed();
+            let debounce = Duration::from_millis(200);
+            if elapsed >= debounce {
+                trigger_kw = Some(q_trimmed.clone());
+            } else {
+                ui.ctx()
+                    .request_repaint_after(debounce - elapsed + Duration::from_millis(10));
+            }
+        }
+        if let Some(kw) = trigger_kw {
+            self.last_gif_search_dispatched = kw.clone();
+            self.gif_search_results.clear();
+            self.gif_search_offset = 0;
+            self.gif_search_loading = true;
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SearchGifs {
+                    keyword: kw,
+                    offset: 0,
+                });
+            }
+        }
+
+        ui.add_space(6.0);
+        let mut chosen: Option<crate::chat::GifItem> = None;
+        let mut load_more_search = false;
+        let mut load_more_trending = false;
+        egui::ScrollArea::vertical()
+            .id_salt("gif_picker_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width((search_outer_w - 4.0).max(140.0));
+                if searching {
+                    if self.gif_search_loading && self.gif_search_results.is_empty() {
+                        ui.label(
+                            RichText::new("Đang tìm GIF…")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                    } else if self.gif_search_results.is_empty() {
+                        ui.label(
+                            RichText::new("Không tìm thấy GIF nào")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                    } else {
+                        let items = self.gif_search_results.clone();
+                        if let Some(item) = self.render_gif_grid(ui, &items, pal) {
+                            chosen = Some(item);
+                        }
+                        if !self.gif_search_loading && !self.gif_search_results.is_empty() {
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Tải thêm").size(12.0).color(pal.text_primary),
+                                    )
+                                    .fill(pal.bg_input_track)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                load_more_search = true;
+                            }
+                        }
+                    }
+                } else {
+                    let recents: Vec<crate::chat::GifItem> = self
+                        .settings
+                        .gif_recents
+                        .iter()
+                        .map(|entry| entry.gif.clone())
+                        .collect();
+                    if !recents.is_empty() {
+                        ui.label(
+                            RichText::new("Gần đây").size(12.5).color(pal.text_secondary).strong(),
+                        );
+                        ui.add_space(4.0);
+                        if let Some(item) = self.render_gif_grid(ui, &recents, pal) {
+                            chosen = Some(item);
+                        }
+                        ui.add_space(8.0);
+                    }
+                    ui.label(
+                        RichText::new("Thịnh hành").size(12.5).color(pal.text_secondary).strong(),
+                    );
+                    ui.add_space(4.0);
+                    if self.gif_trending_loading && self.gif_trending.is_empty() {
+                        ui.label(
+                            RichText::new("Đang tải GIF thịnh hành…")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                    } else if self.gif_trending.is_empty() {
+                        ui.label(
+                            RichText::new("Chưa tải được GIF thịnh hành")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                    } else {
+                        let items = self.gif_trending.clone();
+                        if let Some(item) = self.render_gif_grid(ui, &items, pal) {
+                            chosen = Some(item);
+                        }
+                        if !self.gif_trending_loading && !self.gif_trending.is_empty() {
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Tải thêm").size(12.0).color(pal.text_primary),
+                                    )
+                                    .fill(pal.bg_input_track)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                load_more_trending = true;
+                            }
+                        }
+                    }
+                }
+            });
+
+        if load_more_search && !self.gif_search_loading {
+            self.gif_search_loading = true;
+            let offset = self.gif_search_offset;
+            let keyword = self.last_gif_search_dispatched.clone();
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SearchGifs { keyword, offset });
+            }
+        }
+        if load_more_trending && !self.gif_trending_loading {
+            self.gif_trending_loading = true;
+            let offset = self.gif_trending_offset;
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::FetchGifTrending { offset });
+            }
+        }
+
+        if let Some(gif) = chosen {
+            touch_gif_recent(&mut self.settings.gif_recents, &gif);
+            self.settings.save();
+            self.sticker_picker_open = false;
+            self.composer_focus_pending = true;
+            let client_id = crate::chat::next_client_message_id();
+            crate::chat::reserve_send_client_id(
+                thread_id,
+                &crate::chat::send_reservation_key_gif(&gif.id, &gif.href),
+                client_id,
+            );
+            let (ts, time) = (
+                (crate::login::unix_now() * 1000) as i64,
+                crate::ui::clock(),
+            );
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                t.preview = "[GIF]".into();
+                t.time = time.clone();
+                let pos = t.messages.partition_point(|m| m.ts <= ts);
+                t.messages.insert(
+                    pos,
+                    crate::chat::ChatMessage {
+                        id: format!("out_{client_id}"),
+                        client_message_id: client_id.to_string(),
+                        kind: crate::message_model::MessageKind::Gif,
+                        sender: "Tôi".into(),
+                        text: "[GIF]".into(),
+                        time,
+                        is_outgoing: true,
+                        ts,
+                        delivery: crate::message_model::DeliveryState::Pending,
+                        link_url: Some(gif.href.clone()),
+                        link_thumb: Some(if gif.thumb.is_empty() {
+                            gif.href.clone()
+                        } else {
+                            gif.thumb.clone()
+                        }),
+                        media_size: (gif.width > 0 && gif.height > 0)
+                            .then_some([gif.width, gif.height]),
+                        ..Default::default()
+                    },
+                );
+            }
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SendGif {
+                    to_id: thread_id.to_string(),
+                    gif: gif.clone(),
+                    is_group,
+                    client_message_id: client_id.to_string(),
+                });
+            }
+        }
+    }
+
     pub(super) fn sticker_tab_salt(&self) -> u64 {
         match self.sticker_tab {
             StickerTab::Popular => 1,
@@ -2528,9 +2850,47 @@ impl ZaloGuiApp {
             StickerTab::Onion => 2,
             StickerTab::Search => 3,
             StickerTab::Store => 4,
+            StickerTab::Gif => 6,
             StickerTab::Pack(cid) => 1000 + cid,
         }
     }
+}
+
+/// Rank one used GIF into the persisted recents list.
+///
+/// Every existing point is halved; a reused GIF (matched by
+/// [`gif_identity_key`]) gains 100 and refreshes its stored item, a new GIF
+/// enters unshifted at 100; the list is then sorted by point descending
+/// (stable, so ties keep their previous order) and capped at 32 entries.
+///
+/// Divergence from the official client: its `getRecentGifs` endpoint returns
+/// an empty list in practice, so this app seeds the "Gần đây" section from
+/// the locally persisted ranking instead of that endpoint.
+pub(super) fn touch_gif_recent(
+    recents: &mut Vec<GifRecentEntry>,
+    gif: &crate::chat::GifItem,
+) {
+    let key = gif_identity_key(gif);
+    let mut matched = false;
+    for entry in recents.iter_mut() {
+        entry.point /= 2;
+        if gif_identity_key(&entry.gif) == key {
+            entry.point += 100;
+            entry.gif = gif.clone();
+            matched = true;
+        }
+    }
+    if !matched {
+        recents.insert(
+            0,
+            GifRecentEntry {
+                gif: gif.clone(),
+                point: 100,
+            },
+        );
+    }
+    recents.sort_by(|a, b| b.point.cmp(&a.point));
+    recents.truncate(32);
 }
 
 /// Geometry calculated for [`ZaloGuiApp::render_sticker_picker_popover`].
@@ -2855,5 +3215,69 @@ mod sticker_popover_layout_tests {
         assert!(layout.rect.top() >= screen.top() + 44.0);
         assert!(layout.cols >= 3);
         assert!(layout.cell_size >= 52.0);
+    }
+}
+
+#[cfg(test)]
+mod gif_recent_tests {
+    use super::*;
+
+    fn gif(id: &str) -> crate::chat::GifItem {
+        crate::chat::GifItem {
+            id: id.to_string(),
+            thumb: format!("https://media.giphy.com/{id}/n.gif"),
+            href: format!("https://media.giphy.com/{id}/o.gif"),
+            width: 480,
+            height: 270,
+            preview_url: None,
+            hd_url: None,
+        }
+    }
+
+    #[test]
+    fn new_gif_enters_at_100_and_existing_points_halve() {
+        let mut recents = vec![GifRecentEntry {
+            gif: gif("a"),
+            point: 100,
+        }];
+        touch_gif_recent(&mut recents, &gif("b"));
+        assert_eq!(recents.len(), 2);
+        assert_eq!(recents[0].gif.id, "b");
+        assert_eq!(recents[0].point, 100);
+        assert_eq!(recents[1].gif.id, "a");
+        assert_eq!(recents[1].point, 50);
+    }
+
+    #[test]
+    fn reused_gif_gains_100_after_halving_and_sorts_first() {
+        let mut recents = vec![
+            GifRecentEntry {
+                gif: gif("a"),
+                point: 100,
+            },
+            GifRecentEntry {
+                gif: gif("b"),
+                point: 60,
+            },
+        ];
+        touch_gif_recent(&mut recents, &gif("b"));
+        assert_eq!(recents.len(), 2);
+        assert_eq!(recents[0].gif.id, "b");
+        assert_eq!(recents[0].point, 130);
+        assert_eq!(recents[1].gif.id, "a");
+        assert_eq!(recents[1].point, 50);
+    }
+
+    #[test]
+    fn empty_id_matches_by_href() {
+        let mut first = gif("ignored");
+        first.id = String::new();
+        let mut recents = vec![GifRecentEntry {
+            gif: first.clone(),
+            point: 40,
+        }];
+        touch_gif_recent(&mut recents, &first);
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].point, 120);
     }
 }

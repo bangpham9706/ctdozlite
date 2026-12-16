@@ -2845,6 +2845,8 @@ pub(super) fn render_message_body(
 
     // Dedicated inline Photo Card when the message is an uploaded/received Zalo photo (#72)
     let is_zalo_photo = is_zalo_photo_message(msg);
+    /// GIF bubbles render through the same photo/animated-frame widget.
+    let is_gif_msg = msg.kind == crate::message_model::MessageKind::Gif;
     if is_zalo_photo && album.len() >= 2 {
         return render_photo_album_grid(
             ui,
@@ -2860,7 +2862,7 @@ pub(super) fn render_message_body(
             selected_msgs,
         );
     }
-    if is_zalo_photo {
+    if is_zalo_photo || is_gif_msg {
         if let Some(thumb_url) = photo_effective_url(msg, failed_stickers) {
             let key = crate::gui::thumb_cache_key(thumb_url);
             crate::gui::queue_sticker_fetch(
@@ -2887,7 +2889,7 @@ pub(super) fn render_message_body(
                         && !t.contains("photo-stal")
                         && !t.contains("photo-zmp")
                 })
-                .unwrap_or("Hình ảnh")
+                .unwrap_or(if is_gif_msg { "GIF" } else { "Hình ảnh" })
                 .to_string();
 
             if let Some(tex) = sticker_textures.get(&key) {
@@ -5883,6 +5885,24 @@ pub(super) fn photo_effective_url<'a>(
     msg: &'a ChatMessage,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
 ) -> Option<&'a str> {
+    /// GIF artwork lives on the Giphy CDN, outside the Zalo photo CDN
+    /// checks below: the original rendition wins, thumb is the fallback.
+    if msg.kind == crate::message_model::MessageKind::Gif {
+        if let Some(url) = msg
+            .link_url
+            .as_deref()
+            .filter(|u| crate::chat::is_safe_external_image_url(u))
+        {
+            return Some(url);
+        }
+        if let Some(url) = msg
+            .link_thumb
+            .as_deref()
+            .filter(|u| crate::chat::is_safe_external_image_url(u))
+        {
+            return Some(url);
+        }
+    }
     let original = msg
         .photo_original_url
         .as_deref()
@@ -6355,7 +6375,8 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
         {
             return false;
         }
-        !t.starts_with("http://")
+        t != "[GIF]"
+            && !t.starts_with("http://")
             && !t.starts_with("https://")
             && !t.starts_with("nén ")
             && !t.ends_with(".zdn.vn")
@@ -7510,6 +7531,7 @@ pub(super) enum RetrySendKind {
     Text,
     Quote,
     Sticker,
+    Gif,
     Attachment,
 }
 
@@ -7533,6 +7555,14 @@ pub(super) fn retry_send_kind(msg: &ChatMessage) -> Option<RetrySendKind> {
     }
     if msg.sticker_id.is_some_and(|id| id > 0) {
         return Some(RetrySendKind::Sticker);
+    }
+    if msg.kind == crate::message_model::MessageKind::Gif
+        && msg
+            .link_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    {
+        return Some(RetrySendKind::Gif);
     }
     if msg
         .reply_to_id
@@ -9512,6 +9542,18 @@ mod retry_send_kind_tests {
             ..failed_msg()
         };
         assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Sticker));
+    }
+
+    #[test]
+    fn gif_classifies_before_quote_and_attachment() {
+        let msg = ChatMessage {
+            kind: crate::message_model::MessageKind::Gif,
+            text: "[GIF]".to_string(),
+            link_url: Some("https://media.giphy.com/media/abc/giphy.gif".to_string()),
+            reply_to_id: Some("quoted-1".to_string()),
+            ..failed_msg()
+        };
+        assert_eq!(retry_send_kind(&msg), Some(RetrySendKind::Gif));
     }
 
     #[test]
