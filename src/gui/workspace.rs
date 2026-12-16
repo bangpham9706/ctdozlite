@@ -257,14 +257,16 @@ fn download_video_cache_blocking(url: &str, target: &std::path::Path) -> VideoCa
         Err(_) => return cleanup(VideoCacheOutcome::Failed(FAILED.to_string())),
     };
     let result: Result<(), String> = rt.block_on(async {
-        let client = crate::session::build_validated_fetch_client()
+        let client = crate::session::build_manual_redirect_fetch_client()
             .map_err(|_| FAILED.to_string())?;
-        let mut resp = client
-            .get(url)
-            .timeout(std::time::Duration::from_secs(300))
-            .send()
-            .await
-            .map_err(|_| FAILED.to_string())?;
+        let mut resp = crate::chat::fetch_sender_url_manual_redirects(
+            &client,
+            url,
+            std::time::Duration::from_secs(300),
+            &[],
+        )
+        .await
+        .map_err(|_| FAILED.to_string())?;
         if !resp.status().is_success() {
             return Err(FAILED.to_string());
         }
@@ -15892,13 +15894,15 @@ fn fetch_voice_bytes(url: &str) -> Option<Vec<u8>> {
         .build()
         .ok()?;
     rt.block_on(async {
-        let client = crate::session::build_validated_fetch_client().ok()?;
-        let resp = client
-            .get(url)
-            .timeout(std::time::Duration::from_secs(25))
-            .send()
-            .await
-            .ok()?;
+        let client = crate::session::build_manual_redirect_fetch_client().ok()?;
+        let resp = crate::chat::fetch_sender_url_manual_redirects(
+            &client,
+            url,
+            std::time::Duration::from_secs(25),
+            &[],
+        )
+        .await
+        .ok()?;
         if !resp.status().is_success() {
             return None;
         }

@@ -1094,7 +1094,7 @@ async fn test_photo_forward_download_failure_errors_without_text_downgrade() {
     let msg = ChatMessage {
         id: "orig_photo_download_fail".into(),
         text: "[Hình ảnh]".into(),
-        link_url: Some("http://media.example.invalid/pic.jpg".into()),
+        link_url: Some("http://8.8.8.8/pic.jpg".into()),
         kind: MessageKind::Photo,
         ..Default::default()
     };
@@ -1114,7 +1114,7 @@ async fn test_photo_forward_download_failure_errors_without_text_downgrade() {
         "expected exactly the proxied image fetch, got: {requests:?}"
     );
     assert!(
-        requests[0].starts_with("GET http://media.example.invalid/pic.jpg"),
+        requests[0].starts_with("GET http://8.8.8.8/pic.jpg"),
         "expected the image fetch through the session proxy, got: {}",
         requests[0]
     );

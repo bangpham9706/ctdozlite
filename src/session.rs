@@ -740,14 +740,18 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
 /// Build an image-fetch client sharing the session cookie jar and proxy, whose
 /// redirect policy follows at most five hops and refuses any target that fails
 /// [`crate::chat::is_safe_external_image_url`], so sender-controlled image URLs
-/// cannot bounce the fetch onto loopback or private destinations.
+/// cannot bounce the fetch onto loopback or private destinations. This policy
+/// is lexical only (a synchronous policy cannot await DNS); fetches needing
+/// per-hop DNS validation must use [`build_manual_redirect_image_client`]
+/// with [`crate::chat::fetch_sender_url_manual_redirects`] instead.
 pub fn build_validated_image_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
     build_http_client_with_redirect(jar, proxy_url, validated_redirect_policy())
 }
 
-/// Redirect policy shared by every sender-controlled fetch: at most five
-/// hops, and any target failing [`crate::chat::is_safe_external_image_url`]
-/// stops the chain instead of being followed onto a private destination.
+/// Redirect policy shared by the lexical sender-controlled fetch clients:
+/// at most five hops, and any target failing
+/// [`crate::chat::is_safe_external_image_url`] stops the chain instead of
+/// being followed onto a private destination.
 fn validated_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > 5
@@ -767,6 +771,31 @@ fn validated_redirect_policy() -> reqwest::redirect::Policy {
 pub fn build_validated_fetch_client() -> Result<Client> {
     Ok(Client::builder()
         .redirect(validated_redirect_policy())
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()?)
+}
+
+/// Build an image-fetch client sharing the session cookie jar and proxy
+/// that never follows redirects itself (`Policy::none`), for use with
+/// [`crate::chat::fetch_sender_url_manual_redirects`]: the manual loop
+/// re-validates every hop lexically and by DNS before connecting, which a
+/// synchronous redirect policy cannot do.
+pub fn build_manual_redirect_image_client(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+) -> Result<Client> {
+    build_http_client_with_redirect(jar, proxy_url, reqwest::redirect::Policy::none())
+}
+
+/// Build a cookie-less manual-redirect client (see
+/// [`build_manual_redirect_image_client`]) for background fetch threads
+/// outside the session worker (voice and video playback caches).
+/// Per-request timeouts still apply at call sites.
+pub fn build_manual_redirect_fetch_client() -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(std::time::Duration::from_secs(30))
         .tcp_keepalive(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
