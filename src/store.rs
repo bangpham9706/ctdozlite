@@ -471,6 +471,17 @@ fn pending_send_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingSen
 const PENDING_SEND_COLUMNS: &str =
     "id, thread_id, kind, text, attachment_ref, cli_msg_id, msg_id, last_msg_id, state, error, is_group";
 
+/// True when a stored outbox text is an edit row whose recall phase never
+/// completed.
+///
+/// Such a row must never be claimed for a plain retry: resending its body as
+/// a new message while the original still exists would duplicate the text.
+/// The row is deleted on the recall-failure path and only reachable here
+/// after an interrupted attempt, where refusing the claim keeps it inert.
+pub(crate) fn is_edit_pending_outbox_key(text: &str) -> bool {
+    text.starts_with("[edit-pending ")
+}
+
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
     original_owner: bool,
@@ -2482,6 +2493,23 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Rewrite the stored text of one outbox row in place, keeping its client id.
+    ///
+    /// The edit flow uses this to flip a staged `[edit-pending …]` row to its
+    /// `[edit-recalled …]` form once the recall of the original message has
+    /// succeeded, so a later retry can tell the original is already gone.
+    pub(crate) fn retarget_pending_send_text(
+        &mut self,
+        cli_msg_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_sends SET text = ?2, updated_ts = ?3 WHERE cli_msg_id = ?1",
+            params![cli_msg_id, text, crate::login::unix_now()],
+        )?;
+        Ok(())
+    }
+
     /// Kết quả cuối cùng (đã gửi/đã xem xong): xoá row.
     pub(crate) fn clear_pending_send(&mut self, cli_msg_id: &str) -> Result<()> {
         self.conn.execute(
@@ -2520,6 +2548,10 @@ impl MessageStore {
             tx.commit()?;
             return Ok(None);
         };
+        if is_edit_pending_outbox_key(&row.text) {
+            tx.commit()?;
+            return Ok(None);
+        }
         let claimed = tx.execute(
             "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
              WHERE id = ?1 AND state = 'failed'",
@@ -2568,6 +2600,10 @@ impl MessageStore {
             tx.commit()?;
             return Ok(None);
         };
+        if is_edit_pending_outbox_key(&row.text) {
+            tx.commit()?;
+            return Ok(None);
+        }
         let claimed = tx.execute(
             "UPDATE pending_sends SET state = ?2, error = '', updated_ts = ?3
              WHERE id = ?1 AND state = 'failed'",
@@ -8419,6 +8455,68 @@ mod tests {
             .unwrap()
             .expect("cli 910 still owns its own failed row");
         assert_eq!(oldest.cli_msg_id, "910");
+    }
+
+    #[test]
+    fn edit_pending_row_is_never_claimed_for_plain_retry() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "u7".into(),
+            kind: PendingSendKind::Text,
+            text: "[edit-pending m9 42] mới".into(),
+            cli_msg_id: "920".into(),
+            ..Default::default()
+        };
+        store.queue_pending_send_sending(&row).unwrap();
+        assert_eq!(store.recover_pending_sends().unwrap(), 1);
+        assert_eq!(pending_row(&store, "920").unwrap().state, PendingSendState::Failed);
+        assert!(
+            store
+                .claim_pending_send_for_retry_by_client_id("u7", "920")
+                .unwrap()
+                .is_none(),
+            "a pending edit row must not flush as plain text"
+        );
+        assert!(
+            store
+                .claim_pending_send_for_retry("u7", "[edit-pending m9 42] mới")
+                .unwrap()
+                .is_none(),
+            "the by-text claim refuses the pending edit row too"
+        );
+        assert_eq!(
+            store.failed_pending_sends_for_thread("u7").unwrap().len(),
+            1,
+            "the row stays listed for diagnostics while unclaimable"
+        );
+    }
+
+    #[test]
+    fn retargeted_edit_row_keeps_client_id_and_becomes_claimable() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let row = PendingSend {
+            thread_id: "u7".into(),
+            kind: PendingSendKind::Text,
+            text: "[edit-pending m9 42] mới".into(),
+            cli_msg_id: "921".into(),
+            ..Default::default()
+        };
+        store.queue_pending_send_sending(&row).unwrap();
+        store
+            .retarget_pending_send_text("921", "[edit-recalled m9 42] mới")
+            .unwrap();
+        assert_eq!(
+            pending_row(&store, "921").unwrap().text,
+            "[edit-recalled m9 42] mới"
+        );
+        store.mark_pending_send_failed("921", "boom").unwrap();
+        let claimed = store
+            .claim_pending_send_for_retry_by_client_id("u7", "921")
+            .unwrap()
+            .expect("a recalled edit row is the retry target");
+        assert_eq!(claimed.cli_msg_id, "921");
+        assert_eq!(claimed.text, "[edit-recalled m9 42] mới");
+        assert_eq!(claimed.state, PendingSendState::Sending);
     }
 
     #[test]
