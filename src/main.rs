@@ -188,12 +188,12 @@ fn main() -> Result<()> {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_default();
-    let tg_owner: i64 = args
+    let tg_owner_raw = args
         .iter()
         .position(|a| a == "--tg-owner")
         .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+        .map(String::as_str);
+    let tg_owner: i64 = tg_bridge::tg_owner_from_arg(tg_owner_raw);
     let tg_quota_gb: u64 = args
         .iter()
         .position(|a| a == "--bridge-quota-gb")
@@ -418,6 +418,9 @@ fn main() -> Result<()> {
         let map = tg_bridge::parse_topic_map(&tg_map);
         if map.is_empty() {
             anyhow::bail!("--tg-bridge yêu cầu --tg-map \"<tg_chat>[/topic]:<zalo_tid>[,...]\"");
+        }
+        if !tg_bridge::bridge_owner_is_configured(tg_owner) {
+            anyhow::bail!("--tg-bridge yêu cầu --tg-owner <telegram_user_id> hợp lệ (khác 0)");
         }
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
         return run_async(tg_bridge::run_bridge_loop_full(
