@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Decoder, Encoder};
 use zalo_rust::media::{
-    AudioJitterBuffer, AudioJitterConfig, AudioJitterPush, AudioPlayoutAction, BoundedAudioBuffer,
-    AUDIO_JB_MAX_PACKETS, AUDIO_JB_MAX_TARGET_MS, AUDIO_JB_MIN_TARGET_MS, MAX_DECODE_SAMPLES,
+    decode_audio_frame, AudioJitterBuffer, AudioJitterConfig, AudioJitterPush, AudioPlayoutAction,
+    BoundedAudioBuffer, AUDIO_JB_MAX_PACKETS, AUDIO_JB_MAX_TARGET_MS, AUDIO_JB_MIN_TARGET_MS,
     PLAYBACK_MAX_SAMPLES, PLAYBACK_TARGET_SAMPLES,
 };
 
@@ -14,11 +14,28 @@ fn play(action: AudioPlayoutAction) -> (u64, Vec<u8>) {
     }
 }
 
-fn conceal(action: AudioPlayoutAction) -> (u64, Option<Vec<u8>>) {
+fn conceal(action: AudioPlayoutAction) -> (u64, u32) {
     match action {
-        AudioPlayoutAction::Conceal { seq, fec_payload } => (seq, fec_payload),
+        AudioPlayoutAction::Conceal { seq, frame_ms } => (seq, frame_ms),
         AudioPlayoutAction::Play { seq, .. } => panic!("expected conceal, got play {seq}"),
     }
+}
+
+fn sine_frame(freq: f32, phase0: usize) -> Vec<f32> {
+    (0..320)
+        .map(|i| 0.30 * (std::f32::consts::TAU * freq * (phase0 + i) as f32 / 16000.0).sin())
+        .collect()
+}
+
+fn encode_packet(enc: &mut Encoder, frame: &[f32]) -> Vec<u8> {
+    let mut buf = vec![0u8; 4000];
+    let n = enc.encode_float(frame, &mut buf).unwrap();
+    buf.truncate(n);
+    buf
+}
+
+fn rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|v| v * v).sum::<f32>() / frame.len().max(1) as f32).sqrt()
 }
 
 #[test]
@@ -30,11 +47,11 @@ fn jitter_buffer_reorders_packets_and_plays_in_rtp_order() {
         AudioJitterPush::Inserted { seq_ext: 100 }
     );
     assert!(matches!(
-        jb.push(102, 640, vec![3], now),
+        jb.push(102, 1920, vec![3], now),
         AudioJitterPush::Inserted { .. }
     ));
     assert!(matches!(
-        jb.push(101, 320, vec![2], now),
+        jb.push(101, 960, vec![2], now),
         AudioJitterPush::Reordered { .. }
     ));
     let due = now + Duration::from_millis(60);
@@ -58,9 +75,9 @@ fn jitter_buffer_conceals_missing_packet_after_deadline() {
     assert_eq!(play(jb.poll(due).unwrap()), (100, vec![1]));
     assert_eq!(
         conceal(jb.poll(due + Duration::from_millis(20)).unwrap()),
-        (101, None)
+        (101, 20)
     );
-    jb.push(102, 640, vec![3], due + Duration::from_millis(30));
+    jb.push(102, 1920, vec![3], due + Duration::from_millis(30));
     assert_eq!(
         play(jb.poll(due + Duration::from_millis(60)).unwrap()),
         (102, vec![3])
@@ -68,16 +85,16 @@ fn jitter_buffer_conceals_missing_packet_after_deadline() {
 }
 
 #[test]
-fn jitter_buffer_offers_next_payload_as_fec() {
+fn jitter_buffer_concealment_does_not_consume_next_packet() {
     let now = Instant::now();
     let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
     jb.push(100, 0, vec![1], now);
-    jb.push(102, 640, vec![3], now);
+    jb.push(102, 1920, vec![3], now);
     let due = now + Duration::from_millis(60);
     assert_eq!(play(jb.poll(due).unwrap()), (100, vec![1]));
     assert_eq!(
         conceal(jb.poll(due + Duration::from_millis(20)).unwrap()),
-        (101, Some(vec![3]))
+        (101, 20)
     );
     assert_eq!(
         play(jb.poll(due + Duration::from_millis(60)).unwrap()),
@@ -99,7 +116,7 @@ fn jitter_buffer_never_plays_early_or_out_of_order() {
     let first = seqs.iter().position(|&s| s == 1000).unwrap();
     seqs.swap(0, first);
     for &s in &seqs {
-        jb.push(s, (s as u32 - 1000) * 320, vec![s as u8], now);
+        jb.push(s, (s as u32 - 1000) * 960, vec![s as u8], now);
     }
     let target = jb.stats().target_ms;
     let mut plays: Vec<(u64, u64)> = Vec::new();
@@ -127,11 +144,11 @@ fn jitter_buffer_never_plays_early_or_out_of_order() {
 fn jitter_buffer_drops_late_and_duplicate_packets() {
     let now = Instant::now();
     let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
-    jb.push(100, 320, vec![1], now);
+    jb.push(100, 960, vec![1], now);
     let due = now + Duration::from_millis(60);
     assert_eq!(play(jb.poll(due).unwrap()), (100, vec![1]));
     assert_eq!(jb.push(99, 0, vec![0], due), AudioJitterPush::TooLate);
-    assert_eq!(jb.push(100, 320, vec![1], due), AudioJitterPush::Duplicate);
+    assert_eq!(jb.push(100, 960, vec![1], due), AudioJitterPush::Duplicate);
     let stats = jb.stats();
     assert!(stats.late >= 1);
     assert!(stats.duplicates >= 1);
@@ -141,10 +158,10 @@ fn jitter_buffer_drops_late_and_duplicate_packets() {
 fn jitter_buffer_handles_seq_and_rtp_ts_wrap() {
     let now = Instant::now();
     let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
-    jb.push(65534, u32::MAX - 320, vec![0], now);
+    jb.push(65534, u32::MAX - 960, vec![0], now);
     jb.push(65535, u32::MAX, vec![1], now);
     jb.push(0, 0, vec![2], now);
-    jb.push(1, 320, vec![3], now);
+    jb.push(1, 960, vec![3], now);
     let mut plays = Vec::new();
     for ms in 0..200u64 {
         if let Some(AudioPlayoutAction::Play { seq, .. }) = jb.poll(now + Duration::from_millis(ms)) {
@@ -155,16 +172,37 @@ fn jitter_buffer_handles_seq_and_rtp_ts_wrap() {
 }
 
 #[test]
-fn jitter_buffer_paces_60ms_packets() {
+fn jitter_buffer_paces_960_ticks_as_20ms_at_48k_clock() {
     let now = Instant::now();
     let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
+    assert_eq!(jb.rtp_clock_rate(), 48000);
     jb.push(100, 0, vec![0], now);
     jb.push(101, 960, vec![1], now);
     let due = now + Duration::from_millis(60);
     assert_eq!(play(jb.poll(due).unwrap()), (100, vec![0]));
-    assert!(jb.poll(due + Duration::from_millis(20)).is_none());
+    assert!(jb.poll(due + Duration::from_millis(19)).is_none());
     assert_eq!(
-        play(jb.poll(due + Duration::from_millis(60)).unwrap()),
+        play(jb.poll(due + Duration::from_millis(20)).unwrap()),
+        (101, vec![1])
+    );
+}
+
+#[test]
+fn jitter_buffer_paces_320_ticks_as_20ms_at_16k_clock() {
+    let now = Instant::now();
+    let config = AudioJitterConfig {
+        rtp_clock_rate: 16000,
+        ..AudioJitterConfig::default()
+    };
+    let mut jb = AudioJitterBuffer::new(config);
+    assert_eq!(jb.rtp_clock_rate(), 16000);
+    jb.push(100, 0, vec![0], now);
+    jb.push(101, 320, vec![1], now);
+    let due = now + Duration::from_millis(60);
+    assert_eq!(play(jb.poll(due).unwrap()), (100, vec![0]));
+    assert!(jb.poll(due + Duration::from_millis(19)).is_none());
+    assert_eq!(
+        play(jb.poll(due + Duration::from_millis(20)).unwrap()),
         (101, vec![1])
     );
 }
@@ -177,7 +215,7 @@ fn jitter_buffer_target_delay_adapts_within_bounds() {
     let mut arrival = now;
     jb.push(0, ts, vec![0], arrival);
     for i in 1..40u16 {
-        ts = ts.wrapping_add(320);
+        ts = ts.wrapping_add(960);
         arrival += if i % 2 == 1 {
             Duration::from_millis(320)
         } else {
@@ -192,7 +230,7 @@ fn jitter_buffer_target_delay_adapts_within_bounds() {
     );
     assert!(high <= AUDIO_JB_MAX_TARGET_MS);
     for i in 40..3640u16 {
-        ts = ts.wrapping_add(320);
+        ts = ts.wrapping_add(960);
         arrival += Duration::from_millis(20);
         jb.push(i, ts, vec![0], arrival);
     }
@@ -206,7 +244,7 @@ fn jitter_buffer_capacity_is_bounded() {
     let now = Instant::now();
     let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
     for i in 0..250u16 {
-        jb.push(i, i as u32 * 320, vec![0], now);
+        jb.push(i, i as u32 * 960, vec![0], now);
     }
     let stats = jb.stats();
     assert!(stats.max_depth <= AUDIO_JB_MAX_PACKETS);
@@ -219,7 +257,7 @@ fn jitter_buffer_resets_on_long_gap_or_ts_jump() {
     let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
     jb.push(100, 0, vec![1], now);
     let gap = now + Duration::from_millis(3000);
-    assert_eq!(jb.push(101, 320, vec![2], gap), AudioJitterPush::Flushed);
+    assert_eq!(jb.push(101, 960, vec![2], gap), AudioJitterPush::Flushed);
     assert_eq!(
         play(jb.poll(gap + Duration::from_millis(60)).unwrap()),
         (101, vec![2])
@@ -233,7 +271,7 @@ fn jitter_buffer_resets_on_long_gap_or_ts_jump() {
     jb.push(200, 0, vec![1], now);
     let jump = now + Duration::from_millis(10);
     assert_eq!(
-        jb.push(201, 6 * 16000, vec![2], jump),
+        jb.push(201, 6 * 48000, vec![2], jump),
         AudioJitterPush::Flushed
     );
     assert_eq!(
@@ -243,36 +281,48 @@ fn jitter_buffer_resets_on_long_gap_or_ts_jump() {
 }
 
 #[test]
-fn opus_fec_decode_recovers_lost_frame_then_decodes_next() {
+fn opus_plc_concealment_emits_exactly_one_frame() {
     let mut enc = Encoder::new(16000, Channels::Mono, Application::Voip).unwrap();
-    enc.set_inband_fec(true).unwrap();
-    enc.set_packet_loss_perc(20).unwrap();
-    let frame_a = vec![0.1f32; 320];
-    let frame_b = vec![-0.1f32; 320];
-    let mut pa = vec![0u8; 4000];
-    let mut pb = vec![0u8; 4000];
-    let na = enc.encode_float(&frame_a, &mut pa).unwrap();
-    let nb = enc.encode_float(&frame_b, &mut pb).unwrap();
+    let frame = vec![0.2f32; 320];
+    let packet = encode_packet(&mut enc, &frame);
     let mut dec = Decoder::new(16000, Channels::Mono).unwrap();
-    let mut pcm = vec![0f32; MAX_DECODE_SAMPLES];
-    assert!(dec.decode_float(&pa[..na], &mut pcm, false).is_ok());
-    let recovered = dec.decode_float(&pb[..nb], &mut pcm, true).unwrap();
-    assert!(recovered > 0);
-    let normal = dec.decode_float(&pb[..nb], &mut pcm, false).unwrap();
-    assert!(normal > 0);
+    let decoded = decode_audio_frame(&mut dec, &packet, 320).unwrap();
+    assert_eq!(decoded.len(), 320);
+    let plc = decode_audio_frame(&mut dec, &[], 320).unwrap();
+    assert_eq!(plc.len(), 320);
 }
 
 #[test]
-fn opus_plc_decode_with_empty_payload_produces_frame() {
-    let mut enc = Encoder::new(16000, Channels::Mono, Application::Voip).unwrap();
-    let frame = vec![0.2f32; 320];
-    let mut packet = vec![0u8; 4000];
-    let n = enc.encode_float(&frame, &mut packet).unwrap();
-    let mut dec = Decoder::new(16000, Channels::Mono).unwrap();
-    let mut pcm = vec![0f32; MAX_DECODE_SAMPLES];
-    assert!(dec.decode_float(&packet[..n], &mut pcm, false).is_ok());
-    let plc = dec.decode_float(&[], &mut pcm, false).unwrap();
-    assert!(plc > 0);
+fn concealment_then_next_packet_keeps_signal_for_both_encoder_fec_modes() {
+    for enc_fec in [false, true] {
+        let mut enc = Encoder::new(16000, Channels::Mono, Application::Voip).unwrap();
+        enc.set_inband_fec(enc_fec).unwrap();
+        enc.set_packet_loss_perc(20).unwrap();
+        let frames: Vec<Vec<u8>> = (0..12usize)
+            .map(|k| encode_packet(&mut enc, &sine_frame(440.0, 320 * k)))
+            .collect();
+
+        let mut dec_ref = Decoder::new(16000, Channels::Mono).unwrap();
+        let mut ref_b = Vec::new();
+        for frame in &frames {
+            ref_b = decode_audio_frame(&mut dec_ref, frame, 320).unwrap();
+        }
+        assert_eq!(ref_b.len(), 320);
+
+        let mut dec = Decoder::new(16000, Channels::Mono).unwrap();
+        for frame in &frames[..10] {
+            decode_audio_frame(&mut dec, frame, 320).unwrap();
+        }
+        let plc = decode_audio_frame(&mut dec, &[], 320).unwrap();
+        assert_eq!(plc.len(), 320, "enc_fec={enc_fec} concealment length");
+        let got_b = decode_audio_frame(&mut dec, &frames[11], 320).unwrap();
+        assert_eq!(got_b.len(), 320, "enc_fec={enc_fec} next packet length");
+        let ratio = rms(&got_b) / rms(&ref_b).max(f32::EPSILON);
+        assert!(
+            (0.5..=1.3).contains(&ratio),
+            "enc_fec={enc_fec} next-frame rms ratio {ratio} vs no-loss reference"
+        );
+    }
 }
 
 #[test]
@@ -284,4 +334,96 @@ fn playback_buffer_absorbs_jitter_buffer_burst() {
         assert!(buf.len() <= PLAYBACK_MAX_SAMPLES);
     }
     assert!(buf.buffered_ms() <= 160);
+}
+
+#[test]
+fn jitter_buffer_stops_concealing_at_cap_and_reanchors_on_next_packet() {
+    let now = Instant::now();
+    let config = AudioJitterConfig {
+        max_consecutive_conceal_frames: 3,
+        ..AudioJitterConfig::default()
+    };
+    let mut jb = AudioJitterBuffer::new(config);
+    jb.push(100, 0, vec![1], now);
+    let due = now + Duration::from_millis(60);
+    assert_eq!(play(jb.poll(due).unwrap()), (100, vec![1]));
+    for i in 0..3u64 {
+        assert_eq!(
+            conceal(jb.poll(due + Duration::from_millis(20 * (i + 1))).unwrap()),
+            (101 + i, 20)
+        );
+    }
+    assert!(jb.poll(due + Duration::from_millis(80)).is_none());
+    assert!(jb.poll(due + Duration::from_millis(5000)).is_none());
+    assert_eq!(jb.stats().plc_frames, 3);
+    let later = due + Duration::from_millis(1000);
+    jb.push(200, 100 * 960, vec![9], later);
+    let target = jb.stats().target_ms as u64;
+    assert!(jb.poll(later + Duration::from_millis(target - 1)).is_none());
+    assert_eq!(
+        play(jb.poll(later + Duration::from_millis(target)).unwrap()),
+        (200, vec![9])
+    );
+}
+
+#[test]
+fn played_packet_resets_consecutive_concealment() {
+    let now = Instant::now();
+    let config = AudioJitterConfig {
+        max_consecutive_conceal_frames: 2,
+        ..AudioJitterConfig::default()
+    };
+    let mut jb = AudioJitterBuffer::new(config);
+    jb.push(100, 0, vec![1], now);
+    let due = now + Duration::from_millis(60);
+    assert_eq!(play(jb.poll(due).unwrap()), (100, vec![1]));
+    assert_eq!(
+        conceal(jb.poll(due + Duration::from_millis(20)).unwrap()),
+        (101, 20)
+    );
+    jb.push(102, 1920, vec![3], due + Duration::from_millis(25));
+    assert_eq!(
+        play(jb.poll(due + Duration::from_millis(80)).unwrap()),
+        (102, vec![3])
+    );
+    assert_eq!(
+        conceal(jb.poll(due + Duration::from_millis(100)).unwrap()),
+        (103, 20)
+    );
+    assert_eq!(
+        conceal(jb.poll(due + Duration::from_millis(120)).unwrap()),
+        (104, 20)
+    );
+    assert!(jb.poll(due + Duration::from_millis(140)).is_none());
+}
+
+#[test]
+fn duplicate_packets_do_not_extend_stream_life() {
+    let now = Instant::now();
+    let mut jb = AudioJitterBuffer::new(AudioJitterConfig::default());
+    jb.push(100, 0, vec![1], now);
+    let dup_at = now + Duration::from_millis(1500);
+    assert_eq!(jb.push(100, 0, vec![1], dup_at), AudioJitterPush::Duplicate);
+    let later = now + Duration::from_millis(2600);
+    assert_eq!(jb.push(101, 960, vec![2], later), AudioJitterPush::Flushed);
+}
+
+#[test]
+fn jitter_buffer_bounds_buffered_payload_bytes() {
+    let now = Instant::now();
+    let config = AudioJitterConfig {
+        max_buffered_bytes: 4000,
+        ..AudioJitterConfig::default()
+    };
+    let mut jb = AudioJitterBuffer::new(config);
+    for i in 0..10u16 {
+        jb.push(i, i as u32 * 960, vec![0u8; 1000], now);
+    }
+    let stats = jb.stats();
+    assert!(
+        stats.buffered_bytes <= 4000,
+        "buffered {}",
+        stats.buffered_bytes
+    );
+    assert!(stats.flushed > 0);
 }
