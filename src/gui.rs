@@ -4510,6 +4510,10 @@ pub struct ZaloGuiApp {
     password_input: String,
     login_in_progress: bool,
     login_status_msg: String,
+    /// Why an existing `session.json` could not be opened at startup (locked or
+    /// unavailable OS keyring, foreign machine, corrupt vault). Rendered above
+    /// the saved-account list so a failed restore never looks like "no session".
+    saved_session_notice: Option<String>,
 
     qr_texture: Option<TextureHandle>,
     qr_blurred_texture: Option<TextureHandle>,
@@ -5137,6 +5141,7 @@ impl ZaloGuiApp {
         initial_threads: Vec<Thread>,
         start_hidden: bool,
         remote: bool,
+        saved_session_notice: Option<String>,
     ) -> Self {
         // A hidden launch without a session shows the window (QR login is the only way in); a remote viewer has no local session but still starts hidden.
         let hide_start = start_hidden
@@ -5302,6 +5307,7 @@ impl ZaloGuiApp {
             password_input: String::new(),
             login_in_progress: false,
             login_status_msg: String::new(),
+            saved_session_notice,
             qr_texture: None,
             qr_blurred_texture: None,
             qr_state: QrVisualState::Loading,
@@ -15190,7 +15196,7 @@ impl ZaloGuiApp {
                                         self.render_login_add_account_exit_button(ui, pal, inner_w);
                                     }
 
-                                    if !saved.is_empty() {
+                                    if !saved.is_empty() || self.saved_session_notice.is_some() {
                                         ui.add_space(14.0);
                                         let (saved_div_rect, _) = ui.allocate_exact_size(
                                             Vec2::new(inner_w, 1.0),
@@ -15287,7 +15293,7 @@ impl ZaloGuiApp {
             );
             ui.add_space(16.0);
 
-            if !saved.is_empty() {
+            if !saved.is_empty() || self.saved_session_notice.is_some() {
                 self.render_saved_accounts_on_login(ui, pal, saved, inner_w, true);
             } else {
                 self.render_login_quick_guide(ui, pal, inner_w);
@@ -16256,16 +16262,14 @@ impl ZaloGuiApp {
 
     /// Switch the UI to another saved account without scanning a QR code again.
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
-        // Remote gate: account switch/add/logout are refused before any state mutation (the daemon owns the account, ADR 0005 M1).
-        if self.remote {
-            self.show_toast(REMOTE_ACCOUNT_GATE_MSG);
-            return;
-        }
         if self.account_switch_in_flight {
             return;
         }
-        self.account_switch_in_flight = true;
-        self.flush_group_note_pending();
+        // The in-flight flag would make the viewer ignore the answering snapshot.
+        if !self.remote {
+            self.account_switch_in_flight = true;
+            self.flush_group_note_pending();
+        }
         self.status_msg = "Đang chuyển tài khoản…".into();
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });

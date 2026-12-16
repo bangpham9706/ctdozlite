@@ -106,6 +106,15 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
     !uin.is_empty() && uin == crate::account_manager::active_uin()
 }
 
+/// Vietnamese explanation shown when a saved account's stored session was
+/// already refused by the server (#21): the switch still lands on that
+/// account, but only a QR login can revive it. Falls back to the uin when the
+/// profile has no display name.
+fn expired_saved_session_message(uin: &str, name: &str) -> String {
+    let label = if name.trim().is_empty() { uin } else { name };
+    format!("Phiên đã lưu của tài khoản {label} đã hết hạn, cần đăng nhập lại bằng QR")
+}
+
 /// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
 /// releasing `inflight` before emitting UI updates.
 async fn process_sync_v2_msg_batch(
@@ -5014,6 +5023,7 @@ pub(super) fn spawn_session_worker(
                                 crate::history_sync::reset_for_account_switch();
                                 let mut s = session.lock().await;
                                 if s.load_from_file("session.json").is_ok() {
+                                    let session_expired = s.is_expired_marked();
                                     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
                                     let name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_default();
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
@@ -5053,13 +5063,22 @@ pub(super) fn spawn_session_worker(
                                     .await
                                     .unwrap_or_default();
                                     let _ = gui_tx.send(GuiEvent::AccountSwitched {
-                                        uin,
+                                        uin: uin.clone(),
                                         epoch,
-                                        name,
+                                        name: name.clone(),
                                         avatar: ava,
                                         send2me_id,
                                         threads,
                                     });
+                                    if session_expired {
+                                        let _ = gui_tx.send(GuiEvent::SessionExpired(
+                                            expired_saved_session_message(&uin, &name),
+                                        ));
+                                        QR_LOGIN_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::RequestQr);
+                                        }
+                                    }
                                 } else {
                                     let _ = gui_tx.send(GuiEvent::AccountSwitchFailed(
                                         "⚠️ Không đọc được phiên tài khoản đã lưu".to_owned(),
@@ -6084,7 +6103,12 @@ pub(super) fn spawn_session_worker(
                                 if s.login.is_some()
                                     && session_matches_activation(&s, &expected_uin, req_epoch)
                                 {
-                                    match s.session_status().await {
+                                    let verdict = if s.is_expired_marked() {
+                                        crate::session::SessionStatus::Expired
+                                    } else {
+                                        s.session_status().await
+                                    };
+                                    match verdict {
                                         crate::session::SessionStatus::Valid => {}
                                         crate::session::SessionStatus::Expired => {
                                             if QR_LOGIN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
@@ -15887,5 +15911,22 @@ mod sender_fetch_local_tests {
             let result = download_preview_bytes(&client, url).await;
             assert!(result.is_err(), "expected rejection for {url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod saved_session_tests {
+    use super::*;
+
+    #[test]
+    fn expired_saved_session_message_names_the_account() {
+        assert_eq!(
+            expired_saved_session_message("69213371244506407", "Bang"),
+            "Phiên đã lưu của tài khoản Bang đã hết hạn, cần đăng nhập lại bằng QR"
+        );
+        assert_eq!(
+            expired_saved_session_message("69213371244506407", "  "),
+            "Phiên đã lưu của tài khoản 69213371244506407 đã hết hạn, cần đăng nhập lại bằng QR"
+        );
     }
 }

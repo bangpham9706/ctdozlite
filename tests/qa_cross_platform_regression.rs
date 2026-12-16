@@ -546,6 +546,18 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         // Chuyển sang UIN không tồn tại phải trả lỗi an toàn
         assert!(switch_to_account("222000222", "999999999").is_err());
 
+        // A snapshot mislabeled under another uin must be refused without
+        // overwriting the good session.json.
+        let good_session = std::fs::read("session.json").unwrap();
+        std::fs::write(
+            "accounts/444000444.json",
+            json!({"login": {"uin": "111000111"}}).to_string(),
+        )
+        .unwrap();
+        assert!(switch_to_account("222000222", "444000444").is_err());
+        assert_eq!(std::fs::read("session.json").unwrap(), good_session);
+        std::fs::remove_file("accounts/444000444.json").unwrap();
+
         // Xóa tài khoản 1 khỏi danh sách lưu
         delete_saved_account("111000111").unwrap();
         let remaining = list_saved_accounts("222000222");
