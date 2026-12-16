@@ -802,6 +802,47 @@ pub fn compute_call_incoming_columns(n_btns: usize, center_x: f32, max_w: f32) -
         .collect()
 }
 
+/// Outer size of the mini (picture-in-picture) call window.
+const CALL_MINI_WINDOW_SIZE: Vec2 = Vec2::new(360.0, 300.0);
+
+/// Inset between the mini call window and the viewport corner it anchors to.
+const CALL_MINI_WINDOW_INSET: f32 = 16.0;
+
+/// Outer rect of the call window inside the main viewport: the full call
+/// window is maximized to the viewport, while the mini picture-in-picture
+/// window keeps its fixed size anchored to the bottom-right corner. A size
+/// larger than the viewport clamps to the viewport so it still fits.
+pub(crate) fn call_window_rect(screen_rect: Rect, is_mini: bool) -> Rect {
+    if !is_mini {
+        return screen_rect;
+    }
+    let size = Vec2::new(
+        CALL_MINI_WINDOW_SIZE.x.min(screen_rect.width()).max(0.0),
+        CALL_MINI_WINDOW_SIZE.y.min(screen_rect.height()).max(0.0),
+    );
+    let inset_x = CALL_MINI_WINDOW_INSET.min((screen_rect.width() - size.x).max(0.0));
+    let inset_y = CALL_MINI_WINDOW_INSET.min((screen_rect.height() - size.y).max(0.0));
+    Rect::from_min_size(
+        Pos2::new(
+            screen_rect.right() - inset_x - size.x,
+            screen_rect.bottom() - inset_y - size.y,
+        ),
+        size,
+    )
+}
+
+/// Space an `egui::Window` spends outside its content size: the frame margins
+/// plus the title bar above the content. `Window::fixed_size` sizes the
+/// content, so the maximized size subtracts this chrome to make the outer
+/// window rect fill the viewport exactly.
+fn call_window_frame_chrome(ctx: &egui::Context) -> Vec2 {
+    let style = ctx.style();
+    let margin = style.spacing.window_margin.sum();
+    let title_h =
+        ctx.fonts(|f| f.row_height(&egui::TextStyle::Heading.resolve(&style))) + margin.y;
+    margin + Vec2::new(0.0, title_h)
+}
+
 /// Return bottom panel height tailored for error, incoming ringing, and active call controls.
 pub fn call_bottom_panel_height(has_err: bool, is_incoming_ringing: bool) -> f32 {
     if has_err {
@@ -10279,13 +10320,7 @@ impl ZaloGuiApp {
 
         let has_err = call.error_reason.is_some();
         let is_video_stage = (call.is_video || call.is_group) && !has_err;
-        let (default_w, default_h, min_w, min_h) = if call.mini_window {
-            (360.0, 300.0, 260.0, 200.0)
-        } else if call.is_video || call.is_group {
-            (860.0, 660.0, 520.0, 480.0)
-        } else {
-            (560.0, 520.0, 520.0, 480.0)
-        };
+        let call_rect = call_window_rect(ctx.screen_rect(), call.mini_window);
         let win_title = if call.is_group {
             format!("Họp nhóm Zavi — {}", call.partner_name)
         } else if call.is_video {
@@ -10407,7 +10442,6 @@ impl ZaloGuiApp {
         } else {
             Id::new(("zalo_call_window", call.call_id))
         };
-        let window_pos = ctx.screen_rect().center() - Vec2::new(default_w, default_h) * 0.5;
         let mut window_open = true;
         let mut call_window = egui::Window::new(win_title)
             .id(window_id)
@@ -10417,7 +10451,7 @@ impl ZaloGuiApp {
             call_window
                 .title_bar(false)
                 .resizable(false)
-                .fixed_size([default_w, default_h])
+                .fixed_size(call_rect.size())
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
                 .frame(
                     egui::Frame::none()
@@ -10427,10 +10461,11 @@ impl ZaloGuiApp {
                 )
         } else {
             call_window
-                .resizable(true)
-                .default_size([default_w, default_h])
-                .min_size([min_w, min_h])
-                .default_pos(window_pos)
+                .resizable(false)
+                .fixed_pos(call_rect.min)
+                .fixed_size(
+                    (call_rect.size() - call_window_frame_chrome(ctx)).max(Vec2::splat(1.0)),
+                )
         };
         let _ = call_window.show(ctx, |ui| {
             if ui.input(|i| i.key_pressed(Key::Escape)) && call.error_reason.is_some() {
@@ -22498,6 +22533,31 @@ mod call_bar_layout_tests {
         let (_, narrow_combo) = compute_call_top_bar_layout(560.0, 132.0);
         assert_eq!(wide_combo, 196.0);
         assert!(narrow_combo < wide_combo, "combos shrink on narrow windows");
+    }
+
+    #[test]
+    fn maximized_call_window_fills_the_viewport() {
+        let screen = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1920.0, 1080.0));
+        assert_eq!(call_window_rect(screen, false), screen);
+        let offset = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(1280.0, 800.0));
+        assert_eq!(call_window_rect(offset, false), offset);
+    }
+
+    #[test]
+    fn mini_call_window_keeps_its_fixed_bottom_right_size() {
+        let screen = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1920.0, 1080.0));
+        let rect = call_window_rect(screen, true);
+        assert_eq!(rect.size(), Vec2::new(360.0, 300.0));
+        assert_eq!(rect.max, Pos2::new(1920.0 - 16.0, 1080.0 - 16.0));
+    }
+
+    #[test]
+    fn call_window_rect_clamps_to_a_small_viewport() {
+        let screen = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(240.0, 180.0));
+        assert_eq!(call_window_rect(screen, false), screen);
+        let mini = call_window_rect(screen, true);
+        assert_eq!(mini, screen);
+        assert!(mini.width() <= screen.width() && mini.height() <= screen.height());
     }
 
     #[test]
