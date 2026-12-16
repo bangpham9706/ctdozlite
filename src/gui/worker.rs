@@ -2345,23 +2345,29 @@ async fn prefetch_missing_sticker_thumbnails(
         let tx = gui_tx.clone();
         let ctx = egui_ctx.clone();
         async move {
+            if !crate::chat::is_safe_external_image_url(&url) {
+                return;
+            }
             if let Ok(resp) = client.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(b) = resp.bytes().await {
-                        let vec = b.to_vec();
-                        if let Ok(dyn_img) = image::load_from_memory(&vec) {
-                            let _ = std::fs::write(&cache_path, &vec);
-                            let rgba = dyn_img.to_rgba8();
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let pixels = rgba.as_flat_samples();
-                            let color_img =
-                                egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
-                            let _ = tx.send(GuiEvent::StickerImageReady {
-                                key,
-                                image: color_img,
-                            });
-                            ctx.request_repaint();
-                        }
+                if let Ok(vec) =
+                    crate::media_resources::read_bounded_response(
+                        resp,
+                        crate::media_resources::PREVIEW_LIMIT,
+                    )
+                    .await
+                {
+                    if let Ok(dyn_img) = image::load_from_memory(&vec) {
+                        let _ = std::fs::write(&cache_path, &vec);
+                        let rgba = dyn_img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let pixels = rgba.as_flat_samples();
+                        let color_img =
+                            egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+                        let _ = tx.send(GuiEvent::StickerImageReady {
+                            key,
+                            image: color_img,
+                        });
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -9188,7 +9194,19 @@ pub(super) fn spawn_session_worker(
                                         };
                                         let client = {
                                             let session_snapshot = session_clone.lock().await.clone();
-                                            image_fetch_client(&session_snapshot)
+                                            match image_fetch_client(&session_snapshot) {
+                                                Some(client) => client,
+                                                None => {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::StickerImageFailed {
+                                                            key,
+                                                            permanent: false,
+                                                        },
+                                                    );
+                                                    ctx_clone.request_repaint();
+                                                    return;
+                                                }
+                                            }
                                         };
                                         let fetch_url = crate::store::jxl_to_jpg_url(&url);
                                         let photo_preview = key.starts_with("thumb_");
@@ -9593,13 +9611,15 @@ pub(super) fn spawn_session_worker(
                                             items,
                                         });
                                         ctx_clone.request_repaint();
-                                        prefetch_missing_sticker_thumbnails(
-                                            &s.http,
-                                            missing,
-                                            &gui_tx_clone,
-                                            &ctx_clone,
-                                        )
-                                        .await;
+                                        if let Some(client) = image_fetch_client(&s) {
+                                            prefetch_missing_sticker_thumbnails(
+                                                &client,
+                                                missing,
+                                                &gui_tx_clone,
+                                                &ctx_clone,
+                                            )
+                                            .await;
+                                        }
                                     }
                                     Err(e) => {
                                         crate::logger::log_error(
@@ -9679,13 +9699,15 @@ pub(super) fn spawn_session_worker(
                                         items,
                                     });
                                 ctx_clone.request_repaint();
-                                prefetch_missing_sticker_thumbnails(
-                                    &s.http,
-                                    missing,
-                                    &gui_tx_clone,
-                                    &ctx_clone,
-                                )
-                                .await;
+                                if let Some(client) = image_fetch_client(&s) {
+                                    prefetch_missing_sticker_thumbnails(
+                                        &client,
+                                        missing,
+                                        &gui_tx_clone,
+                                        &ctx_clone,
+                                    )
+                                    .await;
+                                }
                             });
                         }
                         WorkerCmd::ParseLinkPreview { url } => {
@@ -11498,7 +11520,20 @@ pub(super) fn spawn_session_worker(
                                 )
                                 .await
                                 .unwrap_or_default();
-                                let client = session_clone.lock().await.http.clone();
+                                let client = {
+                                    let session_snapshot = session_clone.lock().await.clone();
+                                    image_fetch_client(&session_snapshot)
+                                };
+                                let Some(client) = client else {
+                                    let _ = gui_tx_clone.send(GuiEvent::PrintImageFailed {
+                                        request_id,
+                                        printers,
+                                        error: "Không thể tải ảnh: máy khách tải bị lỗi."
+                                            .to_string(),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
                                 let load_res = load_printable_image_payload(
                                     &client,
                                     &url,
@@ -11537,7 +11572,21 @@ pub(super) fn spawn_session_worker(
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                let client = session_clone.lock().await.http.clone();
+                                let client = {
+                                    let session_snapshot = session_clone.lock().await.clone();
+                                    image_fetch_client(&session_snapshot)
+                                };
+                                let Some(client) = client else {
+                                    let _ = gui_tx_clone.send(
+                                        GuiEvent::PhotoEditorSourceFailed {
+                                            request_id,
+                                            error: "Không thể tải ảnh: máy khách tải bị lỗi."
+                                                .to_string(),
+                                        },
+                                    );
+                                    ctx_clone.request_repaint();
+                                    return;
+                                };
                                 let load_res = load_photo_editor_source(
                                     &client,
                                     &url,
@@ -11649,7 +11698,20 @@ pub(super) fn spawn_session_worker(
                                 let bytes = match cached {
                                     Some(bytes) => bytes,
                                     None => {
-                                        let client = { session_clone.lock().await.clone().http };
+                                        let client = {
+                                            let session_snapshot =
+                                                session_clone.lock().await.clone();
+                                            image_fetch_client(&session_snapshot)
+                                        };
+                                        let Some(client) = client else {
+                                            let _ = gui_tx_clone.send(GuiEvent::DocPreviewFailed {
+                                                msg_id,
+                                                err: "Không thể tải tập tin: máy khách tải bị lỗi."
+                                                    .to_string(),
+                                            });
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        };
                                         match download_preview_bytes(&client, &url).await {
                                             Ok(raw) => {
                                                 let bytes = std::sync::Arc::new(raw);
@@ -11791,65 +11853,71 @@ pub(super) fn spawn_session_worker(
                                             crate::storage_manager::MediaCategory::Photos,
                                         )
                                         .join(format!("{}.png", hd_cache_key(&url)));
-                                        let bytes_opt = match std::fs::read(&cache_path).ok() {
+                                        let cached_bytes = std::fs::metadata(&cache_path)
+                                            .ok()
+                                            .filter(|meta| {
+                                                meta.is_file()
+                                                    && meta.len()
+                                                        <= COPY_IMAGE_MAX_BYTES as u64
+                                            })
+                                            .and_then(|_| std::fs::read(&cache_path).ok());
+                                        let bytes_opt = match cached_bytes {
                                             Some(bytes) => Some(bytes),
                                             None if !url.starts_with("http://")
                                                 && !url.starts_with("https://") =>
                                             {
-                                                let file_path =
-                                                    url.strip_prefix("local://").unwrap_or(&url);
-                                                std::fs::read(file_path).ok()
+                                                allowed_local_media_path(&url).and_then(
+                                                    |path| {
+                                                        let meta =
+                                                            std::fs::metadata(&path).ok()?;
+                                                        if !meta.is_file()
+                                                            || meta.len()
+                                                                > COPY_IMAGE_MAX_BYTES as u64
+                                                        {
+                                                            return None;
+                                                        }
+                                                        std::fs::read(&path).ok()
+                                                    },
+                                                )
                                             }
                                             None => match fetch_sem.acquire_owned().await {
                                                 Ok(_fetch_permit) => {
                                                     let client = {
-                                                        session_clone.lock().await.clone().http
-                                                    };
-                                                    let fetch_url =
-                                                        crate::store::jxl_to_jpg_url(&url);
-                                                    let mut body = match client
-                                                        .get(&fetch_url)
-                                                        .timeout(Duration::from_secs(12))
-                                                        .header(
-                                                            "Accept",
-                                                            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                                                        )
-                                                        .header(
-                                                            "Referer",
-                                                            crate::endpoints::CHAT_WEB_REFERER,
-                                                        )
-                                                        .send()
-                                                        .await
-                                                    {
-                                                        Ok(resp) if resp.status().is_success() => {
-                                                            resp.bytes().await.ok()
-                                                        }
-                                                        _ => None,
-                                                    };
-                                                    if body.is_none() && fetch_url != url {
-                                                        body = match client
-                                                            .get(&url)
-                                                            .timeout(Duration::from_secs(12))
-                                                            .header(
-                                                                "Accept",
-                                                                "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                                                            )
-                                                            .header(
-                                                                "Referer",
-                                                                crate::endpoints::CHAT_WEB_REFERER,
-                                                            )
-                                                            .send()
+                                                        let session_snapshot = session_clone
+                                                            .lock()
                                                             .await
-                                                        {
-                                                            Ok(resp)
-                                                                if resp.status().is_success() =>
+                                                            .clone();
+                                                        image_fetch_client(&session_snapshot)
+                                                    };
+                                                    match client {
+                                                        None => None,
+                                                        Some(client) => {
+                                                            let fetch_url =
+                                                                crate::store::jxl_to_jpg_url(&url);
+                                                            let first =
+                                                                fetch_image_redirect_validated_bounded(
+                                                                    &client,
+                                                                    &fetch_url,
+                                                                    COPY_IMAGE_MAX_BYTES,
+                                                                )
+                                                                .await;
+                                                            let mut body = first.body;
+                                                            if body.is_none()
+                                                                && fetch_url != url
+                                                                && !first.blocked
                                                             {
-                                                                resp.bytes().await.ok()
+                                                                body =
+                                                                    fetch_image_redirect_validated_bounded(
+                                                                        &client,
+                                                                        &url,
+                                                                        COPY_IMAGE_MAX_BYTES,
+                                                                    )
+                                                                    .await
+                                                                    .body;
                                                             }
-                                                            _ => None,
-                                                        };
+                                                            body
+                                                        }
                                                     }
-                                                    body.map(|b| b.to_vec())
                                                 }
                                                 Err(_) => None,
                                             },
@@ -13304,6 +13372,9 @@ async fn download_preview_bytes(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Vec<u8>, String> {
+    if !crate::chat::is_safe_external_image_url(url) {
+        return Err("Liên kết tập tin không an toàn.".to_string());
+    }
     let mut resp = client
         .get(url)
         .send()
@@ -13423,6 +13494,11 @@ const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const MAX_TRANSCODE_PNG_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VIDEO_THUMB_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Byte cap for a copy-to-clipboard photo fetch or local read: the same
+/// bound as a full-resolution (`hd_`) photo fetch, since copying needs the
+/// full-size image that the transcode path already accepts at this size.
+const COPY_IMAGE_MAX_BYTES: usize = MAX_TRANSCODE_PNG_BYTES;
+
 /// Byte cap for one `FetchStickerImage` network or `local://` read: preview-sized
 /// fetches (thumbs, stickers, avatars) use the shared preview limit, while
 /// full-resolution (`hd_`) fetches use the worker's transcode bound.
@@ -13496,8 +13572,11 @@ struct ImageFetchResult {
 }
 
 /// Shared redirect-validating image-fetch client for a session jar/proxy pair,
-/// rebuilt only when the jar identity or proxy setting changes.
-fn image_fetch_client(session: &crate::session::Session) -> reqwest::Client {
+/// rebuilt only when the jar identity or proxy setting changes. Fails closed:
+/// when the validated client cannot be built this returns `None` (and caches
+/// nothing), so callers skip the fetch instead of silently falling back to
+/// the session client whose redirects are not site-validated.
+fn image_fetch_client(session: &crate::session::Session) -> Option<reqwest::Client> {
     static IMAGE_CLIENT_CACHE: std::sync::OnceLock<
         std::sync::Mutex<Option<(usize, Option<String>, reqwest::Client)>>,
     > = std::sync::OnceLock::new();
@@ -13506,16 +13585,16 @@ fn image_fetch_client(session: &crate::session::Session) -> reqwest::Client {
     let mut slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((id, proxy, client)) = slot.as_ref() {
         if *id == jar_id && *proxy == session.proxy_url {
-            return client.clone();
+            return Some(client.clone());
         }
     }
     let built = crate::session::build_validated_image_client(
         &session.jar,
         session.proxy_url.as_deref(),
     )
-    .unwrap_or_else(|_| session.http.clone());
+    .ok()?;
     *slot = Some((jar_id, session.proxy_url.clone(), built.clone()));
-    built
+    Some(built)
 }
 
 /// Fetch one image through a redirect-validating client (see
@@ -15057,9 +15136,19 @@ async fn load_single_print_source(
             .map_err(|e| format!("Lỗi đọc ảnh sao lưu: {e}"))?;
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if !crate::chat::is_safe_external_image_url(trimmed) {
+            return Err("Liên kết ảnh không an toàn để tải".to_string());
+        }
         return download_print_image_bytes(client, trimmed).await;
     }
-    let path = std::path::PathBuf::from(trimmed);
+    let local_url = if trimmed.starts_with("local://") {
+        trimmed.to_owned()
+    } else {
+        format!("local://{trimmed}")
+    };
+    let Some(path) = allowed_local_media_path(&local_url) else {
+        return Err("Đường dẫn ảnh cục bộ không nằm trong thư mục ứng dụng".to_string());
+    };
     tokio::task::spawn_blocking(move || {
         let meta = std::fs::metadata(&path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))?;
         if meta.len() > crate::image_print::MAX_PRINT_IMAGE_BYTES as u64 {
@@ -15548,5 +15637,43 @@ mod sender_fetch_local_tests {
         assert_eq!(image_fetch_byte_cap("stk_1_2"), crate::media_resources::PREVIEW_LIMIT);
         assert_eq!(image_fetch_byte_cap("avt_abc"), crate::media_resources::PREVIEW_LIMIT);
         assert_eq!(image_fetch_byte_cap("hd_abc"), MAX_TRANSCODE_PNG_BYTES);
+    }
+
+    #[test]
+    fn copy_image_cap_matches_hd_fetch_bound() {
+        assert_eq!(COPY_IMAGE_MAX_BYTES, image_fetch_byte_cap("hd_abc"));
+        assert_eq!(COPY_IMAGE_MAX_BYTES, MAX_TRANSCODE_PNG_BYTES);
+    }
+
+    #[tokio::test]
+    async fn print_source_rejects_unsafe_sender_targets_without_fetching() {
+        let client = reqwest::Client::new();
+        let scope = std::sync::Arc::new(BackupMediaScope {
+            account_id: "acct-a".to_string(),
+            generation: 1,
+            retired: Default::default(),
+        });
+        for target in [
+            "http://127.0.0.1/secret.png",
+            "http://192.168.1.1/photo.png",
+            "/etc/passwd",
+            "local:///etc/passwd",
+        ] {
+            let result = load_single_print_source(&client, target, &scope).await;
+            assert!(result.is_err(), "expected rejection for {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn doc_preview_rejects_unsafe_sender_url_without_fetching() {
+        let client = reqwest::Client::new();
+        for url in [
+            "http://127.0.0.1/secret.pdf",
+            "http://192.168.1.1/doc.pdf",
+            "file:///etc/passwd",
+        ] {
+            let result = download_preview_bytes(&client, url).await;
+            assert!(result.is_err(), "expected rejection for {url}");
+        }
     }
 }

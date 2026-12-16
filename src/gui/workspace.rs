@@ -223,8 +223,24 @@ pub(super) fn retry_video_cache_download(url: String, target: std::path::PathBuf
 /// Download `url` chunk by chunk into `<target>.part`, then rename it onto
 /// `target`. Any failure removes the partial file and reports the reason
 /// through [`VideoCacheOutcome::Failed`].
+/// Byte cap for one streamed video playback-cache download: no smaller
+/// full-video limit exists in the tree (the 32 MiB worker bound covers
+/// thumbnails only), so the cache mirrors the 1 GiB maximum attachment
+/// size the composer accepts, bounding a single sender-controlled
+/// download without rejecting videos the app itself can send.
+const MAX_VIDEO_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// True when a streamed-or-declared video body size stays within
+/// [`MAX_VIDEO_CACHE_BYTES`].
+fn video_cache_size_ok(total: u64) -> bool {
+    total <= MAX_VIDEO_CACHE_BYTES
+}
+
 fn download_video_cache_blocking(url: &str, target: &std::path::Path) -> VideoCacheOutcome {
     const FAILED: &str = "Không tải được video từ máy chủ.";
+    if !crate::chat::is_safe_external_image_url(url) {
+        return VideoCacheOutcome::Failed(FAILED.to_string());
+    }
     let mut part = target.to_path_buf();
     part.as_mut_os_string().push(".part");
     let cleanup = |outcome: VideoCacheOutcome| {
@@ -241,24 +257,32 @@ fn download_video_cache_blocking(url: &str, target: &std::path::Path) -> VideoCa
         Err(_) => return cleanup(VideoCacheOutcome::Failed(FAILED.to_string())),
     };
     let result: Result<(), String> = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
-            .build()
+        let client = crate::session::build_validated_fetch_client()
             .map_err(|_| FAILED.to_string())?;
         let mut resp = client
             .get(url)
+            .timeout(std::time::Duration::from_secs(300))
             .send()
             .await
             .map_err(|_| FAILED.to_string())?;
         if !resp.status().is_success() {
             return Err(FAILED.to_string());
         }
+        if resp
+            .content_length()
+            .is_some_and(|len| !video_cache_size_ok(len))
+        {
+            return Err(FAILED.to_string());
+        }
         let mut file = std::fs::File::create(&part).map_err(|_| FAILED.to_string())?;
         let mut total: u64 = 0;
         while let Some(chunk) = resp.chunk().await.map_err(|_| FAILED.to_string())? {
             use std::io::Write;
-            file.write_all(&chunk).map_err(|_| FAILED.to_string())?;
             total += chunk.len() as u64;
+            if !video_cache_size_ok(total) {
+                return Err(FAILED.to_string());
+            }
+            file.write_all(&chunk).map_err(|_| FAILED.to_string())?;
         }
         drop(file);
         if total == 0 {
@@ -1322,7 +1346,7 @@ impl ZaloGuiApp {
             && std::fs::metadata(&temp_path)
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
-        let is_http = url.starts_with("http://") || url.starts_with("https://");
+        let is_http = crate::chat::is_safe_external_image_url(&url);
         if !is_cached && !is_http {
             self.show_toast(
                 "Video này chưa có liên kết phát trực tiếp — hãy tải về máy bằng nút Lưu.",
@@ -15809,6 +15833,18 @@ impl ZaloGuiApp {
     }
 }
 
+/// Byte cap for one voice attachment download or cache read: the bound the
+/// playback callers always enforced after buffering, now applied while the
+/// sender-controlled body streams in so an oversized file is never held
+/// fully in memory first.
+const MAX_VOICE_BYTES: usize = 16 * 1024 * 1024;
+
+/// True when a cached voice file length is a plausible attachment (non-empty
+/// and within [`MAX_VOICE_BYTES`]), checked from metadata before any read.
+fn voice_cache_len_ok(len: u64) -> bool {
+    len > 0 && len <= MAX_VOICE_BYTES as u64
+}
+
 /// Download (or reuse the cached copy of) a voice attachment and decode it to 16 kHz PCM.
 /// Runs on a background thread; on decode failure the cached path is returned so the
 /// caller can still open the file in the OS player.
@@ -15818,14 +15854,18 @@ fn load_voice_samples(
     msg_id: &str,
 ) -> Result<Vec<f32>, (String, Option<std::path::PathBuf>)> {
     let cache_path = voice_cache_path(file_name, msg_id, url);
-    let cached_bytes = std::fs::read(&cache_path).ok().filter(|b| !b.is_empty());
+    let cached_bytes = std::fs::metadata(&cache_path)
+        .ok()
+        .filter(|meta| meta.is_file() && voice_cache_len_ok(meta.len()))
+        .and_then(|_| std::fs::read(&cache_path).ok())
+        .filter(|b| !b.is_empty());
     let bytes = match cached_bytes {
         Some(b) => b,
         None => {
             let Some(b) = fetch_voice_bytes(url) else {
                 return Err(("không tải được tin nhắn thoại".to_string(), None));
             };
-            if b.len() > 16 * 1024 * 1024 {
+            if b.len() > MAX_VOICE_BYTES {
                 return Err(("file thoại quá lớn".to_string(), None));
             }
             let _ = std::fs::write(&cache_path, &b);
@@ -15840,22 +15880,31 @@ fn load_voice_samples(
         })
 }
 
-/// Fetch an attachment URL into memory on the calling (background) thread.
+/// Fetch an attachment URL into memory on the calling (background) thread,
+/// through the redirect-validating client and a bounded read at
+/// [`MAX_VOICE_BYTES`]; unsafe sender URLs and oversized bodies yield `None`.
 fn fetch_voice_bytes(url: &str) -> Option<Vec<u8>> {
+    if !crate::chat::is_safe_external_image_url(url) {
+        return None;
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
     rt.block_on(async {
-        let client = reqwest::Client::builder()
+        let client = crate::session::build_validated_fetch_client().ok()?;
+        let resp = client
+            .get(url)
             .timeout(std::time::Duration::from_secs(25))
-            .build()
+            .send()
+            .await
             .ok()?;
-        let resp = client.get(url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        resp.bytes().await.ok().map(|b| b.to_vec())
+        crate::media_resources::read_bounded_response(resp, MAX_VOICE_BYTES)
+            .await
+            .ok()
     })
 }
 
@@ -15882,7 +15931,7 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str) {
     let Some(bytes) = fetch_voice_bytes(url) else {
         return;
     };
-    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > MAX_VOICE_BYTES {
         return;
     }
     let path = voice_cache_path(file_name, msg_id, url);
@@ -15890,6 +15939,28 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str) {
         return;
     }
     let _ = crate::gui::messages::open_external_url(&path.to_string_lossy());
+}
+
+#[cfg(test)]
+mod sender_fetch_tests {
+    use super::{video_cache_size_ok, voice_cache_len_ok, MAX_VIDEO_CACHE_BYTES, MAX_VOICE_BYTES};
+
+    #[test]
+    fn voice_cache_len_bounds_match_download_cap() {
+        assert_eq!(MAX_VOICE_BYTES, 16 * 1024 * 1024);
+        assert!(!voice_cache_len_ok(0));
+        assert!(voice_cache_len_ok(1));
+        assert!(voice_cache_len_ok(MAX_VOICE_BYTES as u64));
+        assert!(!voice_cache_len_ok(MAX_VOICE_BYTES as u64 + 1));
+    }
+
+    #[test]
+    fn video_cache_cap_matches_upload_bound() {
+        assert_eq!(MAX_VIDEO_CACHE_BYTES, crate::gui::attachments::MAX_UPLOAD_BYTES);
+        assert!(video_cache_size_ok(0));
+        assert!(video_cache_size_ok(MAX_VIDEO_CACHE_BYTES));
+        assert!(!video_cache_size_ok(MAX_VIDEO_CACHE_BYTES + 1));
+    }
 }
 
 #[cfg(test)]
