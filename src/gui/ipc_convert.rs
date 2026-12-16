@@ -494,6 +494,28 @@ impl WireEvent {
                 poll_id: poll_id.clone(),
                 result: result.clone(),
             },
+            GuiEvent::QrReady {
+                qr_login,
+                qr_image,
+            } => {
+                let (rgba, width, height) = color_image_raw_rgba(qr_image);
+                WireEvent::QrReady {
+                    qr_image: crate::ipc::WireQrImage {
+                        rgba,
+                        width,
+                        height,
+                    },
+                    qr_timeout: qr_login.qr_timeout,
+                }
+            }
+            GuiEvent::QrScanned { name } => WireEvent::QrScanned {
+                name: name.clone(),
+            },
+            GuiEvent::QrFailed(err) => WireEvent::QrFailed(err.clone()),
+            GuiEvent::MediaSaved { url, result } => WireEvent::MediaSaved {
+                url: url.clone(),
+                result: result.clone(),
+            },
             GuiEvent::ProxyUpdated(Ok(url)) => WireEvent::ProxyUpdated {
                 proxy_url: url.clone().map(RedactedProxyUrl),
                 error: None,
@@ -510,9 +532,6 @@ impl WireEvent {
             | GuiEvent::BackupProgress { .. }
             | GuiEvent::BackupImportFinished { .. }
             | GuiEvent::OwnBackupImported { .. }
-            | GuiEvent::QrReady { .. }
-            | GuiEvent::QrScanned { .. }
-            | GuiEvent::QrFailed(_)
             | GuiEvent::StickerSent { .. }
             | GuiEvent::ContactCardSent { .. }
             | GuiEvent::AttachmentsPrepared(_)
@@ -562,7 +581,6 @@ impl WireEvent {
             | GuiEvent::MessagePinResult { .. }
             | GuiEvent::BoardPinsUpdated { .. }
             | GuiEvent::FileDownloaded(_)
-            | GuiEvent::MediaSaved { .. }
             | GuiEvent::PrintImageReady { .. }
             | GuiEvent::PrintImageFailed { .. }
             | GuiEvent::ImagePrintFinished { .. }
@@ -1152,6 +1170,24 @@ impl WireEvent {
             WireEvent::PollOptionAdded { poll_id, result } => {
                 GuiEvent::PollOptionAdded { poll_id, result }
             }
+            WireEvent::QrReady {
+                qr_image,
+                qr_timeout,
+            } => match raw_rgba_color_image(&qr_image.rgba, qr_image.width, qr_image.height) {
+                Some(image) => GuiEvent::QrReady {
+                    qr_login: crate::qr::QrLogin {
+                        qr_timeout,
+                        ..Default::default()
+                    },
+                    qr_image: image,
+                },
+                None => GuiEvent::QrFailed(
+                    "Không thể tạo ảnh mã QR từ phản hồi máy chủ".to_string(),
+                ),
+            },
+            WireEvent::QrScanned { name } => GuiEvent::QrScanned { name },
+            WireEvent::QrFailed(err) => GuiEvent::QrFailed(err),
+            WireEvent::MediaSaved { url, result } => GuiEvent::MediaSaved { url, result },
             WireEvent::ProxyUpdated { proxy_url, error } => match error {
                 Some(error) => GuiEvent::ProxyUpdated(Err(error)),
                 None => GuiEvent::ProxyUpdated(Ok(proxy_url.map(|url| url.0))),
@@ -1383,6 +1419,36 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         WorkerCmd::SetProxy { proxy_url } => WireCmd::SetProxy {
             proxy_url: proxy_url.clone(),
         },
+        WorkerCmd::RequestQr => WireCmd::RequestQr,
+        WorkerCmd::LoginPassword { phone, pass } => WireCmd::LoginPassword {
+            phone: phone.clone(),
+            pass: pass.clone(),
+        },
+        WorkerCmd::EditMessageCommit {
+            to_id,
+            is_group,
+            old_msg,
+            new_text,
+        } => WireCmd::EditMessageCommit {
+            to_id: to_id.clone(),
+            is_group: *is_group,
+            old_msg: old_msg.clone(),
+            new_text: new_text.clone(),
+        },
+        WorkerCmd::SaveMedia {
+            url,
+            file_name,
+            download_dir,
+            cached_path,
+            backup_scope,
+        } => WireCmd::SaveMedia {
+            url: url.clone(),
+            file_name: file_name.clone(),
+            download_dir: download_dir.clone(),
+            cached_path: cached_path.clone(),
+            backup_account: backup_scope.account_id.clone(),
+            backup_generation: backup_scope.generation,
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1394,8 +1460,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::ImportOwnBackup { .. }
         | WorkerCmd::ReadNotificationAuthorization { .. }
         | WorkerCmd::RequestNotificationAuthorization { .. }
-        | WorkerCmd::RequestQr
-        | WorkerCmd::LoginPassword { .. }
         | WorkerCmd::PollMessages { .. }
         | WorkerCmd::SyncHistory { .. }
         | WorkerCmd::SendQuote { .. }
@@ -1403,7 +1467,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::React { .. }
         | WorkerCmd::DeleteForMe { .. }
         | WorkerCmd::RecallMessage { .. }
-        | WorkerCmd::EditMessageCommit { .. }
         | WorkerCmd::SendSticker { .. }
         | WorkerCmd::SendContactCard { .. }
         | WorkerCmd::PickAttachments { .. }
@@ -1453,7 +1516,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::ConfirmSyncMsg { .. }
         | WorkerCmd::ResendPhoneSyncRequest { .. }
         | WorkerCmd::DownloadFile { .. }
-        | WorkerCmd::SaveMedia { .. }
         | WorkerCmd::LoadPrintPreview { .. }
         | WorkerCmd::LoadPhotoEditorSource { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
@@ -1660,6 +1722,37 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             voted_option_ids,
         },
         WireCmd::SetProxy { proxy_url } => WorkerCmd::SetProxy { proxy_url },
+        WireCmd::RequestQr => WorkerCmd::RequestQr,
+        WireCmd::LoginPassword { phone, pass } => WorkerCmd::LoginPassword { phone, pass },
+        WireCmd::EditMessageCommit {
+            to_id,
+            is_group,
+            old_msg,
+            new_text,
+        } => WorkerCmd::EditMessageCommit {
+            to_id,
+            is_group,
+            old_msg,
+            new_text,
+        },
+        WireCmd::SaveMedia {
+            url,
+            file_name,
+            download_dir,
+            cached_path,
+            backup_account,
+            backup_generation,
+        } => WorkerCmd::SaveMedia {
+            url,
+            file_name,
+            download_dir,
+            cached_path,
+            backup_scope: std::sync::Arc::new(super::BackupMediaScope {
+                account_id: backup_account,
+                generation: backup_generation,
+                retired: std::sync::atomic::AtomicBool::new(false),
+            }),
+        },
         WireCmd::SyncDaemonPrefs { .. } => return None,
     })
 }

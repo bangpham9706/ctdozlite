@@ -278,6 +278,38 @@ fn poll_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     }
 }
 
+/// Terminal failure event synthesized for a core-flow command that cannot
+/// reach the daemon, mirroring the poll precedent above.
+///
+/// Each command's GUI state clears only on its terminal event: `RequestQr`
+/// leaves the login pane on its Loading spinner until `QrReady`/`QrFailed`,
+/// `LoginPassword` holds `login_in_progress` until `LoginSuccess`/
+/// `LoginFailed`, `EditMessageCommit` has already cleared the composer
+/// input before sending, and `SaveMedia` wedges its `saving_media` key
+/// until `MediaSaved`. The synthesized `SendFailed` carries no client id,
+/// so its handler restores the edited text into the (now empty) composer
+/// instead of pushing a failed bubble — the old message was never recalled,
+/// so nothing is lost silently.
+fn core_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::RequestQr => Some(GuiEvent::QrFailed(msg.to_string())),
+        WorkerCmd::LoginPassword { .. } => Some(GuiEvent::LoginFailed(msg.to_string())),
+        WorkerCmd::EditMessageCommit {
+            to_id, new_text, ..
+        } => Some(GuiEvent::SendFailed {
+            thread_id: to_id.clone(),
+            text: new_text.clone(),
+            error: msg.to_string(),
+            client_message_id: None,
+        }),
+        WorkerCmd::SaveMedia { url, .. } => Some(GuiEvent::MediaSaved {
+            url: url.clone(),
+            result: Err(msg.to_string()),
+        }),
+        _ => None,
+    }
+}
+
 fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unmapped: bool) {
     let flag = match cmd {
         WorkerCmd::PinThread {
@@ -327,6 +359,10 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         return;
     }
     if let Some(event) = poll_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = core_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
         return;
     }
@@ -1005,6 +1041,68 @@ mod tests {
             assert!(check(&event), "synthesized event must match the command");
         }
         assert!(poll_failure_event(
+            &WorkerCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            "mất kết nối",
+        )
+        .is_none());
+    }
+
+    /// Every core-flow command must synthesize the terminal event that
+    /// clears its GUI state, and no core command may be silent.
+    #[test]
+    fn remote_core_drops_synthesize_failure_events() {
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::RequestQr,
+                |ev| matches!(ev, GuiEvent::QrFailed(e) if e == "mất kết nối"),
+            ),
+            (
+                WorkerCmd::LoginPassword {
+                    phone: "0912345678".to_string(),
+                    pass: "mật khẩu".to_string(),
+                },
+                |ev| matches!(ev, GuiEvent::LoginFailed(e) if e == "mất kết nối"),
+            ),
+            (
+                WorkerCmd::EditMessageCommit {
+                    to_id: "t1".to_string(),
+                    is_group: false,
+                    old_msg: crate::chat::ChatMessage {
+                        id: "m1".to_string(),
+                        text: "cũ".to_string(),
+                        ..Default::default()
+                    },
+                    new_text: "mới".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text == "mới" && error == "mất kết nối" && client_message_id.is_none())
+                },
+            ),
+            (
+                WorkerCmd::SaveMedia {
+                    url: "https://example.invalid/photo.jpg".to_string(),
+                    file_name: "photo.jpg".to_string(),
+                    download_dir: "/home/user/Downloads".to_string(),
+                    cached_path: None,
+                    backup_scope: super::super::backup_media_scope(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::MediaSaved { url, result: Err(e) }
+                        if url == "https://example.invalid/photo.jpg" && e == "mất kết nối")
+                },
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "core commands must not be silent");
+            let event = core_failure_event(cmd, "mất kết nối").expect("core drop synthesizes");
+            assert!(check(&event), "synthesized event must match the command");
+        }
+        assert!(core_failure_event(
             &WorkerCmd::SendSeen {
                 thread_id: "t1".to_string(),
                 last_msg_id: "m1".to_string(),
