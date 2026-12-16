@@ -1756,37 +1756,62 @@ impl ZaloGuiApp {
             .sticker_emoji_category
             .min(EMOJI_CATEGORIES.len().saturating_sub(1));
 
-        egui::ScrollArea::horizontal()
-            .id_salt("sticker_emoji_cat_scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    for (idx, &(cat_name, _)) in EMOJI_CATEGORIES.iter().enumerate() {
-                        let is_sel = idx == active_cat;
-                        let btn = egui::Button::new(
-                            RichText::new(cat_name)
-                                .size(11.5)
-                                .color(if is_sel { pal.primary } else { pal.text_secondary })
-                                .strong(),
-                        )
-                        .fill(if is_sel { pal.bg_selected } else { pal.bg_input_track })
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(8.0))
-                        .min_size(Vec2::new(0.0, 26.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.sticker_emoji_category = idx;
-                        }
-                    }
-                });
-            });
+        let filter_w = (ui.available_width() - 140.0).clamp(130.0, 340.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Tìm biểu cảm:")
+                    .size(12.0)
+                    .color(pal.text_secondary),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.emoji_picker_filter)
+                    .hint_text("VD: cười, yêu, khóc, ngủ…")
+                    .desired_width(filter_w),
+            );
+            if !self.emoji_picker_filter.is_empty() && ui.small_button("Xóa").clicked() {
+                self.emoji_picker_filter.clear();
+            }
+        });
+        ui.add_space(4.0);
 
-        ui.add_space(6.0);
-        let (_, emojis) = EMOJI_CATEGORIES[active_cat];
+        let query_folded = fold_vn_search(self.emoji_picker_filter.trim());
+        let filtering = !query_folded.is_empty();
+        if !filtering {
+            egui::ScrollArea::horizontal()
+                .id_salt("sticker_emoji_cat_scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for (idx, &(cat_name, _)) in EMOJI_CATEGORIES.iter().enumerate() {
+                            let is_sel = idx == active_cat;
+                            let btn = egui::Button::new(
+                                RichText::new(cat_name)
+                                    .size(11.5)
+                                    .color(if is_sel { pal.primary } else { pal.text_secondary })
+                                    .strong(),
+                            )
+                            .fill(if is_sel { pal.bg_selected } else { pal.bg_input_track })
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(0.0, 26.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.sticker_emoji_category = idx;
+                            }
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        let visible: Vec<&'static str> = if filtering {
+            filtered_picker_emoji(&self.emoji_picker_filter)
+        } else {
+            EMOJI_CATEGORIES[active_cat].1.to_vec()
+        };
         let inner_w = ui.available_width().max(180.0);
         let cols: usize = if popover_w >= 490.0 {
             10
@@ -1802,11 +1827,19 @@ impl ZaloGuiApp {
 
         let mut picked_emoji: Option<&'static str> = None;
         egui::ScrollArea::vertical()
-            .id_salt(("sticker_emoji_grid", active_cat))
+            .id_salt(("sticker_emoji_grid", active_cat, filtering))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = gap;
-                for row in emojis.chunks(cols) {
+                if visible.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("Không tìm thấy biểu cảm phù hợp.")
+                            .size(12.5)
+                            .color(pal.text_muted),
+                    );
+                }
+                for row in visible.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for &emoji in row {
@@ -3176,6 +3209,102 @@ const EMOJI_CATEGORIES: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// Extra Vietnamese search terms per [`EMOJI_CATEGORIES`] entry (same order), so the
+/// local emoji filter matches a category by feeling or theme, not only by its name.
+const EMOJI_CATEGORY_KEYWORDS: &[&[&str]] = &[
+    &["cười", "vui", "buồn", "khóc", "giận", "yêu", "mặt", "hạnh phúc"],
+    &["tay", "tim", "yêu", "thích", "chào", "cảm ơn", "mạnh", "ok"],
+    &["mèo", "chó", "thú", "hoa", "ăn", "uống", "cà phê", "trà sữa"],
+    &["xong", "đúng", "sai", "sao", "tiệc", "máy tính", "nhắc", "làm việc"],
+];
+
+/// Whether one emoji category matches the folded filter query: its display name or one
+/// of its search keywords contains the query. An empty query matches every category.
+fn emoji_category_matches(query_folded: &str, category_idx: usize) -> bool {
+    if query_folded.is_empty() {
+        return true;
+    }
+    let Some(&(name, _)) = EMOJI_CATEGORIES.get(category_idx) else {
+        return false;
+    };
+    if fold_vn_search(name).contains(query_folded) {
+        return true;
+    }
+    EMOJI_CATEGORY_KEYWORDS
+        .get(category_idx)
+        .is_some_and(|keywords| {
+            keywords
+                .iter()
+                .any(|k| fold_vn_search(k).contains(query_folded))
+        })
+}
+
+/// Emoji shown while the emoji filter has text: every glyph of a matching category, plus
+/// any individual glyph containing the raw query. Empty for an empty query.
+fn filtered_picker_emoji(query: &str) -> Vec<&'static str> {
+    let query = query.trim();
+    let folded = fold_vn_search(query);
+    if folded.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for idx in 0..EMOJI_CATEGORIES.len() {
+        let category_hit = emoji_category_matches(&folded, idx);
+        for &emoji in EMOJI_CATEGORIES[idx].1 {
+            if category_hit || emoji.contains(query) {
+                out.push(emoji);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod emoji_filter_tests {
+    use super::*;
+
+    #[test]
+    fn keyword_table_covers_every_category() {
+        assert_eq!(EMOJI_CATEGORY_KEYWORDS.len(), EMOJI_CATEGORIES.len());
+        for (idx, keywords) in EMOJI_CATEGORY_KEYWORDS.iter().enumerate() {
+            assert!(!keywords.is_empty(), "category {idx} needs search keywords");
+        }
+    }
+
+    #[test]
+    fn empty_query_matches_every_category_but_filters_nothing() {
+        for idx in 0..EMOJI_CATEGORIES.len() {
+            assert!(emoji_category_matches("", idx));
+        }
+        assert!(filtered_picker_emoji("").is_empty());
+        assert!(!emoji_category_matches("zzz", EMOJI_CATEGORIES.len()));
+    }
+
+    #[test]
+    fn filter_matches_vietnamese_keyword_without_accents() {
+        let cuoi = filtered_picker_emoji("cuoi");
+        assert_eq!(cuoi, EMOJI_CATEGORIES[0].1.to_vec());
+        assert!(cuoi.contains(&"😭"));
+
+        let yeu = filtered_picker_emoji("yêu");
+        assert!(yeu.contains(&"🥰"));
+        assert!(yeu.contains(&"❤️"));
+    }
+
+    #[test]
+    fn filter_matches_category_name_and_literal_glyph() {
+        let chi = filtered_picker_emoji("cử chỉ");
+        assert_eq!(chi, EMOJI_CATEGORIES[1].1.to_vec());
+
+        assert_eq!(filtered_picker_emoji("😀"), vec!["😀"]);
+    }
+
+    #[test]
+    fn filter_unknown_query_yields_nothing() {
+        assert!(filtered_picker_emoji("khong-co-gi").is_empty());
+    }
+}
 
 #[cfg(test)]
 mod sticker_popover_layout_tests {

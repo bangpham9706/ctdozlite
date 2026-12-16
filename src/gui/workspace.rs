@@ -1301,6 +1301,76 @@ pub(crate) fn replace_active_mention_in_text(
     Some((new_text, new_cursor_char))
 }
 
+/// Splice `insert` into `text`, replacing the clamped char range `[start, end)`.
+/// Returns the new text and the char cursor to place right after the inserted text.
+pub(crate) fn splice_text_at_char_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    insert: &str,
+) -> (String, usize) {
+    let total = text.chars().count();
+    let start = start.min(total);
+    let end = end.clamp(start, total);
+    let byte_at = |char_idx: usize| {
+        text.char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len())
+    };
+    let (b0, b1) = (byte_at(start), byte_at(end));
+    let mut out = String::with_capacity(text.len() + insert.len());
+    out.push_str(&text[..b0]);
+    out.push_str(insert);
+    out.push_str(&text[b1..]);
+    (out, start + insert.chars().count())
+}
+
+/// Expand a lone `/keyword` draft into its canned quick message when enabled.
+/// Purely local text rewriting on send: unknown keys, multi-word drafts and the
+/// disabled case pass through unchanged, so no protocol behaviour changes.
+pub(crate) fn expand_quick_message(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    let Some(key) = text.trim().strip_prefix('/') else {
+        return text.to_string();
+    };
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return text.to_string();
+    }
+    let normalized: String = fold_vn_search(key)
+        .chars()
+        .filter(|&c| c != '-' && c != '_')
+        .collect();
+    let expanded = match normalized.as_str() {
+        "hi" | "chao" | "xinchao" => "Xin chào 👋",
+        "camon" => "Cảm ơn bạn nhiều nhé 🙏",
+        "xinloi" => "Xin lỗi bạn, cho mình gỡ lại nhé.",
+        "ok" => "OK 👌",
+        "gn" | "nguonngon" => "Ngủ ngon nhé, hẹn mai gặp lại 🌙",
+        "bye" | "tambiet" => "Tạm biệt nhé, hẹn gặp lại 👋",
+        "dangban" => "Mình đang bận chút, lát nhắn lại nhé.",
+        "hop" => "Mình đang trong cuộc họp, nhắn tin giúp mình nhé.",
+        _ => return text.to_string(),
+    };
+    expanded.to_string()
+}
+
+/// Text actually sent from the composer: `/keyword` quick messages expand only on a plain
+/// send, never while editing an old message or sending a quote reply.
+pub(crate) fn outgoing_composer_text(
+    draft: &str,
+    quick_messages_enabled: bool,
+    editing: bool,
+    replying: bool,
+) -> String {
+    if editing || replying {
+        return draft.trim().to_string();
+    }
+    expand_quick_message(draft.trim(), quick_messages_enabled)
+}
+
 /// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, at).
 pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
 
@@ -1436,6 +1506,40 @@ impl ZaloGuiApp {
                     });
                 }
             }
+        }
+    }
+
+    /// Insert picked emoji text at the composer cursor, replacing the current selection
+    /// when one exists and appending at the end when no cursor state is loaded yet.
+    /// The draft text is spliced in place, never replaced wholesale.
+    pub(super) fn insert_emoji_at_composer_cursor(
+        &mut self,
+        ctx: &egui::Context,
+        composer_id: Id,
+        emoji: &str,
+    ) {
+        let state = egui::TextEdit::load_state(ctx, composer_id);
+        let (start, end) = state
+            .as_ref()
+            .and_then(|st| st.cursor.char_range())
+            .map(|r| {
+                (
+                    r.primary.index.min(r.secondary.index),
+                    r.primary.index.max(r.secondary.index),
+                )
+            })
+            .unwrap_or_else(|| {
+                let n = self.input_message.chars().count();
+                (n, n)
+            });
+        let (new_text, new_cursor) =
+            splice_text_at_char_range(&self.input_message, start, end, emoji);
+        self.input_message = new_text;
+        if let Some(mut st) = state {
+            let cc = egui::text::CCursor::new(new_cursor);
+            st.cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+            st.store(ctx, composer_id);
         }
     }
 
@@ -12667,43 +12771,11 @@ impl ZaloGuiApp {
                                     }
 
                                     if let Some(emoji) = self.pending_emoji_insert.take() {
-                                        let (start, end) =
-                                            egui::TextEdit::load_state(ui.ctx(), composer_id)
-                                                .and_then(|st| st.cursor.char_range())
-                                                .map(|r| {
-                                                    (
-                                                        r.primary.index.min(r.secondary.index),
-                                                        r.primary.index.max(r.secondary.index),
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    let end = self.input_message.chars().count();
-                                                    (end, end)
-                                                });
-                                        let start_b = self
-                                            .input_message
-                                            .char_indices()
-                                            .nth(start)
-                                            .map(|(i, _)| i)
-                                            .unwrap_or(self.input_message.len());
-                                        let end_b = self
-                                            .input_message
-                                            .char_indices()
-                                            .nth(end)
-                                            .map(|(i, _)| i)
-                                            .unwrap_or(self.input_message.len());
-                                        self.input_message.replace_range(start_b..end_b, &emoji);
-                                        if let Some(mut st) =
-                                            egui::TextEdit::load_state(ui.ctx(), composer_id)
-                                        {
-                                            let next = start + emoji.chars().count();
-                                            st.cursor.set_char_range(Some(
-                                                egui::text::CCursorRange::one(
-                                                    egui::text::CCursor::new(next),
-                                                ),
-                                            ));
-                                            st.store(ui.ctx(), composer_id);
-                                        }
+                                        self.insert_emoji_at_composer_cursor(
+                                            ui.ctx(),
+                                            composer_id,
+                                            &emoji,
+                                        );
                                         response.request_focus();
                                     }
 
@@ -12806,7 +12878,12 @@ impl ZaloGuiApp {
                                             }
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
-                                        let text = self.input_message.trim().to_string();
+                                        let text = outgoing_composer_text(
+                                            &self.input_message,
+                                            self.settings.quick_messages_enabled,
+                                            self.editing_message.is_some(),
+                                            self.replying_to.is_some(),
+                                        );
                                         // Remote+detached: the send would be dropped, so keep the text and edit/reply context for a reconnect.
                                         let keep_text =
                                             self.remote && !super::ipc_client::is_connected();
@@ -16290,6 +16367,95 @@ mod composer_layout_tests {
         assert!((standard.comp_inner_w - 624.5).abs() < 1e-3);
         assert!((standard.row_inner_w - 600.5).abs() < 1e-3);
         assert!(COMPOSER_BASE_HEIGHT >= 116.0);
+    }
+}
+
+#[cfg(test)]
+mod composer_insert_tests {
+    use super::*;
+
+    #[test]
+    fn splice_inserts_at_mid_string_char_range() {
+        let (text, cursor) = splice_text_at_char_range("Xin chào bạn", 4, 4, "🙂 ");
+        assert_eq!(text, "Xin 🙂 chào bạn");
+        assert_eq!(cursor, 6);
+    }
+
+    #[test]
+    fn splice_replaces_selection_and_clamps_bounds() {
+        let (text, cursor) = splice_text_at_char_range("abcdef", 2, 4, "XY");
+        assert_eq!(text, "abXYef");
+        assert_eq!(cursor, 4);
+
+        let (text, cursor) = splice_text_at_char_range("abc", 1, 99, "Z");
+        assert_eq!(text, "aZ");
+        assert_eq!(cursor, 2);
+
+        let (text, cursor) = splice_text_at_char_range("abc", 99, 99, "Z");
+        assert_eq!(text, "abcZ");
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn splice_counts_unicode_chars_not_bytes() {
+        let text = "ế😀đ";
+        let (out, cursor) = splice_text_at_char_range(text, 1, 2, "👍");
+        assert_eq!(out, "ế👍đ");
+        assert_eq!(cursor, 2);
+
+        let (out, cursor) = splice_text_at_char_range(text, 3, 3, "!");
+        assert_eq!(out, "ế😀đ!");
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn splice_with_empty_insert_deletes_range() {
+        let (text, cursor) = splice_text_at_char_range("abc", 1, 2, "");
+        assert_eq!(text, "ac");
+        assert_eq!(cursor, 1);
+    }
+
+    #[test]
+    fn quick_message_expands_known_keywords() {
+        assert_eq!(expand_quick_message("/hi", true), "Xin chào 👋");
+        assert_eq!(expand_quick_message("  /chao  ", true), "Xin chào 👋");
+        assert_eq!(
+            expand_quick_message("/camon", true),
+            "Cảm ơn bạn nhiều nhé 🙏"
+        );
+        assert_eq!(
+            expand_quick_message("/cảm-ơn", true),
+            "Cảm ơn bạn nhiều nhé 🙏"
+        );
+        assert_eq!(expand_quick_message("/OK", true), "OK 👌");
+    }
+
+    #[test]
+    fn quick_message_passes_through_when_disabled_or_unknown() {
+        assert_eq!(expand_quick_message("/hi", false), "/hi");
+        assert_eq!(expand_quick_message("/khongbiet", true), "/khongbiet");
+        assert_eq!(expand_quick_message("/hi bạn", true), "/hi bạn");
+        assert_eq!(expand_quick_message("chào", true), "chào");
+        assert_eq!(expand_quick_message("/", true), "/");
+        assert_eq!(expand_quick_message("", true), "");
+    }
+
+    #[test]
+    fn ambiguous_short_aliases_are_not_expanded() {
+        assert_eq!(expand_quick_message("/bạn", true), "/bạn");
+        assert_eq!(expand_quick_message("/ngu", true), "/ngu");
+    }
+
+    #[test]
+    fn quick_message_only_expands_on_plain_send() {
+        assert_eq!(
+            outgoing_composer_text("/hi", true, false, false),
+            "Xin chào 👋"
+        );
+        assert_eq!(outgoing_composer_text("/hi", false, false, false), "/hi");
+        assert_eq!(outgoing_composer_text("/hi", true, true, false), "/hi");
+        assert_eq!(outgoing_composer_text("/hi", true, false, true), "/hi");
+        assert_eq!(outgoing_composer_text("  chào  ", true, false, false), "chào");
     }
 }
 
