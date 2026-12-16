@@ -209,7 +209,8 @@ pub struct ReminderItem {
     pub created_at: i64,
 }
 /// Loại `has:` trong search nâng cao (WaveA2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SearchHas { Link, File, Image, Voice }
 
 /// Kết quả parse query search: operators + từ tự do (WaveA2, thuần, có test).

@@ -34,6 +34,35 @@ pub const MAX_CALL_AU_BYTES: usize = 1024 * 1024;
 /// Worst-case base64 length of an access unit at [`MAX_CALL_AU_BYTES`].
 pub const MAX_CALL_AU_B64_CHARS: usize = MAX_CALL_AU_BYTES.div_ceil(3) * 4;
 
+/// Largest decoded RGBA payload one wire image event may carry (16 MiB):
+/// the worker's 2048x2048 full-resolution decode cap times four channels.
+/// Its base64 form stays under the 32 MiB frame cap.
+pub const MAX_WIRE_IMAGE_RGBA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Worst-case base64 length of an image payload at [`MAX_WIRE_IMAGE_RGBA_BYTES`].
+pub const MAX_WIRE_IMAGE_B64_CHARS: usize = MAX_WIRE_IMAGE_RGBA_BYTES.div_ceil(3) * 4;
+
+/// Base64-encoded raw RGBA bytes whose `Debug` output never dumps pixels.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WireImageRgbaB64(pub String);
+
+impl std::fmt::Debug for WireImageRgbaB64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WireImageRgbaB64(<{} b64 chars>)", self.0.len())
+    }
+}
+
+/// One decoded image carried over IPC: dimensions plus raw RGBA bytes,
+/// base64-encoded like [`WireEvent::CallVideoAu`] so a frame stays under
+/// the frame cap (JSON never carries the pixels as a number array).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_b64: WireImageRgbaB64,
+}
+
 /// Encoded call AUs dropped at the IPC boundary (oversize or undecodable).
 static CALL_AU_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -491,6 +520,42 @@ pub enum WireCmd {
         request_id: u64,
         url: String,
     },
+    /// Fetch and decode one sticker, avatar or thumbnail image daemon-side;
+    /// answered by [`WireEvent::StickerImageReady`] or
+    /// [`WireEvent::StickerImageFailed`].
+    FetchStickerImage {
+        key: String,
+        url: String,
+    },
+    /// Decode one restored backup image daemon-side; answered by
+    /// [`WireEvent::BackupImageFetched`]. The scope crosses as its account
+    /// and generation only: the daemon rebuilds an unretired scope from
+    /// them, and `is_current` still rejects it after an account switch.
+    FetchBackupImage {
+        account_id: String,
+        generation: u64,
+        key: String,
+        media_id: String,
+    },
+    /// Fetch and stitch one cookieless map preview daemon-side; answered
+    /// by [`WireEvent::MapImageReady`] or [`WireEvent::MapImageFailed`].
+    FetchMapPreview {
+        key: String,
+        lat: f64,
+        lon: f64,
+        zoom: u8,
+        width: u32,
+        height: u32,
+    },
+    /// Read one legacy drawer media page daemon-side; answered by
+    /// [`WireEvent::MediaPageLoaded`].
+    LoadMediaPage {
+        request_id: u64,
+        thread_id: String,
+        has: crate::store::SearchHas,
+        before: Option<(i64, String)>,
+        limit: usize,
+    },
     /// Stop the daemon-side attachment upload queue at the next chunk/file boundary.
     CancelUploads,
     /// Fetch one group poll (`/api/poll/detail`); answered by [`WireEvent::PollDetailLoaded`].
@@ -838,6 +903,53 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("CopyImageToClipboard")
                 .field("request_id", request_id)
                 .field("url", &"..")
+                .finish(),
+            WireCmd::FetchStickerImage { key, .. } => f
+                .debug_struct("FetchStickerImage")
+                .field("key", key)
+                .field("url", &"..")
+                .finish(),
+            WireCmd::FetchBackupImage {
+                account_id,
+                generation,
+                key,
+                ..
+            } => f
+                .debug_struct("FetchBackupImage")
+                .field("account_id", account_id)
+                .field("generation", generation)
+                .field("key", key)
+                .field("media_id", &"..")
+                .finish(),
+            WireCmd::FetchMapPreview {
+                key,
+                lat,
+                lon,
+                zoom,
+                width,
+                height,
+            } => f
+                .debug_struct("FetchMapPreview")
+                .field("key", key)
+                .field("lat", lat)
+                .field("lon", lon)
+                .field("zoom", zoom)
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            WireCmd::LoadMediaPage {
+                request_id,
+                thread_id,
+                has,
+                before,
+                limit,
+            } => f
+                .debug_struct("LoadMediaPage")
+                .field("request_id", request_id)
+                .field("thread_id", thread_id)
+                .field("has", has)
+                .field("before", before)
+                .field("limit", limit)
                 .finish(),
             WireCmd::CancelUploads => write!(f, "CancelUploads"),
             WireCmd::FetchPoll { poll_id } => f
@@ -1243,6 +1355,47 @@ pub enum WireEvent {
         poll_id: String,
         result: Result<(), String>,
     },
+    /// One decoded sticker, avatar or thumbnail image daemon-side.
+    StickerImageReady {
+        key: String,
+        image: WireDecodedImage,
+    },
+    /// The sticker image fetch failed; `permanent` marks a failure the
+    /// viewer must not retry this session (mirrors the GUI event).
+    StickerImageFailed {
+        key: String,
+        permanent: bool,
+    },
+    /// Terminal result of one [`WireCmd::FetchBackupImage`]. Exactly one
+    /// of `image` / `error` is set: `error` is a stable code (`stale`,
+    /// `transient`, `permanent`) mirroring the GUI error classification.
+    BackupImageFetched {
+        account_id: String,
+        generation: u64,
+        key: String,
+        #[serde(default)]
+        image: Option<WireDecodedImage>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// One stitched map preview image daemon-side.
+    MapImageReady {
+        key: String,
+        image: WireDecodedImage,
+    },
+    /// The map preview fetch or decode failed.
+    MapImageFailed {
+        key: String,
+        error: String,
+    },
+    /// One legacy drawer media page; `request_id` routes it back to the
+    /// drawer state that asked for it.
+    MediaPageLoaded {
+        request_id: u64,
+        rows: Vec<crate::store::StoredMessage>,
+        has_more: bool,
+        error: Option<String>,
+    },
 }
 
 /// One decoded document page on the wire: index, raw RGBA bytes, width,
@@ -1289,6 +1442,38 @@ pub(crate) fn raw_rgba_color_image(
         [width, height],
         rgba,
     ))
+}
+
+/// Encode one decoded image for the wire, or `None` when its raw RGBA
+/// payload exceeds [`MAX_WIRE_IMAGE_RGBA_BYTES`] (checked before base64,
+/// so an oversize image never costs a wire frame).
+pub(crate) fn encode_wire_image(
+    image: &eframe::egui::ColorImage,
+) -> Option<WireDecodedImage> {
+    let (rgba, width, height) = color_image_raw_rgba(image);
+    if rgba.is_empty() || rgba.len() > MAX_WIRE_IMAGE_RGBA_BYTES {
+        return None;
+    }
+    Some(WireDecodedImage {
+        width,
+        height,
+        rgba_b64: WireImageRgbaB64(B64.encode(&rgba)),
+    })
+}
+
+/// Decode one wire image, enforcing the same byte cap on the decoded
+/// payload and requiring the dimensions to match it exactly.
+pub(crate) fn decode_wire_image(
+    image: &WireDecodedImage,
+) -> Option<eframe::egui::ColorImage> {
+    if image.rgba_b64.0.len() > MAX_WIRE_IMAGE_B64_CHARS {
+        return None;
+    }
+    let rgba = B64.decode(&image.rgba_b64.0).ok()?;
+    if rgba.is_empty() || rgba.len() > MAX_WIRE_IMAGE_RGBA_BYTES {
+        return None;
+    }
+    raw_rgba_color_image(&rgba, image.width, image.height)
 }
 
 /// Decodes a wire access unit, enforcing the same cap on the decoded bytes.
@@ -1377,6 +1562,12 @@ impl WireEvent {
             | WireEvent::PollShared { .. }
             | WireEvent::PollLocked { .. }
             | WireEvent::PollOptionAdded { .. }
+            | WireEvent::StickerImageReady { .. }
+            | WireEvent::StickerImageFailed { .. }
+            | WireEvent::BackupImageFetched { .. }
+            | WireEvent::MapImageReady { .. }
+            | WireEvent::MapImageFailed { .. }
+            | WireEvent::MediaPageLoaded { .. }
             | WireEvent::ProxyUpdated { .. } => None,
         }
     }
@@ -2213,6 +2404,301 @@ mod tests {
             "the frame cap drops oversize AUs instead of truncating them"
         );
         assert!(decode_call_au("call_local_video", "not base64!").is_none());
+    }
+
+    #[test]
+    fn sticker_image_wire_roundtrips_and_redacts_pixels() {
+        let rgba = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let gui = GuiEvent::StickerImageReady {
+            key: "stk_1_2".to_string(),
+            image: eframe::egui::ColorImage::from_rgba_unmultiplied([2, 1], &rgba),
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("StickerImageReady maps to wire");
+        let rendered = format!("{wire:?}");
+        assert!(
+            !rendered.contains(&B64.encode(&rgba)),
+            "Debug must never dump image pixels: {rendered}"
+        );
+        match &wire {
+            WireEvent::StickerImageReady { key, image } => {
+                assert_eq!(key, "stk_1_2");
+                assert_eq!(image.width, 2);
+                assert_eq!(image.height, 1);
+                assert_eq!(B64.decode(&image.rgba_b64.0).expect("b64"), rgba);
+            }
+            other => panic!("expected StickerImageReady wire, got {other:?}"),
+        }
+        match wire.into_gui_event() {
+            GuiEvent::StickerImageReady { key, image } => {
+                assert_eq!(key, "stk_1_2");
+                assert_eq!(image.size, [2, 1]);
+                assert_eq!(
+                    image.pixels,
+                    eframe::egui::ColorImage::from_rgba_unmultiplied([2, 1], &rgba).pixels
+                );
+            }
+            _ => panic!("expected StickerImageReady gui"),
+        }
+        let gui = GuiEvent::StickerImageFailed {
+            key: "stk_1_3".to_string(),
+            permanent: true,
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("StickerImageFailed maps to wire");
+        assert!(matches!(
+            wire.into_gui_event(),
+            GuiEvent::StickerImageFailed { ref key, permanent: true } if key == "stk_1_3"
+        ));
+    }
+
+    #[test]
+    fn oversize_wire_image_becomes_permanent_failure() {
+        let oversize = vec![0u8; 2049 * 2048 * 4];
+        let gui = GuiEvent::StickerImageReady {
+            key: "hd_big".to_string(),
+            image: eframe::egui::ColorImage::from_rgba_unmultiplied(
+                [2049, 2048],
+                &oversize,
+            ),
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("oversize maps to a failure event");
+        assert!(matches!(
+            &wire,
+            WireEvent::StickerImageFailed { key, permanent: true } if key == "hd_big"
+        ));
+        let wire = WireEvent::StickerImageReady {
+            key: "hd_big".to_string(),
+            image: WireDecodedImage {
+                width: 2049,
+                height: 2048,
+                rgba_b64: WireImageRgbaB64(B64.encode(&oversize)),
+            },
+        };
+        assert!(matches!(
+            wire.into_gui_event(),
+            GuiEvent::StickerImageFailed { ref key, permanent: true } if key == "hd_big"
+        ));
+        let mismatched = WireEvent::StickerImageReady {
+            key: "stk_bad".to_string(),
+            image: WireDecodedImage {
+                width: 2,
+                height: 2,
+                rgba_b64: WireImageRgbaB64(B64.encode([255, 0, 0, 255])),
+            },
+        };
+        assert!(matches!(
+            mismatched.into_gui_event(),
+            GuiEvent::StickerImageFailed { ref key, permanent: true } if key == "stk_bad"
+        ));
+    }
+
+    #[test]
+    fn backup_image_wire_roundtrips_scope_and_error_codes() {
+        use crate::gui::{BackupImageError, BackupMediaScope};
+        let rgba = vec![0, 255, 0, 255];
+        let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("permit available");
+        let gui = GuiEvent::BackupImageFetched {
+            scope: BackupMediaScope::from_wire("123".to_string(), 3),
+            key: "thumb_backup_3_x".to_string(),
+            result: Ok((
+                eframe::egui::ColorImage::from_rgba_unmultiplied([1, 1], &rgba),
+                permit,
+            )),
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("BackupImageFetched maps to wire");
+        match &wire {
+            WireEvent::BackupImageFetched {
+                account_id,
+                generation,
+                key,
+                image,
+                error,
+            } => {
+                assert_eq!(account_id, "123");
+                assert_eq!(*generation, 3);
+                assert_eq!(key, "thumb_backup_3_x");
+                assert!(image.is_some());
+                assert_eq!(*error, None);
+            }
+            other => panic!("expected BackupImageFetched wire, got {other:?}"),
+        }
+        match wire.into_gui_event() {
+            GuiEvent::BackupImageFetched {
+                scope,
+                key,
+                result: Ok((image, _permit)),
+            } => {
+                assert_eq!(scope.wire_account_id(), "123");
+                assert_eq!(scope.wire_generation(), 3);
+                assert_eq!(key, "thumb_backup_3_x");
+                assert_eq!(
+                    image.pixels,
+                    eframe::egui::ColorImage::from_rgba_unmultiplied([1, 1], &rgba).pixels
+                );
+            }
+            _ => panic!("expected BackupImageFetched Ok gui"),
+        }
+        for (error, code) in [
+            (BackupImageError::Stale, "stale"),
+            (BackupImageError::Transient, "transient"),
+            (BackupImageError::Permanent, "permanent"),
+        ] {
+            let gui = GuiEvent::BackupImageFetched {
+                scope: BackupMediaScope::from_wire("123".to_string(), 3),
+                key: "thumb_backup_3_x".to_string(),
+                result: Err(error),
+            };
+            let wire =
+                WireEvent::from_gui_event(&gui).expect("BackupImageFetched error maps to wire");
+            assert!(matches!(
+                &wire,
+                WireEvent::BackupImageFetched { image: None, error: Some(e), .. } if e == code
+            ));
+            match wire.into_gui_event() {
+                GuiEvent::BackupImageFetched {
+                    result: Err(ref back),
+                    ..
+                } => assert_eq!(back.wire_code(), code),
+                _ => panic!("expected BackupImageFetched Err gui"),
+            }
+        }
+    }
+
+    #[test]
+    fn map_and_media_page_wire_roundtrips() {
+        let rgba = vec![0, 0, 255, 255];
+        let gui = GuiEvent::MapImageReady {
+            key: "map_1".to_string(),
+            image: eframe::egui::ColorImage::from_rgba_unmultiplied([1, 1], &rgba),
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("MapImageReady maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::MapImageReady { key, image } => {
+                assert_eq!(key, "map_1");
+                assert_eq!(
+                    image.pixels,
+                    eframe::egui::ColorImage::from_rgba_unmultiplied([1, 1], &rgba).pixels
+                );
+            }
+            _ => panic!("expected MapImageReady gui"),
+        }
+        let gui = GuiEvent::MapImageFailed {
+            key: "map_1".to_string(),
+            error: "hết mạng".to_string(),
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("MapImageFailed maps to wire");
+        assert!(matches!(
+            wire.into_gui_event(),
+            GuiEvent::MapImageFailed { ref key, ref error } if key == "map_1" && error == "hết mạng"
+        ));
+        let row = crate::store::StoredMessage {
+            msg_id: "m1".to_string(),
+            thread_id: "t1".to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "An".to_string(),
+            text: "ảnh".to_string(),
+            msg_type: "photo".to_string(),
+            ts: 100,
+            is_outgoing: false,
+            raw_json: "{}".to_string(),
+        };
+        let gui = GuiEvent::MediaPageLoaded {
+            request_id: 42,
+            rows: vec![row.clone()],
+            has_more: true,
+            error: None,
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("MediaPageLoaded maps to wire");
+        match wire.into_gui_event() {
+            GuiEvent::MediaPageLoaded {
+                request_id,
+                rows,
+                has_more,
+                error,
+            } => {
+                assert_eq!(request_id, 42);
+                assert_eq!(rows, vec![row]);
+                assert!(has_more);
+                assert_eq!(error, None);
+            }
+            _ => panic!("expected MediaPageLoaded gui"),
+        }
+    }
+
+    #[test]
+    fn image_fetch_cmds_roundtrip_worker_wire_worker() {
+        use crate::gui::BackupMediaScope;
+        let worker = WorkerCmd::FetchStickerImage {
+            key: "stk_1_2".to_string(),
+            url: "https://example.invalid/s.png".to_string(),
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("FetchStickerImage is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire),
+            Some(WorkerCmd::FetchStickerImage { ref key, ref url })
+                if key == "stk_1_2" && url == "https://example.invalid/s.png"
+        ));
+        let worker = WorkerCmd::FetchBackupImage {
+            scope: BackupMediaScope::from_wire("123".to_string(), 3),
+            key: "thumb_backup_3_x".to_string(),
+            media_id: "m1".to_string(),
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("FetchBackupImage is allowlisted");
+        match &wire {
+            WireCmd::FetchBackupImage {
+                account_id,
+                generation,
+                key,
+                media_id,
+            } => {
+                assert_eq!(account_id, "123");
+                assert_eq!(*generation, 3);
+                assert_eq!(key, "thumb_backup_3_x");
+                assert_eq!(media_id, "m1");
+            }
+            other => panic!("expected FetchBackupImage wire, got {other:?}"),
+        }
+        match wire_cmd_to_worker(wire) {
+            Some(WorkerCmd::FetchBackupImage {
+                scope,
+                key,
+                media_id,
+            }) => {
+                assert_eq!(scope.wire_account_id(), "123");
+                assert_eq!(scope.wire_generation(), 3);
+                assert_eq!(key, "thumb_backup_3_x");
+                assert_eq!(media_id, "m1");
+            }
+            _ => panic!("expected FetchBackupImage worker back"),
+        }
+        let worker = WorkerCmd::FetchMapPreview {
+            key: "map_1".to_string(),
+            lat: 10.5,
+            lon: 106.5,
+            zoom: 15,
+            width: 300,
+            height: 170,
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("FetchMapPreview is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire),
+            Some(WorkerCmd::FetchMapPreview { ref key, lat, lon, zoom: 15, width: 300, height: 170 })
+                if key == "map_1" && lat == 10.5 && lon == 106.5
+        ));
+        let worker = WorkerCmd::LoadMediaPage {
+            request_id: 42,
+            thread_id: "t1".to_string(),
+            has: crate::store::SearchHas::Link,
+            before: Some((100, "m9".to_string())),
+            limit: 24,
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("LoadMediaPage is allowlisted");
+        assert!(matches!(
+            wire_cmd_to_worker(wire),
+            Some(WorkerCmd::LoadMediaPage { request_id: 42, ref thread_id, has: crate::store::SearchHas::Link, ref before, limit: 24 })
+                if thread_id == "t1" && before == &Some((100, "m9".to_string()))
+        ));
     }
 
     #[test]
@@ -3581,6 +4067,57 @@ mod tests {
                 poll_id: "p1".to_string(),
                 result: Ok(()),
             },
+            WireEvent::StickerImageReady {
+                key: "stk_1_2".to_string(),
+                image: WireDecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba_b64: WireImageRgbaB64(B64.encode([255, 0, 0, 255])),
+                },
+            },
+            WireEvent::StickerImageFailed {
+                key: "stk_1_2".to_string(),
+                permanent: true,
+            },
+            WireEvent::BackupImageFetched {
+                account_id: "123".to_string(),
+                generation: 3,
+                key: "thumb_backup_3_x".to_string(),
+                image: Some(WireDecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba_b64: WireImageRgbaB64(B64.encode([0, 255, 0, 255])),
+                }),
+                error: None,
+            },
+            WireEvent::MapImageReady {
+                key: "map_1".to_string(),
+                image: WireDecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba_b64: WireImageRgbaB64(B64.encode([0, 0, 255, 255])),
+                },
+            },
+            WireEvent::MapImageFailed {
+                key: "map_1".to_string(),
+                error: "mất kết nối".to_string(),
+            },
+            WireEvent::MediaPageLoaded {
+                request_id: 42,
+                rows: vec![crate::store::StoredMessage {
+                    msg_id: "m1".to_string(),
+                    thread_id: "t1".to_string(),
+                    sender_id: "u1".to_string(),
+                    sender_name: "An".to_string(),
+                    text: "ảnh".to_string(),
+                    msg_type: "photo".to_string(),
+                    ts: 100,
+                    is_outgoing: false,
+                    raw_json: "{}".to_string(),
+                }],
+                has_more: true,
+                error: None,
+            },
         ]
     }
 
@@ -3736,6 +4273,31 @@ mod tests {
             WireCmd::SetProxy {
                 proxy_url: "http://proxy.invalid:8080".to_string(),
             },
+            WireCmd::FetchStickerImage {
+                key: "stk_1_2".to_string(),
+                url: "https://example.invalid/s.png".to_string(),
+            },
+            WireCmd::FetchBackupImage {
+                account_id: "123".to_string(),
+                generation: 3,
+                key: "thumb_backup_3_x".to_string(),
+                media_id: "m1".to_string(),
+            },
+            WireCmd::FetchMapPreview {
+                key: "map_1".to_string(),
+                lat: 10.5,
+                lon: 106.5,
+                zoom: 15,
+                width: 300,
+                height: 170,
+            },
+            WireCmd::LoadMediaPage {
+                request_id: 42,
+                thread_id: "t1".to_string(),
+                has: crate::store::SearchHas::Image,
+                before: Some((1_700_000_000_000, "m9".to_string())),
+                limit: 24,
+            },
         ]
     }
 
@@ -3776,7 +4338,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 55, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 61, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -3785,7 +4347,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 36, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 40, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
