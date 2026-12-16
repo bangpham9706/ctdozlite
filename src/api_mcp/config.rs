@@ -275,8 +275,17 @@ impl McpConfig {
             || parse_bool_env("CTDOZLITE_MCP_NO_BG_SYNC") == Some(true)
     }
 
-    /// Return `true` when App Lock currently locks access via GUI state or persisted `app_lock.json`
-    /// (failing closed on corrupted config files).
+    /// Return `true` when App Lock currently locks access.
+    ///
+    /// Semantics by deployment shape:
+    /// - External live flag present (`Some`): the flag value is the truth —
+    ///   locked iff it is `true` — regardless of the persisted `app_lock.json`
+    ///   `enabled` setting. GUI-hosted servers must supply this flag so the
+    ///   live GUI lock screen state (lock and unlock) drives the gate.
+    /// - External flag absent (`None`, standalone `--api-only`/stdio): there is
+    ///   no GUI in this process that could unlock, so the persisted config is
+    ///   fail-closed: locked iff `app_lock.json` has `enabled` set (or cannot
+    ///   be parsed). A missing file means unlocked.
     pub fn is_app_locked(&self) -> bool {
         if let Some(ref flag) = self.external_app_locked {
             return flag.load(Ordering::Acquire);

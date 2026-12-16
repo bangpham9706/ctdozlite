@@ -1319,7 +1319,14 @@ pub fn list_tool_definitions() -> Vec<Value> {
 /// the integration maps that onto the runtime fields (`runtime.config`, `runtime.session`,
 /// and `runtime.db_path`) to build the internal [`ToolContext`], and dispatches the call-tool
 /// family through the injected runtime bridge before the generic match below.
+///
+/// App Lock is enforced here, at the single dispatch entry shared by MCP
+/// `tools/call` and the REST tool routes, before any handler (including the
+/// call-tool family) runs.
 pub async fn execute_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> ToolResult {
+    if let Err(e) = runtime.check_app_unlocked() {
+        return ToolResult::err(e);
+    }
     if is_call_tool(name) {
         return match runtime.execute_call_tool(name, args).await {
             Some((status, payload)) if status < 400 => ToolResult::ok_json(payload),

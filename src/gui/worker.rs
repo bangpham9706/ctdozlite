@@ -3007,7 +3007,12 @@ pub fn warm_camera_readiness(repaint: Option<egui::Context>) {
     }
 }
 
-pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
+pub(super) fn spawn_session_worker(
+    session: Session,
+    gui_tx: GuiTx,
+    egui_ctx: egui::Context,
+    external_app_locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
     #[cfg(windows)]
@@ -3469,12 +3474,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         if port > 0 {
                             let s_api = session.clone();
                             let cb_api = call_bridge.clone();
+                            let app_locked_api = external_app_locked.clone();
                             tokio::spawn(async move {
                                 let _ = crate::api_mcp::run_local_http_server_with_call_bridge(
                                     s_api,
                                     port,
                                     String::new(),
                                     Some(cb_api),
+                                    Some(app_locked_api),
                                 )
                                 .await;
                             });

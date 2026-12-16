@@ -123,6 +123,7 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     SHARED_DND_UNTIL.store(initial_dnd, Ordering::Release);
     let initial_prefs = initial_daemon_prefs(&settings);
     initial_prefs.apply_process_state();
+    let daemon_app_locked = Arc::new(AtomicBool::new(initial_prefs.app_locked));
     let shared_prefs = Arc::new(super::ipc_bridge::SharedDaemonPrefs::new(
         initial_prefs.clone(),
     ));
@@ -169,16 +170,21 @@ pub fn run(session: Session, instance_guard: InstanceGuard) -> anyhow::Result<()
     }
     #[cfg(target_os = "linux")]
     let mut tray_handle = super::tray::spawn_background(show_requested.clone());
-    super::worker::spawn_session_worker(session, gui_tx, ctx);
+    super::worker::spawn_session_worker(session, gui_tx, ctx, daemon_app_locked.clone());
     if let Some(tx) = super::WORKER_TX.get() {
         let _ = tx.send(super::WorkerCmd::RefreshThreads);
     }
 
+    let mut prefs_seen: Option<u64> = None;
     let mut intent_seq: u64 = 0;
     let mut probe_intent: Option<(Option<String>, u64)> = None;
     let mut latch_intent: Option<(Option<String>, u64)> = None;
     let mut failing: Option<((bool, Option<String>), u32)> = None;
     loop {
+        if let Some((revision, prefs)) = prefs_cell.changed_since(prefs_seen) {
+            prefs_seen = Some(revision);
+            daemon_app_locked.store(prefs.app_locked, Ordering::Release);
+        }
         let probe_show = bridge.pending_show();
         let latch_show = show_requested.load(Ordering::Acquire).then(|| {
             valid_open_thread(
