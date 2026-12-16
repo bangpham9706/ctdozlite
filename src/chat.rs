@@ -19402,3 +19402,248 @@ mod gif_tests {
         ));
     }
 }
+
+/// Shared send-outbox retry keys, failed-bubble surfacing and ack ids,
+/// used by both the GUI worker and the TUI send paths.
+/// Append the durable outbox rows of `thread` as Failed bubbles.
+///
+/// The `pending_sends` row is the only owner of an unacknowledged send (the
+/// messages table never stores optimistic bubbles), so without this a restart
+/// hides the message. `client_message_id` carries the stored cli id, which
+/// makes a retry reuse it instead of allocating a new one. Quote/forward rows
+/// surface with the retry-key prefix stripped: a quote keeps `reply_to_id` so
+/// its retry replays as a quote, and a forward keeps its source identity in a
+/// `history_source` marker (see [`forward_source_marker`]) so its retry
+/// replays as a forward instead of sending the key text as a plain message.
+/// Edit rows surface only after their recall was recorded, stripped to the
+/// replacement body so the retry sends it plain under the same client id;
+/// a still-pending edit row surfaces nothing, because its recall never
+/// completed and a plain resend would duplicate the original.
+pub(crate) fn append_failed_send_bubbles(
+    store: &crate::store::MessageStore,
+    thread: &mut Thread,
+) {
+    let Ok(rows) = store.failed_pending_sends_for_thread(&thread.id) else {
+        return;
+    };
+    let ts = crate::login::unix_now() * 1000;
+    for row in rows {
+        if row.kind != crate::store::PendingSendKind::Text {
+            continue;
+        }
+        if is_edit_pending_outbox_text(&row.text) {
+            continue;
+        }
+        let (text, reply_to_id, history_source) = match parse_outbox_retry_key(&row.text) {
+            Some(OutboxRetryKey::Quote { quoted_id, body, .. }) => {
+                (body, Some(quoted_id), None)
+            }
+            Some(OutboxRetryKey::Forward {
+                source_id,
+                source_ts,
+                body,
+            }) => (
+                body,
+                None,
+                Some(forward_source_marker(&source_id, source_ts)),
+            ),
+            Some(OutboxRetryKey::EditPending { .. }) => continue,
+            Some(OutboxRetryKey::EditRecalled { body, .. }) => (body, None, None),
+            None => (row.text.clone(), None, None),
+        };
+        thread.messages.push(ChatMessage {
+            id: if row.cli_msg_id.is_empty() {
+                format!("out_failed_{}", row.id)
+            } else {
+                format!("out_{}", row.cli_msg_id)
+            },
+            client_message_id: row.cli_msg_id,
+            sender: "Tôi".into(),
+            text,
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts,
+            reply_to_id,
+            history_source,
+            delivery: crate::message_model::DeliveryState::Failed,
+            ..Default::default()
+        });
+    }
+}
+
+/// Retry key stored as a quote's outbox text.
+///
+/// The quoted id and timestamp keep the row distinct from a plain text row with
+/// the same body, so a retry can never resurrect another message's client id.
+pub(crate) fn quote_outbox_key(quoted: &ChatMessage, text: &str) -> String {
+    format!("[quote {} {}] {text}", quoted.id, quoted.ts)
+}
+
+/// Retry key stored as a forwarded message's outbox text.
+///
+/// The source message identity keeps repeated forwards of different messages
+/// apart even when their text is identical.
+pub(crate) fn forward_outbox_key(msg: &ChatMessage) -> String {
+    format!("[forward {} {}] {}", msg.id, msg.ts, msg.text)
+}
+
+/// Retry key staged before an edit's recall runs, carrying the new text.
+///
+/// The row exists before the network recall so the replacement text is
+/// durable from the start, but while it carries this prefix it is not a
+/// resendable message: the original still exists until the recall succeeds,
+/// and a plain retry would duplicate the text. The recall-failure path
+/// deletes the row; the success path retargets it to
+/// [`edit_recalled_outbox_key`].
+pub(crate) fn edit_pending_outbox_key(old: &ChatMessage, new_text: &str) -> String {
+    format!("[edit-pending {} {}] {new_text}", old.id, old.ts)
+}
+
+/// Retry key recorded once an edit's original message was recalled.
+///
+/// From this point a retry sends the body as a plain new message with the
+/// same client id and must not recall again: the original is already gone.
+pub(crate) fn edit_recalled_outbox_key(old: &ChatMessage, new_text: &str) -> String {
+    format!("[edit-recalled {} {}] {new_text}", old.id, old.ts)
+}
+
+/// True when a stored outbox text is an edit row whose recall never completed.
+///
+/// Such rows surface no Failed bubble and no startup retry: until the recall
+/// is recorded the body must not be resent as a plain message.
+pub(super) fn is_edit_pending_outbox_text(text: &str) -> bool {
+    matches!(
+        parse_outbox_retry_key(text),
+        Some(OutboxRetryKey::EditPending { .. })
+    )
+}
+
+/// Parsed durable retry key stored as a quote or forward outbox row's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OutboxRetryKey {
+    /// `[quote <quoted id> <quoted ts>] <body>`
+    Quote {
+        quoted_id: String,
+        quoted_ts: i64,
+        body: String,
+    },
+    /// `[forward <source id> <source ts>] <body>`
+    Forward {
+        source_id: String,
+        source_ts: i64,
+        body: String,
+    },
+    /// `[edit-pending <old id> <old ts>] <body>`: staged before the recall,
+    /// never resendable as plain text.
+    EditPending {
+        old_id: String,
+        old_ts: i64,
+        body: String,
+    },
+    /// `[edit-recalled <old id> <old ts>] <body>`: the recall succeeded, so a
+    /// retry sends the body as a plain new message under the same client id.
+    EditRecalled {
+        old_id: String,
+        old_ts: i64,
+        body: String,
+    },
+}
+
+/// Parse a stored outbox retry key, or `None` for a plain text row.
+///
+/// The quoted/source id is the text before the last space inside the bracket
+/// and the timestamp is the trailing integer, mirroring [`quote_outbox_key`]
+/// and [`forward_outbox_key`]; a bracketed prefix without a numeric timestamp
+/// stays plain text so a user-typed lookalike is shown verbatim. The edit
+/// prefixes parse the same way: pending rows are never plain-resendable,
+/// recalled rows retry as a plain send of the body.
+pub(super) fn parse_outbox_retry_key(text: &str) -> Option<OutboxRetryKey> {
+    for (prefix, tag) in [
+        ("[quote ", 0_u8),
+        ("[forward ", 1_u8),
+        ("[edit-pending ", 2_u8),
+        ("[edit-recalled ", 3_u8),
+    ] {
+        let Some(rest) = text.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(close) = rest.find("] ") else {
+            continue;
+        };
+        let (inside, body) = (&rest[..close], &rest[close + 2..]);
+        let Some(split) = inside.rfind(' ') else {
+            continue;
+        };
+        let id = &inside[..split];
+        let Ok(ts) = inside[split + 1..].parse::<i64>() else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        return Some(match tag {
+            0 => OutboxRetryKey::Quote {
+                quoted_id: id.to_string(),
+                quoted_ts: ts,
+                body: body.to_string(),
+            },
+            1 => OutboxRetryKey::Forward {
+                source_id: id.to_string(),
+                source_ts: ts,
+                body: body.to_string(),
+            },
+            2 => OutboxRetryKey::EditPending {
+                old_id: id.to_string(),
+                old_ts: ts,
+                body: body.to_string(),
+            },
+            _ => OutboxRetryKey::EditRecalled {
+                old_id: id.to_string(),
+                old_ts: ts,
+                body: body.to_string(),
+            },
+        });
+    }
+    None
+}
+
+/// `history_source` marker carrying a recovered forward's source identity.
+///
+/// A forwarded message's source usually lives in another thread, so the thread
+/// lookup that resolves a quote cannot recover it; the surfaced Failed bubble
+/// carries the source id/timestamp here and the retry handler rebuilds the
+/// source stub from it, which reproduces the stored forward outbox key.
+pub(super) fn forward_source_marker(source_id: &str, source_ts: i64) -> serde_json::Value {
+    serde_json::json!({
+        "outbox_forward_source": { "id": source_id, "ts": source_ts }
+    })
+}
+
+/// Source identity stored by [`forward_source_marker`] on a recovered bubble.
+pub(super) fn forward_source_from_bubble(msg: &ChatMessage) -> Option<(String, i64)> {
+    let source = msg.history_source.as_ref()?.get("outbox_forward_source")?;
+    let id = source.get("id")?.as_str()?.to_string();
+    let ts = source.get("ts")?.as_i64()?;
+    (!id.is_empty()).then_some((id, ts))
+}
+
+pub(crate) fn extract_msg_id(resp: &serde_json::Value) -> String {
+    resp.get("data")
+        .and_then(|d| d.get("msgId"))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Media reference stored for a sticker outbox row.
+///
+/// The store has no failed-media finder, so a retried sticker cannot reuse its
+/// stored `cli_msg_id`; the row still records the in-flight attempt and keeps
+/// the server error for diagnostics.
+pub(crate) fn sticker_outbox_ref(sticker_id: u64, cate_id: u64, sticker_type: u32) -> String {
+    format!("sticker:{cate_id}:{sticker_id}:{sticker_type}")
+}
+
