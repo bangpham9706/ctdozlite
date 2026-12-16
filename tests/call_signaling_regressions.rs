@@ -152,3 +152,23 @@ fn hold_gates_mic_and_resume_restores_requested_state() {
     assert!(!muted.mic_on);
     assert!(!muted.effective_mic_on());
 }
+
+#[test]
+fn media_start_effective_mic_matrix() {
+    let cases = [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+    ];
+    for (mic_on, on_hold, expected_live) in cases {
+        let gate = HoldMicGate { on_hold, mic_on };
+        assert_eq!(
+            gate.effective_mic_on(),
+            expected_live,
+            "mic_on={mic_on} on_hold={on_hold}"
+        );
+        assert_eq!(!gate.effective_mic_on(), !expected_live);
+    }
+    assert!(HoldMicGate::default().effective_mic_on());
+}
