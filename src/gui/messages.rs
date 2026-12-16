@@ -3353,7 +3353,7 @@ pub(super) fn render_message_body(
                     && !sticker_textures.contains_key(&crate::gui::thumb_cache_key(th))
             })
             .unwrap_or(false);
-    if needs_meta_enrich {
+    if needs_meta_enrich && crate::chat::is_safe_external_image_url(&url) {
         let meta_key = format!("linkmeta_{}", crate::crypto::md5_hex(&url));
         if loading_stickers.insert(meta_key) {
             if let Some(tx) = WORKER_TX.get() {
@@ -3377,7 +3377,8 @@ pub(super) fn render_message_body(
     // 2. Optional compact thumbnail directly inside the bubble (no nested card box)
     if let Some(thumb_url) = msg.link_thumb.as_deref().filter(|u| !u.is_empty()) {
         let key = crate::gui::thumb_cache_key(thumb_url);
-        let is_remote = thumb_url.starts_with("http://") || thumb_url.starts_with("https://");
+        let is_remote = (thumb_url.starts_with("http://") || thumb_url.starts_with("https://"))
+            && crate::chat::is_safe_external_image_url(thumb_url);
         if is_remote {
             crate::gui::queue_sticker_fetch(
                 sticker_textures,

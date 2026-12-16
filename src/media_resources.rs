@@ -115,6 +115,23 @@ pub async fn read_bounded_response(
     }
     Ok(bytes)
 }
+/// Read at most `limit` bytes of a response prefix, stopping at the cap instead
+/// of failing, for parsers that only need the head of a document.
+pub async fn read_bounded_response_prefix(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, MediaError> {
+    check_response(&response)?;
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        let Some(chunk) = response.chunk().await.map_err(network_error)? else {
+            break;
+        };
+        let take = chunk.len().min(limit - bytes.len());
+        bytes.extend_from_slice(&chunk[..take]);
+    }
+    Ok(bytes)
+}
 pub async fn fetch_bounded(
     client: &reqwest::Client,
     url: &str,

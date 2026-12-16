@@ -737,6 +737,26 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
     build_http_client_with_redirect(jar, proxy_url, reqwest::redirect::Policy::default())
 }
 
+/// Build an image-fetch client sharing the session cookie jar and proxy, whose
+/// redirect policy follows at most five hops and refuses any target that fails
+/// [`crate::chat::is_safe_external_image_url`], so sender-controlled image URLs
+/// cannot bounce the fetch onto loopback or private destinations.
+pub fn build_validated_image_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+    build_http_client_with_redirect(
+        jar,
+        proxy_url,
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 5
+                || !crate::chat::is_safe_external_image_url(attempt.url().as_str())
+            {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }),
+    )
+}
+
 fn build_http_client_with_redirect(
     jar: &Arc<Jar>,
     proxy_url: Option<&str>,
