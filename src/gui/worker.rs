@@ -8737,16 +8737,35 @@ pub(super) fn spawn_session_worker(
                                 let (bytes_opt, from_network, permanent_fail, decode_hint) =
                                     if let Some(disk_bytes) = cached_disk {
                                         (Some(disk_bytes), false, false, url.clone())
+                                    } else if url.starts_with("local://") {
+                                        let cap = image_fetch_byte_cap(&key);
+                                        let allowed_path = allowed_local_media_path(&url);
+                                        let denied = allowed_path.is_none();
+                                        let local_body = allowed_path.and_then(|path| {
+                                            let meta = std::fs::metadata(&path).ok()?;
+                                            if !meta.is_file() || meta.len() > cap as u64 {
+                                                return None;
+                                            }
+                                            std::fs::read(&path).ok()
+                                        });
+                                        (local_body, false, denied, url.clone())
+                                    } else if (url.starts_with("http://")
+                                        || url.starts_with("https://"))
+                                        && !crate::chat::is_safe_external_image_url(&url)
+                                    {
+                                        (None, false, true, url.clone())
                                     } else if !url.starts_with("http://")
                                         && !url.starts_with("https://")
                                     {
-                                        let file_path = url.strip_prefix("local://").unwrap_or(&url);
-                                        (std::fs::read(file_path).ok(), false, false, url.clone())
+                                        (None, false, true, url.clone())
                                     } else {
                                         let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
                                             return;
                                         };
-                                        let client = { session_clone.lock().await.clone().http };
+                                        let client = {
+                                            let session_snapshot = session_clone.lock().await.clone();
+                                            image_fetch_client(&session_snapshot)
+                                        };
                                         let fetch_url = crate::store::jxl_to_jpg_url(&url);
                                         let photo_preview = key.starts_with("thumb_");
                                         let log_response = |status: reqwest::StatusCode| {
@@ -8759,63 +8778,54 @@ pub(super) fn spawn_session_worker(
                                         };
                                         let mut permanent = false;
                                         let mut hint = fetch_url.clone();
-                                        let mut body = match client
-                                            .get(&fetch_url)
-                                            .timeout(std::time::Duration::from_secs(12))
-                                            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                                            .header("Referer", "https://chat.zalo.me/")
-                                            .send()
-                                            .await
-                                        {
-                                            Ok(resp) if resp.status().is_success() => {
-                                                resp.bytes().await.ok()
+                                        let cap = image_fetch_byte_cap(&key);
+                                        let first =
+                                            fetch_image_redirect_validated_bounded(&client, &fetch_url, cap)
+                                                .await;
+                                        let mut body = first.body;
+                                        if first.blocked {
+                                            permanent = true;
+                                        } else if body.is_none() {
+                                            if first.timed_out && photo_preview {
+                                                crate::logger::log_sync(
+                                                    "image preview request timed out",
+                                                );
+                                            } else if first.status.is_none() && photo_preview {
+                                                crate::logger::log_sync(
+                                                    "image preview request failed before HTTP response",
+                                                );
                                             }
-                                            Ok(resp) => {
-                                                log_response(resp.status());
-                                                if matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                                                    permanent = true;
+                                            if let Some(status) = first.status {
+                                                if !status.is_success() {
+                                                    log_response(status);
+                                                    if matches!(status.as_u16(), 403 | 404 | 410) {
+                                                        permanent = true;
+                                                    }
                                                 }
-                                                None
                                             }
-                                            Err(err) => {
-                                                if photo_preview {
-                                                    crate::logger::log_sync(if err.is_timeout() {
-                                                        "image preview request timed out"
-                                                    } else {
-                                                        "image preview request failed before HTTP response"
-                                                    });
-                                                }
-                                                None
-                                            }
-                                        };
-                                        if body.is_none() && fetch_url != url {
+                                        }
+                                        if body.is_none() && fetch_url != url && !first.blocked {
                                             hint = url.clone();
-                                            body = match client
-                                                .get(&url)
-                                                .timeout(std::time::Duration::from_secs(12))
-                                                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                                                .header("Referer", "https://chat.zalo.me/")
-                                                .send()
-                                                .await
-                                            {
-                                                Ok(resp) if resp.status().is_success() => {
+                                            let second =
+                                                fetch_image_redirect_validated_bounded(&client, &url, cap)
+                                                    .await;
+                                            if second.blocked {
+                                                permanent = true;
+                                            } else {
+                                                body = second.body;
+                                                if body.is_some() {
                                                     permanent = false;
-                                                    resp.bytes().await.ok()
-                                                }
-                                                Ok(resp) => {
-                                                    log_response(resp.status());
-                                                    if !matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                                                } else if let Some(status) = second.status {
+                                                    log_response(status);
+                                                    if !matches!(status.as_u16(), 403 | 404 | 410) {
                                                         permanent = false;
                                                     }
-                                                    None
-                                                }
-                                                Err(_) => {
+                                                } else {
                                                     permanent = false;
-                                                    None
                                                 }
-                                            };
+                                            }
                                         }
-                                        (body.map(|b| b.to_vec()), true, permanent, hint)
+                                        (body, true, permanent, hint)
                                     };
                                 let Some(bytes) = bytes_opt else {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
@@ -12739,6 +12749,141 @@ const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const MAX_TRANSCODE_PNG_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VIDEO_THUMB_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Byte cap for one `FetchStickerImage` network or `local://` read: preview-sized
+/// fetches (thumbs, stickers, avatars) use the shared preview limit, while
+/// full-resolution (`hd_`) fetches use the worker's transcode bound.
+fn image_fetch_byte_cap(key: &str) -> usize {
+    if key.starts_with("hd_") {
+        MAX_TRANSCODE_PNG_BYTES
+    } else {
+        crate::media_resources::PREVIEW_LIMIT
+    }
+}
+
+/// Lexically resolve `.` and `..` components without touching the filesystem.
+fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        }
+    }
+    out
+}
+
+/// True when `candidate` names a file strictly inside one of `roots`, after
+/// lexical `..` resolution, so traversal and sibling-prefix escapes fail.
+fn local_media_path_within(candidate: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    let normalized = normalize_lexical_path(candidate);
+    roots.iter().any(|root| {
+        let root = normalize_lexical_path(root);
+        !root.as_os_str().is_empty() && normalized.starts_with(&root) && normalized != root
+    })
+}
+
+/// Resolve a `local://` fetch URL to a readable path only when it stays inside
+/// the app's own cache or media trees; arbitrary absolute paths are denied.
+fn allowed_local_media_path(url: &str) -> Option<std::path::PathBuf> {
+    let raw = url.strip_prefix("local://")?;
+    let candidate = std::path::Path::new(raw);
+    let roots = [
+        crate::storage_manager::cache_root(),
+        crate::storage_manager::media_root(),
+    ];
+    if !local_media_path_within(candidate, &roots) {
+        return None;
+    }
+    if let Ok(canonical) = candidate.canonicalize() {
+        let inside = roots.iter().any(|root| {
+            root.canonicalize()
+                .map(|resolved| canonical.starts_with(&resolved))
+                .unwrap_or(false)
+        });
+        if !inside {
+            return None;
+        }
+    }
+    Some(candidate.to_path_buf())
+}
+
+/// Outcome of a redirect-validated bounded image fetch.
+#[derive(Default)]
+struct ImageFetchResult {
+    body: Option<Vec<u8>>,
+    status: Option<reqwest::StatusCode>,
+    blocked: bool,
+    timed_out: bool,
+}
+
+/// Shared redirect-validating image-fetch client for a session jar/proxy pair,
+/// rebuilt only when the jar identity or proxy setting changes.
+fn image_fetch_client(session: &crate::session::Session) -> reqwest::Client {
+    static IMAGE_CLIENT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(usize, Option<String>, reqwest::Client)>>,
+    > = std::sync::OnceLock::new();
+    let cache = IMAGE_CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let jar_id = std::sync::Arc::as_ptr(&session.jar) as usize;
+    let mut slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((id, proxy, client)) = slot.as_ref() {
+        if *id == jar_id && *proxy == session.proxy_url {
+            return client.clone();
+        }
+    }
+    let built = crate::session::build_validated_image_client(
+        &session.jar,
+        session.proxy_url.as_deref(),
+    )
+    .unwrap_or_else(|_| session.http.clone());
+    *slot = Some((jar_id, session.proxy_url.clone(), built.clone()));
+    built
+}
+
+/// Fetch one image through a redirect-validating client (see
+/// [`image_fetch_client`]), re-checking the initial URL here and reading at
+/// most `cap` bytes.
+async fn fetch_image_redirect_validated_bounded(
+    client: &reqwest::Client,
+    raw_url: &str,
+    cap: usize,
+) -> ImageFetchResult {
+    let current = match reqwest::Url::parse(raw_url) {
+        Ok(url) => url,
+        Err(_) => return ImageFetchResult { blocked: true, ..Default::default() },
+    };
+    if !crate::chat::is_safe_external_image_url(current.as_str()) {
+        return ImageFetchResult { blocked: true, ..Default::default() };
+    }
+    let response = client
+        .get(current)
+        .timeout(std::time::Duration::from_secs(12))
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .header("Referer", "https://chat.zalo.me/")
+        .send()
+        .await;
+    let response = match response {
+        Ok(resp) => resp,
+        Err(err) => {
+            return ImageFetchResult {
+                blocked: err.is_redirect(),
+                timed_out: err.is_timeout(),
+                ..Default::default()
+            };
+        }
+    };
+    let status = response.status();
+    if status.is_success() {
+        let body = crate::media_resources::read_bounded_response(response, cap).await.ok();
+        return ImageFetchResult { body, status: Some(status), ..Default::default() };
+    }
+    ImageFetchResult { status: Some(status), ..Default::default() }
+}
+
 /// Transcode stdin media bytes to PNG via `ffmpeg` without flashing a console window on Windows.
 fn transcode_pipe_to_png_with_ffmpeg(bytes: &[u8], vf: Option<&str>) -> Option<Vec<u8>> {
     let mut cmd = crate::media::ffmpeg_command();
@@ -14640,5 +14785,57 @@ mod db_maintenance_tests {
         request_db_maintenance_stats("123");
         let toasts = take_db_maintenance_toasts();
         assert!(toasts.iter().any(|toast| toast.contains("cục bộ")));
+    }
+}
+
+#[cfg(test)]
+mod sender_fetch_local_tests {
+    use super::*;
+
+    #[test]
+    fn local_media_path_allows_only_app_cache_and_media_trees() {
+        let roots = [
+            std::path::PathBuf::from("/data/cache"),
+            std::path::PathBuf::from("/data/media"),
+        ];
+        for path in [
+            "/data/cache/avt_abc.png",
+            "/data/cache/123/thumb_x.png",
+            "/data/media/123/Photos/p.jpg",
+            "/data/cache/../media/123/p.jpg",
+        ] {
+            assert!(
+                local_media_path_within(std::path::Path::new(path), &roots),
+                "expected allowed: {path}"
+            );
+        }
+        for path in [
+            "/etc/passwd",
+            "/data/cache/../secrets.json",
+            "/data/cache-evil/ava.png",
+            "/data/cache",
+            "relative/cache/ava.png",
+            "/home/user/Pictures/photo.jpg",
+        ] {
+            assert!(
+                !local_media_path_within(std::path::Path::new(path), &roots),
+                "expected denied: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_local_media_path_denies_arbitrary_absolute_paths() {
+        assert_eq!(allowed_local_media_path("local:///etc/passwd"), None);
+        assert_eq!(allowed_local_media_path("/etc/passwd"), None);
+        assert_eq!(allowed_local_media_path("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn image_fetch_caps_match_preview_and_hd_bounds() {
+        assert_eq!(image_fetch_byte_cap("thumb_abc"), crate::media_resources::PREVIEW_LIMIT);
+        assert_eq!(image_fetch_byte_cap("stk_1_2"), crate::media_resources::PREVIEW_LIMIT);
+        assert_eq!(image_fetch_byte_cap("avt_abc"), crate::media_resources::PREVIEW_LIMIT);
+        assert_eq!(image_fetch_byte_cap("hd_abc"), MAX_TRANSCODE_PNG_BYTES);
     }
 }

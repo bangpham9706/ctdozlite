@@ -5799,11 +5799,35 @@ fn extract_meta_attr(tag: &str, attr_name: &str) -> Option<String> {
     None
 }
 
+/// Redirect-target predicate for sender-controlled preview scrapes: every hop
+/// must itself pass the same public-host gate as the initial URL.
+fn sender_fetch_redirect_allowed(url: &reqwest::Url) -> bool {
+    is_safe_external_image_url(url.as_str())
+}
+
+/// Byte cap for a link-preview scrape. OpenGraph tags live in the document
+/// head, so reading a bounded prefix (twice the shared HTML limit) keeps the
+/// old first-128KiB parse window while never buffering a whole page.
+const LINK_PREVIEW_MAX_BYTES: usize = 2 * crate::media_resources::HTML_LIMIT;
+
 /// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags directly from a webpage URL.
+///
+/// Sender-controlled URLs that fail [`is_safe_external_image_url`] are skipped
+/// silently, redirects to such targets are not followed, and at most
+/// [`LINK_PREVIEW_MAX_BYTES`] of the body are read.
 pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
+    if !is_safe_external_image_url(url) {
+        return None;
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(3800))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 5 || !sender_fetch_redirect_allowed(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .ok()?;
     let resp = client
@@ -5819,16 +5843,20 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    let take_len = bytes.len().min(131_072);
-    let html = String::from_utf8_lossy(&bytes[..take_len]);
+    let bytes = crate::media_resources::read_bounded_response_prefix(resp, LINK_PREVIEW_MAX_BYTES)
+        .await
+        .ok()?;
+    Some(parse_opengraph_html(&String::from_utf8_lossy(&bytes), url))
+}
 
+/// Parse OpenGraph / Twitter Card / HTML `<meta>` tags out of already-read HTML.
+fn parse_opengraph_html(html: &str, url: &str) -> LinkMetadata {
     let mut og_title = String::new();
     let mut og_desc = String::new();
     let mut og_thumb = String::new();
     let mut og_site = String::new();
 
-    let mut cursor = html.as_ref();
+    let mut cursor = html;
     while let Some(start) = cursor.find('<') {
         let after = &cursor[start..];
         let Some(end) = after.find('>') else {
@@ -5856,7 +5884,9 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
                     og_desc = content;
                 }
                 "og:image" | "twitter:image" | "lark:url:video_cover_image_url"
-                    if og_thumb.is_empty() && content.starts_with("http") =>
+                    if og_thumb.is_empty()
+                        && content.starts_with("http")
+                        && is_safe_external_image_url(&content) =>
                 {
                     og_thumb = content;
                 }
@@ -5885,13 +5915,13 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
         .and_then(|r| r.split('/').next())
         .unwrap_or("Liên kết")
         .to_string();
-    Some(LinkMetadata {
+    LinkMetadata {
         url: url.to_string(),
         title: og_title,
         desc: og_desc,
         thumb: og_thumb,
         src: if !og_site.is_empty() { og_site } else { domain },
-    })
+    }
 }
 
 fn is_placeholder_zalo_thumb(thumb: &str) -> bool {
@@ -10152,6 +10182,14 @@ pub fn is_zalo_photo_cdn_url(url: &str) -> bool {
 }
 
 /// Check that a remote URL does not target loopback, private RFC1918, or link-local destinations.
+///
+/// Only `http://`/`https://` URLs whose host is a public name or address pass.
+/// Userinfo, percent-encoded hosts, trailing-dot spellings of denied names,
+/// integer/octal/hex/short-form IPv4 encodings, and non-global IPv4/IPv6
+/// literals (loopback, private, link-local, CGNAT, documentation, unique-local,
+/// multicast, unspecified, IPv4-mapped private) are denied. The check is
+/// lexical: a public hostname that resolves to a private address through DNS
+/// is not detectable here and remains a residual risk.
 pub fn is_safe_external_image_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     let without_scheme = if let Some(rest) = lower.strip_prefix("https://") {
@@ -10161,32 +10199,103 @@ pub fn is_safe_external_image_url(url: &str) -> bool {
     } else {
         return false;
     };
-    let host = without_scheme
-        .split(&['/', '?', ':', '#'][..])
+    let authority = without_scheme
+        .split(&['/', '?', '#'][..])
         .next()
-        .unwrap_or("")
-        .trim();
+        .unwrap_or("");
+    if authority.contains('@') || authority.contains('%') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        match bracketed.split(']').next() {
+            Some(inner) => inner.trim(),
+            None => return false,
+        }
+    } else {
+        if authority.matches(':').count() > 1 {
+            return false;
+        }
+        authority.split(':').next().unwrap_or("").trim()
+    }
+    .trim_end_matches('.');
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "::1"
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || (host.starts_with("172.") && {
-            let parts: Vec<&str> = host.split('.').collect();
-            parts
-                .get(1)
-                .and_then(|p| p.parse::<u8>().ok())
-                .map(|b| (16..=31).contains(&b))
-                .unwrap_or(false)
-        })
     {
         return false;
+    }
+    if let Ok(addr) = host.parse::<std::net::IpAddr>() {
+        return is_public_ip_literal(addr);
+    }
+    if host
+        .split('.')
+        .all(|label| !label.is_empty() && is_numeric_ip_label(label))
+    {
+        return false;
+    }
+    true
+}
+
+/// True when every character of `label` belongs to a numeric IPv4 encoding
+/// (decimal digits, or a `0x` hex label).
+fn is_numeric_ip_label(label: &str) -> bool {
+    if let Some(hex) = label.strip_prefix("0x") {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        label.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// True when `addr` is a globally routable unicast literal.
+fn is_public_ip_literal(addr: std::net::IpAddr) -> bool {
+    match addr {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// True when `v4` is outside every non-global IPv4 range.
+fn is_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    !(a == 0
+        || a == 127
+        || a >= 224
+        || (a == 10)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || (a == 198 && (18..=19).contains(&b)))
+}
+
+/// True when `v6` is outside every non-global IPv6 range, including
+/// IPv4-mapped or IPv4-compatible spellings of a non-public IPv4 address.
+fn is_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    if seg == [0, 0, 0, 0, 0, 0, 0, 1]
+        || seg == [0; 8]
+        || (seg[0] & 0xff00) == 0xff00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfec0
+        || seg[..4] == [0x2001, 0x0db8, 0, 0]
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+    {
+        return false;
+    }
+    if seg[..5] == [0, 0, 0, 0, 0] && (seg[5] == 0xffff || seg[5] == 0) {
+        let embedded = std::net::Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        return is_public_ipv4(embedded);
     }
     true
 }
@@ -17542,5 +17651,102 @@ mod upload_monitor_tests {
         let err = monitor.check_cancel().expect_err("cancelled upload");
         assert!(err.downcast_ref::<UploadCancelled>().is_some());
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod sender_fetch_safety_tests {
+    use super::*;
+
+    #[test]
+    fn public_urls_pass_the_sender_fetch_gate() {
+        for url in [
+            "https://example.com/page?a=1",
+            "http://cdn.example.com/img.jpg",
+            "HTTPS://EXAMPLE.COM/IMG.JPG",
+            "https://example.com:443/img.jpg",
+            "http://8.8.8.8/img.jpg",
+            "http://172.32.0.1/img.jpg",
+            "https://stc-chat.zdn.vn/images/stickers/default/thumb/1.png",
+            "https://[2606:4700:4700::1111]/img.jpg",
+        ] {
+            assert!(is_safe_external_image_url(url), "expected allowed: {url}");
+        }
+    }
+
+    #[test]
+    fn private_and_encoded_targets_fail_the_sender_fetch_gate() {
+        for url in [
+            "http://192.168.1.10/img.jpg",
+            "http://10.0.0.5/img.jpg",
+            "http://172.16.0.5/img.jpg",
+            "http://172.31.255.1/img.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/img.jpg",
+            "http://127.5.0.9/img.jpg",
+            "http://0.0.0.0/img.jpg",
+            "http://100.64.0.1/img.jpg",
+            "http://localhost/img.jpg",
+            "http://localhost./img.jpg",
+            "http://service.localhost/img.jpg",
+            "http://printer.local/img.jpg",
+            "http://[::1]/img.jpg",
+            "http://[::]/img.jpg",
+            "http://[fe80::1]/img.jpg",
+            "http://[fd00::1]/img.jpg",
+            "http://[::ffff:192.168.0.1]/img.jpg",
+            "http://2130706433/img.jpg",
+            "http://0177.0.0.1/img.jpg",
+            "http://127.1/img.jpg",
+            "http://0x7f000001/img.jpg",
+            "https://user@example.com/img.jpg",
+            "https://example.com@192.168.1.10/img.jpg",
+            "https://user:pass@10.0.0.5/img.jpg",
+            "ftp://example.com/img.jpg",
+            "file:///etc/passwd",
+            "gopher://example.com/img.jpg",
+            "",
+        ] {
+            assert!(!is_safe_external_image_url(url), "expected denied: {url}");
+        }
+    }
+
+    #[test]
+    fn redirect_targets_use_the_same_gate() {
+        let public = reqwest::Url::parse("https://example.com/next").unwrap();
+        let private = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(sender_fetch_redirect_allowed(&public));
+        assert!(!sender_fetch_redirect_allowed(&private));
+    }
+
+    #[test]
+    fn opengraph_fixture_extracts_title_thumb_and_site() {
+        let html = "<html><head>\
+            <meta property=\"og:title\" content=\"Tin tức &amp; sự kiện\">\
+            <meta property=\"og:image\" content=\"https://cdn.example.com/cover.jpg\">\
+            <meta property=\"og:site_name\" content=\"Example News\">\
+            </head><body></body></html>";
+        let meta = parse_opengraph_html(html, "https://example.com/story");
+        assert_eq!(meta.title, "Tin tức & sự kiện");
+        assert_eq!(meta.thumb, "https://cdn.example.com/cover.jpg");
+        assert_eq!(meta.src, "Example News");
+    }
+
+    #[test]
+    fn opengraph_private_thumb_is_dropped() {
+        let html = "<head><meta property=\"og:title\" content=\"T\">\
+            <meta property=\"og:image\" content=\"http://192.168.1.10/cover.jpg\"></head>";
+        let meta = parse_opengraph_html(html, "https://example.com/story");
+        assert_eq!(meta.title, "T");
+        assert_eq!(meta.thumb, "");
+    }
+
+    #[test]
+    fn scrape_cap_is_two_html_limits() {
+        assert_eq!(
+            LINK_PREVIEW_MAX_BYTES,
+            2 * crate::media_resources::HTML_LIMIT
+        );
+        assert_eq!(LINK_PREVIEW_MAX_BYTES, 256 * 1024);
     }
 }

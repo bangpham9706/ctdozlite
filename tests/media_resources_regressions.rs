@@ -215,6 +215,20 @@ fn prune_removes_cache_only_and_preserves_saved_originals() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
+async fn prefix_reader_truncates_at_cap_and_checks_status() {
+    let client = reqwest::Client::new();
+    let url = fixture("200 OK", b"abcdefghij");
+    let response = client.get(&url).send().await.unwrap();
+    let bytes = read_bounded_response_prefix(response, 4).await.unwrap();
+    assert_eq!(bytes, b"abcd");
+    let url = fixture("404 Not Found", b"");
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(
+        read_bounded_response_prefix(response, 4).await,
+        Err(MediaError::NotFound)
+    );
+}
+#[tokio::test]
 async fn existing_partial_is_not_deleted() {
     let root = temp();
     let destination = root.join("test.media");
