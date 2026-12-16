@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 
 use aes::Aes128;
@@ -1775,6 +1775,26 @@ impl Drop for PureRustCallState {
     }
 }
 
+/// Owns one outgoing-dial reservation until the dial task that took it ends.
+///
+/// Dropping the guard releases the reservation, so every dial exit path
+/// (installed, refused before install, or unwound by a panic) frees it.
+struct DialReservationGuard {
+    reserved: Arc<AtomicBool>,
+}
+
+impl DialReservationGuard {
+    fn new(reserved: Arc<AtomicBool>) -> Self {
+        Self { reserved }
+    }
+}
+
+impl Drop for DialReservationGuard {
+    fn drop(&mut self) {
+        self.reserved.store(false, Ordering::Release);
+    }
+}
+
 /// Return true only when an active call already has a connected relay endpoint and RTP socket,
 /// preventing `SetMediaState` from spawning `MediaHandle` with empty addresses and `None` sockets.
 fn can_upgrade_call_media(st: &PureRustCallState) -> bool {
@@ -3084,16 +3104,26 @@ enum InviteDecision {
 }
 
 /// Decide what a new invite means for `existing` `(call_id, connected, ringing_sent)`.
+///
+/// While an outgoing dial owns its reservation (`dial_reserved`), a different
+/// call's invite is ignored locally instead of replacing or creating state;
+/// no wire response is sent for it.
 fn decide_incoming_invite(
     existing: Option<(i64, bool, bool)>,
     call_id: i64,
+    dial_reserved: bool,
 ) -> InviteDecision {
     match existing {
+        None if dial_reserved => InviteDecision::Ignore,
         None => InviteDecision::Keep,
         Some((id, _, _)) if id == call_id => InviteDecision::Keep,
         Some((_, connected, ringing_sent)) => {
             if !connected && !ringing_sent {
-                InviteDecision::ReplaceStale
+                if dial_reserved {
+                    InviteDecision::Ignore
+                } else {
+                    InviteDecision::ReplaceStale
+                }
             } else {
                 InviteDecision::Ignore
             }
@@ -3262,6 +3292,10 @@ fn should_offer_video_upgrade(
 /// One user-facing text for a rejected, busy or unanswered outgoing call.
 pub(crate) const CALL_FAILURE_TEXT: &str = "Người nhận bận hoặc đã từ chối cuộc gọi";
 
+/// User-facing text shown when an outgoing call is refused because another
+/// call is already active in this client (official `STR_CALL_IN_ANOTHER_CALL`).
+pub(crate) const CALL_IN_ANOTHER_CALL_TEXT: &str = "Bạn đang ở trong một cuộc gọi khác";
+
 /// User-facing reason for a failed outgoing call `answer` status.
 pub(crate) fn call_failure_reason(status: i64) -> &'static str {
     match status {
@@ -3346,8 +3380,25 @@ fn note_relay_token(own: u32, pkt: &[u8], logged: &mut std::collections::HashSet
     }
 }
 
+/// Outcome of attempting to queue an outgoing call with the call engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MakeCallOutcome {
+    /// The dial was queued and owns the reservation until it installs or fails.
+    Queued,
+    /// Another outgoing dial already owns the reservation; nothing was queued.
+    Busy,
+    /// The engine channel is closed; nothing was queued and the reservation was released.
+    Closed,
+}
+
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
+    /// Reservation taken synchronously by the first queued dial so a second
+    /// outgoing call is refused before the engine task gets a chance to run.
+    dial_reserved: Arc<AtomicBool>,
+    /// Clone of the engine's installed-call slot, retained with the channel.
+    #[allow(dead_code)]
+    active_call: Arc<Mutex<Option<PureRustCallState>>>,
 }
 
 impl CallBridge {
@@ -3359,6 +3410,9 @@ impl CallBridge {
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CallEngineCmd>();
         let active_call: Arc<Mutex<Option<PureRustCallState>>> = Arc::new(Mutex::new(None));
+        let bridge_active_call = active_call.clone();
+        let dial_reserved: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let dial_reserved_engine = dial_reserved.clone();
         let cmd_tx_inner = cmd_tx.clone();
         // Call đã dismiss vì thiết bị khác xử lý (nghe/từ chối/kết thúc):
         // decline sau đó chỉ đóng UI local, TUYỆT ĐỐI không gửi 402 lên server
@@ -3382,10 +3436,25 @@ impl CallBridge {
                         if let Err(e) =
                             ensure_call_target_allowed(&partner_id, &partner_name, is_group)
                         {
+                            dial_reserved_engine.store(false, Ordering::Release);
                             let _ = gui_tx.send(GuiEvent::CallRejected {
                                 code: -403,
                                 reason: e.to_string(),
                             });
+                            egui_ctx.request_repaint();
+                            continue;
+                        }
+                        if active_call.lock().await.is_some() {
+                            dial_reserved_engine.store(false, Ordering::Release);
+                            trace_line(
+                                "CALL_BUSY_REFUSE",
+                                format!(
+                                    "partner={partner_id} video={is_video} group={is_group}"
+                                ),
+                            );
+                            let _ = gui_tx.send(GuiEvent::Toast(
+                                CALL_IN_ANOTHER_CALL_TEXT.to_string(),
+                            ));
                             egui_ctx.request_repaint();
                             continue;
                         }
@@ -3420,8 +3489,11 @@ impl CallBridge {
                         let ctx_clone = egui_ctx.clone();
                         let active_clone = active_call.clone();
                         let dismissed_clone = dismissed_by_peer.clone();
+                        let dial_reserved_inner = dial_reserved_engine.clone();
 
                         tokio::spawn(async move {
+                            let _dial_reservation =
+                                DialReservationGuard::new(dial_reserved_inner);
                             let mut group_candidates: Vec<String> = Vec::new();
                             if is_group {
                                 let clean_gid = partner_id
@@ -3790,7 +3862,8 @@ impl CallBridge {
                                         let _ =
                                             dispatch_send_signal(&s_snap, 12098, &req_12098_init)
                                                 .await;
-                                        *active_clone.lock().await = Some(PureRustCallState {
+                                        let abort_to = host_call.clone();
+                                        let new_state = PureRustCallState {
                                             call_id: real_call_id,
                                             thread_id: partner_id.clone(),
                                             partner_id,
@@ -3828,7 +3901,36 @@ impl CallBridge {
                                             ringing_sent: true,
                                             peer_cam_enabled: false,
                                             video_upgrade_pending: false,
-                                        });
+                                        };
+                                        {
+                                            let mut active_guard =
+                                                active_clone.lock().await;
+                                            if active_guard.is_none() {
+                                                *active_guard = Some(new_state);
+                                            } else {
+                                                drop(active_guard);
+                                                trace_line(
+                                                    "CALL_INSTALL_ABORT",
+                                                    format!(
+                                                        "call_id={real_call_id} video={is_video} group={is_group}"
+                                                    ),
+                                                );
+                                                drop(new_state);
+                                                let s_abort = s_snap.clone();
+                                                tokio::spawn(async move {
+                                                    let req_405 = json!({
+                                                        "toId": abort_to,
+                                                        "callId": real_call_id,
+                                                        "callType": if is_video { 3 } else { 1 }
+                                                    });
+                                                    let _ = dispatch_send_signal(
+                                                        &s_abort, 405, &req_405,
+                                                    )
+                                                    .await;
+                                                });
+                                                return;
+                                            }
+                                        }
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::CallStateChanged("calling".into()));
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
@@ -4168,7 +4270,15 @@ impl CallBridge {
                                     .collect::<Vec<_>>(),
                             );
                             let primary_cid = primary.call_id;
-                            *active_clone.lock().await = Some(PureRustCallState {
+                            let abort_legs: Vec<(String, i64)> = std::iter::once((
+                                primary.partner_id.clone(),
+                                primary.call_id,
+                            ))
+                            .chain(dialed_legs.iter().map(|leg| {
+                                (leg.partner_id.clone(), leg.call_id)
+                            }))
+                            .collect();
+                            let new_state = PureRustCallState {
                                 call_id: primary.call_id,
                                 thread_id: partner_id.clone(),
                                 partner_id: primary.partner_id.clone(),
@@ -4206,7 +4316,38 @@ impl CallBridge {
                                 ringing_sent: true,
                                 peer_cam_enabled: false,
                                 video_upgrade_pending: false,
-                            });
+                            };
+                            {
+                                let mut active_guard = active_clone.lock().await;
+                                if active_guard.is_none() {
+                                    *active_guard = Some(new_state);
+                                } else {
+                                    drop(active_guard);
+                                    trace_line(
+                                        "CALL_INSTALL_ABORT",
+                                        format!(
+                                            "call_id={primary_cid} video={is_video} group={is_group}"
+                                        ),
+                                    );
+                                    drop(new_state);
+                                    let s_abort = s_snap.clone();
+                                    tokio::spawn(async move {
+                                        let call_type = if is_video { 3 } else { 1 };
+                                        for (abort_to, abort_cid) in abort_legs {
+                                            let req_405 = json!({
+                                                "toId": abort_to,
+                                                "callId": abort_cid,
+                                                "callType": call_type
+                                            });
+                                            let _ = dispatch_send_signal(
+                                                &s_abort, 405, &req_405,
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                    return;
+                                }
+                            }
                             let _ = gui_tx_clone.send(GuiEvent::CallStateChanged("calling".into()));
                             let status_txt = if n_ringing > 1 {
                                 format!(
@@ -6516,7 +6657,11 @@ impl CallBridge {
                                     let existing = g
                                         .as_ref()
                                         .map(|st| (st.call_id, st.is_connected, st.ringing_sent));
-                                    let install = match decide_incoming_invite(existing, call_id) {
+                                    let install = match decide_incoming_invite(
+                                        existing,
+                                        call_id,
+                                        dial_reserved_engine.load(Ordering::Acquire),
+                                    ) {
                                         InviteDecision::ReplaceStale => {
                                             stale_state = g.take();
                                             true
@@ -6650,12 +6795,18 @@ impl CallBridge {
             }
         });
 
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            dial_reserved: dial_reserved.clone(),
+            active_call: bridge_active_call,
+        }
     }
 
     /// Initiate an outgoing voice or video call (1-on-1 or Group) 100% in pure Rust.
     ///
-    /// Returns `true` when the command was queued to the call engine.
+    /// The first caller takes the dial reservation atomically; [`MakeCallOutcome::Busy`]
+    /// means another dial already owns it, and [`MakeCallOutcome::Closed`] means the
+    /// engine channel is closed (the reservation is released again in that case).
     pub fn make_call(
         &self,
         partner_id: &str,
@@ -6663,15 +6814,26 @@ impl CallBridge {
         _partner_avatar: Option<&str>,
         is_video: bool,
         is_group: bool,
-    ) -> bool {
-        self.cmd_tx
-            .send(CallEngineCmd::MakeCall {
-                partner_id: partner_id.to_string(),
-                partner_name: partner_name.to_string(),
-                is_video,
-                is_group,
-            })
-            .is_ok()
+    ) -> MakeCallOutcome {
+        if self
+            .dial_reserved
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return MakeCallOutcome::Busy;
+        }
+        match self.cmd_tx.send(CallEngineCmd::MakeCall {
+            partner_id: partner_id.to_string(),
+            partner_name: partner_name.to_string(),
+            is_video,
+            is_group,
+        }) {
+            Ok(()) => MakeCallOutcome::Queued,
+            Err(_) => {
+                self.dial_reserved.store(false, Ordering::Release);
+                MakeCallOutcome::Closed
+            }
+        }
     }
 
     /// Accept (`true`) or decline (`false`) an incoming VoIP call.
@@ -6949,7 +7111,7 @@ mod tests {
     #[test]
     fn incoming_invite_for_other_call_replaces_stale_ringing_state() {
         assert_eq!(
-            decide_incoming_invite(Some((1, false, false)), 2),
+            decide_incoming_invite(Some((1, false, false)), 2, false),
             InviteDecision::ReplaceStale
         );
     }
@@ -6957,21 +7119,108 @@ mod tests {
     #[test]
     fn incoming_invite_while_answered_call_active_is_ignored() {
         assert_eq!(
-            decide_incoming_invite(Some((1, true, false)), 2),
+            decide_incoming_invite(Some((1, true, false)), 2, false),
             InviteDecision::Ignore
         );
         assert_eq!(
-            decide_incoming_invite(Some((1, false, true)), 2),
+            decide_incoming_invite(Some((1, false, true)), 2, false),
             InviteDecision::Ignore
         );
     }
 
     #[test]
     fn incoming_invite_for_same_or_no_call_keeps_state() {
-        assert_eq!(decide_incoming_invite(None, 2), InviteDecision::Keep);
+        assert_eq!(decide_incoming_invite(None, 2, false), InviteDecision::Keep);
         assert_eq!(
-            decide_incoming_invite(Some((2, false, false)), 2),
+            decide_incoming_invite(Some((2, false, false)), 2, false),
             InviteDecision::Keep
+        );
+    }
+
+    #[test]
+    fn incoming_invite_is_ignored_while_an_outgoing_dial_is_reserved() {
+        assert_eq!(
+            decide_incoming_invite(None, 2, true),
+            InviteDecision::Ignore
+        );
+        assert_eq!(
+            decide_incoming_invite(Some((1, false, false)), 2, true),
+            InviteDecision::Ignore
+        );
+        assert_eq!(
+            decide_incoming_invite(Some((2, false, false)), 2, true),
+            InviteDecision::Keep
+        );
+        assert_eq!(
+            decide_incoming_invite(Some((1, true, false)), 2, true),
+            InviteDecision::Ignore
+        );
+        assert_eq!(
+            decide_incoming_invite(Some((1, false, true)), 2, true),
+            InviteDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn another_call_text_is_the_exact_official_string() {
+        assert_eq!(
+            CALL_IN_ANOTHER_CALL_TEXT,
+            "Bạn đang ở trong một cuộc gọi khác"
+        );
+    }
+
+    fn test_bridge() -> (CallBridge, std::sync::mpsc::Receiver<GuiEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gui_tx = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
+        let session = Arc::new(Mutex::new(
+            Session::new(false, false, false).expect("session"),
+        ));
+        (
+            CallBridge::spawn(session, gui_tx, eframe::egui::Context::default()),
+            rx,
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn second_make_call_is_busy_while_first_dial_is_reserved() {
+        let (bridge, _rx) = test_bridge();
+        assert_eq!(
+            bridge.make_call("u1", "An", None, false, false),
+            MakeCallOutcome::Queued
+        );
+        assert_eq!(
+            bridge.make_call("u2", "Binh", None, false, false),
+            MakeCallOutcome::Busy
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dial_reservation_releases_after_target_rejected() {
+        let (bridge, rx) = test_bridge();
+        assert_eq!(
+            bridge.make_call("", "", None, false, false),
+            MakeCallOutcome::Queued
+        );
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_rejected = false;
+        while tokio::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(GuiEvent::CallRejected { code: -403, .. }) => {
+                    saw_rejected = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(saw_rejected, "expected a -403 CallRejected event");
+        assert_eq!(
+            bridge.make_call("", "", None, false, false),
+            MakeCallOutcome::Queued
         );
     }
 

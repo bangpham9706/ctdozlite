@@ -6158,6 +6158,10 @@ impl ZaloGuiApp {
         is_group: bool,
         state_label: String,
     ) {
+        if is_live_active_call(self.active_call.as_ref()) {
+            self.show_toast(crate::call::CALL_IN_ANOTHER_CALL_TEXT);
+            return;
+        }
         self.active_call = Some(ActiveCallOverlay::new(
             partner_id.clone(),
             partner_name.clone(),
@@ -16482,6 +16486,27 @@ mod call_lifecycle_tests {
         assert_eq!(call_watchdog_timeout(true), CALL_ERROR_WATCHDOG);
         assert!(CALL_CONNECT_WATCHDOG <= Duration::from_secs(180));
         assert!(CALL_ERROR_WATCHDOG <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn outgoing_call_is_refused_only_while_the_overlay_is_live() {
+        assert!(!is_live_active_call(None));
+        let mut dialing = overlay(0, false);
+        dialing.is_incoming_ringing = false;
+        assert!(is_live_active_call(Some(&dialing)));
+        let mut connected = overlay(7, false);
+        connected.is_incoming_ringing = false;
+        connected.connected = true;
+        assert!(is_live_active_call(Some(&connected)));
+        let incoming = overlay(9, false);
+        assert!(is_live_active_call(Some(&incoming)));
+        let mut errored = overlay(3, false);
+        errored.error_reason = Some("boom".into());
+        assert!(!is_live_active_call(Some(&errored)));
+        assert_eq!(
+            crate::call::CALL_IN_ANOTHER_CALL_TEXT,
+            "Bạn đang ở trong một cuộc gọi khác"
+        );
     }
 
     #[test]

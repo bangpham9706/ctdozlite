@@ -9747,19 +9747,29 @@ pub(super) fn spawn_session_worker(
                         } => {
                             warm_camera_readiness(Some(egui_ctx.clone()));
                             let kind_label = if is_video { "Gọi video" } else { "Gọi thoại" };
-                            call_bridge.make_call(
+                            match call_bridge.make_call(
                                 &partner_id,
                                 &partner_name,
                                 partner_avatar.as_deref(),
                                 is_video,
                                 is_group,
-                            );
-                            let _ = gui_tx.send(GuiEvent::CallStateChanged("calling".into()));
-                            let status_msg = format!(
-                                "📞 Đang khởi tạo {kind_label} trực tiếp (Pure-Rust) tới {partner_name} ({partner_id})…"
-                            );
-                            let _ = gui_tx.send(GuiEvent::StatusUpdate(status_msg));
-                            egui_ctx.request_repaint();
+                            ) {
+                                crate::call::MakeCallOutcome::Queued => {
+                                    let _ =
+                                        gui_tx.send(GuiEvent::CallStateChanged("calling".into()));
+                                    let status_msg = format!(
+                                        "📞 Đang khởi tạo {kind_label} trực tiếp (Pure-Rust) tới {partner_name} ({partner_id})…"
+                                    );
+                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(status_msg));
+                                    egui_ctx.request_repaint();
+                                }
+                                crate::call::MakeCallOutcome::Busy => {
+                                    let _ = gui_tx.send(GuiEvent::Toast(
+                                        crate::call::CALL_IN_ANOTHER_CALL_TEXT.to_string(),
+                                    ));
+                                }
+                                crate::call::MakeCallOutcome::Closed => {}
+                            }
                         }
                         WorkerCmd::AnswerCall {
                             accept,

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
-use crate::call::{parse_peer_codecs, CallBridge};
+use crate::call::{parse_peer_codecs, CallBridge, MakeCallOutcome, CALL_IN_ANOTHER_CALL_TEXT};
 use crate::chat;
 use crate::scheduler;
 use crate::session::Session;
@@ -989,6 +989,15 @@ impl McpRuntime {
         (503, json!({ "error": CALL_BRIDGE_UNAVAILABLE }))
     }
 
+    /// Map a refused outgoing-call outcome to its HTTP rejection, if any.
+    fn call_make_rejection(&self, outcome: MakeCallOutcome) -> Option<(u16, Value)> {
+        match outcome {
+            MakeCallOutcome::Queued => None,
+            MakeCallOutcome::Busy => Some((409, json!({ "error": CALL_IN_ANOTHER_CALL_TEXT }))),
+            MakeCallOutcome::Closed => Some(self.call_bridge_unavailable()),
+        }
+    }
+
     async fn call_make(&self, args: &Value) -> (u16, Value) {
         if let Some(reject) = self.call_write_denied("zalo_call_make") {
             return reject;
@@ -1034,8 +1043,9 @@ impl McpRuntime {
         let Some(bridge) = self.call_bridge() else {
             return self.call_bridge_unavailable();
         };
-        if !bridge.make_call(partner_id, partner_name, None, is_video, is_group) {
-            return self.call_bridge_unavailable();
+        let outcome = bridge.make_call(partner_id, partner_name, None, is_video, is_group);
+        if let Some(reject) = self.call_make_rejection(outcome) {
+            return reject;
         }
         self.publish_event(
             "call_updated",
@@ -2163,6 +2173,57 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("CallBridge"));
+    }
+
+    #[test]
+    fn make_call_outcome_mapping_reports_busy_and_closed() {
+        let runtime = runtime_with(McpConfig::default());
+        assert_eq!(runtime.call_make_rejection(MakeCallOutcome::Queued), None);
+        let (status, payload) = runtime
+            .call_make_rejection(MakeCallOutcome::Busy)
+            .expect("busy rejection");
+        assert_eq!(status, 409);
+        assert_eq!(
+            payload["error"].as_str(),
+            Some("Bạn đang ở trong một cuộc gọi khác")
+        );
+        let (status, payload) = runtime
+            .call_make_rejection(MakeCallOutcome::Closed)
+            .expect("closed rejection");
+        assert_eq!(status, 503);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CallBridge"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn second_make_call_reports_busy_while_first_is_queued() {
+        let runtime = runtime_with(McpConfig::default());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let gui_tx = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
+        let bridge = Arc::new(CallBridge::spawn(
+            Arc::new(Mutex::new(
+                Session::new(false, false, false).expect("session"),
+            )),
+            gui_tx,
+            eframe::egui::Context::default(),
+        ));
+        runtime.set_call_bridge(bridge);
+        let (status, _) = runtime
+            .execute_call_tool("zalo_call_make", &json!({ "partner_id": "u1" }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 200);
+        let (status, payload) = runtime
+            .execute_call_tool("zalo_call_make", &json!({ "partner_id": "u2" }))
+            .await
+            .expect("call tool");
+        assert_eq!(status, 409);
+        assert_eq!(
+            payload["error"].as_str(),
+            Some("Bạn đang ở trong một cuộc gọi khác")
+        );
     }
 
     #[tokio::test]
