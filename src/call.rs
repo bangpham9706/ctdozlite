@@ -2308,11 +2308,13 @@ pub fn parse_zrtp_init_response(buf: &[u8]) -> Option<(i32, u32, u32, Option<(St
 /// Route a probe/keepalive datagram to the inbox owned by its media leg.
 ///
 /// A tagged entry is drained only by the media loop of the cell's slot; `None`
-/// keeps the legacy untagged inbox, which the primary slot (0) drains.
-fn push_inbox_pkt(leg_slot: Option<&Arc<AtomicU16>>, pkt: &[u8]) {
+/// keeps the legacy untagged inbox, which the primary slot (0) drains. The
+/// source `peer` is retained on the entry so the media loop can re-check it
+/// against the relay peers its leg expects before consuming the datagram.
+fn push_inbox_pkt(leg_slot: Option<&Arc<AtomicU16>>, peer: std::net::SocketAddr, pkt: &[u8]) {
     match leg_slot {
-        Some(cell) => crate::media::push_rtcp_inbox_for_slot_cell(cell, pkt),
-        None => crate::media::push_rtcp_inbox(pkt),
+        Some(cell) => crate::media::push_rtcp_inbox_for_slot_cell_peer(cell, peer, pkt),
+        None => crate::media::push_rtcp_inbox_peer(peer, pkt),
     }
 }
 
@@ -2499,7 +2501,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 } else {
-                    push_inbox_pkt(leg_slot.as_ref(), &recv_buf[..n]);
+                    push_inbox_pkt(leg_slot.as_ref(), peer, &recv_buf[..n]);
                 }
             }
             res = rtcp_sock.recv_from(&mut rtcp_buf) => {
@@ -2545,7 +2547,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                         }
                     }
                 } else {
-                    push_inbox_pkt(leg_slot.as_ref(), &rtcp_buf[..n]);
+                    push_inbox_pkt(leg_slot.as_ref(), peer, &rtcp_buf[..n]);
                 }
             }
         }
@@ -2667,7 +2669,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                             }
                         } else {
                             note_relay_token(cur_token, &buf_rtp[..n], &mut logged_relay_tokens);
-                            push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtp[..n]);
+                            push_inbox_pkt(leg_slot_loop.as_ref(), peer, &buf_rtp[..n]);
                         }
                     }
                 }
@@ -2688,7 +2690,7 @@ pub async fn start_zrtp_udp_relay_session_with_probe(
                             }
                         } else {
                             note_relay_token(cur_token, &buf_rtcp[..n], &mut logged_relay_tokens);
-                            push_inbox_pkt(leg_slot_loop.as_ref(), &buf_rtcp[..n]);
+                            push_inbox_pkt(leg_slot_loop.as_ref(), peer, &buf_rtcp[..n]);
                         }
                     }
                 }
