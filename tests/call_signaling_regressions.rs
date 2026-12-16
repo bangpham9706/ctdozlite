@@ -164,7 +164,13 @@ fn media_start_effective_mic_matrix() {
         (false, true, false),
     ];
     for (mic_on, on_hold, expected_live) in cases {
-        let gate = HoldMicGate { on_hold, mic_on };
+        let mut gate = HoldMicGate::default();
+        if !mic_on {
+            gate.set_mic_on(false);
+        }
+        if on_hold {
+            gate.apply_hold(true);
+        }
         assert_eq!(
             gate.effective_mic_on(),
             expected_live,
@@ -173,6 +179,47 @@ fn media_start_effective_mic_matrix() {
         assert_eq!(!gate.effective_mic_on(), !expected_live);
     }
     assert!(HoldMicGate::default().effective_mic_on());
+}
+
+#[test]
+fn hold_preserves_mic_intent_and_resume_corrects_peer() {
+    let mut gate = HoldMicGate::default();
+    assert_eq!(gate.apply_hold(true), Some(411));
+
+    assert!(
+        !gate.set_mic_on(false),
+        "a media push during hold cannot overwrite the mic intent"
+    );
+    assert!(gate.mic_on, "pre-hold mic intent is preserved");
+    gate.note_mic_announced(false);
+    assert_eq!(gate.apply_hold(false), Some(413));
+    assert!(gate.effective_mic_on(), "resume restores the pre-hold intent");
+    assert!(
+        gate.take_resume_unmute_announcement(),
+        "resume re-announces the mic after the peer was told mute"
+    );
+    assert!(!gate.take_resume_unmute_announcement());
+
+    let mut quiet = HoldMicGate::default();
+    assert_eq!(quiet.apply_hold(true), Some(411));
+    assert_eq!(quiet.apply_hold(false), Some(413));
+    assert!(
+        !quiet.take_resume_unmute_announcement(),
+        "no correction when the peer was never told mute"
+    );
+
+    let mut muted = HoldMicGate::default();
+    assert!(!muted.set_mic_on(false));
+    assert_eq!(muted.apply_hold(true), Some(411));
+    assert!(!muted.set_mic_on(true));
+    assert!(!muted.mic_on, "requests during hold do not become intent");
+    muted.note_mic_announced(false);
+    assert_eq!(muted.apply_hold(false), Some(413));
+    assert!(!muted.effective_mic_on());
+    assert!(
+        !muted.take_resume_unmute_announcement(),
+        "nothing to correct when the resumed state is still muted"
+    );
 }
 
 #[test]
