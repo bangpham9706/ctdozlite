@@ -3140,7 +3140,8 @@ enum InboundCodec {
     H264,
     /// A codec this client cannot decode; the caller logs it once and drops it.
     Unsupported,
-    /// Not announced for this call; ignored without a log.
+    /// Not announced for this call; dropped, and logged once per PT by the
+    /// media loop when Opus was negotiated.
     Other,
 }
 
@@ -3151,9 +3152,17 @@ enum InboundCodec {
 /// H.265 payload types 121/122 are always unsupported: `libzrtc` maps them to
 /// HEVC and the H.264 decoder must never see them. PT 112 stays accepted for
 /// audio because the answer always advertises our Opus at 112, whichever
-/// payload type the peer offered for its own inbound stream.
+/// payload type the peer offered for its own inbound stream. Every retained
+/// announced Opus payload type is accepted the same way, so a peer sending
+/// on a non-preferred announced Opus PT is not dropped as `Other`.
 fn classify_inbound_codec(codecs: &CallCodecs, pt: u8, outer: u8) -> InboundCodec {
-    if pt == codecs.audio_pt || (pt == 112 && codecs.has_opus()) {
+    if pt == codecs.audio_pt
+        || codecs
+            .audio_pts
+            .iter()
+            .any(|(announced, _)| *announced == pt)
+        || (pt == 112 && codecs.has_opus())
+    {
         return if codecs.has_opus() {
             InboundCodec::Audio
         } else {
@@ -6215,9 +6224,10 @@ fn run_media_loop(
     crate::voip_log::line(
         "CALL",
         format!(
-            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
+            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_audio_pts={:?} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
             relay_token.load(Ordering::Relaxed) != 0,
             codecs.audio_pt,
+            codecs.audio_pts,
             codecs.video_pts,
             codecs.negotiated
         ),
@@ -7133,6 +7143,19 @@ fn run_media_loop(
                         ),
                     );
                 }
+                if inbound == InboundCodec::Other
+                    && codecs.negotiated
+                    && codecs.has_opus()
+                    && logged_unsupported_pts.insert(pt)
+                {
+                    crate::voip_log::line(
+                        "CODEC",
+                        format!(
+                            "pt chưa thỏa thuận: pt={pt} audio_pts={:?} video_pts={:?} - dropping",
+                            codecs.audio_pts, codecs.video_pts
+                        ),
+                    );
+                }
                 if inbound == InboundCodec::H264 {
                     if let Some(ref h) = parsed_h {
                         let key = (h.ssrc, h.seq);
@@ -7190,8 +7213,11 @@ fn run_media_loop(
                         extract_rtp_opus_payload(inner_rtp).map(|s| s.to_vec())
                     };
                     if let (Some(payload), Some(h)) = (dec_payload.as_deref(), parsed_h.as_ref()) {
-                        if let Some(st) =
-                            audio_stream_for(&mut audio_streams, h.ssrc, audio_clock_rate)
+                        if let Some(st) = audio_stream_for(
+                            &mut audio_streams,
+                            h.ssrc,
+                            codecs.audio_clock_rate_for(pt).unwrap_or(audio_clock_rate),
+                        )
                         {
                             let now = Instant::now();
                             let pushed = st.jb.push(h.seq, h.ts, payload.to_vec(), now);
@@ -8679,14 +8705,26 @@ mod tests {
     #[test]
     fn inbound_codec_dispatch_uses_negotiated_pts() {
         let codecs = CallCodecs {
-            audio_pt: 113,
+            audio_pt: 114,
+            audio_pts: vec![(113, 48000), (114, 16000)],
             video_pts: vec![99],
             unsupported_video_pts: vec![121],
-            audio_codec: "opus/48000/2".into(),
+            audio_codec: "opus/16000/1".into(),
             video_codecs: vec!["h264".into(), "hevc".into()],
             negotiated: true,
         };
-        assert_eq!(classify_inbound_codec(&codecs, 113, 0x03), InboundCodec::Audio);
+        assert_eq!(classify_inbound_codec(&codecs, 114, 0x03), InboundCodec::Audio);
+        assert_eq!(
+            classify_inbound_codec(&codecs, 113, 0x03),
+            InboundCodec::Audio,
+            "non-preferred announced Opus PT stays accepted"
+        );
+        assert_eq!(
+            classify_inbound_codec(&codecs, 115, 0x03),
+            InboundCodec::Other,
+            "unannounced PT is not accepted"
+        );
+        assert_eq!(codecs.audio_clock_rate_for(113), Some(48000));
         assert_eq!(
             classify_inbound_codec(&codecs, 112, 0x03),
             InboundCodec::Audio,
@@ -8707,8 +8745,28 @@ mod tests {
 
         let legacy = CallCodecs::default();
         assert_eq!(classify_inbound_codec(&legacy, 112, 0x04), InboundCodec::Audio);
+        assert_eq!(classify_inbound_codec(&legacy, 113, 0x04), InboundCodec::Other);
         assert_eq!(classify_inbound_codec(&legacy, 97, 0x0E), InboundCodec::H264);
         assert_eq!(classify_inbound_codec(&legacy, 121, 0x0E), InboundCodec::Unsupported);
+
+        let pcmu_only = CallCodecs {
+            audio_pt: 0,
+            audio_pts: Vec::new(),
+            video_pts: vec![99],
+            unsupported_video_pts: Vec::new(),
+            audio_codec: "PCMU".into(),
+            video_codecs: vec!["h264".into()],
+            negotiated: true,
+        };
+        assert!(!pcmu_only.has_opus());
+        assert_eq!(
+            classify_inbound_codec(&pcmu_only, 0, 0x03),
+            InboundCodec::Unsupported
+        );
+        assert_eq!(
+            classify_inbound_codec(&pcmu_only, 112, 0x03),
+            InboundCodec::Other
+        );
     }
 
     #[test]

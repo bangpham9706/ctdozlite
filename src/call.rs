@@ -1255,15 +1255,19 @@ pub fn event_media_params(data: &Value) -> Value {
 /// keeps the pre-negotiation behavior: Opus at PT 112 and H.264 at PT 97.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallCodecs {
-    /// Inbound audio payload type announced by the peer.
+    /// Preferred inbound audio payload type announced by the peer.
     pub audio_pt: u8,
+    /// Every retained Opus payload type announced by the peer, in announcement
+    /// order, paired with the RTP clock rate its codec name declares
+    /// (`opus/<rate>/<channels>`). Non-Opus audio entries are excluded.
+    pub audio_pts: Vec<(u8, u32)>,
     /// Inbound H.264 payload types we can decode. Zalo's fragment PT 98 is
     /// handled by the media loop and is not listed here.
     pub video_pts: Vec<u8>,
     /// Announced video payload types for codecs this client cannot decode
     /// (HEVC, VP8, ...), so the media loop can log and drop them by name.
     pub unsupported_video_pts: Vec<u8>,
-    /// Peer audio codec name as announced (`opus/16000/1`, ...).
+    /// Preferred peer audio codec name as announced (`opus/16000/1`, ...).
     pub audio_codec: String,
     /// Every peer video codec name as announced (`h264`, `hevc`, ...).
     pub video_codecs: Vec<String>,
@@ -1276,6 +1280,7 @@ impl Default for CallCodecs {
     fn default() -> Self {
         Self {
             audio_pt: 112,
+            audio_pts: vec![(112, 16000)],
             video_pts: vec![97],
             unsupported_video_pts: Vec::new(),
             audio_codec: "opus/16000/1".to_string(),
@@ -1296,9 +1301,11 @@ impl CallCodecs {
         !self.video_pts.is_empty()
     }
 
-    /// True when the announced audio codec is Opus, the only codec we decode.
+    /// True when the peer announced at least one Opus payload type, or the
+    /// legacy default codec (Opus) still applies.
     pub fn has_opus(&self) -> bool {
-        self.audio_codec.to_ascii_lowercase().contains("opus")
+        !self.audio_pts.is_empty()
+            || self.audio_codec.to_ascii_lowercase().contains("opus")
     }
 
     /// RTP timestamp clock rate declared by [`Self::audio_codec`] (`opus/<rate>/<channels>`).
@@ -1306,13 +1313,32 @@ impl CallCodecs {
     /// Any positive declared rate wins; a name without a rate falls back to
     /// the 48000 Hz Opus RTP clock.
     pub fn audio_clock_rate(&self) -> u32 {
-        self.audio_codec
-            .split('/')
-            .nth(1)
-            .and_then(|rate| rate.trim().parse::<u32>().ok())
-            .filter(|rate| *rate > 0)
-            .unwrap_or(48000)
+        declared_opus_clock_rate(&self.audio_codec)
     }
+
+    /// RTP clock rate declared for one retained Opus payload type.
+    ///
+    /// The preferred [`Self::audio_pt`] falls back to
+    /// [`Self::audio_clock_rate`] for hand-built values whose retained list
+    /// omits it; any other unannounced payload type returns `None`.
+    pub fn audio_clock_rate_for(&self, pt: u8) -> Option<u32> {
+        if let Some((_, rate)) = self.audio_pts.iter().find(|(announced, _)| *announced == pt) {
+            return Some(*rate);
+        }
+        (pt == self.audio_pt).then(|| self.audio_clock_rate())
+    }
+}
+
+/// RTP clock rate declared by an audio codec name (`opus/<rate>/<channels>`).
+///
+/// Any positive declared rate wins; a name without a rate falls back to
+/// the 48000 Hz Opus RTP clock.
+fn declared_opus_clock_rate(name: &str) -> u32 {
+    name.split('/')
+        .nth(1)
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .filter(|rate| *rate > 0)
+        .unwrap_or(48000)
 }
 
 /// Codec family of one signaling codec entry.
@@ -1398,9 +1424,14 @@ fn codec_entry_name_pt(entry: &Value) -> Option<(String, u8)> {
 ///
 /// `media` is usually [`event_media_params`] and `extend` the parsed
 /// `extendData`; both may be `Value::Null`. Entries look like
-/// `{name, payload, frmPtime, dynamicFptime}`. The Opus entry matching
-/// `opus/16000/1` wins because this client encodes 16 kHz mono Opus; otherwise
-/// the first Opus entry is used. H.264 payload types become decodable video,
+/// `{name, payload, frmPtime, dynamicFptime}`. Every announced Opus payload
+/// type is retained in `audio_pts` with its declared clock rate, mirroring
+/// how every H.264 payload type is retained. The preferred Opus entry — the
+/// first Opus entry whose name carries `16000`, because this client encodes
+/// 16 kHz mono Opus, otherwise the first Opus entry — still drives
+/// `audio_pt`, `audio_codec`, and `audio_clock_rate`; with no Opus entry the
+/// first audio entry stays preferred so a non-Opus announcement keeps its
+/// legacy unsupported dispatch. H.264 payload types become decodable video,
 /// while every other announced video codec is kept as unsupported so the media
 /// loop can log it once and drop it instead of feeding it to the H.264
 /// decoder. Without any recognized entry the defaults (112/97) are returned
@@ -1460,9 +1491,20 @@ pub fn parse_peer_codecs(media: &Value, extend: &Value) -> CallCodecs {
         }
     }
 
+    let is_opus = |name: &str| name.to_ascii_lowercase().contains("opus");
+    if !audio.is_empty() {
+        let mut retained: Vec<(u8, u32)> = Vec::new();
+        for (name, pt) in &audio {
+            if is_opus(name) && !retained.iter().any(|(existing, _)| existing == pt) {
+                retained.push((*pt, declared_opus_clock_rate(name)));
+            }
+        }
+        codecs.audio_pts = retained;
+    }
     if let Some((name, pt)) = audio
         .iter()
-        .find(|(n, _)| n.contains("16000"))
+        .find(|(n, _)| is_opus(n) && n.to_ascii_lowercase().contains("16000"))
+        .or_else(|| audio.iter().find(|(n, _)| is_opus(n)))
         .or_else(|| audio.first())
     {
         codecs.audio_pt = *pt;
@@ -7536,6 +7578,7 @@ mod tests {
         });
         let parsed = parse_peer_codecs(&media, &Value::Null);
         assert_eq!(parsed.audio_pt, 113);
+        assert_eq!(parsed.audio_pts, vec![(113, 48000)]);
         assert_eq!(parsed.audio_codec, "opus/48000/2");
         assert_eq!(parsed.video_pts, vec![99]);
         assert!(parsed.negotiated);
@@ -7545,6 +7588,7 @@ mod tests {
         });
         let parsed = parse_peer_codecs(&encoded, &Value::Null);
         assert_eq!(parsed.audio_pt, 112);
+        assert_eq!(parsed.audio_pts, vec![(112, 16000)]);
         assert_eq!(parsed.video_pts, vec![97]);
         assert!(parsed.negotiated);
 
@@ -7582,12 +7626,69 @@ mod tests {
         });
         let parsed = parse_peer_codecs(&media, &Value::Null);
         assert_eq!(parsed.audio_pt, 112);
+        assert_eq!(parsed.audio_pts, vec![(113, 48000), (112, 16000)]);
+        assert_eq!(parsed.audio_clock_rate(), 16000);
+        assert_eq!(parsed.audio_clock_rate_for(113), Some(48000));
+        assert_eq!(parsed.audio_clock_rate_for(112), Some(16000));
+        assert_eq!(parsed.audio_clock_rate_for(115), None);
+        assert!(parsed.has_opus());
         assert_eq!(parsed.video_pts, vec![97]);
         assert_eq!(parsed.unsupported_video_pts, vec![121]);
         assert!(parsed
             .video_codecs
             .iter()
             .any(|n| n == "hevc" || n == "h265"));
+    }
+
+    #[test]
+    fn codec_list_retains_every_announced_opus_pt_with_its_clock_rate() {
+        let media = json!({
+            "codec": [
+                {"name": "opus/48000/2", "payload": 113},
+                {"name": "opus/16000/1", "payload": 114},
+                {"name": "opus/48000/2", "payload": 113},
+                {"name": "OPUS/8000/1", "payload": 115}
+            ]
+        });
+        let parsed = parse_peer_codecs(&media, &Value::Null);
+        assert_eq!(parsed.audio_pt, 114);
+        assert_eq!(parsed.audio_codec, "opus/16000/1");
+        assert_eq!(
+            parsed.audio_pts,
+            vec![(113, 48000), (114, 16000), (115, 8000)]
+        );
+        assert_eq!(parsed.audio_clock_rate(), 16000);
+        assert_eq!(parsed.audio_clock_rate_for(113), Some(48000));
+        assert_eq!(parsed.audio_clock_rate_for(115), Some(8000));
+        assert!(parsed.has_opus());
+    }
+
+    #[test]
+    fn codec_list_scans_past_non_opus_audio_for_opus() {
+        let media = json!({
+            "codec": [
+                {"name": "PCMU", "payload": 0},
+                {"name": "opus/48000/2", "payload": 113},
+                {"name": "h264", "payload": 97}
+            ]
+        });
+        let parsed = parse_peer_codecs(&media, &Value::Null);
+        assert_eq!(parsed.audio_pt, 113);
+        assert_eq!(parsed.audio_codec, "opus/48000/2");
+        assert_eq!(parsed.audio_pts, vec![(113, 48000)]);
+        assert_eq!(parsed.audio_clock_rate(), 48000);
+        assert!(parsed.has_opus());
+
+        let media = json!({
+            "codec": [
+                {"name": "PCMU", "payload": 0}
+            ]
+        });
+        let parsed = parse_peer_codecs(&media, &Value::Null);
+        assert_eq!(parsed.audio_pt, 0);
+        assert_eq!(parsed.audio_codec, "PCMU");
+        assert!(parsed.audio_pts.is_empty());
+        assert!(!parsed.has_opus());
     }
 
     #[test]
@@ -7605,6 +7706,27 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e["name"] == "h264" && e["payload"] == 99));
+
+        let parsed = parse_peer_codecs(
+            &json!({"codec": [
+                {"name": "opus/48000/2", "payload": 113},
+                {"name": "opus/16000/1", "payload": 114},
+                {"name": "h264", "payload": 99}
+            ]}),
+            &Value::Null,
+        );
+        let entries: Value =
+            serde_json::from_str(build_answer_codec_list(&parsed).trim()).expect("codec json");
+        let entries = entries.as_array().expect("array");
+        let opus_entries: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e["name"] == "opus/16000/1")
+            .collect();
+        assert_eq!(opus_entries.len(), 1);
+        assert_eq!(opus_entries[0]["payload"], 112);
+        assert!(entries
+            .iter()
+            .all(|e| e["payload"] != 113 && e["payload"] != 114));
     }
 
     #[test]
