@@ -9241,6 +9241,29 @@ mod tests {
     }
 
     #[test]
+    fn extra_leg_negotiated_pts_classify_while_primary_defaults_do_not() {
+        let primary = CallCodecs::default();
+        let leg = CallCodecs {
+            audio_pt: 113,
+            audio_pts: vec![(113, 16000)],
+            video_pts: vec![99],
+            negotiated: true,
+            ..CallCodecs::default()
+        };
+        assert_eq!(
+            classify_inbound_codec(&leg, 113, 0x03),
+            InboundCodec::Audio,
+            "member2 opus at its own negotiated PT 113 is accepted on its leg"
+        );
+        assert_eq!(classify_inbound_codec(&leg, 99, 0x0E), InboundCodec::H264);
+        assert_eq!(
+            classify_inbound_codec(&primary, 113, 0x03),
+            InboundCodec::Other,
+            "PT 113 under the primary defaults would be dropped as Other"
+        );
+    }
+
+    #[test]
     fn rtcp_sender_ssrc_reads_sr_and_rr_only() {
         let mut sr = vec![0x80u8, 200, 0, 6];
         sr.extend_from_slice(&0x0102_0304u32.to_be_bytes());
