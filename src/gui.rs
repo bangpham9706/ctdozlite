@@ -8388,6 +8388,11 @@ impl ZaloGuiApp {
                     // updates identity flags.
                     if self.remote && account.is_empty() && !is_logged_in {
                         self.is_logged_in = false;
+                        if self.qr_state == QrVisualState::Loading {
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::RequestQr);
+                            }
+                        }
                         continue;
                     }
                     if !self.account_switch_in_flight && !account.is_empty() {
@@ -8861,7 +8866,10 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::LoginSuccess { name, uin, avatar } => {
                     // Remote: the daemon owns identity/prefs; mirror the bridge guard so a delayed LoginSuccess for another account cannot switch them.
-                    if self.remote && crate::account_manager::active_uin() != uin {
+                    if self.remote
+                        && self.is_logged_in
+                        && crate::account_manager::active_uin() != uin
+                    {
                         continue;
                     }
                     // Đổi acc: flush note pending của acc cũ trước khi đổi identity rồi clear cache workspace.
@@ -14269,6 +14277,13 @@ impl ZaloGuiApp {
     }
 }
 
+/// Seconds the QR login pane waits for a `QrReady` before giving up on the
+/// Loading spinner and showing the retry state instead. Bounds every path
+/// that can strand Loading with no terminal event — most importantly a
+/// connected older daemon that silently drops the unknown `RequestQr` wire
+/// variant, where no drop synthesis ever fires.
+const QR_LOADING_TIMEOUT_SECS: f64 = 45.0;
+
 /// Visual lifecycle state of the login QR stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QrVisualState {
@@ -14989,6 +15004,27 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                if self.qr_state == QrVisualState::Loading {
+                    let now = ui.input(|i| i.time);
+                    match self.qr_expires_at_ui_time {
+                        None => {
+                            self.qr_expires_at_ui_time =
+                                Some(now + QR_LOADING_TIMEOUT_SECS);
+                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                        }
+                        Some(deadline) if now >= deadline => {
+                            self.qr_state = QrVisualState::ExpiredOrFailed;
+                            self.qr_expires_at_ui_time = None;
+                            self.qr_status = format!(
+                                "hết thời gian chờ tạo mã QR ({}s)",
+                                QR_LOADING_TIMEOUT_SECS as u64
+                            );
+                        }
+                        Some(_) => {
+                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                        }
+                    }
+                }
 
                 let mut request_new_qr = false;
                 ui.vertical_centered(|ui| {
@@ -15336,15 +15372,10 @@ impl ZaloGuiApp {
                     }
 
                     if request_new_qr && !self.login_in_progress {
-                        // Remote gate: RequestQr is not wire-mapped; refuse before setting the flag.
-                        if self.remote {
-                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                        } else {
-                            self.login_in_progress = true;
-                            self.reset_qr_loading("Đang xin mã QR mới…");
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::RequestQr);
-                            }
+                        self.login_in_progress = true;
+                        self.reset_qr_loading("Đang xin mã QR mới…");
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::RequestQr);
                         }
                     }
                 });
@@ -15465,18 +15496,13 @@ impl ZaloGuiApp {
                 });
 
                 if submit_requested {
-                    // Remote gate: LoginPassword is not wire-mapped; refuse before setting the flag.
-                    if self.remote {
-                        self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                    } else {
-                        self.login_in_progress = true;
-                        self.login_status_msg = "Đang kết nối…".into();
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::LoginPassword {
-                                phone: self.phone_input.clone(),
-                                pass: self.password_input.clone(),
-                            });
-                        }
+                    self.login_in_progress = true;
+                    self.login_status_msg = "Đang kết nối…".into();
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::LoginPassword {
+                            phone: self.phone_input.clone(),
+                            pass: self.password_input.clone(),
+                        });
                     }
                 }
             }

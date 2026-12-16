@@ -557,6 +557,45 @@ pub enum WireCmd {
     SetProxy {
         proxy_url: String,
     },
+    /// Ask the daemon worker for a fresh QR login code; answered by
+    /// [`WireEvent::QrReady`], followed by [`WireEvent::QrScanned`] and the
+    /// usual login terminal events, or by [`WireEvent::QrFailed`].
+    RequestQr,
+    /// Password login against the daemon session; answered by
+    /// [`WireEvent::LoginSuccess`] or [`WireEvent::LoginFailed`].
+    ///
+    /// The password crosses only the `0600` daemon socket and must never be
+    /// logged: the manual `Debug` below prints no fields at all.
+    LoginPassword {
+        phone: String,
+        pass: String,
+    },
+    /// Edit one outgoing message (recall the old one, then send the new
+    /// text); answered by [`WireEvent::MessageEdited`] on success or
+    /// [`WireEvent::SendFailed`] when the send leg fails.
+    EditMessageCommit {
+        to_id: String,
+        is_group: bool,
+        old_msg: ChatMessage,
+        new_text: String,
+    },
+    /// Save a photo or video into the configured download directory;
+    /// answered by [`WireEvent::MediaSaved`].
+    ///
+    /// `backup_account`/`backup_generation` rebuild the daemon-side
+    /// backup-media scope (the GUI scope object itself cannot cross the
+    /// wire); both are serde-defaulted so older frames still decode.
+    SaveMedia {
+        url: String,
+        file_name: String,
+        download_dir: String,
+        #[serde(default)]
+        cached_path: Option<PathBuf>,
+        #[serde(default)]
+        backup_account: String,
+        #[serde(default)]
+        backup_generation: u64,
+    },
 }
 
 impl WireCmd {
@@ -884,6 +923,29 @@ impl std::fmt::Debug for WireCmd {
                 .field("preview_hidden", &preview_hidden_threads.len())
                 .finish_non_exhaustive(),
             WireCmd::SetProxy { .. } => write!(f, "SetProxy{{..}}"),
+            WireCmd::RequestQr => write!(f, "RequestQr"),
+            WireCmd::LoginPassword { .. } => write!(f, "LoginPassword{{..}}"),
+            WireCmd::EditMessageCommit {
+                to_id,
+                is_group,
+                old_msg,
+                ..
+            } => f
+                .debug_struct("EditMessageCommit")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .field("old_msg_id", &old_msg.id)
+                .finish_non_exhaustive(),
+            WireCmd::SaveMedia {
+                file_name,
+                cached_path,
+                ..
+            } => f
+                .debug_struct("SaveMedia")
+                .field("url", &"..")
+                .field("file_name", file_name)
+                .field("cached_path_present", &cached_path.is_some())
+                .finish_non_exhaustive(),
             WireCmd::SetCallScreenShare { .. } => write!(f, "SetCallScreenShare{{..}}"),
         }
     }
@@ -1243,6 +1305,46 @@ pub enum WireEvent {
         poll_id: String,
         result: Result<(), String>,
     },
+    /// A fresh QR login code is ready to display; answer to
+    /// [`WireCmd::RequestQr`]. Only the rendered image and its validity
+    /// window cross the wire — the login token material inside the daemon
+    /// worker never leaves the daemon process.
+    QrReady {
+        qr_image: WireQrImage,
+        qr_timeout: u64,
+    },
+    /// The phone scanned the QR code and confirmed its identity.
+    QrScanned {
+        name: String,
+    },
+    /// QR login failed terminally; the login pane shows its retry state.
+    QrFailed(String),
+    /// Answer to [`WireCmd::SaveMedia`]; `result` is `(file_name, full_path)`.
+    MediaSaved {
+        url: String,
+        result: Result<(String, String), String>,
+    },
+}
+
+/// Raw RGBA bytes and dimensions of one QR code image on the wire.
+///
+/// `Debug` prints only the dimensions and byte count, so a `{:?}` of the
+/// enclosing [`WireEvent::QrReady`] can never dump the image payload.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireQrImage {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::fmt::Debug for WireQrImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireQrImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rgba_len", &self.rgba.len())
+            .finish()
+    }
 }
 
 /// One decoded document page on the wire: index, raw RGBA bytes, width,
@@ -1377,6 +1479,10 @@ impl WireEvent {
             | WireEvent::PollShared { .. }
             | WireEvent::PollLocked { .. }
             | WireEvent::PollOptionAdded { .. }
+            | WireEvent::QrReady { .. }
+            | WireEvent::QrScanned { .. }
+            | WireEvent::QrFailed(_)
+            | WireEvent::MediaSaved { .. }
             | WireEvent::ProxyUpdated { .. } => None,
         }
     }
@@ -2233,7 +2339,7 @@ mod tests {
             "wire Threads(Normal) maps back to ThreadsUpdated"
         );
         assert!(
-            WireEvent::from_gui_event(&GuiEvent::QrFailed("boom".to_string())).is_none(),
+            WireEvent::from_gui_event(&GuiEvent::LocalDataWiped).is_none(),
             "non-M1 events stay in-process"
         );
 
@@ -2327,7 +2433,7 @@ mod tests {
             "SendMessage survives the worker/wire roundtrip"
         );
         assert!(
-            worker_cmd_to_wire(&WorkerCmd::RequestQr).is_none(),
+            worker_cmd_to_wire(&WorkerCmd::TriggerScreenshot).is_none(),
             "non-allowlisted commands do not cross the wire"
         );
         let forward_cmd = WorkerCmd::Forward {
@@ -2926,6 +3032,193 @@ mod tests {
                 result: Err(CopyImageError::Unavailable),
             } => {}
             _ => panic!("expected unknown code to degrade to Unavailable"),
+        }
+    }
+
+    #[test]
+    fn remote_core_wire_conversions_preserve_every_field() {
+        assert!(matches!(
+            wire_cmd_to_worker(worker_cmd_to_wire(&WorkerCmd::RequestQr).unwrap()),
+            Some(WorkerCmd::RequestQr)
+        ));
+        let login_wire = worker_cmd_to_wire(&WorkerCmd::LoginPassword {
+            phone: "0912345678".to_string(),
+            pass: "mật khẩu bí mật".to_string(),
+        })
+        .expect("LoginPassword maps to wire");
+        let login_debug = format!("{login_wire:?}");
+        assert!(
+            !login_debug.contains("0912345678") && !login_debug.contains("mật khẩu bí mật"),
+            "LoginPassword Debug must redact credentials: {login_debug}"
+        );
+        match wire_cmd_to_worker(login_wire) {
+            Some(WorkerCmd::LoginPassword { phone, pass }) => {
+                assert_eq!(phone, "0912345678");
+                assert_eq!(pass, "mật khẩu bí mật");
+            }
+            _ => panic!("expected LoginPassword worker"),
+        }
+
+        let old_msg = ChatMessage {
+            id: "m1".to_string(),
+            text: "cũ".to_string(),
+            ..Default::default()
+        };
+        let edit_wire = worker_cmd_to_wire(&WorkerCmd::EditMessageCommit {
+            to_id: "t1".to_string(),
+            is_group: true,
+            old_msg: old_msg.clone(),
+            new_text: "bản sửa bí mật".to_string(),
+        })
+        .expect("EditMessageCommit maps to wire");
+        assert!(
+            !format!("{edit_wire:?}").contains("bản sửa bí mật"),
+            "EditMessageCommit Debug must redact the new text"
+        );
+        match wire_cmd_to_worker(edit_wire) {
+            Some(WorkerCmd::EditMessageCommit {
+                to_id,
+                is_group,
+                old_msg: back_msg,
+                new_text,
+            }) => {
+                assert_eq!(to_id, "t1");
+                assert!(is_group);
+                assert_eq!(back_msg.id, old_msg.id);
+                assert_eq!(back_msg.text, old_msg.text);
+                assert_eq!(new_text, "bản sửa bí mật");
+            }
+            _ => panic!("expected EditMessageCommit worker"),
+        }
+
+        let save_wire = WireCmd::SaveMedia {
+            url: "https://example.invalid/photo.jpg".to_string(),
+            file_name: "photo.jpg".to_string(),
+            download_dir: "/home/user/Downloads".to_string(),
+            cached_path: Some(PathBuf::from("/tmp/cache/photo.jpg")),
+            backup_account: "123".to_string(),
+            backup_generation: 3,
+        };
+        let save_worker =
+            wire_cmd_to_worker(save_wire.clone()).expect("SaveMedia converts to worker");
+        let save_wire =
+            worker_cmd_to_wire(&save_worker).expect("SaveMedia maps back to wire");
+        match &save_wire {
+            WireCmd::SaveMedia {
+                url,
+                file_name,
+                download_dir,
+                cached_path,
+                backup_account,
+                backup_generation,
+            } => {
+                assert_eq!(url, "https://example.invalid/photo.jpg");
+                assert_eq!(file_name, "photo.jpg");
+                assert_eq!(download_dir, "/home/user/Downloads");
+                assert_eq!(
+                    cached_path,
+                    &Some(PathBuf::from("/tmp/cache/photo.jpg"))
+                );
+                assert_eq!(backup_account, "123");
+                assert_eq!(*backup_generation, 3);
+            }
+            other => panic!("expected SaveMedia wire, got {other:?}"),
+        }
+        match wire_cmd_to_worker(save_wire) {
+            Some(WorkerCmd::SaveMedia {
+                url,
+                file_name,
+                download_dir,
+                cached_path,
+                ..
+            }) => {
+                assert_eq!(url, "https://example.invalid/photo.jpg");
+                assert_eq!(file_name, "photo.jpg");
+                assert_eq!(download_dir, "/home/user/Downloads");
+                assert_eq!(cached_path, Some(PathBuf::from("/tmp/cache/photo.jpg")));
+            }
+            _ => panic!("expected SaveMedia worker"),
+        }
+
+        let qr_image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+            [2, 1],
+            &[255, 0, 0, 255, 0, 255, 0, 255],
+        );
+        let qr_gui = GuiEvent::QrReady {
+            qr_login: crate::qr::QrLogin {
+                qr_timeout: 180,
+                ..Default::default()
+            },
+            qr_image,
+        };
+        let qr_wire = WireEvent::from_gui_event(&qr_gui).expect("QrReady maps to wire");
+        assert_eq!(qr_wire.account_epoch(), None, "QR events are epoch-less");
+        let qr_debug = format!("{qr_wire:?}");
+        assert!(
+            qr_debug.contains("rgba_len") && !qr_debug.contains("255, 0"),
+            "QrReady Debug must bound the image payload: {qr_debug}"
+        );
+        match qr_wire.into_gui_event() {
+            GuiEvent::QrReady {
+                qr_login,
+                qr_image,
+            } => {
+                assert_eq!(qr_login.qr_timeout, 180);
+                assert_eq!(qr_image.size, [2, 1]);
+                assert_eq!(qr_image.pixels.len(), 2);
+            }
+            _ => panic!("expected QrReady gui"),
+        }
+
+        let bad_qr = WireEvent::QrReady {
+            qr_image: WireQrImage {
+                rgba: vec![1, 2, 3],
+                width: 2,
+                height: 2,
+            },
+            qr_timeout: 180,
+        };
+        assert!(
+            matches!(bad_qr.into_gui_event(), GuiEvent::QrFailed(ref e) if e == "Không thể tạo ảnh mã QR từ phản hồi máy chủ"),
+            "a corrupt QR image degrades to the worker's failure string"
+        );
+
+        let scanned_wire = WireEvent::from_gui_event(&GuiEvent::QrScanned {
+            name: "An".to_string(),
+        })
+        .expect("QrScanned maps to wire");
+        assert!(matches!(
+            scanned_wire.into_gui_event(),
+            GuiEvent::QrScanned { ref name } if name == "An"
+        ));
+        let failed_wire =
+            WireEvent::from_gui_event(&GuiEvent::QrFailed("boom".to_string()))
+                .expect("QrFailed maps to wire");
+        assert!(matches!(
+            failed_wire.into_gui_event(),
+            GuiEvent::QrFailed(ref err) if err == "boom"
+        ));
+
+        for result in [
+            Ok(("photo.jpg".to_string(), "/tmp/photo.jpg".to_string())),
+            Err("Không gửi được".to_string()),
+        ] {
+            let gui = GuiEvent::MediaSaved {
+                url: "https://example.invalid/photo.jpg".to_string(),
+                result: result.clone(),
+            };
+            let wire = WireEvent::from_gui_event(&gui).expect("MediaSaved maps to wire");
+            assert_eq!(wire.account_epoch(), None, "MediaSaved is epoch-less");
+            match wire.into_gui_event() {
+                GuiEvent::MediaSaved {
+                    url,
+                    result: back,
+                } => {
+                    assert_eq!(url, "https://example.invalid/photo.jpg");
+                    assert_eq!(back, result);
+                }
+                _ => panic!("expected MediaSaved gui"),
+            }
         }
     }
 
@@ -3581,6 +3874,25 @@ mod tests {
                 poll_id: "p1".to_string(),
                 result: Ok(()),
             },
+            WireEvent::QrReady {
+                qr_image: WireQrImage {
+                    rgba: vec![255, 0, 0, 255],
+                    width: 1,
+                    height: 1,
+                },
+                qr_timeout: 180,
+            },
+            WireEvent::QrScanned {
+                name: "An".to_string(),
+            },
+            WireEvent::QrFailed("hết hạn".to_string()),
+            WireEvent::MediaSaved {
+                url: "https://example.invalid/photo.jpg".to_string(),
+                result: Ok((
+                    "photo.jpg".to_string(),
+                    "/home/user/Downloads/photo.jpg".to_string(),
+                )),
+            },
         ]
     }
 
@@ -3736,6 +4048,29 @@ mod tests {
             WireCmd::SetProxy {
                 proxy_url: "http://proxy.invalid:8080".to_string(),
             },
+            WireCmd::RequestQr,
+            WireCmd::LoginPassword {
+                phone: "0912345678".to_string(),
+                pass: "mật khẩu".to_string(),
+            },
+            WireCmd::EditMessageCommit {
+                to_id: "t1".to_string(),
+                is_group: false,
+                old_msg: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "cũ".to_string(),
+                    ..Default::default()
+                },
+                new_text: "mới".to_string(),
+            },
+            WireCmd::SaveMedia {
+                url: "https://example.invalid/photo.jpg".to_string(),
+                file_name: "photo.jpg".to_string(),
+                download_dir: "/home/user/Downloads".to_string(),
+                cached_path: Some(PathBuf::from("/tmp/cache/photo.jpg")),
+                backup_account: "123".to_string(),
+                backup_generation: 3,
+            },
         ]
     }
 
@@ -3776,7 +4111,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 55, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 59, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -3785,7 +4120,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 36, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 40, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
