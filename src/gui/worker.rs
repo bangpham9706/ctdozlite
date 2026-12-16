@@ -1269,6 +1269,13 @@ pub enum WorkerCmd {
         fallback_url: Option<String>,
         backup_scope: std::sync::Arc<BackupMediaScope>,
     },
+    /// Fetch and decode the full-resolution source pixels for the photo editor.
+    LoadPhotoEditorSource {
+        request_id: u64,
+        url: String,
+        fallback_url: Option<String>,
+        backup_scope: std::sync::Arc<BackupMediaScope>,
+    },
     /// Send decoded image payload to the OS printer off the UI thread.
     ExecuteImagePrint {
         request_id: u64,
@@ -11010,6 +11017,45 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
+                        WorkerCmd::LoadPhotoEditorSource {
+                            request_id,
+                            url,
+                            fallback_url,
+                            backup_scope,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let client = session_clone.lock().await.http.clone();
+                                let load_res = load_photo_editor_source(
+                                    &client,
+                                    &url,
+                                    fallback_url.as_deref(),
+                                    &backup_scope,
+                                )
+                                .await;
+                                match load_res {
+                                    Ok(image) => {
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::PhotoEditorSourceReady {
+                                                request_id,
+                                                image,
+                                            },
+                                        );
+                                    }
+                                    Err(error) => {
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::PhotoEditorSourceFailed {
+                                                request_id,
+                                                error,
+                                            },
+                                        );
+                                    }
+                                }
+                                ctx_clone.request_repaint();
+                            });
+                        }
                         WorkerCmd::ExecuteImagePrint {
                             request_id,
                             image_bytes,
@@ -14272,6 +14318,43 @@ async fn load_printable_image_payload(
     })
     .await
     .map_err(|e| format!("Lỗi giải mã ảnh để in: {e}"))?
+}
+
+/// Loads the photo-editor source through the print source loader, then decodes
+/// the full RGBA image and rejects it when it exceeds the editor pixel cap.
+///
+/// Primary and fallback handling mirrors [`load_printable_image_payload`]:
+/// a scope-checked backup-media or bounded HTTP download, with the primary
+/// error reported when no usable fallback exists.
+async fn load_photo_editor_source(
+    client: &reqwest::Client,
+    url: &str,
+    fallback_url: Option<&str>,
+    backup_scope: &std::sync::Arc<BackupMediaScope>,
+) -> Result<image::RgbaImage, String> {
+    let primary_res = load_single_print_source(client, url, backup_scope).await;
+    let raw_bytes = match primary_res {
+        Ok(bytes) => bytes,
+        Err(primary_err) => {
+            let Some(fb) = fallback_url.map(str::trim).filter(|s| !s.is_empty() && *s != url.trim())
+            else {
+                return Err(primary_err);
+            };
+            load_single_print_source(client, fb, backup_scope)
+                .await
+                .map_err(|_| primary_err)?
+        }
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let rgba = crate::image_print::decode_printable_image(&raw_bytes)?;
+        if super::messages::photo_editor_pixels_exceed_cap(rgba.width(), rgba.height()) {
+            return Err("Ảnh quá lớn để chỉnh sửa".to_string());
+        }
+        Ok(rgba)
+    })
+    .await
+    .map_err(|e| format!("Lỗi giải mã ảnh để chỉnh sửa: {e}"))?
 }
 
 fn export_print_page_png_blocking(

@@ -492,6 +492,8 @@ impl WireEvent {
             | GuiEvent::PrintImageFailed { .. }
             | GuiEvent::ImagePrintFinished { .. }
             | GuiEvent::PrintPageExported { .. }
+            | GuiEvent::PhotoEditorSourceReady { .. }
+            | GuiEvent::PhotoEditorSourceFailed { .. }
             | GuiEvent::BackgroundAccountActivity(_)
             | GuiEvent::AccountSwitched { .. }
             | GuiEvent::AccountSwitchFailed(_)
@@ -1241,6 +1243,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::DownloadFile { .. }
         | WorkerCmd::SaveMedia { .. }
         | WorkerCmd::LoadPrintPreview { .. }
+        | WorkerCmd::LoadPhotoEditorSource { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
         | WorkerCmd::ExportPrintPagePng { .. }
         | WorkerCmd::FetchVideoThumbnail { .. }

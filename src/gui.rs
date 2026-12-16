@@ -1390,6 +1390,16 @@ pub enum GuiEvent {
         request_id: u64,
         result: Result<(String, String), String>,
     },
+    /// Decoded full-resolution source pixels for the photo editor.
+    PhotoEditorSourceReady {
+        request_id: u64,
+        image: image::RgbaImage,
+    },
+    /// Source load or decode failed for the photo editor; `error` is Vietnamese.
+    PhotoEditorSourceFailed {
+        request_id: u64,
+        error: String,
+    },
     /// Worker finished downloading and extracting the document preview (session-only).
     DocPreviewReady {
         msg_id: String,
@@ -2019,6 +2029,14 @@ impl DocPreviewPages {
                     .saturating_mul(std::mem::size_of::<Option<DocPreviewPageImage>>()),
             )
     }
+}
+
+/// In-flight photo-editor source load; results whose request id no longer
+/// matches this marker (closed, superseded, or after an account switch) drop.
+#[derive(Debug, Clone)]
+struct PhotoEditorLoading {
+    request_id: u64,
+    title: String,
 }
 
 struct ImagePrintModal {
@@ -4161,6 +4179,8 @@ pub struct ZaloGuiApp {
     image_viewer: Option<ImageViewerModal>,
     image_print_modal: Option<ImagePrintModal>,
     next_print_request_id: u64,
+    photo_editor_loading: Option<PhotoEditorLoading>,
+    next_photo_editor_request_id: u64,
     map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
     /// In-app video player session (local ffmpeg decode; see `video_playback`).
@@ -4899,6 +4919,8 @@ impl ZaloGuiApp {
             image_viewer: None,
             image_print_modal: None,
             next_print_request_id: 0,
+            photo_editor_loading: None,
+            next_photo_editor_request_id: 0,
             map_viewer: None,
             video_player: None,
             video_playback: None,
@@ -6264,6 +6286,55 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Opens the photo editor on a full-resolution source loaded off-thread.
+    ///
+    /// Returns `true` only when the load was dispatched and the loading state
+    /// is now pending, so the viewer can close itself; remote mode, a load
+    /// already in flight, and dispatch failure report a Vietnamese toast and
+    /// return `false` without opening an editor.
+    pub(super) fn open_photo_editor(
+        &mut self,
+        url: String,
+        fallback_url: Option<String>,
+        title: String,
+    ) -> bool {
+        if self.remote {
+            self.show_toast("Chỉnh sửa ảnh chưa khả dụng ở chế độ từ xa");
+            return false;
+        }
+        if self.photo_editor_loading.is_some() {
+            self.show_toast("Đang tải ảnh để chỉnh sửa, vui lòng chờ…");
+            return false;
+        }
+        self.next_photo_editor_request_id =
+            self.next_photo_editor_request_id.wrapping_add(1).max(1);
+        let request_id = self.next_photo_editor_request_id;
+        let clean_title = if title.trim().is_empty() {
+            "Chỉnh sửa ảnh".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        self.photo_editor_loading = Some(PhotoEditorLoading {
+            request_id,
+            title: clean_title,
+        });
+
+        let dispatched = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::LoadPhotoEditorSource {
+                request_id,
+                url,
+                fallback_url,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        });
+        if !dispatched {
+            self.photo_editor_loading = None;
+            self.show_toast("Không thể khởi động tác vụ nạp ảnh để chỉnh sửa");
+        }
+        dispatched
+    }
+
     /// Ask the worker to save a photo/video into the configured download directory, ignoring
     /// repeat clicks while the same URL is still being saved.
     pub(super) fn save_media(&mut self, url: String, file_name: String) {
@@ -7147,6 +7218,7 @@ impl ZaloGuiApp {
         self.dev_panel_open = false;
         self.image_viewer = None;
         self.image_print_modal = None;
+        self.photo_editor_loading = None;
         self.map_viewer = None;
         self.stop_video_playback();
         self.video_player = None;
@@ -7876,6 +7948,7 @@ impl ZaloGuiApp {
         set_backup_media_scope("");
         self.image_viewer = None;
         self.image_print_modal = None;
+        self.photo_editor_loading = None;
         self.is_logged_in = false;
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();
@@ -8099,6 +8172,7 @@ impl ZaloGuiApp {
                                 self.phone_sync_last_report = None;
                                 self.image_viewer = None;
                                 self.image_print_modal = None;
+                                self.photo_editor_loading = None;
                                 self.clear_workspace_caches();
                                 self.clear_pending_texture_uploads();
                                 self.threads.clear();
@@ -8558,6 +8632,7 @@ impl ZaloGuiApp {
                         set_backup_media_scope(&uin);
                         self.image_viewer = None;
                         self.image_print_modal = None;
+                        self.photo_editor_loading = None;
                         self.flush_group_note_pending();
                         self.clear_workspace_caches();
                         self.clear_map_cache_and_viewer();
@@ -9373,6 +9448,7 @@ impl ZaloGuiApp {
                     set_backup_media_scope(&self.user_uin);
                     self.image_viewer = None;
                     self.image_print_modal = None;
+                    self.photo_editor_loading = None;
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -9425,6 +9501,7 @@ impl ZaloGuiApp {
                     set_backup_media_scope(&uin);
                     self.image_viewer = None;
                     self.image_print_modal = None;
+                    self.photo_editor_loading = None;
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -11796,6 +11873,30 @@ impl ZaloGuiApp {
                                 }
                             }
                         }
+                    }
+                }
+                GuiEvent::PhotoEditorSourceReady {
+                    request_id,
+                    image,
+                } => {
+                    let current = self
+                        .photo_editor_loading
+                        .as_ref()
+                        .filter(|loading| loading.request_id == request_id)
+                        .map(|loading| loading.title.clone());
+                    if let Some(title) = current {
+                        self.photo_editor_loading = None;
+                        modals::open_photo_editor_state(ctx, image, title);
+                    }
+                }
+                GuiEvent::PhotoEditorSourceFailed { request_id, error } => {
+                    let current = self
+                        .photo_editor_loading
+                        .as_ref()
+                        .is_some_and(|loading| loading.request_id == request_id);
+                    if current {
+                        self.photo_editor_loading = None;
+                        self.show_toast(error);
                     }
                 }
                 GuiEvent::DocPreviewReady {
@@ -15161,6 +15262,7 @@ impl ZaloGuiApp {
         set_backup_media_scope("");
         self.image_viewer = None;
         self.image_print_modal = None;
+        self.photo_editor_loading = None;
         self.is_logged_in = false;
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();

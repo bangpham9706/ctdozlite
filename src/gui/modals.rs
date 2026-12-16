@@ -14830,6 +14830,7 @@ impl ZaloGuiApp {
         }
         let mut open_print_from_shortcut =
             !viewer.full_url.is_empty() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
+        let mut open_edit_from_viewer = false;
 
         // First frame: collect the conversation's photos so the user can browse them.
         if viewer.gallery.is_empty() {
@@ -15377,6 +15378,27 @@ impl ZaloGuiApp {
                                 }
 
                                 if !viewer.full_url.is_empty() {
+                                    let edit_btn = egui::Button::new(
+                                        RichText::new(format!(
+                                            "{} Chỉnh sửa ảnh",
+                                            lucide::PAINTBRUSH
+                                        ))
+                                        .size(11.8)
+                                        .color(pal.text_primary),
+                                    )
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(104.0, 28.0));
+                                    if ui
+                                        .add(edit_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Chỉnh sửa ảnh: vẽ, cắt, hoàn tác")
+                                        .clicked()
+                                    {
+                                        open_edit_from_viewer = true;
+                                    }
+
                                     let print_btn = egui::Button::new(
                                         RichText::new(format!("{} In", lucide::PRINTER))
                                             .size(11.8)
@@ -15578,6 +15600,16 @@ impl ZaloGuiApp {
                 .map(|g| g.thumb_url.clone())
                 .filter(|s| !s.is_empty());
             self.open_image_print_modal(viewer.full_url.clone(), fallback, viewer.title.clone());
+        }
+        if open_edit_from_viewer && !should_close {
+            let fallback = viewer
+                .gallery
+                .get(viewer.gallery_index)
+                .map(|g| g.thumb_url.clone())
+                .filter(|s| !s.is_empty());
+            if self.open_photo_editor(viewer.full_url.clone(), fallback, viewer.title.clone()) {
+                should_close = true;
+            }
         }
         if should_close {
             if fullscreen {
@@ -15972,7 +16004,64 @@ impl ZaloGuiApp {
                 super::messages::ScreenshotInbox::Snip(rgba) => open_annotate_state(ctx, rgba),
             }
         }
+        self.render_photo_editor_loading(ctx, pal);
         render_annotate_card(ctx, pal);
+    }
+
+    /// Shows the pending photo-editor source load until its result lands;
+    /// cancelling here drops the eventual result as stale.
+    fn render_photo_editor_loading(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some(loading) = self.photo_editor_loading.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.photo_editor_loading = None;
+            return;
+        }
+        let screen = ctx.screen_rect();
+        egui::Area::new(Id::new("photo_editor_loading_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_dark { 165 } else { 105 }),
+                );
+            });
+        egui::Area::new(Id::new("photo_editor_loading_card"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .rounding(Rounding::same(14.0))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(18.0, 14.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(loading.title.clone())
+                                .size(15.5)
+                                .color(pal.text_primary)
+                                .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Đang tải ảnh để chỉnh sửa…")
+                                .size(12.5)
+                                .color(pal.text_secondary),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Huỷ").clicked() {
+                                    self.photo_editor_loading = None;
+                                }
+                            });
+                        });
+                    });
+            });
     }
 
     pub(super) fn render_map_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -19399,12 +19488,29 @@ impl ZaloGuiApp {
 enum AnnotateTool {
     Pen,
     Rect,
+    Ellipse,
     Line,
     Arrow,
     Blur,
+    Crop,
+}
+
+/// Which flow opened the annotate card; drives the title, the offered tools,
+/// and where the confirmed export goes.
+#[derive(Clone, PartialEq, Eq)]
+enum AnnotateKind {
+    Screenshot,
+    PhotoEdit { title: String },
+}
+
+impl AnnotateKind {
+    fn is_photo_edit(&self) -> bool {
+        matches!(self, AnnotateKind::PhotoEdit { .. })
+    }
 }
 
 struct AnnotateState {
+    kind: AnnotateKind,
     base: image::RgbaImage,
     texture: egui::TextureHandle,
     tool: AnnotateTool,
@@ -19412,6 +19518,9 @@ struct AnnotateState {
     width: f32,
     ops: Vec<AnnotateOp>,
     draft: Option<AnnotateOp>,
+    redo_stack: Vec<AnnotateOp>,
+    crop: Option<([f32; 2], [f32; 2])>,
+    crop_draft: Option<([f32; 2], [f32; 2])>,
 }
 
 thread_local! {
@@ -19425,11 +19534,30 @@ pub(super) fn annotate_modal_open() -> bool {
 }
 
 fn open_annotate_state(ctx: &egui::Context, rgba: image::RgbaImage) {
+    open_annotate_state_for_kind(ctx, rgba, AnnotateKind::Screenshot);
+}
+
+/// Opens the annotate card over decoded photo pixels for the photo editor.
+pub(super) fn open_photo_editor_state(ctx: &egui::Context, rgba: image::RgbaImage, title: String) {
+    open_annotate_state_for_kind(ctx, rgba, AnnotateKind::PhotoEdit { title });
+}
+
+fn open_annotate_state_for_kind(
+    ctx: &egui::Context,
+    rgba: image::RgbaImage,
+    kind: AnnotateKind,
+) {
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    let texture = ctx.load_texture("screenshot_annotate", color, egui::TextureOptions::LINEAR);
+    let texture_name = if kind.is_photo_edit() {
+        "photo_editor_annotate"
+    } else {
+        "screenshot_annotate"
+    };
+    let texture = ctx.load_texture(texture_name, color, egui::TextureOptions::LINEAR);
     ANNOTATE_STATE.with(|slot| {
         *slot.borrow_mut() = Some(AnnotateState {
+            kind,
             base: rgba,
             texture,
             tool: AnnotateTool::Pen,
@@ -19437,6 +19565,9 @@ fn open_annotate_state(ctx: &egui::Context, rgba: image::RgbaImage) {
             width: 4.0,
             ops: Vec::new(),
             draft: None,
+            redo_stack: Vec::new(),
+            crop: None,
+            crop_draft: None,
         });
     });
 }
@@ -19473,6 +19604,26 @@ fn paint_annotate_op(painter: &egui::Painter, rect: Rect, scale: f32, op: &Annot
                 Stroke::new((width * scale).max(1.0), annotate_color(*color)),
             );
         }
+        AnnotateOp::Ellipse {
+            from,
+            to,
+            color,
+            width,
+        } => {
+            let stroke = Stroke::new((width * scale).max(1.0), annotate_color(*color));
+            let cx = (from[0] + to[0]) * 0.5;
+            let cy = (from[1] + to[1]) * 0.5;
+            let rx = ((to[0] - from[0]) * 0.5).abs();
+            let ry = ((to[1] - from[1]) * 0.5).abs();
+            let steps = ((rx.max(ry) * 4.0).ceil() as usize).clamp(16, 4096);
+            let mut prev = map([cx + rx, cy]);
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+                let next = map([cx + rx * t.cos(), cy + ry * t.sin()]);
+                painter.line_segment([prev, next], stroke);
+                prev = next;
+            }
+        }
         AnnotateOp::Line {
             from,
             to,
@@ -19503,6 +19654,40 @@ fn paint_annotate_op(painter: &egui::Painter, rect: Rect, scale: f32, op: &Annot
     }
 }
 
+/// Dims everything outside the crop rectangle and strokes its border, in image rect space.
+fn paint_annotate_crop_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    scale: f32,
+    crop: ([f32; 2], [f32; 2]),
+    pal: &ThemePalette,
+) {
+    let map = |p: [f32; 2]| Pos2::new(rect.min.x + p[0] * scale, rect.min.y + p[1] * scale);
+    let inner = Rect::from_two_pos(map(crop.0), map(crop.1)).intersect(rect);
+    if !inner.is_positive() {
+        return;
+    }
+    let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 130);
+    let bands = [
+        Rect::from_min_max(rect.min, Pos2::new(rect.right(), inner.top())),
+        Rect::from_min_max(Pos2::new(rect.left(), inner.bottom()), rect.max),
+        Rect::from_min_max(
+            Pos2::new(rect.left(), inner.top()),
+            Pos2::new(inner.left(), inner.bottom()),
+        ),
+        Rect::from_min_max(
+            Pos2::new(inner.right(), inner.top()),
+            Pos2::new(rect.right(), inner.bottom()),
+        ),
+    ];
+    for band in bands {
+        if band.is_positive() {
+            painter.rect_filled(band, Rounding::ZERO, dim);
+        }
+    }
+    painter.rect_stroke(inner, Rounding::ZERO, Stroke::new(1.5_f32, pal.primary_hover));
+}
+
 fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
     let Some(mut state) = ANNOTATE_STATE.with(|slot| slot.borrow_mut().take()) else {
         return;
@@ -19511,6 +19696,34 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
         decision = Some(false);
     }
+    let (undo_pressed, redo_pressed) = ctx.input(|i| {
+        let chord = i.modifiers.ctrl || i.modifiers.command;
+        (
+            chord && i.key_pressed(Key::Z) && !i.modifiers.shift,
+            (chord && i.key_pressed(Key::Z) && i.modifiers.shift)
+                || (chord && i.key_pressed(Key::Y)),
+        )
+    });
+    if undo_pressed {
+        if let Some(op) = state.ops.pop() {
+            state.redo_stack.push(op);
+        }
+    }
+    if redo_pressed {
+        if let Some(op) = state.redo_stack.pop() {
+            state.ops.push(op);
+        }
+    }
+    let heading = match &state.kind {
+        AnnotateKind::Screenshot => "Chú thích ảnh chụp màn hình".to_string(),
+        AnnotateKind::PhotoEdit { title } => {
+            if title.trim().is_empty() {
+                "Chỉnh sửa ảnh".to_string()
+            } else {
+                title.clone()
+            }
+        }
+    };
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new("annotate_screenshot_backdrop"))
         .order(egui::Order::Foreground)
@@ -19545,7 +19758,7 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                     ui.set_width(inner_w);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Chú thích ảnh chụp màn hình")
+                            RichText::new(heading.clone())
                                 .size(15.5)
                                 .color(pal.text_primary)
                                 .strong(),
@@ -19564,19 +19777,25 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (tool, label, hint) in [
+                        let mut tools = vec![
                             (AnnotateTool::Pen, "✏ Bút", "Vẽ nét tự do"),
                             (AnnotateTool::Rect, "▭ Khung", "Khoanh vùng"),
                             (AnnotateTool::Line, "╱ Đường", "Kẻ đường thẳng"),
                             (AnnotateTool::Arrow, "➤ Mũi tên", "Chỉ mũi tên"),
                             (AnnotateTool::Blur, "▦ Làm mờ", "Che thông tin nhạy cảm"),
-                        ] {
+                        ];
+                        if state.kind.is_photo_edit() {
+                            tools.push((AnnotateTool::Ellipse, "◯ Bầu dục", "Vẽ khung bầu dục"));
+                            tools.push((AnnotateTool::Crop, "✂ Cắt", "Cắt ảnh theo vùng chọn"));
+                        }
+                        for (tool, label, hint) in tools {
                             if ui
                                 .selectable_label(state.tool == tool, label)
                                 .on_hover_text(hint)
                                 .clicked()
                             {
                                 state.tool = tool;
+                                state.crop_draft = None;
                             }
                         }
                         ui.separator();
@@ -19610,11 +19829,42 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                                 .speed(0.2)
                                 .prefix("Độ dày "),
                         );
-                        if ui.button("↶ Hoàn tác").clicked() {
-                            state.ops.pop();
+                        if ui
+                            .add_enabled(
+                                !state.ops.is_empty(),
+                                egui::Button::new("↶ Hoàn tác"),
+                            )
+                            .on_hover_text("Hoàn tác (Ctrl+Z)")
+                            .clicked()
+                        {
+                            if let Some(op) = state.ops.pop() {
+                                state.redo_stack.push(op);
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                !state.redo_stack.is_empty(),
+                                egui::Button::new("↷ Làm lại"),
+                            )
+                            .on_hover_text("Làm lại (Ctrl+Shift+Z)")
+                            .clicked()
+                        {
+                            if let Some(op) = state.redo_stack.pop() {
+                                state.ops.push(op);
+                            }
                         }
                         if ui.button("Xoá hết").clicked() {
                             state.ops.clear();
+                            state.redo_stack.clear();
+                        }
+                        if state.kind.is_photo_edit() && state.crop.is_some() {
+                            if ui
+                                .button("Huỷ cắt")
+                                .on_hover_text("Huỷ vùng cắt, giữ nguyên toàn bộ ảnh")
+                                .clicked()
+                            {
+                                state.crop = None;
+                            }
                         }
                     });
                     ui.add_space(8.0);
@@ -19637,6 +19887,11 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                         for op in state.ops.iter().chain(state.draft.iter()) {
                             paint_annotate_op(&painter, rect, scale, op);
                         }
+                        if state.tool == AnnotateTool::Crop {
+                            if let Some(crop_rect) = state.crop_draft.or(state.crop) {
+                                paint_annotate_crop_overlay(&painter, rect, scale, crop_rect, pal);
+                            }
+                        }
                         let to_image = |p: Pos2| {
                             [
                                 ((p.x - rect.min.x) / scale).clamp(0.0, iw),
@@ -19648,40 +19903,54 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                                 let p = to_image(pos);
                                 let color = state.color.to_srgba_unmultiplied();
                                 let width = state.width / scale;
-                                state.draft = Some(match state.tool {
-                                    AnnotateTool::Pen => AnnotateOp::Stroke {
+                                if state.tool == AnnotateTool::Crop {
+                                    state.crop_draft = Some((p, p));
+                                }
+                                state.draft = match state.tool {
+                                    AnnotateTool::Pen => Some(AnnotateOp::Stroke {
                                         points: vec![p],
                                         color,
                                         width,
-                                    },
-                                    AnnotateTool::Rect => AnnotateOp::Rect {
+                                    }),
+                                    AnnotateTool::Rect => Some(AnnotateOp::Rect {
                                         from: p,
                                         to: p,
                                         color,
                                         width,
-                                    },
-                                    AnnotateTool::Line => AnnotateOp::Line {
+                                    }),
+                                    AnnotateTool::Ellipse => Some(AnnotateOp::Ellipse {
+                                        from: p,
+                                        to: p,
+                                        color,
+                                        width,
+                                    }),
+                                    AnnotateTool::Line => Some(AnnotateOp::Line {
                                         from: p,
                                         to: p,
                                         color,
                                         width,
                                         arrow: false,
-                                    },
-                                    AnnotateTool::Arrow => AnnotateOp::Line {
+                                    }),
+                                    AnnotateTool::Arrow => Some(AnnotateOp::Line {
                                         from: p,
                                         to: p,
                                         color,
                                         width,
                                         arrow: true,
-                                    },
-                                    AnnotateTool::Blur => AnnotateOp::Blur { from: p, to: p },
-                                });
+                                    }),
+                                    AnnotateTool::Blur => {
+                                        Some(AnnotateOp::Blur { from: p, to: p })
+                                    }
+                                    AnnotateTool::Crop => None,
+                                };
                             }
                         }
                         if resp.dragged() {
                             if let Some(pos) = resp.interact_pointer_pos() {
                                 let p = to_image(pos);
-                                if let Some(draft) = state.draft.as_mut() {
+                                if let Some(crop_rect) = state.crop_draft.as_mut() {
+                                    crop_rect.1 = p;
+                                } else if let Some(draft) = state.draft.as_mut() {
                                     match draft {
                                         AnnotateOp::Stroke { points, .. } => {
                                             let last = points.last().copied().unwrap_or(p);
@@ -19691,6 +19960,7 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                                             }
                                         }
                                         AnnotateOp::Rect { to, .. }
+                                        | AnnotateOp::Ellipse { to, .. }
                                         | AnnotateOp::Blur { to, .. }
                                         | AnnotateOp::Line { to, .. } => *to = p,
                                     }
@@ -19698,8 +19968,12 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
                             }
                         }
                         if resp.drag_stopped() {
+                            if let Some(crop_rect) = state.crop_draft.take() {
+                                state.crop = Some(crop_rect);
+                            }
                             if let Some(draft) = state.draft.take() {
                                 state.ops.push(draft);
+                                state.redo_stack.clear();
                             }
                         }
                     });
@@ -19734,7 +20008,17 @@ fn render_annotate_card(ctx: &egui::Context, pal: &ThemePalette) {
         });
 
     match decision {
-        Some(true) => super::messages::export_annotated_screenshot(state.base, state.ops),
+        Some(true) => match state.kind {
+            AnnotateKind::Screenshot => {
+                super::messages::export_annotated_screenshot(state.base, state.ops)
+            }
+            AnnotateKind::PhotoEdit { .. } => super::messages::export_annotated_image(
+                state.base,
+                state.ops,
+                state.crop,
+                super::messages::AnnotateExportKind::PhotoEdit,
+            ),
+        },
         Some(false) => {}
         None => ANNOTATE_STATE.with(|slot| *slot.borrow_mut() = Some(state)),
     }
