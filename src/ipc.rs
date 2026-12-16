@@ -19,6 +19,11 @@ use crate::store::ReminderItem;
 
 /// Wire protocol version spoken by this build.
 pub const PROTOCOL_V: u32 = 1;
+
+/// Serde default for wire fields that are shown unless explicitly hidden.
+fn default_true() -> bool {
+    true
+}
 /// Maximum accepted frame payload size (32 MiB).
 pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
 
@@ -418,6 +423,11 @@ pub enum WireCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Start or stop local screen-share signalling in the active call.
+    SetCallScreenShare {
+        sharing: bool,
+        is_on_mic: bool,
+    },
     /// Runtime call device switching: mic/camera/speaker names ("" = system default)
     /// plus microphone gain in percent (`0..=200`).
     SetCallDevices {
@@ -753,6 +763,7 @@ impl std::fmt::Debug for WireCmd {
                 .field("preview_hidden", &preview_hidden_threads.len())
                 .finish_non_exhaustive(),
             WireCmd::SetProxy { .. } => write!(f, "SetProxy{{..}}"),
+            WireCmd::SetCallScreenShare { .. } => write!(f, "SetCallScreenShare{{..}}"),
         }
     }
 }
@@ -949,6 +960,19 @@ pub enum WireEvent {
         caller_name: String,
         is_video: bool,
         is_group: bool,
+        /// Whether the peer offered screen sharing (`showShareScreenBtn`);
+        /// frames written before the field existed decode as shown.
+        #[serde(default = "default_true")]
+        show_share_screen_btn: bool,
+    },
+    /// Screen-share state changed in the active call (local or peer).
+    CallScreenShareChanged {
+        sharing: bool,
+        self_sharing: bool,
+        sharer_uid: String,
+        sharer_name: String,
+        show_share_screen_btn: bool,
+        cam_enabled: bool,
     },
     CallStateChanged(String),
     CallRejected {
@@ -1155,6 +1179,7 @@ impl WireEvent {
             | WireEvent::HistoryLoadFinished { .. }
             | WireEvent::HistoryStatusUpdate { .. }
             | WireEvent::IncomingCall { .. }
+            | WireEvent::CallScreenShareChanged { .. }
             | WireEvent::CallStateChanged(_)
             | WireEvent::CallRejected { .. }
             | WireEvent::CallVideoAu { .. }
@@ -2823,6 +2848,7 @@ mod tests {
                 caller_name: "Bình".to_string(),
                 is_video: true,
                 is_group: false,
+                show_share_screen_btn: true,
             },
             WireEvent::CallStateChanged("đang đổ chuông".to_string()),
             WireEvent::CallRejected {
@@ -3461,6 +3487,7 @@ mod tests {
             caller_name: "An".to_string(),
             is_video: true,
             is_group: false,
+            show_share_screen_btn: true,
         });
         assert_parity(|| GuiEvent::MessageSent {
             client_message_id: "c1".to_string(),
@@ -3748,6 +3775,90 @@ mod tests {
         assert!(matches!(
             back,
             WorkerCmd::SetProxy { ref proxy_url } if proxy_url == "http://proxy.invalid:8080"
+        ));
+    }
+
+    #[test]
+    fn set_call_screen_share_roundtrips_both_ways() {
+        assert_eq!(PROTOCOL_V, 1);
+        let worker = WorkerCmd::SetCallScreenShare {
+            sharing: true,
+            is_on_mic: true,
+        };
+        let wire = worker_cmd_to_wire(&worker).expect("SetCallScreenShare is allowlisted");
+        assert!(matches!(
+            wire,
+            WireCmd::SetCallScreenShare {
+                sharing: true,
+                is_on_mic: true
+            }
+        ));
+        let wire_json = serde_json::to_string(&wire).expect("wire cmd serializes");
+        let decoded: WireCmd = serde_json::from_str(&wire_json).expect("wire cmd round-trips");
+        assert!(matches!(
+            decoded,
+            WireCmd::SetCallScreenShare {
+                sharing: true,
+                is_on_mic: true
+            }
+        ));
+        let back = wire_cmd_to_worker(decoded).expect("SetCallScreenShare converts back");
+        assert!(matches!(
+            back,
+            WorkerCmd::SetCallScreenShare {
+                sharing: true,
+                is_on_mic: true
+            }
+        ));
+    }
+
+    #[test]
+    fn call_screen_share_event_roundtrips_both_ways() {
+        let gui = GuiEvent::CallScreenShareChanged {
+            sharing: true,
+            self_sharing: false,
+            sharer_uid: "u9".to_string(),
+            sharer_name: "An".to_string(),
+            show_share_screen_btn: true,
+            cam_enabled: false,
+        };
+        let wire = WireEvent::from_gui_event(&gui).expect("share event maps to wire");
+        let wire_json = serde_json::to_string(&wire).expect("wire event serializes");
+        let decoded: WireEvent = serde_json::from_str(&wire_json).expect("wire event round-trips");
+        assert!(matches!(
+            decoded,
+            WireEvent::CallScreenShareChanged {
+                sharing: true,
+                self_sharing: false,
+                ..
+            }
+        ));
+        let back = decoded.into_gui_event();
+        assert!(matches!(
+            back,
+            GuiEvent::CallScreenShareChanged {
+                sharing: true,
+                self_sharing: false,
+                ref sharer_uid,
+                ref sharer_name,
+                show_share_screen_btn: true,
+                cam_enabled: false,
+            } if sharer_uid == "u9" && sharer_name == "An"
+        ));
+    }
+
+    #[test]
+    fn incoming_call_without_share_flag_decodes_as_shown() {
+        let decoded: WireEvent = serde_json::from_str(
+            r#"{"type":"incoming_call","c":{"call_id":5,"caller_id":"u1","caller_name":"An","is_video":true,"is_group":false}}"#,
+        )
+        .expect("legacy incoming call frame decodes");
+        assert!(matches!(
+            decoded,
+            WireEvent::IncomingCall {
+                show_share_screen_btn: true,
+                ..
+            }
         ));
     }
 

@@ -827,6 +827,53 @@ fn decline_keeps_connected_call(call: &mut ActiveCallOverlay) -> bool {
     true
 }
 
+/// Why someone else cannot start sharing while a share is already active.
+const SCREEN_SHARE_OTHER_SHARER_TEXT: &str =
+    "Chỉ một người có thể chia sẻ màn hình tại một thời điểm";
+
+/// Dock visibility and gating for the screen-share button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenShareButtonState {
+    /// No button: voice-only call, or the peer hid it (`showShareScreenBtn`).
+    Hidden,
+    /// The local user may start (or stop) a share.
+    Enabled,
+    /// Another participant is sharing; starting is disabled.
+    DisabledOtherSharer,
+}
+
+/// Decide the share button from call kind, peer offer, and current sharer.
+fn screen_share_button_state(
+    is_video: bool,
+    show_share_screen_btn: bool,
+    screen_sharing: bool,
+    screen_sharing_self: bool,
+) -> ScreenShareButtonState {
+    if !is_video || !show_share_screen_btn {
+        return ScreenShareButtonState::Hidden;
+    }
+    if screen_sharing && !screen_sharing_self {
+        return ScreenShareButtonState::DisabledOtherSharer;
+    }
+    ScreenShareButtonState::Enabled
+}
+
+/// Status-pill text naming the current screen sharer.
+fn screen_share_status_text(self_sharing: bool, sharer_name: &str, sharer_uid: &str) -> String {
+    let who = if self_sharing {
+        "Bạn".to_string()
+    } else if !sharer_name.is_empty() {
+        sharer_name.to_string()
+    } else {
+        sharer_uid.to_string()
+    };
+    if who.is_empty() {
+        "Đang chia sẻ màn hình".to_string()
+    } else {
+        format!("{who} đang chia sẻ màn hình")
+    }
+}
+
 /// Answering a video call starts with the camera off: the user asked for
 /// default-off answer semantics and can enable it from the in-call dock.
 fn answer_cam_start_off(is_video: bool) -> bool {
@@ -10975,7 +11022,20 @@ impl ZaloGuiApp {
                                     );
                                 });
                         } else {
-                            let status_full = format!("{}  ·  {}", call.state_label, timer_str);
+                            let share_suffix = if call.screen_sharing {
+                                format!(
+                                    "  ·  {}",
+                                    screen_share_status_text(
+                                        call.screen_sharing_self,
+                                        &call.screen_sharer_name,
+                                        &call.screen_sharer_uid,
+                                    )
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let status_full =
+                                format!("{}  ·  {}{}", call.state_label, timer_str, share_suffix);
                             let text_w = ui.fonts(|f| {
                                 f.layout_no_wrap(
                                     status_full,
@@ -11038,6 +11098,17 @@ impl ZaloGuiApp {
                                     ..Default::default()
                                 },
                             );
+                            if call.screen_sharing {
+                                job.append(
+                                    &share_suffix,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(12.5),
+                                        color: pal.primary_hover,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
                             let galley = ui.fonts(|f| f.layout_job(job));
                             ui.painter().galley(
                                 Pos2::new(
@@ -11244,8 +11315,18 @@ impl ZaloGuiApp {
                         } else {
                             let is_multi_dock = call.is_group
                                 || self.sticker_textures.contains_key("call_remote_video_1");
-                            let n_active_btns =
-                                3 + usize::from(is_multi_dock) + usize::from(call.is_group);
+                            let share_btn_state = screen_share_button_state(
+                                call.is_video,
+                                call.show_share_screen_btn,
+                                call.screen_sharing,
+                                call.screen_sharing_self,
+                            );
+                            let n_active_btns = 3
+                                + usize::from(is_multi_dock)
+                                + usize::from(call.is_group)
+                                + usize::from(
+                                    share_btn_state != ScreenShareButtonState::Hidden,
+                                );
                             let (dock_rect, _) =
                                 ui.allocate_exact_size(Vec2::new(max_bot_w, 74.0), Sense::hover());
                             let cols = compute_call_incoming_columns(
@@ -11449,6 +11530,113 @@ impl ZaloGuiApp {
                                         let _ = tx.send(WorkerCmd::SetCallMediaState {
                                             is_on_mic: !call.mic_muted,
                                             is_on_cam: call.cam_enabled,
+                                        });
+                                    }
+                                }
+                            }
+
+                            if share_btn_state != ScreenShareButtonState::Hidden {
+                                let (col_x, col_w) = cols
+                                    .get(col_idx)
+                                    .copied()
+                                    .unwrap_or((dock_rect.left(), 78.0));
+                                col_idx += 1;
+                                let cx = col_x + col_w * 0.5;
+                                let circle_c = Pos2::new(cx, dock_rect.top() + 26.0);
+                                let share_enabled =
+                                    share_btn_state == ScreenShareButtonState::Enabled;
+                                let sharing_self = call.screen_sharing_self;
+                                let share_fill = if sharing_self {
+                                    pal.soft_tint(pal.primary)
+                                } else {
+                                    pal.bg_elevated
+                                };
+                                let share_stroke_col = if sharing_self {
+                                    pal.primary
+                                } else if share_enabled {
+                                    pal.border
+                                } else {
+                                    pal.text_muted
+                                };
+                                let share_icon_col = if sharing_self {
+                                    pal.primary_hover
+                                } else if share_enabled {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                };
+                                let share_tip = if sharing_self {
+                                    "Dừng chia sẻ màn hình".to_string()
+                                } else if share_enabled {
+                                    "Chia sẻ màn hình".to_string()
+                                } else {
+                                    SCREEN_SHARE_OTHER_SHARER_TEXT.to_string()
+                                };
+                                let hit_r = Rect::from_center_size(
+                                    circle_c,
+                                    Vec2::splat(23.0 * 2.0 + 4.0),
+                                );
+                                let share_resp = ui
+                                    .interact(hit_r, Id::new("call_act_share"), Sense::click())
+                                    .on_hover_cursor(if share_enabled {
+                                        CursorIcon::PointingHand
+                                    } else {
+                                        CursorIcon::NotAllowed
+                                    })
+                                    .on_hover_text(share_tip.clone());
+                                a11y_label(&share_resp, &share_tip);
+                                ui.painter().circle_filled(circle_c, 23.0, share_fill);
+                                ui.painter().circle_stroke(
+                                    circle_c,
+                                    23.0,
+                                    Stroke::new(1.0_f32, share_stroke_col),
+                                );
+                                let screen_rect = Rect::from_center_size(
+                                    Pos2::new(circle_c.x, circle_c.y - 1.5),
+                                    Vec2::new(19.0, 12.5),
+                                );
+                                ui.painter().rect_stroke(
+                                    screen_rect,
+                                    Rounding::same(2.0),
+                                    Stroke::new(1.6_f32, share_icon_col),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(circle_c.x, circle_c.y + 4.75),
+                                        Pos2::new(circle_c.x, circle_c.y + 7.5),
+                                    ],
+                                    Stroke::new(1.6_f32, share_icon_col),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(circle_c.x - 5.0, circle_c.y + 7.5),
+                                        Pos2::new(circle_c.x + 5.0, circle_c.y + 7.5),
+                                    ],
+                                    Stroke::new(1.6_f32, share_icon_col),
+                                );
+                                let share_label = if sharing_self {
+                                    "Dừng chia sẻ"
+                                } else if share_enabled {
+                                    "Chia sẻ"
+                                } else {
+                                    "Đang chia sẻ"
+                                };
+                                ui.painter().text(
+                                    Pos2::new(cx, dock_rect.top() + 63.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    share_label,
+                                    FontId::proportional(11.0),
+                                    if share_enabled || sharing_self {
+                                        pal.text_secondary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                );
+                                if share_enabled && share_resp.clicked() {
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(WorkerCmd::SetCallScreenShare {
+                                            sharing: !sharing_self,
+                                            is_on_mic: !call.mic_muted,
                                         });
                                     }
                                 }
@@ -21467,10 +21655,58 @@ mod call_bar_layout_tests {
     }
 
     #[test]
+    fn share_button_hidden_on_voice_and_when_peer_hides_it() {
+        assert_eq!(
+            screen_share_button_state(false, true, false, false),
+            ScreenShareButtonState::Hidden
+        );
+        assert_eq!(
+            screen_share_button_state(true, false, false, false),
+            ScreenShareButtonState::Hidden
+        );
+        assert_eq!(
+            screen_share_button_state(true, true, false, false),
+            ScreenShareButtonState::Enabled
+        );
+    }
+
+    #[test]
+    fn share_button_disabled_while_another_participant_shares() {
+        assert_eq!(
+            screen_share_button_state(true, true, true, false),
+            ScreenShareButtonState::DisabledOtherSharer
+        );
+        assert_eq!(
+            screen_share_button_state(true, true, true, true),
+            ScreenShareButtonState::Enabled
+        );
+        assert!(SCREEN_SHARE_OTHER_SHARER_TEXT.contains("một người"));
+    }
+
+    #[test]
+    fn share_status_text_names_the_sharer() {
+        assert_eq!(
+            screen_share_status_text(false, "An", "u1"),
+            "An đang chia sẻ màn hình"
+        );
+        assert_eq!(
+            screen_share_status_text(true, "", "me"),
+            "Bạn đang chia sẻ màn hình"
+        );
+        assert_eq!(
+            screen_share_status_text(false, "", ""),
+            "Đang chia sẻ màn hình"
+        );
+    }
+
+    #[test]
     fn top_bar_fits_viewport_for_three_device_combos() {
         for vp_w in [560.0_f32, 720.0, 900.0] {
             let (bar_w, combo_w) = compute_call_top_bar_layout(vp_w, 132.0);
-            assert!(bar_w <= (vp_w - 32.0).max(320.0) + 0.001, "bar fits at {vp_w}");
+            assert!(
+                bar_w <= (vp_w - 32.0).max(320.0) + 0.001,
+                "bar fits at {vp_w}"
+            );
             assert!((72.0..=196.0).contains(&combo_w));
         }
         let (_, wide_combo) = compute_call_top_bar_layout(900.0, 132.0);

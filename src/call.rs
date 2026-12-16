@@ -784,11 +784,7 @@ async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Res
         }
         // 12064 -> `/api/voicecall/requestsharescreen`
         12064 => {
-            let body = json!({
-                "uidTo": n.get("uidTo").cloned().unwrap_or(json!("")),
-                "callId": n.get("callId").cloned().unwrap_or(json!(0)),
-                "status": n.get("status").cloned().unwrap_or(json!(0)),
-            });
+            let body = build_share_screen_12064_body(n);
             voicecall_get(s, "/api/voicecall/requestsharescreen", &body).await
         }
         // 12433 -> `/api/voicecall/group/requestcall`
@@ -986,15 +982,7 @@ async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Res
         }
         // 12044 -> `/api/voicecall/group/sharescreen`
         12044 => {
-            let body = json!({
-                "userId": n.get("userId").cloned().unwrap_or(json!("")),
-                "callId": n.get("callId").cloned().unwrap_or(json!(0)),
-                "hostCall": n.get("hostCall").cloned().unwrap_or(json!("")),
-                "status": n.get("status").cloned().unwrap_or(json!(0)),
-                "audiostate": n.get("audioState").cloned().unwrap_or(json!(0)),
-                "videostate": n.get("videoState").cloned().unwrap_or(json!(0)),
-                "data": n.get("data").cloned().unwrap_or(json!("")),
-            });
+            let body = build_share_screen_12044_body(n);
             voicecall_get(s, "/api/voicecall/group/sharescreen", &body).await
         }
         other => bail!("unsupported call sendSignal command: {other}"),
@@ -1698,6 +1686,16 @@ struct PureRustCallState {
     peer_cam_enabled: bool,
     /// An upgrade-to-video prompt for this call is outstanding.
     video_upgrade_pending: bool,
+    /// Someone is sharing their screen in this call (local or peer).
+    screen_sharing: bool,
+    /// The local user is the active screen sharer.
+    screen_sharing_self: bool,
+    /// Sharer identity from the wire (`shareScreenId`); empty when idle.
+    screen_sharer_uid: String,
+    /// Camera state captured when the local share started, restored on stop.
+    cam_before_screen_share: Option<bool>,
+    /// Whether the call request offered the share button (`showShareScreenBtn`).
+    show_share_screen_btn: bool,
 }
 
 impl PureRustCallState {
@@ -2916,6 +2914,10 @@ enum CallEngineCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    SetScreenShare {
+        sharing: bool,
+        is_on_mic: bool,
+    },
     InviteGroupMembers {
         user_ids: Vec<String>,
     },
@@ -3030,6 +3032,149 @@ fn onoff_camera_type(data: &Value) -> Option<i64> {
             .map(json_value_or_string)
             .and_then(|p| p.get("type").and_then(signal_i64))
     })
+}
+
+/// Outbound screen-share status for starting a share (`12064`/`12044`).
+///
+/// ASSUMPTION, not proven wire behaviour: the official renderer is a
+/// passthrough shim for these commands and the native status mapping is
+/// unresolved (no direct callers of the native share functions were
+/// found), so this value is inferred only from the inbound
+/// `status == 1` on-semantics. Keep it isolated here until a native
+/// capture pins the outbound transitions.
+pub const SCREEN_SHARE_STATUS_START: i64 = 1;
+
+/// Outbound screen-share status for stopping a share (`12064`/`12044`).
+///
+/// See [`SCREEN_SHARE_STATUS_START`] for the evidence caveat.
+pub const SCREEN_SHARE_STATUS_STOP: i64 = 0;
+
+/// Build the exact one-to-one screen-share payload (`12064`).
+pub fn build_share_screen_12064_body(n: &Value) -> Value {
+    json!({
+        "uidTo": n.get("uidTo").cloned().unwrap_or(json!("")),
+        "callId": n.get("callId").cloned().unwrap_or(json!(0)),
+        "status": n.get("status").cloned().unwrap_or(json!(0)),
+    })
+}
+
+/// Build the exact group screen-share payload (`12044`), mapping the native
+/// `audioState`/`videoState` event fields to wire `audiostate`/`videostate`
+/// and carrying `data` unchanged.
+pub fn build_share_screen_12044_body(n: &Value) -> Value {
+    json!({
+        "userId": n.get("userId").cloned().unwrap_or(json!("")),
+        "callId": n.get("callId").cloned().unwrap_or(json!(0)),
+        "hostCall": n.get("hostCall").cloned().unwrap_or(json!("")),
+        "status": n.get("status").cloned().unwrap_or(json!(0)),
+        "audiostate": n.get("audioState").cloned().unwrap_or(json!(0)),
+        "videostate": n.get("videoState").cloned().unwrap_or(json!(0)),
+        "data": n.get("data").cloned().unwrap_or(json!("")),
+    })
+}
+
+/// One parsed inbound screen-share state, gated by the active call id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedScreenShare {
+    sharing: bool,
+    share_screen_id: String,
+}
+
+/// Read the call id carried by a screen-share event, checking `params` too.
+fn screen_share_event_call_id(data: &Value, params: &Value) -> Option<i64> {
+    data.get("callId")
+        .and_then(signal_i64)
+        .or_else(|| data.get("id").and_then(signal_i64))
+        .or_else(|| params.get("callId").and_then(signal_i64))
+        .or_else(|| params.get("id").and_then(signal_i64))
+}
+
+/// True when a screen-share event belongs to `active_call_id`.
+///
+/// A zero on either side is the wildcard the camera controls already use;
+/// a present, different id is a different call and must be ignored.
+fn screen_share_call_matches(event_call_id: Option<i64>, active_call_id: i64) -> bool {
+    match event_call_id {
+        Some(0) | None => true,
+        Some(id) => active_call_id == 0 || id == active_call_id,
+    }
+}
+
+/// Stringify a wire id that may arrive as a JSON number or string.
+fn screen_share_id_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Parse a one-to-one `share_screen` event (`data.params` is JSON text).
+///
+/// `status == 1` turns sharing on and any other present status turns it
+/// off; missing or malformed params yield `None` so the caller keeps the
+/// previous state instead of clearing a live share on garbage.
+fn parse_share_screen_1to1(data: &Value, active_call_id: i64) -> Option<ParsedScreenShare> {
+    let params = data.get("params").map(json_value_or_string)?;
+    if !screen_share_call_matches(screen_share_event_call_id(data, &params), active_call_id) {
+        return None;
+    }
+    let status = params
+        .get("status")
+        .and_then(signal_i64)
+        .or_else(|| data.get("status").and_then(signal_i64))?;
+    Some(ParsedScreenShare {
+        sharing: status == 1,
+        share_screen_id: screen_share_id_string(params.get("shareScreenId")),
+    })
+}
+
+/// Parse a group screen-share event, extracting `shareScreenId` and `status`
+/// from `data.params` (object or JSON text).
+fn parse_group_share_screen(data: &Value, active_call_id: i64) -> Option<ParsedScreenShare> {
+    let params = data.get("params").map(json_value_or_string)?;
+    if !screen_share_call_matches(screen_share_event_call_id(data, &params), active_call_id) {
+        return None;
+    }
+    let status = params
+        .get("status")
+        .and_then(signal_i64)
+        .or_else(|| data.get("status").and_then(signal_i64))?;
+    Some(ParsedScreenShare {
+        sharing: status == 1,
+        share_screen_id: screen_share_id_string(params.get("shareScreenId")),
+    })
+}
+
+/// Whether a call request/answer offered the share button.
+///
+/// `ZaloCall.exe` parses the server invite field `showShareScreenBtn`
+/// (default `1` when absent) and stores `value == 1`, so exactly `1`
+/// shows the button and any other present value hides it.
+fn show_share_screen_btn_enabled(candidates: &[&Value]) -> bool {
+    for candidate in candidates {
+        if let Some(raw) = candidate.get("showShareScreenBtn") {
+            return signal_i64(raw).map(|v| v == 1).unwrap_or(false);
+        }
+    }
+    true
+}
+
+/// Camera state transition for a local screen-share start/stop.
+///
+/// Starting captures the current camera state and turns the camera off;
+/// stopping restores the captured state (or keeps the current one when no
+/// start was recorded). Returns `(cam_enabled, cam_before_screen_share)`.
+fn apply_self_screen_share_transition(
+    cam_enabled: bool,
+    cam_before_screen_share: Option<bool>,
+    start: bool,
+) -> (bool, Option<bool>) {
+    if start {
+        (false, Some(cam_enabled))
+    } else {
+        (cam_before_screen_share.unwrap_or(cam_enabled), None)
+    }
 }
 
 /// Classify an invite as video from its explicit call types before falling
@@ -3653,6 +3798,11 @@ impl CallBridge {
                                             ringing_sent: true,
                                             peer_cam_enabled: false,
                                             video_upgrade_pending: false,
+                                            screen_sharing: false,
+                                            screen_sharing_self: false,
+                                            screen_sharer_uid: String::new(),
+                                            cam_before_screen_share: None,
+                                            show_share_screen_btn: true,
                                         });
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::CallStateChanged("calling".into()));
@@ -3945,6 +4095,11 @@ impl CallBridge {
                                 ringing_sent: true,
                                 peer_cam_enabled: false,
                                 video_upgrade_pending: false,
+                                screen_sharing: false,
+                                screen_sharing_self: false,
+                                screen_sharer_uid: String::new(),
+                                cam_before_screen_share: None,
+                                show_share_screen_btn: true,
                             });
                             let _ = gui_tx_clone.send(GuiEvent::CallStateChanged("calling".into()));
                             let status_txt = if n_ringing > 1 {
@@ -4677,6 +4832,98 @@ impl CallBridge {
                                         "data": ""
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 12006, &req_12006).await;
+                                }
+                            });
+                        }
+                    }
+
+                    CallEngineCmd::SetScreenShare { sharing, is_on_mic } => {
+                        let s_snap = session.lock().await.clone();
+                        let self_uin = s_snap
+                            .login
+                            .as_ref()
+                            .map(|l| l.uin.clone())
+                            .unwrap_or_default();
+                        let mut guard = active_call.lock().await;
+                        if let Some(ref mut st) = *guard {
+                            if sharing && st.screen_sharing && !st.screen_sharing_self {
+                                continue;
+                            }
+                            let (new_cam, new_before) = apply_self_screen_share_transition(
+                                st.cam_enabled,
+                                st.cam_before_screen_share,
+                                sharing,
+                            );
+                            st.cam_enabled = new_cam;
+                            st.cam_before_screen_share = new_before;
+                            st.screen_sharing = sharing;
+                            st.screen_sharing_self = sharing;
+                            st.screen_sharer_uid = if sharing {
+                                self_uin.clone()
+                            } else {
+                                String::new()
+                            };
+                            if let Some(media) = &st.media {
+                                media.set_cam_enabled(new_cam);
+                            }
+                            for leg in &st.extra_legs {
+                                if let Some(media) = &leg.media {
+                                    media.set_cam_enabled(new_cam);
+                                }
+                            }
+                            let is_group = st.is_group;
+                            let partner_id = st.partner_id.clone();
+                            let call_id = st.call_id;
+                            let thread_id = st.thread_id.clone();
+                            let group_host = st.group_host_call.clone();
+                            let from_uid_u32 = st.from_uid_u32;
+                            let _ = gui_tx.send(GuiEvent::CallScreenShareChanged {
+                                sharing,
+                                self_sharing: sharing,
+                                sharer_uid: st.screen_sharer_uid.clone(),
+                                sharer_name: String::new(),
+                                show_share_screen_btn: st.show_share_screen_btn,
+                                cam_enabled: new_cam,
+                            });
+                            let status = if sharing {
+                                SCREEN_SHARE_STATUS_START
+                            } else {
+                                SCREEN_SHARE_STATUS_STOP
+                            };
+                            tokio::spawn(async move {
+                                if is_group {
+                                    let clean_gid = thread_id
+                                        .trim_start_matches("group_")
+                                        .trim_start_matches('g')
+                                        .trim_start_matches('G')
+                                        .to_string();
+                                    let host_val: Value = group_host
+                                        .parse::<u64>()
+                                        .or_else(|_| clean_gid.parse::<u64>())
+                                        .map(|n| json!(n))
+                                        .unwrap_or_else(|_| json!(clean_gid));
+                                    let share_id: Value = if sharing {
+                                        json!(from_uid_u32 as u64)
+                                    } else {
+                                        json!(0)
+                                    };
+                                    let req_12044 = json!({
+                                        "userId": from_uid_u32 as u64,
+                                        "callId": call_id,
+                                        "hostCall": host_val,
+                                        "status": status,
+                                        "audioState": if is_on_mic { 1 } else { 0 },
+                                        "videoState": if new_cam { 1 } else { 0 },
+                                        "data": json!({ "shareScreenId": share_id }).to_string(),
+                                    });
+                                    let _ = dispatch_send_signal(&s_snap, 12044, &req_12044).await;
+                                } else {
+                                    let req_12064 = json!({
+                                        "uidTo": partner_id,
+                                        "callId": call_id,
+                                        "status": status,
+                                    });
+                                    let _ = dispatch_send_signal(&s_snap, 12064, &req_12064).await;
                                 }
                             });
                         }
@@ -5558,6 +5805,7 @@ impl CallBridge {
                                         caller_name: st.partner_name.clone(),
                                         is_video: true,
                                         is_group: st.is_group,
+                                        show_share_screen_btn: true,
                                     });
                                     egui_ctx.request_repaint();
                                 } else if cam_type == 0 {
@@ -5567,6 +5815,60 @@ impl CallBridge {
                                         "📷 Đối phương đã bật camera".into(),
                                     ));
                                 }
+                            }
+                            "share_screen" | "group_share_screen" => {
+                                let mut guard = active_call.lock().await;
+                                let Some(st) = guard.as_mut() else {
+                                    continue;
+                                };
+                                let params_probe = data
+                                    .get("params")
+                                    .map(json_value_or_string)
+                                    .unwrap_or(Value::Null);
+                                let is_group_shape = act == "group_share_screen"
+                                    || params_probe.get("shareScreenId").is_some()
+                                    || params_probe.get("hostCall").is_some();
+                                let parsed = if is_group_shape {
+                                    parse_group_share_screen(&data, st.call_id)
+                                } else {
+                                    parse_share_screen_1to1(&data, st.call_id)
+                                };
+                                let Some(parsed) = parsed else {
+                                    continue;
+                                };
+                                let self_uid_str = st.from_uid_u32.to_string();
+                                let self_sharing = parsed.sharing
+                                    && !parsed.share_screen_id.is_empty()
+                                    && parsed.share_screen_id == self_uid_str;
+                                let mut sharer_uid = parsed.share_screen_id.clone();
+                                if parsed.sharing && sharer_uid.is_empty() && !st.is_group {
+                                    sharer_uid = st.partner_id.clone();
+                                }
+                                st.screen_sharing = parsed.sharing;
+                                st.screen_sharing_self = self_sharing;
+                                st.screen_sharer_uid = if parsed.sharing {
+                                    sharer_uid.clone()
+                                } else {
+                                    String::new()
+                                };
+                                let sharer_name = if !parsed.sharing || self_sharing {
+                                    String::new()
+                                } else if sharer_uid == st.partner_id
+                                    || sharer_uid == st.partner_uid_u32.to_string()
+                                {
+                                    st.partner_name.clone()
+                                } else {
+                                    String::new()
+                                };
+                                let _ = gui_tx.send(GuiEvent::CallScreenShareChanged {
+                                    sharing: parsed.sharing,
+                                    self_sharing,
+                                    sharer_uid: st.screen_sharer_uid.clone(),
+                                    sharer_name,
+                                    show_share_screen_btn: st.show_share_screen_btn,
+                                    cam_enabled: st.cam_enabled,
+                                });
+                                egui_ctx.request_repaint();
                             }
                             "group_broadcast" => {
                                 let mut guard = active_call.lock().await;
@@ -5648,6 +5950,7 @@ impl CallBridge {
                                                     caller_name: st.partner_name.clone(),
                                                     is_video: true,
                                                     is_group: st.is_group,
+                                                    show_share_screen_btn: true,
                                                 });
                                                 egui_ctx.request_repaint();
                                             }
@@ -5868,6 +6171,8 @@ impl CallBridge {
                                 );
                                 let is_group =
                                     act == "group_request" || call_type.unwrap_or(1) >= 5;
+                                let show_share_screen_btn =
+                                    show_share_screen_btn_enabled(&[&data, &media, &ext_parsed]);
                                 let group_id_str = data
                                     .get("groupId")
                                     .or_else(|| media.get("groupId"))
@@ -6051,6 +6356,11 @@ impl CallBridge {
                                             ringing_sent: false,
                                             peer_cam_enabled: false,
                                             video_upgrade_pending: false,
+                                            screen_sharing: false,
+                                            screen_sharing_self: false,
+                                            screen_sharer_uid: String::new(),
+                                            cam_before_screen_share: None,
+                                            show_share_screen_btn,
                                         });
                                         show_incoming = true;
                                     } else if let Some(st) = g.as_mut() {
@@ -6069,6 +6379,7 @@ impl CallBridge {
                                         caller_name: caller_name.clone(),
                                         is_video,
                                         is_group,
+                                        show_share_screen_btn,
                                     });
                                     ctx_clone.request_repaint();
                                 }
@@ -6164,6 +6475,18 @@ impl CallBridge {
                 is_on_mic,
                 is_on_cam,
             })
+            .is_ok()
+    }
+
+    /// Start or stop local screen-share signalling (`12064`/`12044`).
+    ///
+    /// Only signalling and camera state move here; desktop capture and the
+    /// share media path stay gated on native capture evidence.
+    ///
+    /// Returns `true` when the command was queued to the call engine.
+    pub fn set_screen_share(&self, sharing: bool, is_on_mic: bool) -> bool {
+        self.cmd_tx
+            .send(CallEngineCmd::SetScreenShare { sharing, is_on_mic })
             .is_ok()
     }
 
@@ -6507,6 +6830,149 @@ mod tests {
         );
         assert_eq!(onoff_camera_type(&json!({"type": 1})), Some(1));
         assert_eq!(onoff_camera_type(&json!({"params": "{}"})), None);
+    }
+
+    #[test]
+    fn share_screen_12064_body_has_exactly_uid_call_and_status() {
+        let body = build_share_screen_12064_body(
+            &json!({"uidTo": "u9", "callId": 42, "status": 7, "extra": "dropped"}),
+        );
+        assert_eq!(body, json!({"uidTo": "u9", "callId": 42, "status": 7}));
+        assert_eq!(body.as_object().map(|o| o.len()), Some(3));
+    }
+
+    #[test]
+    fn share_screen_12044_body_maps_audio_video_state_and_keeps_data() {
+        let body = build_share_screen_12044_body(&json!({
+            "userId": 11,
+            "callId": 42,
+            "hostCall": 99,
+            "status": 3,
+            "audioState": 1,
+            "videoState": 0,
+            "data": "{\"shareScreenId\":11}",
+            "extra": "dropped",
+        }));
+        assert_eq!(
+            body,
+            json!({
+                "userId": 11,
+                "callId": 42,
+                "hostCall": 99,
+                "status": 3,
+                "audiostate": 1,
+                "videostate": 0,
+                "data": "{\"shareScreenId\":11}",
+            })
+        );
+        assert_eq!(body.as_object().map(|o| o.len()), Some(7));
+    }
+
+    #[test]
+    fn share_screen_status_constants_are_isolated_assumed_values() {
+        assert_eq!(SCREEN_SHARE_STATUS_START, 1);
+        assert_eq!(SCREEN_SHARE_STATUS_STOP, 0);
+    }
+
+    #[test]
+    fn share_screen_1to1_parser_status_semantics() {
+        let on = json!({"callId": 42, "params": "{\"status\":1}"});
+        assert_eq!(
+            parse_share_screen_1to1(&on, 42).map(|p| p.sharing),
+            Some(true)
+        );
+        let off = json!({"callId": 42, "params": "{\"status\":0}"});
+        assert_eq!(
+            parse_share_screen_1to1(&off, 42).map(|p| p.sharing),
+            Some(false)
+        );
+        let other = json!({"callId": 42, "params": "{\"status\":2}"});
+        assert_eq!(
+            parse_share_screen_1to1(&other, 42).map(|p| p.sharing),
+            Some(false)
+        );
+        let string_status = json!({"callId": 42, "params": "{\"status\":\"1\"}"});
+        assert_eq!(
+            parse_share_screen_1to1(&string_status, 42).map(|p| p.sharing),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn share_screen_1to1_parser_ignores_malformed_and_wrong_call() {
+        let malformed = json!({"callId": 42, "params": "not-json"});
+        assert_eq!(parse_share_screen_1to1(&malformed, 42), None);
+        let missing = json!({"callId": 42});
+        assert_eq!(parse_share_screen_1to1(&missing, 42), None);
+        let no_status = json!({"callId": 42, "params": "{\"reason\":0}"});
+        assert_eq!(parse_share_screen_1to1(&no_status, 42), None);
+        let wrong_call = json!({"callId": 43, "params": "{\"status\":1}"});
+        assert_eq!(parse_share_screen_1to1(&wrong_call, 42), None);
+    }
+
+    #[test]
+    fn share_screen_group_parser_extracts_id_and_status() {
+        let data = json!({
+            "callId": 42,
+            "params": {
+                "id": 42,
+                "hostCall": 99,
+                "shareScreenId": 12345,
+                "status": 1,
+                "callSetting": {"session": "ignored", "zrtcConfig": {}}
+            }
+        });
+        let parsed = parse_group_share_screen(&data, 42).expect("group share parses");
+        assert!(parsed.sharing);
+        assert_eq!(parsed.share_screen_id, "12345");
+        let off = json!({
+            "params": "{\"id\":42,\"shareScreenId\":\"12345\",\"status\":0}"
+        });
+        let parsed_off = parse_group_share_screen(&off, 42).expect("group share off parses");
+        assert!(!parsed_off.sharing);
+        assert_eq!(parsed_off.share_screen_id, "12345");
+    }
+
+    #[test]
+    fn share_screen_group_parser_ignores_wrong_call_and_missing_status() {
+        let wrong_call = json!({
+            "callId": 43,
+            "params": {"id": 43, "shareScreenId": 7, "status": 1}
+        });
+        assert_eq!(parse_group_share_screen(&wrong_call, 42), None);
+        let missing_status = json!({
+            "params": {"id": 42, "shareScreenId": 7}
+        });
+        assert_eq!(parse_group_share_screen(&missing_status, 42), None);
+    }
+
+    #[test]
+    fn show_share_screen_btn_defaults_on_and_honors_exact_one() {
+        assert!(show_share_screen_btn_enabled(&[&json!({})]));
+        assert!(show_share_screen_btn_enabled(&[
+            &json!({"showShareScreenBtn": 1})
+        ]));
+        assert!(!show_share_screen_btn_enabled(&[
+            &json!({"showShareScreenBtn": 0})
+        ]));
+        assert!(!show_share_screen_btn_enabled(&[
+            &json!({"showShareScreenBtn": 2})
+        ]));
+    }
+
+    #[test]
+    fn self_screen_share_start_turns_cam_off_and_stop_restores_it() {
+        let (cam, before) = apply_self_screen_share_transition(true, None, true);
+        assert!(!cam);
+        assert_eq!(before, Some(true));
+        let (restored, before_after) = apply_self_screen_share_transition(cam, before, false);
+        assert!(restored);
+        assert_eq!(before_after, None);
+        let (cam_off, before_off) = apply_self_screen_share_transition(false, None, true);
+        assert!(!cam_off);
+        assert_eq!(before_off, Some(false));
+        let (still_off, _) = apply_self_screen_share_transition(cam_off, before_off, false);
+        assert!(!still_off);
     }
 
     #[test]

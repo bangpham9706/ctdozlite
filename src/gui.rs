@@ -1169,6 +1169,17 @@ pub enum GuiEvent {
         caller_name: String,
         is_video: bool,
         is_group: bool,
+        /// Whether the peer offered screen sharing (`showShareScreenBtn`).
+        show_share_screen_btn: bool,
+    },
+    /// Screen-share state changed in the active call (local or peer).
+    CallScreenShareChanged {
+        sharing: bool,
+        self_sharing: bool,
+        sharer_uid: String,
+        sharer_name: String,
+        show_share_screen_btn: bool,
+        cam_enabled: bool,
     },
     CallRejected {
         code: i64,
@@ -1908,6 +1919,16 @@ struct ActiveCallOverlay {
     /// Collapsed PiP/mini state of the call viewport; closing it enters this
     /// state instead of hanging up, and only the hangup button ends the call.
     mini_window: bool,
+    /// Whether the peer offered the screen-share button (`showShareScreenBtn`).
+    show_share_screen_btn: bool,
+    /// Someone is sharing their screen in this call.
+    screen_sharing: bool,
+    /// The local user is the active screen sharer.
+    screen_sharing_self: bool,
+    /// Sharer uid from the wire, empty when idle or unknown.
+    screen_sharer_uid: String,
+    /// Display name of the current sharer, resolved for the share tile.
+    screen_sharer_name: String,
 }
 
 impl ActiveCallOverlay {
@@ -1945,6 +1966,11 @@ impl ActiveCallOverlay {
             quick_reply_popover_open: false,
             participants: Vec::new(),
             mini_window: false,
+            show_share_screen_btn: true,
+            screen_sharing: false,
+            screen_sharing_self: false,
+            screen_sharer_uid: String::new(),
+            screen_sharer_name: String::new(),
         }
     }
 
@@ -10641,6 +10667,7 @@ impl ZaloGuiApp {
                     caller_name,
                     is_video,
                     is_group,
+                    show_share_screen_btn,
                 } => {
                     if is_video {
                         worker::warm_camera_readiness(Some(ctx.clone()));
@@ -10687,6 +10714,9 @@ impl ZaloGuiApp {
                         IncomingCallAbsorb::Replay => {
                             if is_video && !was_video {
                                 self.status_msg = "Cuộc gọi đã chuyển sang Video".into();
+                            }
+                            if let Some(ref mut call) = self.active_call {
+                                call.show_share_screen_btn = show_share_screen_btn;
                             }
                             ctx.request_repaint();
                             continue;
@@ -10742,6 +10772,7 @@ impl ZaloGuiApp {
                         true,
                     );
                     incoming.call_id = call_id;
+                    incoming.show_share_screen_btn = show_share_screen_btn;
                     self.active_call = Some(incoming);
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Critical,
@@ -10781,17 +10812,49 @@ impl ZaloGuiApp {
                         ctx.request_repaint();
                     }
                 }
+                GuiEvent::CallScreenShareChanged {
+                    sharing,
+                    self_sharing,
+                    sharer_uid,
+                    sharer_name,
+                    show_share_screen_btn,
+                    cam_enabled,
+                } => {
+                    if let Some(ref mut call) = self.active_call {
+                        call.screen_sharing = sharing;
+                        call.screen_sharing_self = self_sharing;
+                        call.screen_sharer_uid = sharer_uid.clone();
+                        call.show_share_screen_btn = show_share_screen_btn;
+                        call.cam_enabled = cam_enabled;
+                        call.screen_sharer_name = if !sharing {
+                            String::new()
+                        } else if self_sharing {
+                            "Bạn".to_string()
+                        } else if !sharer_name.is_empty() {
+                            sharer_name
+                        } else if let Some(p) =
+                            call.participants.iter().find(|p| p.uid == sharer_uid)
+                        {
+                            p.name.clone()
+                        } else if !call.is_group {
+                            call.partner_name.clone()
+                        } else {
+                            sharer_uid
+                        };
+                        ctx.request_repaint();
+                    }
+                }
                 GuiEvent::StatusUpdate(msg) => {
                     if msg.starts_with("⏹ Đã hủy gửi") {
                         self.show_toast(msg);
                     } else {
-                        self.status_msg =
-                            match msg.strip_prefix("Thu hồi thất bại trên máy chủ: ") {
-                                Some(raw) => {
-                                    format!("Thu hồi thất bại: {}", recall_failure_text(raw))
-                                }
-                                None => msg,
-                            };
+                        self.status_msg = match msg.strip_prefix("Thu hồi thất bại trên máy chủ: ")
+                        {
+                            Some(raw) => {
+                                format!("Thu hồi thất bại: {}", recall_failure_text(raw))
+                            }
+                            None => msg,
+                        };
                     }
                 }
                 GuiEvent::Toast(msg) => {

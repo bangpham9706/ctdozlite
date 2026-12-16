@@ -1045,6 +1045,11 @@ pub enum WorkerCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    /// Start or stop local screen-share signalling in the active call.
+    SetCallScreenShare {
+        sharing: bool,
+        is_on_mic: bool,
+    },
     /// Switch mic/camera/speaker devices and mic gain during a call (`""` = system default).
     SetCallDevices {
         mic: String,
@@ -9754,6 +9759,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_on_cam,
                         } => {
                             call_bridge.set_media_state(is_on_mic, is_on_cam);
+                            egui_ctx.request_repaint();
+                        }
+                        WorkerCmd::SetCallScreenShare {
+                            sharing,
+                            is_on_mic,
+                        } => {
+                            call_bridge.set_screen_share(sharing, is_on_mic);
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::SetCallDevices {
