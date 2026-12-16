@@ -1245,12 +1245,27 @@ fn slot_generation_is_current(latest: u64, mine: u64) -> bool {
 /// expires on the failure path.
 pub const MEDIA_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Startup state reported by the media thread once the encoder and decoder
+/// are ready. A missing microphone or speaker degrades the call (silent
+/// capture, discarded playback) instead of failing it, matching the
+/// `receiveCallWhileNoMicrophoneDetected` and
+/// `receiveCallWhileNoSpeakerDetected` capabilities advertised to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaStartup {
+    /// No usable microphone was opened; outbound frames are silence.
+    pub no_microphone: bool,
+    /// No usable speaker was opened; decoded playback is discarded.
+    pub no_speaker: bool,
+}
+
 /// Map the media thread's startup acknowledgement onto the result callers
 /// see: an explicit failure and a missing acknowledgement (timeout or a
-/// thread that ended first) are both startup failures, never success.
+/// thread that ended first) are both startup failures, never success. A
+/// degraded device set is still success and carries its flags in
+/// [`MediaStartup`]; only encoder and decoder failures stay failures.
 fn media_startup_outcome(
-    ack: std::result::Result<Result<(), String>, std::sync::mpsc::RecvTimeoutError>,
-) -> std::result::Result<(), String> {
+    ack: std::result::Result<Result<MediaStartup, String>, std::sync::mpsc::RecvTimeoutError>,
+) -> std::result::Result<MediaStartup, String> {
     match ack {
         Ok(inner) => inner,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1353,7 +1368,8 @@ impl MediaHandle {
         let mute_t = mic_muted.clone();
         let cam_t = cam_enabled.clone();
         let token_t = relay_token.clone();
-        let (startup_tx, startup_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (startup_tx, startup_rx) =
+            std::sync::mpsc::channel::<Result<MediaStartup, String>>();
         let t = thread::spawn(move || {
             run_media_loop(
                 stop_t,
@@ -1381,9 +1397,22 @@ impl MediaHandle {
         });
         threads.push(t);
 
-        if let Err(e) = media_startup_outcome(startup_rx.recv_timeout(MEDIA_STARTUP_TIMEOUT)) {
-            stop.store(true, Ordering::Relaxed);
-            anyhow::bail!("{e}");
+        match media_startup_outcome(startup_rx.recv_timeout(MEDIA_STARTUP_TIMEOUT)) {
+            Ok(startup) => {
+                if startup.no_microphone || startup.no_speaker {
+                    crate::voip_log::line(
+                        "CALL",
+                        format!(
+                            "media startup degraded no_mic={} no_speaker={}",
+                            startup.no_microphone, startup.no_speaker
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                stop.store(true, Ordering::Relaxed);
+                anyhow::bail!("{e}");
+            }
         }
         if threads.iter().all(|t| t.is_finished()) {
             stop.store(true, Ordering::Relaxed);
@@ -2209,6 +2238,11 @@ struct InboxEntry {
     /// cannot name it. A group leg learns its slot only after the successful dials are
     /// ranked, so the owner is resolved when the entry is drained, not when it arrives.
     owner: Option<Arc<AtomicU16>>,
+    /// Source address the keepalive task read this datagram from; `None` when the
+    /// producer cannot name it. The media loop re-checks tagged entries against its
+    /// own expected relay peers before consuming them, so a datagram accepted by a
+    /// wider intake set cannot enter a leg whose relay it does not belong to.
+    peer: Option<SocketAddr>,
     pkt: Vec<u8>,
 }
 
@@ -2229,23 +2263,39 @@ const RTCP_INBOX_CUT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Queue a raw (still relay-framed) datagram read from the RTCP or RTP socket. Bounded; oldest is dropped.
 pub fn push_rtcp_inbox(pkt: &[u8]) {
-    push_rtcp_inbox_entry(None, pkt);
+    push_rtcp_inbox_entry(None, None, pkt);
 }
 
 /// Queue a datagram read from `slot`'s sockets. Prefer this over [`push_rtcp_inbox`] so group
 /// legs never drain each other's media.
 pub fn push_rtcp_inbox_for_slot(slot: u16, pkt: &[u8]) {
-    push_rtcp_inbox_entry(Some(Arc::new(AtomicU16::new(slot))), pkt);
+    push_rtcp_inbox_entry(Some(Arc::new(AtomicU16::new(slot))), None, pkt);
 }
 
 /// Queue a datagram read from a socket whose media slot is assigned later. The entry is
 /// routed by the cell's value at drain time, so a leg promoted to another slot (or ranked
 /// after a failed earlier dial) still reaches its own media loop.
 pub fn push_rtcp_inbox_for_slot_cell(cell: &Arc<AtomicU16>, pkt: &[u8]) {
-    push_rtcp_inbox_entry(Some(cell.clone()), pkt);
+    push_rtcp_inbox_entry(Some(cell.clone()), None, pkt);
 }
 
-fn push_rtcp_inbox_entry(owner: Option<Arc<AtomicU16>>, pkt: &[u8]) {
+/// Queue a datagram read from `peer`, tagged with its source address so the media
+/// loop can re-check it against the relay peers that leg expects.
+pub fn push_rtcp_inbox_peer(peer: SocketAddr, pkt: &[u8]) {
+    push_rtcp_inbox_entry(None, Some(peer), pkt);
+}
+
+/// Queue a datagram read from `peer` on a socket whose media slot is assigned
+/// later, tagged with both the slot cell and the source address.
+pub fn push_rtcp_inbox_for_slot_cell_peer(
+    cell: &Arc<AtomicU16>,
+    peer: SocketAddr,
+    pkt: &[u8],
+) {
+    push_rtcp_inbox_entry(Some(cell.clone()), Some(peer), pkt);
+}
+
+fn push_rtcp_inbox_entry(owner: Option<Arc<AtomicU16>>, peer: Option<SocketAddr>, pkt: &[u8]) {
     if let Ok(mut q) = RTCP_INBOX.lock() {
         if q.len() >= RTCP_INBOX_MAX {
             q.pop_front();
@@ -2253,6 +2303,7 @@ fn push_rtcp_inbox_entry(owner: Option<Arc<AtomicU16>>, pkt: &[u8]) {
         q.push_back(InboxEntry {
             at: std::time::Instant::now(),
             owner,
+            peer,
             pkt: pkt.to_vec(),
         });
     }
@@ -2434,7 +2485,23 @@ fn discard_rtcp_inbox_older_than(max_age: Duration) {
 ///
 /// The sentinel is not a slot: while a renumber is in flight a paused loop must not drain
 /// entries that will belong to whoever the cells name once it completes.
+#[cfg(test)]
 fn drain_rtcp_inbox(slot: u16) -> Vec<Vec<u8>> {
+    drain_rtcp_inbox_inner(slot, None)
+}
+
+/// Take the queued datagrams owned by `slot` whose tagged source is one of
+/// `expected` relay peers. Entries owned by this slot but tagged with a source
+/// outside `expected` are dropped instead of consumed, mirroring the peer
+/// check the loop applies to datagrams it reads from its own sockets;
+/// untagged entries keep the legacy behaviour and are consumed.
+fn drain_rtcp_inbox_for_peers(slot: u16, expected: &[SocketAddr]) -> Vec<Vec<u8>> {
+    drain_rtcp_inbox_inner(slot, Some(expected))
+}
+
+/// Shared drain behind [`drain_rtcp_inbox`] and [`drain_rtcp_inbox_for_peers`];
+/// `expected` of `None` disables the source re-check.
+fn drain_rtcp_inbox_inner(slot: u16, expected: Option<&[SocketAddr]>) -> Vec<Vec<u8>> {
     let Ok(mut q) = RTCP_INBOX.lock() else {
         return Vec::new();
     };
@@ -2444,14 +2511,18 @@ fn drain_rtcp_inbox(slot: u16) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut kept = VecDeque::with_capacity(q.len());
     while let Some(entry) = q.pop_front() {
-        if entry
+        let owned = entry
             .owner
             .as_ref()
-            .map_or(slot == 0, |owner| owner.load(Ordering::Relaxed) == slot)
-        {
-            out.push(entry.pkt);
-        } else {
+            .map_or(slot == 0, |owner| owner.load(Ordering::Relaxed) == slot);
+        if !owned {
             kept.push_back(entry);
+        } else if let (Some(expected), Some(peer)) = (expected, entry.peer) {
+            if relay_peer_matches(expected, peer) {
+                out.push(entry.pkt);
+            }
+        } else {
+            out.push(entry.pkt);
         }
     }
     *q = kept;
@@ -5729,43 +5800,410 @@ fn find_output_device(host: &cpal::Host, preferred: &str) -> Option<cpal::Device
         .find(|d| d.name().map(|n| n.trim() == name).unwrap_or(false))
 }
 
-/// Build and start a capture stream feeding `input_buf` (downmixed to mono 16 kHz).
-fn open_mic_stream(
+/// Whether a device sample format has a matching typed callback below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioConfigCandidate {
+    /// Sample format offered by the device for this range.
+    format: cpal::SampleFormat,
+    /// Channel count offered by the device for this range.
+    channels: usize,
+    /// Lowest sample rate offered by the device for this range.
+    min_rate: u32,
+    /// Highest sample rate offered by the device for this range.
+    max_rate: u32,
+}
+
+/// Whether `format` can be served by the typed stream callbacks in this module.
+fn audio_format_is_supported(format: cpal::SampleFormat) -> bool {
+    matches!(
+        format,
+        cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::U16
+    )
+}
+
+/// Preference rank of a supported format, used only to break ties between
+/// configurations at the same rate and channel distance: float first, then
+/// signed, then unsigned integer samples.
+fn audio_format_rank(format: cpal::SampleFormat) -> u32 {
+    match format {
+        cpal::SampleFormat::F32 => 0,
+        cpal::SampleFormat::I16 => 1,
+        cpal::SampleFormat::U16 => 2,
+        _ => 3,
+    }
+}
+
+/// Clamp `rate` into the inclusive range `min_rate..=max_rate` without
+/// panicking when a device reports an inverted range.
+fn clamp_sample_rate_to_range(rate: u32, min_rate: u32, max_rate: u32) -> u32 {
+    let lo = min_rate.min(max_rate);
+    let hi = min_rate.max(max_rate);
+    if rate < lo {
+        lo
+    } else if rate > hi {
+        hi
+    } else {
+        rate
+    }
+}
+
+/// Pick the supported range closest to the desired rate and channel count.
+///
+/// Preference order is rate distance, then channel distance, then format
+/// rank; the earliest range wins an exact tie. Ranges whose format has no
+/// typed callback here are ignored. Returns the range index and the concrete
+/// rate to request, clamped into that range.
+fn pick_audio_config_candidate(
+    candidates: &[AudioConfigCandidate],
+    desired_rate: u32,
+    desired_channels: usize,
+) -> Option<(usize, u32)> {
+    let rate_want = desired_rate.max(1);
+    let channels_want = desired_channels.max(1);
+    let mut best: Option<(usize, u32, (u32, usize, u32))> = None;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if !audio_format_is_supported(candidate.format) {
+            continue;
+        }
+        let rate = clamp_sample_rate_to_range(rate_want, candidate.min_rate, candidate.max_rate);
+        let score = (
+            rate.abs_diff(rate_want),
+            candidate.channels.abs_diff(channels_want),
+            audio_format_rank(candidate.format),
+        );
+        let replace = match &best {
+            None => true,
+            Some((_, _, best_score)) => score < *best_score,
+        };
+        if replace {
+            best = Some((idx, rate, score));
+        }
+    }
+    best.map(|(idx, rate, _score)| (idx, rate))
+}
+
+/// Whether two concrete configurations describe the same stream shape.
+fn same_audio_config(
+    a: &cpal::SupportedStreamConfig,
+    b: &cpal::SupportedStreamConfig,
+) -> bool {
+    a.sample_format() == b.sample_format()
+        && a.sample_rate() == b.sample_rate()
+        && a.channels() == b.channels()
+}
+
+/// Order the concrete configurations to try for one device: the device
+/// default first when its format is supported, then the supported range
+/// closest to the default rate and channels (or to the fallback shape when
+/// the device reports no default). Duplicates of the default are skipped.
+fn ordered_audio_configs(
+    default: Option<cpal::SupportedStreamConfig>,
+    ranges: &[cpal::SupportedStreamConfigRange],
+    fallback_rate: u32,
+    fallback_channels: usize,
+) -> Vec<cpal::SupportedStreamConfig> {
+    let (desired_rate, desired_channels) = match &default {
+        Some(cfg) => (cfg.sample_rate().0, cfg.channels() as usize),
+        None => (fallback_rate, fallback_channels),
+    };
+    let candidates: Vec<AudioConfigCandidate> = ranges
+        .iter()
+        .map(|range| AudioConfigCandidate {
+            format: range.sample_format(),
+            channels: range.channels() as usize,
+            min_rate: range.min_sample_rate().0,
+            max_rate: range.max_sample_rate().0,
+        })
+        .collect();
+    let mut ordered = Vec::new();
+    if let Some(cfg) = &default {
+        if audio_format_is_supported(cfg.sample_format()) {
+            ordered.push(cfg.clone());
+        }
+    }
+    if let Some((idx, rate)) = pick_audio_config_candidate(&candidates, desired_rate, desired_channels)
+    {
+        if let Some(cfg) = ranges[idx].try_with_sample_rate(cpal::SampleRate(rate)) {
+            if !ordered.iter().any(|existing| same_audio_config(existing, &cfg)) {
+                ordered.push(cfg);
+            }
+        }
+    }
+    ordered
+}
+
+/// Concrete input configurations to try on `device`, in preference order.
+fn input_audio_configs(device: &cpal::Device) -> Vec<cpal::SupportedStreamConfig> {
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_input_configs()
+        .map(|configs| configs.collect())
+        .unwrap_or_default();
+    ordered_audio_configs(
+        device.default_input_config().ok(),
+        &ranges,
+        48_000,
+        1,
+    )
+}
+
+/// Concrete output configurations to try on `device`, in preference order.
+fn output_audio_configs(device: &cpal::Device) -> Vec<cpal::SupportedStreamConfig> {
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map(|configs| configs.collect())
+        .unwrap_or_default();
+    ordered_audio_configs(
+        device.default_output_config().ok(),
+        &ranges,
+        48_000,
+        2,
+    )
+}
+
+/// Convert one signed 16-bit sample to `f32`, matching the voice-recording ingest in `audio.rs`.
+fn i16_sample_to_f32(sample: i16) -> f32 {
+    sample as f32 / 32768.0
+}
+
+/// Convert one unsigned 16-bit sample to `f32`, matching the voice-recording ingest in `audio.rs`.
+fn u16_sample_to_f32(sample: u16) -> f32 {
+    (sample as f32 - 32768.0) / 32768.0
+}
+
+/// Convert one `f32` sample to signed 16-bit, saturating at the rails and
+/// mapping non-finite input to silence so a hot decoded frame cannot wrap.
+fn f32_sample_to_i16(sample: f32) -> i16 {
+    if sample.is_nan() {
+        0
+    } else {
+        (sample.clamp(-1.0, 1.0) * 32768.0) as i16
+    }
+}
+
+/// Convert one `f32` sample to unsigned 16-bit through the signed form, so
+/// silence lands on the unsigned midpoint and both rails saturate.
+fn f32_sample_to_u16(sample: f32) -> u16 {
+    (f32_sample_to_i16(sample) as i32 + 32768) as u16
+}
+
+/// Discard queued playback while no speaker stream exists, so decoded audio
+/// from a degraded call cannot sit buffered until it is stale; the bounded
+/// buffer cap alone would also contain it, this keeps the backlog at zero.
+fn discard_queued_playback_without_speaker(
+    output_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+    has_speaker: bool,
+) {
+    if has_speaker {
+        return;
+    }
+    if let Ok(mut b) = output_buf.lock() {
+        b.clear();
+    }
+}
+
+/// Build and start one capture attempt for `supported_cfg`, converting
+/// integer samples to `f32` inside the callback before the shared resampler.
+fn build_mic_stream_with_config(
     device: &cpal::Device,
+    supported_cfg: &cpal::SupportedStreamConfig,
     input_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+    opened_at: &std::time::Instant,
 ) -> std::result::Result<(cpal::Stream, u32, usize), String> {
-    let opened_at = std::time::Instant::now();
-    let cfg = device
-        .default_input_config()
-        .map_err(|e| format!("không đọc được cấu hình micro: {e}"))?;
-    let rate = cfg.sample_rate().0.max(8000);
-    let channels = (cfg.channels() as usize).max(1);
+    let rate = supported_cfg.sample_rate().0.max(8000);
+    let channels = (supported_cfg.channels() as usize).max(1);
+    let format = supported_cfg.sample_format();
+    let stream_cfg = supported_cfg.config();
     let ib = input_buf.clone();
     let mut cap_resampler = CaptureResampler::new(rate, SAMPLE_RATE, channels);
+    let mut conv_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
     let mut cap_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
-    let stream = device
-        .build_input_stream(
-            &cfg.into(),
-            move |data: &[f32], _| {
-                cap_scratch.clear();
-                cap_resampler.process(data, &mut cap_scratch);
-                if !cap_scratch.is_empty() {
-                    if let Ok(mut b) = ib.lock() {
-                        b.push_samples(&cap_scratch);
+    let stream = match format {
+        cpal::SampleFormat::F32 => {
+            let ib = ib.clone();
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    cap_scratch.clear();
+                    cap_resampler.process(data, &mut cap_scratch);
+                    if !cap_scratch.is_empty() {
+                        if let Ok(mut b) = ib.lock() {
+                            b.push_samples(&cap_scratch);
+                        }
                     }
-                }
-            },
-            |e| eprintln!("input stream err {e}"),
-            None,
-        )
-        .map_err(|e| format!("không mở được micro: {e}"))?;
+                },
+                |e| eprintln!("input stream err {e}"),
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let ib = ib.clone();
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    conv_scratch.clear();
+                    conv_scratch.extend(data.iter().map(|&v| i16_sample_to_f32(v)));
+                    cap_scratch.clear();
+                    cap_resampler.process(&conv_scratch, &mut cap_scratch);
+                    if !cap_scratch.is_empty() {
+                        if let Ok(mut b) = ib.lock() {
+                            b.push_samples(&cap_scratch);
+                        }
+                    }
+                },
+                |e| eprintln!("input stream err {e}"),
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let ib = ib.clone();
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    conv_scratch.clear();
+                    conv_scratch.extend(data.iter().map(|&v| u16_sample_to_f32(v)));
+                    cap_scratch.clear();
+                    cap_resampler.process(&conv_scratch, &mut cap_scratch);
+                    if !cap_scratch.is_empty() {
+                        if let Ok(mut b) = ib.lock() {
+                            b.push_samples(&cap_scratch);
+                        }
+                    }
+                },
+                |e| eprintln!("input stream err {e}"),
+                None,
+            )
+        }
+        fmt => {
+            return Err(format!(
+                "không mở được micro: định dạng mẫu không hỗ trợ ({fmt:?})"
+            ));
+        }
+    }
+    .map_err(|e| format!("không mở được micro: {e}"))?;
     stream
         .play()
         .map_err(|e| format!("không chạy được micro: {e}"))?;
     crate::voip_log::line(
         "VAUD",
         format!(
-            "mic stream open {} ms (rate={rate} ch={channels})",
+            "mic stream open {} ms (rate={rate} ch={channels} fmt={format:?})",
+            opened_at.elapsed().as_millis()
+        ),
+    );
+    Ok((stream, rate, channels))
+}
+
+/// Build and start a capture stream feeding `input_buf` (downmixed to mono 16 kHz).
+///
+/// Configurations are tried in the order from [`input_audio_configs`]: the
+/// device default when its sample format has a typed callback here, then the
+/// supported range closest to the device default shape. The last failure is
+/// returned only when every candidate failed to build or start.
+fn open_mic_stream(
+    device: &cpal::Device,
+    input_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let opened_at = std::time::Instant::now();
+    let candidates = input_audio_configs(device);
+    if candidates.is_empty() {
+        return Err("không đọc được cấu hình micro".into());
+    }
+    let mut last_err = String::new();
+    for cfg in &candidates {
+        match build_mic_stream_with_config(device, cfg, input_buf, &opened_at) {
+            Ok(opened) => return Ok(opened),
+            Err(e) => {
+                crate::voip_log::line("VAUD", format!("mic config rejected fmt={:?}: {e}", cfg.sample_format()));
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Build and start one playback attempt for `supported_cfg`, converting the
+/// resampled `f32` frames back to the device sample type inside the callback.
+fn build_speaker_stream_with_config(
+    device: &cpal::Device,
+    supported_cfg: &cpal::SupportedStreamConfig,
+    output_buf: &Arc<Mutex<BoundedAudioBuffer>>,
+    opened_at: &std::time::Instant,
+) -> std::result::Result<(cpal::Stream, u32, usize), String> {
+    let rate = supported_cfg.sample_rate().0.max(8000);
+    let channels = (supported_cfg.channels() as usize).max(1);
+    let format = supported_cfg.sample_format();
+    let stream_cfg = supported_cfg.config();
+    let ob = output_buf.clone();
+    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, rate, channels);
+    let mut fill_scratch: Vec<f32> = Vec::new();
+    let stream = match format {
+        cpal::SampleFormat::F32 => {
+            let ob = ob.clone();
+            device.build_output_stream(
+                &stream_cfg,
+                move |data: &mut [f32], _| {
+                    if let Ok(mut b) = ob.lock() {
+                        pb_resampler.fill_output(&mut b, data);
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                |e| eprintln!("output stream err {e}"),
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let ob = ob.clone();
+            device.build_output_stream(
+                &stream_cfg,
+                move |data: &mut [i16], _| {
+                    fill_scratch.resize(data.len(), 0.0);
+                    if let Ok(mut b) = ob.lock() {
+                        pb_resampler.fill_output(&mut b, &mut fill_scratch);
+                    } else {
+                        fill_scratch.fill(0.0);
+                    }
+                    for (dst, src) in data.iter_mut().zip(fill_scratch.iter()) {
+                        *dst = f32_sample_to_i16(*src);
+                    }
+                },
+                |e| eprintln!("output stream err {e}"),
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let ob = ob.clone();
+            device.build_output_stream(
+                &stream_cfg,
+                move |data: &mut [u16], _| {
+                    fill_scratch.resize(data.len(), 0.0);
+                    if let Ok(mut b) = ob.lock() {
+                        pb_resampler.fill_output(&mut b, &mut fill_scratch);
+                    } else {
+                        fill_scratch.fill(0.0);
+                    }
+                    for (dst, src) in data.iter_mut().zip(fill_scratch.iter()) {
+                        *dst = f32_sample_to_u16(*src);
+                    }
+                },
+                |e| eprintln!("output stream err {e}"),
+                None,
+            )
+        }
+        fmt => {
+            return Err(format!(
+                "không mở được loa: định dạng mẫu không hỗ trợ ({fmt:?})"
+            ));
+        }
+    }
+    .map_err(|e| format!("không mở được loa: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("không chạy được loa: {e}"))?;
+    crate::voip_log::line(
+        "VAUD",
+        format!(
+            "speaker stream open {} ms (rate={rate} ch={channels} fmt={format:?})",
             opened_at.elapsed().as_millis()
         ),
     );
@@ -5773,43 +6211,31 @@ fn open_mic_stream(
 }
 
 /// Build and start a playback stream draining `output_buf` (upsampled to the device rate).
+///
+/// Configurations are tried in the order from [`output_audio_configs`]: the
+/// device default when its sample format has a typed callback here, then the
+/// supported range closest to the device default shape. The last failure is
+/// returned only when every candidate failed to build or start.
 fn open_speaker_stream(
     device: &cpal::Device,
     output_buf: &Arc<Mutex<BoundedAudioBuffer>>,
 ) -> std::result::Result<(cpal::Stream, u32, usize), String> {
     let opened_at = std::time::Instant::now();
-    let cfg = device
-        .default_output_config()
-        .map_err(|e| format!("không đọc được cấu hình loa: {e}"))?;
-    let rate = cfg.sample_rate().0.max(8000);
-    let channels = (cfg.channels() as usize).max(1);
-    let ob = output_buf.clone();
-    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, rate, channels);
-    let stream = device
-        .build_output_stream(
-            &cfg.into(),
-            move |data: &mut [f32], _| {
-                if let Ok(mut b) = ob.lock() {
-                    pb_resampler.fill_output(&mut b, data);
-                } else {
-                    data.fill(0.0);
-                }
-            },
-            |e| eprintln!("output stream err {e}"),
-            None,
-        )
-        .map_err(|e| format!("không mở được loa: {e}"))?;
-    stream
-        .play()
-        .map_err(|e| format!("không chạy được loa: {e}"))?;
-    crate::voip_log::line(
-        "VAUD",
-        format!(
-            "speaker stream open {} ms (rate={rate} ch={channels})",
-            opened_at.elapsed().as_millis()
-        ),
-    );
-    Ok((stream, rate, channels))
+    let candidates = output_audio_configs(device);
+    if candidates.is_empty() {
+        return Err("không đọc được cấu hình loa".into());
+    }
+    let mut last_err = String::new();
+    for cfg in &candidates {
+        match build_speaker_stream_with_config(device, cfg, output_buf, &opened_at) {
+            Ok(opened) => return Ok(opened),
+            Err(e) => {
+                crate::voip_log::line("VAUD", format!("speaker config rejected fmt={:?}: {e}", cfg.sample_format()));
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Surface a Vietnamese call status/toast from the media thread without blocking it.
@@ -5985,9 +6411,12 @@ fn ingress_slot_ready(slot_cell: Option<&Arc<AtomicU16>>, slot: u16, assigned: b
 /// which consumes `want_keyframe` when it encodes (or restarts) its next
 /// frame; the FFmpeg path also relies on its periodic keyframes.
 ///
-/// `startup_tx` receives exactly one acknowledgement: `Ok` once the mic,
-/// speaker, encoder and decoder are ready, or the failure text from the
-/// first step that failed, after which the loop returns.
+/// `startup_tx` receives exactly one acknowledgement: `Ok` with the degraded
+/// device flags once the encoder and decoder are ready, or the failure text
+/// from the first codec step that failed, after which the loop returns. A
+/// microphone or speaker that is missing or cannot be opened degrades the
+/// call instead of failing it: capture stays silent and playback is
+/// discarded, while a later device switch can still open either device.
 #[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
@@ -6010,7 +6439,7 @@ fn run_media_loop(
     gui_tx: Option<GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
     codecs: CallCodecs,
-    mut startup_tx: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    mut startup_tx: Option<std::sync::mpsc::Sender<Result<MediaStartup, String>>>,
 ) {
     let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
     let video_synced = primary_video_queue.synced.clone();
@@ -6067,46 +6496,66 @@ fn run_media_loop(
         BoundedAudioBuffer::new(PLAYBACK_MAX_SAMPLES, PLAYBACK_TARGET_SAMPLES),
     ));
 
+    let mut degraded_no_mic = false;
+    let mut degraded_no_speaker = false;
     let (mut input_stream, in_rate, in_channels) = match find_input_device(&host, &current_mic)
         .or_else(|| host.default_input_device())
     {
-        Some(dev) => match open_mic_stream(&dev, &input_buf) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("media: {e}");
-                if let Some(tx) = startup_tx.take() {
-                    let _ = tx.send(Err(e));
+        Some(dev) => {
+            let actual_mic = dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
+            match open_mic_stream(&dev, &input_buf) {
+                Ok((stream, rate, channels)) => {
+                    current_mic = actual_mic;
+                    (Some(stream), rate, channels)
                 }
-                return;
+                Err(e) => {
+                    degraded_no_mic = true;
+                    current_mic = String::new();
+                    eprintln!("media: microphone unavailable, continuing silent: {e}");
+                    crate::voip_log::line(
+                        "CALL",
+                        format!("media degraded: microphone unavailable ({e})"),
+                    );
+                    (None, SAMPLE_RATE, 1)
+                }
             }
-        },
+        }
         None => {
-            eprintln!("media: no input device");
-            if let Some(tx) = startup_tx.take() {
-                let _ = tx.send(Err("no input device".into()));
-            }
-            return;
+            degraded_no_mic = true;
+            current_mic = String::new();
+            eprintln!("media: no input device, continuing silent");
+            crate::voip_log::line("CALL", "media degraded: no input device");
+            (None, SAMPLE_RATE, 1)
         }
     };
     let (mut output_stream, out_rate, out_channels) =
         match find_output_device(&host, &current_speaker).or_else(|| host.default_output_device())
         {
-            Some(dev) => match open_speaker_stream(&dev, &output_buf) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("media: {e}");
-                    if let Some(tx) = startup_tx.take() {
-                        let _ = tx.send(Err(e));
+            Some(dev) => {
+                let actual_speaker = dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
+                match open_speaker_stream(&dev, &output_buf) {
+                    Ok((stream, rate, channels)) => {
+                        current_speaker = actual_speaker;
+                        (Some(stream), rate, channels)
                     }
-                    return;
+                    Err(e) => {
+                        degraded_no_speaker = true;
+                        current_speaker = String::new();
+                        eprintln!("media: speaker unavailable, continuing muted: {e}");
+                        crate::voip_log::line(
+                            "CALL",
+                            format!("media degraded: speaker unavailable ({e})"),
+                        );
+                        (None, SAMPLE_RATE, 1)
+                    }
                 }
-            },
+            }
             None => {
-                eprintln!("media: no output device");
-                if let Some(tx) = startup_tx.take() {
-                    let _ = tx.send(Err("no output device".into()));
-                }
-                return;
+                degraded_no_speaker = true;
+                current_speaker = String::new();
+                eprintln!("media: no output device, continuing muted");
+                crate::voip_log::line("CALL", "media degraded: no output device");
+                (None, SAMPLE_RATE, 1)
             }
         };
 
@@ -6134,7 +6583,10 @@ fn run_media_loop(
         return;
     }
     if let Some(tx) = startup_tx.take() {
-        let _ = tx.send(Ok(()));
+        let _ = tx.send(Ok(MediaStartup {
+            no_microphone: degraded_no_mic,
+            no_speaker: degraded_no_speaker,
+        }));
     }
     let audio_clock_rate = codecs.audio_clock_rate();
     let mut audio_streams: HashMap<u32, AudioStreamState> = HashMap::new();
@@ -6215,7 +6667,7 @@ fn run_media_loop(
     crate::voip_log::line(
         "CALL",
         format!(
-            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
+            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 rx_audio_pt={} rx_video_pts={:?} negotiated={} max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts} degraded_no_mic={degraded_no_mic} degraded_no_speaker={degraded_no_speaker}",
             relay_token.load(Ordering::Relaxed) != 0,
             codecs.audio_pt,
             codecs.video_pts,
@@ -6365,25 +6817,34 @@ fn run_media_loop(
                     }
                 });
                 match dev {
-                    Some(dev) => match open_mic_stream(&dev, &input_buf) {
-                        Ok((stream, rate, channels)) => {
-                            input_stream = stream;
-                            current_mic = req.mic.clone();
-                            apm_device_changed = true;
-                            crate::voip_log::line(
-                                "CALL",
-                                format!("mic switched dev={} rate={rate} ch={channels}", req.mic),
-                            );
+                    Some(dev) => {
+                        let actual_mic =
+                            dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
+                        match open_mic_stream(&dev, &input_buf) {
+                            Ok((stream, rate, channels)) => {
+                                input_stream = Some(stream);
+                                degraded_no_mic = false;
+                                current_mic = if actual_mic.is_empty() {
+                                    req.mic.clone()
+                                } else {
+                                    actual_mic
+                                };
+                                apm_device_changed = true;
+                                crate::voip_log::line(
+                                    "CALL",
+                                    format!("mic switched dev={} rate={rate} ch={channels}", req.mic),
+                                );
+                            }
+                            Err(e) => {
+                                set_selected_mic_device(&current_mic);
+                                notify_call_status(
+                                    &gui_tx_extra,
+                                    &egui_ctx_extra,
+                                    format!("⚠️ Không chuyển được Micro: {e}"),
+                                );
+                            }
                         }
-                        Err(e) => {
-                            set_selected_mic_device(&current_mic);
-                            notify_call_status(
-                                &gui_tx_extra,
-                                &egui_ctx_extra,
-                                format!("⚠️ Không chuyển được Micro: {e}"),
-                            );
-                        }
-                    },
+                    }
                     None => {
                         set_selected_mic_device(&current_mic);
                         notify_call_status(
@@ -6403,28 +6864,37 @@ fn run_media_loop(
                     }
                 });
                 match dev {
-                    Some(dev) => match open_speaker_stream(&dev, &output_buf) {
-                        Ok((stream, rate, channels)) => {
-                            output_stream = stream;
-                            current_speaker = req.speaker.clone();
-                            apm_device_changed = true;
-                            crate::voip_log::line(
-                                "CALL",
-                                format!(
-                                    "speaker switched dev={} rate={rate} ch={channels}",
-                                    req.speaker
-                                ),
-                            );
+                    Some(dev) => {
+                        let actual_speaker =
+                            dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
+                        match open_speaker_stream(&dev, &output_buf) {
+                            Ok((stream, rate, channels)) => {
+                                output_stream = Some(stream);
+                                degraded_no_speaker = false;
+                                current_speaker = if actual_speaker.is_empty() {
+                                    req.speaker.clone()
+                                } else {
+                                    actual_speaker
+                                };
+                                apm_device_changed = true;
+                                crate::voip_log::line(
+                                    "CALL",
+                                    format!(
+                                        "speaker switched dev={} rate={rate} ch={channels}",
+                                        req.speaker
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                set_selected_speaker_device(&current_speaker);
+                                notify_call_status(
+                                    &gui_tx_extra,
+                                    &egui_ctx_extra,
+                                    format!("⚠️ Không chuyển được Loa: {e}"),
+                                );
+                            }
                         }
-                        Err(e) => {
-                            set_selected_speaker_device(&current_speaker);
-                            notify_call_status(
-                                &gui_tx_extra,
-                                &egui_ctx_extra,
-                                format!("⚠️ Không chuyển được Loa: {e}"),
-                            );
-                        }
-                    },
+                    }
                     None => {
                         set_selected_speaker_device(&current_speaker);
                         notify_call_status(
@@ -6440,6 +6910,7 @@ fn run_media_loop(
             call_apm = CallApm::new();
             call_apm.set_stream_delay_ms(apm_stream_delay_estimate(&output_buf));
         }
+        discard_queued_playback_without_speaker(&output_buf, output_stream.is_some());
         let mut frame: Vec<f32> = input_buf
             .lock()
             .ok()
@@ -6873,7 +7344,7 @@ fn run_media_loop(
                     .map(|(peer_s, w)| (crate::voip_log::Via::RtpSock, peer_s, w)),
             );
             incoming_dgrams.extend(
-                drain_rtcp_inbox(slot_idx)
+                drain_rtcp_inbox_for_peers(slot_idx, &expected_peer_addrs)
                     .into_iter()
                     .map(|w| (crate::voip_log::Via::RtcpSock, rtcp_addr.clone(), w)),
             );
@@ -9426,18 +9897,22 @@ impl UploadBatchProgress {
 #[cfg(test)]
 mod ingress_routing_tests {
     use super::{
-        bridge_mix_allowed, build_video_rtcp_report, clear_peer_bridge_audio,
-        discard_rtcp_inbox_older_than, drain_rtcp_inbox, group_call_tile_texture_key,
+        audio_format_is_supported, bridge_mix_allowed, build_video_rtcp_report,
+        clamp_sample_rate_to_range, clear_peer_bridge_audio, discard_queued_playback_without_speaker,
+        discard_rtcp_inbox_older_than, drain_rtcp_inbox, drain_rtcp_inbox_for_peers,
+        f32_sample_to_i16, f32_sample_to_u16, group_call_tile_texture_key, i16_sample_to_f32,
         ingress_slot_ready, live_slot, media_startup_outcome, mix_peer_bridge_audio,
-        pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox, push_rtcp_inbox_for_slot,
-        push_rtcp_inbox_for_slot_cell, relay_header_token, relay_token_decision,
-        remote_video_texture_key, slot_generation_is_current, slot_owns_primary_resources,
+        pick_audio_config_candidate, pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox,
+        push_rtcp_inbox_for_slot, push_rtcp_inbox_for_slot_cell, push_rtcp_inbox_for_slot_cell_peer,
+        push_rtcp_inbox_peer, relay_header_token, relay_token_decision, remote_video_texture_key,
+        slot_generation_is_current, slot_owns_primary_resources, u16_sample_to_f32,
         shared_cam_clear, shared_cam_clear_if_generation, shared_cam_current_idr,
         shared_cam_idr_is_current, shared_cam_publish, shared_cam_pull, video_report_block,
-        video_report_target, with_camera_capture_lease, CamAuSender, CameraCaptureProcess,
-        CameraLane, CameraLoopGuard, CameraOwnership, CaptureKillOutcome, RelayTokenAction,
-        RemoteVideoKey, RxStats, SharedCamState, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH,
-        FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
+        video_report_target, with_camera_capture_lease, AudioConfigCandidate, BoundedAudioBuffer,
+        CamAuSender, CameraCaptureProcess, CameraLane, CameraLoopGuard, CameraOwnership,
+        CaptureKillOutcome, MediaStartup, RelayTokenAction, RemoteVideoKey, RxStats,
+        SharedCamState, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH, FRAME_SAMPLES, PEER_AUDIO_BRIDGE,
+        RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -9721,7 +10196,10 @@ mod ingress_routing_tests {
 
     #[test]
     fn media_startup_ack_maps_every_failure_to_err() {
-        assert_eq!(media_startup_outcome(Ok(Ok(()))), Ok(()));
+        assert_eq!(
+            media_startup_outcome(Ok(Ok(MediaStartup::default()))),
+            Ok(MediaStartup::default())
+        );
         assert_eq!(
             media_startup_outcome(Ok(Err("no input device".into()))),
             Err("no input device".into())
@@ -9733,6 +10211,175 @@ mod ingress_routing_tests {
         assert_eq!(
             media_startup_outcome(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
             Err("media thread ended before startup completed".into())
+        );
+    }
+
+    #[test]
+    fn media_startup_ack_degrades_missing_devices_but_not_codec_failure() {
+        let no_mic = MediaStartup {
+            no_microphone: true,
+            no_speaker: false,
+        };
+        assert_eq!(media_startup_outcome(Ok(Ok(no_mic))), Ok(no_mic));
+        let no_speaker = MediaStartup {
+            no_microphone: false,
+            no_speaker: true,
+        };
+        assert_eq!(media_startup_outcome(Ok(Ok(no_speaker))), Ok(no_speaker));
+        let neither = MediaStartup {
+            no_microphone: true,
+            no_speaker: true,
+        };
+        assert_eq!(media_startup_outcome(Ok(Ok(neither))), Ok(neither));
+        assert_eq!(
+            media_startup_outcome(Ok(Err("encoder err opus".into()))),
+            Err("encoder err opus".into())
+        );
+        assert_eq!(
+            media_startup_outcome(Ok(Err("decoder err opus".into()))),
+            Err("decoder err opus".into())
+        );
+    }
+
+    #[test]
+    fn integer_samples_convert_to_f32_at_exact_rails_and_midpoint() {
+        assert_eq!(i16_sample_to_f32(0), 0.0);
+        assert_eq!(i16_sample_to_f32(16_384), 0.5);
+        assert_eq!(i16_sample_to_f32(-16_384), -0.5);
+        assert_eq!(i16_sample_to_f32(i16::MAX), 32_767.0 / 32_768.0);
+        assert_eq!(i16_sample_to_f32(i16::MIN), -1.0);
+        assert_eq!(u16_sample_to_f32(32_768), 0.0);
+        assert_eq!(u16_sample_to_f32(49_152), 0.5);
+        assert_eq!(u16_sample_to_f32(16_384), -0.5);
+        assert_eq!(u16_sample_to_f32(u16::MAX), 32_767.0 / 32_768.0);
+        assert_eq!(u16_sample_to_f32(u16::MIN), -1.0);
+    }
+
+    #[test]
+    fn f32_samples_saturate_to_integer_rails_without_wrapping() {
+        assert_eq!(f32_sample_to_i16(0.0), 0);
+        assert_eq!(f32_sample_to_i16(0.5), 16_384);
+        assert_eq!(f32_sample_to_i16(-0.5), -16_384);
+        assert_eq!(f32_sample_to_i16(1.0), i16::MAX);
+        assert_eq!(f32_sample_to_i16(-1.0), i16::MIN);
+        assert_eq!(f32_sample_to_i16(4.0), i16::MAX);
+        assert_eq!(f32_sample_to_i16(-4.0), i16::MIN);
+        assert_eq!(f32_sample_to_i16(f32::INFINITY), i16::MAX);
+        assert_eq!(f32_sample_to_i16(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(f32_sample_to_i16(f32::NAN), 0);
+        assert_eq!(f32_sample_to_u16(0.0), 32_768);
+        assert_eq!(f32_sample_to_u16(0.5), 49_152);
+        assert_eq!(f32_sample_to_u16(-0.5), 16_384);
+        assert_eq!(f32_sample_to_u16(1.0), u16::MAX);
+        assert_eq!(f32_sample_to_u16(-1.0), u16::MIN);
+        assert_eq!(f32_sample_to_u16(4.0), u16::MAX);
+        assert_eq!(f32_sample_to_u16(-4.0), u16::MIN);
+        assert_eq!(f32_sample_to_u16(f32::NAN), 32_768);
+    }
+
+    #[test]
+    fn audio_config_selection_prefers_closest_rate_then_channels_then_format() {
+        assert!(audio_format_is_supported(cpal::SampleFormat::F32));
+        assert!(audio_format_is_supported(cpal::SampleFormat::I16));
+        assert!(audio_format_is_supported(cpal::SampleFormat::U16));
+        assert!(!audio_format_is_supported(cpal::SampleFormat::I32));
+        assert!(!audio_format_is_supported(cpal::SampleFormat::U8));
+        let candidates = [
+            AudioConfigCandidate {
+                format: cpal::SampleFormat::I32,
+                channels: 1,
+                min_rate: 48_000,
+                max_rate: 48_000,
+            },
+            AudioConfigCandidate {
+                format: cpal::SampleFormat::U16,
+                channels: 2,
+                min_rate: 44_100,
+                max_rate: 48_000,
+            },
+            AudioConfigCandidate {
+                format: cpal::SampleFormat::I16,
+                channels: 1,
+                min_rate: 44_100,
+                max_rate: 48_000,
+            },
+            AudioConfigCandidate {
+                format: cpal::SampleFormat::F32,
+                channels: 1,
+                min_rate: 8_000,
+                max_rate: 16_000,
+            },
+        ];
+        assert_eq!(pick_audio_config_candidate(&candidates, 48_000, 1), Some((2, 48_000)));
+        assert_eq!(pick_audio_config_candidate(&candidates, 16_000, 1), Some((3, 16_000)));
+        assert_eq!(pick_audio_config_candidate(&candidates, 96_000, 2), Some((1, 48_000)));
+        assert_eq!(pick_audio_config_candidate(&candidates[..1], 48_000, 1), None);
+        assert_eq!(pick_audio_config_candidate(&[], 48_000, 1), None);
+        let tied = [
+            AudioConfigCandidate {
+                format: cpal::SampleFormat::U16,
+                channels: 1,
+                min_rate: 48_000,
+                max_rate: 48_000,
+            },
+            AudioConfigCandidate {
+                format: cpal::SampleFormat::F32,
+                channels: 1,
+                min_rate: 48_000,
+                max_rate: 48_000,
+            },
+        ];
+        assert_eq!(pick_audio_config_candidate(&tied, 48_000, 1), Some((1, 48_000)));
+    }
+
+    #[test]
+    fn sample_rate_clamp_handles_inverted_ranges_without_panicking() {
+        assert_eq!(clamp_sample_rate_to_range(48_000, 8_000, 16_000), 16_000);
+        assert_eq!(clamp_sample_rate_to_range(4_000, 8_000, 16_000), 8_000);
+        assert_eq!(clamp_sample_rate_to_range(12_000, 8_000, 16_000), 12_000);
+        assert_eq!(clamp_sample_rate_to_range(12_000, 16_000, 8_000), 12_000);
+        assert_eq!(clamp_sample_rate_to_range(48_000, 16_000, 8_000), 16_000);
+    }
+
+    #[test]
+    fn playback_queue_is_discarded_only_while_no_speaker_exists() {
+        let buf = Arc::new(std::sync::Mutex::new(BoundedAudioBuffer::new(
+            FRAME_SAMPLES * 8,
+            FRAME_SAMPLES * 3,
+        )));
+        if let Ok(mut b) = buf.lock() {
+            b.push_samples(&vec![0.25_f32; FRAME_SAMPLES]);
+        }
+        discard_queued_playback_without_speaker(&buf, true);
+        assert_eq!(
+            buf.lock().map(|b| b.len()).unwrap_or(usize::MAX),
+            FRAME_SAMPLES
+        );
+        discard_queued_playback_without_speaker(&buf, false);
+        assert_eq!(buf.lock().map(|b| b.len()).unwrap_or(usize::MAX), 0);
+    }
+
+    #[test]
+    fn inbox_peer_tagged_entries_are_rechecked_against_expected_peers() {
+        let _guard = locked_inbox();
+        let expected: std::net::SocketAddr =
+            "192.0.2.10:3000".parse().expect("relay addr");
+        let forged: std::net::SocketAddr =
+            "203.0.113.9:9999".parse().expect("forged addr");
+        let cell = Arc::new(AtomicU16::new(1));
+        push_rtcp_inbox_for_slot_cell_peer(&cell, expected, b"from-relay");
+        push_rtcp_inbox_for_slot_cell_peer(&cell, forged, b"forged");
+        push_rtcp_inbox_for_slot_cell(&cell, b"untagged");
+        assert_eq!(
+            drain_rtcp_inbox_for_peers(1, &[expected]),
+            vec![b"from-relay".to_vec(), b"untagged".to_vec()]
+        );
+        assert!(drain_rtcp_inbox_for_peers(1, &[expected]).is_empty());
+        push_rtcp_inbox_peer(forged, b"primary-forged");
+        push_rtcp_inbox_peer(expected, b"primary-relay");
+        assert_eq!(
+            drain_rtcp_inbox_for_peers(0, &[expected]),
+            vec![b"primary-relay".to_vec()]
         );
     }
 
