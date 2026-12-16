@@ -13730,6 +13730,7 @@ impl ZaloGuiApp {
         self.app_lock_ui.last_frame_ui_time = now_ui;
 
         if !self.app_locked && self.app_lock_config.enabled {
+            ctx.request_repaint_after(Duration::from_secs(5));
             let sleep_jumped = self.app_lock_config.lock_on_sleep
                 && wall_delta >= crate::app_lock::SLEEP_JUMP_THRESHOLD_SECS
                 && (wall_delta as f64 - ui_delta) >= 30.0;

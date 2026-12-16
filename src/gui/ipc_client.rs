@@ -927,35 +927,6 @@ fn adopt_event_account(uin: &str, epoch: u64) {
     }
 }
 
-/// Drive the app-lock watchdog from the viewer process.
-///
-/// The session worker's watchdog runs in the daemon in remote mode and its
-/// `SystemWakeDetected`/`LockWatchdogTick` events are not on the wire, so an
-/// idle or post-sleep viewer would not repaint and could miss its auto-lock.
-/// The GUI already re-checks sleep jump and idle expiry every frame
-/// (`gui.rs` update loop); this thread only supplies the periodic repaint
-/// that makes those checks run while the window is idle, mirroring the
-/// worker's 5 s cadence and its sleep-jump detection.
-fn spawn_local_lock_watchdog(gui_tx: GuiTx, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        let mut last_wall = crate::login::unix_now();
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let now_wall = crate::login::unix_now();
-            if let Some(jump_secs) =
-                crate::app_lock::classify_sleep_jump(last_wall, now_wall, true)
-            {
-                let _ = gui_tx.send(GuiEvent::SystemWakeDetected { jump_secs });
-                ctx.request_repaint();
-            } else if super::worker::idle_lock_timeout_secs() > 0 {
-                let _ = gui_tx.send(GuiEvent::LockWatchdogTick);
-                ctx.request_repaint();
-            }
-            last_wall = now_wall;
-        }
-    });
-}
-
 /// Run one notification-authorization query/request off the UI thread and
 /// answer with the usual terminal `GuiEvent`.
 ///
@@ -1038,8 +1009,6 @@ pub fn install(gui_tx: GuiTx, ctx: egui::Context) {
     *PREFS_TX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prefs_tx);
-
-    spawn_local_lock_watchdog(gui_tx.clone(), ctx.clone());
 
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-ipc-client".into())
