@@ -157,7 +157,7 @@ impl ReaderGui {
 /// `ParseLinkPreview`, plus every
 /// other ambient variant found by grepping the `WorkerCmd` enum:
 /// `FetchZInstantCard`, `FetchStickerStore`,
-/// `FetchStickerPack`, `SearchStickers`, `SuggestComposerStickers`,
+/// `FetchStickerPack`, `SuggestComposerStickers`,
 /// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
 /// `CheckForUpdates { silent: true }`, and (fix wave r2)
 /// `CheckFriendStatus` (auto-sent once
@@ -188,6 +188,14 @@ impl ReaderGui {
 /// likewise not silent: each pins a loading or request key whose only
 /// clear is its terminal event, so a drop synthesizes that failure event
 /// instead (see [`fetch_failure_event`]).
+/// Remote chat actions (`React`, `DeleteForMe`, `RecallMessage`,
+/// `SendSticker`, `SearchStickers`, `PinMessage`, `DownloadFile`) are
+/// likewise not silent: each is a discrete user action whose terminal
+/// event (or failure status) is the only acknowledgement the viewer
+/// gets, so a drop synthesizes that failure event instead (see
+/// [`remote_action_failure_event`]). `SearchStickers` in particular
+/// pins `sticker_search_loading`, whose only clear is its results
+/// event.
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -205,7 +213,6 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchZInstantCard { .. }
             | WorkerCmd::FetchStickerStore
             | WorkerCmd::FetchStickerPack { .. }
-            | WorkerCmd::SearchStickers { .. }
             | WorkerCmd::SearchGifs { .. }
             | WorkerCmd::FetchGifTrending { .. }
             | WorkerCmd::SearchMessages { .. }
@@ -347,6 +354,73 @@ fn fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     }
 }
 
+/// Terminal failure event synthesized for a remote chat action that
+/// cannot reach the daemon, mirroring the poll precedent above.
+///
+/// Each arm replays the exact failure shape its worker handler sends:
+/// `React`/`DeleteForMe`/`RecallMessage` answer failures with a
+/// `StatusUpdate` (the recall handler strips its prefix and reformats
+/// it), `SendSticker` answers `SendFailed` with an empty text (which
+/// marks the optimistic sticker bubble Failed by empty-text match),
+/// `SearchStickers` answers with empty results (clearing
+/// `sticker_search_loading`), `PinMessage` answers with an error
+/// `MessagePinResult` (rolling back an optimistic flip, or toasting
+/// when remote mode waited for the acknowledgement), and
+/// `DownloadFile` answers `FileDownloaded(Err)`.
+fn remote_action_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::React { .. } => Some(GuiEvent::StatusUpdate(format!(
+            "Thả cảm xúc thất bại: {msg}"
+        ))),
+        WorkerCmd::DeleteForMe { .. } => Some(GuiEvent::StatusUpdate(format!(
+            "Xóa tin nhắn thất bại: {msg}"
+        ))),
+        WorkerCmd::RecallMessage { .. } => Some(GuiEvent::StatusUpdate(format!(
+            "Thu hồi thất bại trên máy chủ: {msg}"
+        ))),
+        WorkerCmd::SendSticker { to_id, .. } => Some(GuiEvent::SendFailed {
+            thread_id: to_id.clone(),
+            text: String::new(),
+            error: msg.to_string(),
+            client_message_id: None,
+        }),
+        WorkerCmd::SearchStickers { keyword } => {
+            Some(GuiEvent::StickerSearchResults {
+                keyword: keyword.clone(),
+                items: Vec::new(),
+            })
+        }
+        WorkerCmd::PinMessage {
+            thread_id,
+            msg: chat_msg,
+            pin,
+            ..
+        } => Some(GuiEvent::MessagePinResult {
+            thread_id: thread_id.clone(),
+            msg_id: chat_msg.id.clone(),
+            pin: *pin,
+            topic_id: String::new(),
+            error: Some(msg.to_string()),
+        }),
+        WorkerCmd::DownloadFile { .. } => {
+            Some(GuiEvent::FileDownloaded(Err(msg.to_string())))
+        }
+        _ => None,
+    }
+}
+
+/// Remove a dropped voice recording exactly as the worker handler does
+/// after a send settles: the file first, then its owner-only directory.
+fn cleanup_dropped_voice(
+    voice_path: &std::path::Path,
+    voice_dir: Option<&std::path::Path>,
+) {
+    let _ = std::fs::remove_file(voice_path);
+    if let Some(dir) = voice_dir {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unmapped: bool) {
     let flag = match cmd {
         WorkerCmd::PinThread {
@@ -405,6 +479,20 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
     }
     if let Some(event) = fetch_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = remote_action_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let WorkerCmd::SendVoice {
+        voice_path,
+        voice_dir,
+        ..
+    } = cmd
+    {
+        cleanup_dropped_voice(voice_path, voice_dir.as_deref());
+        let _ = gui_tx.send(GuiEvent::Toast(msg.to_string()));
         return;
     }
     let force_loud =
@@ -1223,5 +1311,126 @@ mod tests {
             "mất kết nối",
         )
         .is_none());
+    }
+
+    /// Every remote chat action must synthesize the terminal failure
+    /// event its worker handler would send, and none may be silent.
+    #[test]
+    fn remote_action_drops_synthesize_failure_events() {
+        let msg = || crate::chat::ChatMessage {
+            id: "m1".to_string(),
+            text: "chào".to_string(),
+            ts: 100,
+            ..Default::default()
+        };
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::React {
+                    to_id: "t1".to_string(),
+                    is_group: false,
+                    msg: msg(),
+                    reaction: "❤".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StatusUpdate(s) if s == "Thả cảm xúc thất bại: mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::DeleteForMe {
+                    to_id: "t1".to_string(),
+                    is_group: false,
+                    msg: msg(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StatusUpdate(s) if s == "Xóa tin nhắn thất bại: mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::RecallMessage {
+                    to_id: "t1".to_string(),
+                    is_group: false,
+                    msg: msg(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StatusUpdate(s) if s == "Thu hồi thất bại trên máy chủ: mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::SendSticker {
+                    to_id: "t1".to_string(),
+                    sticker_id: 21,
+                    cate_id: 4,
+                    sticker_type: 7,
+                    is_group: false,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SendFailed { thread_id, text, error, client_message_id }
+                        if thread_id == "t1" && text.is_empty() && error == "mất kết nối" && client_message_id.is_none())
+                },
+            ),
+            (
+                WorkerCmd::SearchStickers {
+                    keyword: "mèo".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::StickerSearchResults { keyword, items }
+                        if keyword == "mèo" && items.is_empty())
+                },
+            ),
+            (
+                WorkerCmd::PinMessage {
+                    thread_id: "g1".to_string(),
+                    is_group: true,
+                    msg: msg(),
+                    pin: true,
+                    topic_id: "topic9".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::MessagePinResult { thread_id, msg_id, pin, topic_id, error }
+                        if thread_id == "g1" && msg_id == "m1" && *pin && topic_id.is_empty() && error.as_deref() == Some("mất kết nối"))
+                },
+            ),
+            (
+                WorkerCmd::DownloadFile {
+                    url: "https://example.invalid/doc.pdf".to_string(),
+                    file_name: "doc.pdf".to_string(),
+                    download_dir: "/home/user/Downloads".to_string(),
+                    backup_scope: super::super::backup_media_scope(),
+                },
+                |ev| matches!(ev, GuiEvent::FileDownloaded(Err(e)) if e == "mất kết nối"),
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "remote action commands must not be silent");
+            let event =
+                remote_action_failure_event(cmd, "mất kết nối").expect("remote action drop synthesizes");
+            assert!(check(&event), "synthesized event must match the command");
+        }
+        assert!(remote_action_failure_event(
+            &WorkerCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            "mất kết nối",
+        )
+        .is_none());
+    }
+
+    /// A dropped voice send removes its recording file and directory,
+    /// exactly as the worker handler settles a finished send.
+    #[test]
+    fn dropped_voice_cleanup_removes_recording() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite-voice-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir creates");
+        let path = dir.join("voice.aac");
+        std::fs::write(&path, b"audio").expect("test voice writes");
+        cleanup_dropped_voice(&path, Some(&dir));
+        assert!(!path.exists(), "dropped voice file is removed");
+        assert!(!dir.exists(), "dropped voice dir is removed");
     }
 }

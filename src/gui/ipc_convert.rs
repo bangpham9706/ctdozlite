@@ -183,12 +183,13 @@ impl WireEvent {
                 threads,
                 account_uin,
                 epoch,
-                user_initiated: _,
+                user_initiated,
                 window_edge_ts,
             } => WireEvent::HistoryThreadsLoaded {
                 threads: threads.clone(),
                 account_uin: account_uin.clone(),
                 epoch: *epoch,
+                user_initiated: *user_initiated,
                 window_edge_ts: *window_edge_ts,
             },
             GuiEvent::LocalHistoryLoaded { request, thread } => WireEvent::LocalHistoryLoaded {
@@ -288,6 +289,54 @@ impl WireEvent {
                 thread_id: thread_id.clone(),
                 msg_id: msg_id.clone(),
                 ts: *ts,
+            },
+            GuiEvent::StickerSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                sticker_id,
+                cate_id,
+                sticker_type,
+            } => WireEvent::StickerSent {
+                client_message_id: client_message_id.clone(),
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                sticker_id: *sticker_id,
+                cate_id: *cate_id,
+                sticker_type: *sticker_type,
+            },
+            GuiEvent::Reacted {
+                thread_id,
+                msg_id,
+                ts,
+                reaction,
+            } => WireEvent::Reacted {
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                ts: *ts,
+                reaction: reaction.clone(),
+            },
+            GuiEvent::StickerSearchResults { keyword, items } => {
+                WireEvent::StickerSearchResults {
+                    keyword: keyword.clone(),
+                    items: items.clone(),
+                }
+            }
+            GuiEvent::MessagePinResult {
+                thread_id,
+                msg_id,
+                pin,
+                topic_id,
+                error,
+            } => WireEvent::MessagePinResult {
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                pin: *pin,
+                topic_id: topic_id.clone(),
+                error: error.clone(),
+            },
+            GuiEvent::FileDownloaded(result) => WireEvent::FileDownloaded {
+                result: result.clone(),
             },
             GuiEvent::VanishExpired {
                 thread_id,
@@ -617,13 +666,11 @@ impl WireEvent {
             | GuiEvent::BackupProgress { .. }
             | GuiEvent::BackupImportFinished { .. }
             | GuiEvent::OwnBackupImported { .. }
-            | GuiEvent::StickerSent { .. }
             | GuiEvent::ContactCardSent { .. }
             | GuiEvent::AttachmentsPrepared(_)
             | GuiEvent::ZInstantCardLoaded { .. }
             | GuiEvent::StickerStoreLoaded(_)
             | GuiEvent::StickerPackItemsLoaded { .. }
-            | GuiEvent::StickerSearchResults { .. }
             | GuiEvent::StickerSuggestKeywordsLoaded(_)
             | GuiEvent::ComposerStickerSuggestions { .. }
             | GuiEvent::LinkPreviewReady(_)
@@ -633,7 +680,6 @@ impl WireEvent {
             | GuiEvent::PhoneLookupFailed(_)
             | GuiEvent::FriendStatusChecked { .. }
             | GuiEvent::QuoteSent { .. }
-            | GuiEvent::Reacted { .. }
             | GuiEvent::ReactionEventsReceived(_)
             | GuiEvent::VanishSettingChanged { .. }
             | GuiEvent::ScreenshotCaptured { .. }
@@ -657,9 +703,7 @@ impl WireEvent {
             | GuiEvent::ArchivedThreadUpdated { .. }
             | GuiEvent::PhoneSyncProgress { .. }
             | GuiEvent::PhoneSyncFinished { .. }
-            | GuiEvent::MessagePinResult { .. }
             | GuiEvent::BoardPinsUpdated { .. }
-            | GuiEvent::FileDownloaded(_)
             | GuiEvent::PrintImageReady { .. }
             | GuiEvent::PrintImageFailed { .. }
             | GuiEvent::ImagePrintFinished { .. }
@@ -769,12 +813,13 @@ impl WireEvent {
                 threads,
                 account_uin,
                 epoch,
-                user_initiated: _,
+                user_initiated,
                 window_edge_ts,
             } => WireEvent::HistoryThreadsLoaded {
                 threads,
                 account_uin,
                 epoch,
+                user_initiated,
                 window_edge_ts,
             },
             GuiEvent::LocalHistoryLoaded { request, thread } => WireEvent::LocalHistoryLoaded {
@@ -936,12 +981,13 @@ impl WireEvent {
                 threads,
                 account_uin,
                 epoch,
+                user_initiated,
                 window_edge_ts,
             } => GuiEvent::HistoryThreadsLoaded {
                 threads,
                 account_uin,
                 epoch,
-                user_initiated: false,
+                user_initiated,
                 window_edge_ts,
             },
             WireEvent::LocalHistoryLoaded { request, thread } => GuiEvent::LocalHistoryLoaded {
@@ -1039,6 +1085,49 @@ impl WireEvent {
                 msg_id,
                 ts,
             },
+            WireEvent::StickerSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                sticker_id,
+                cate_id,
+                sticker_type,
+            } => GuiEvent::StickerSent {
+                client_message_id,
+                thread_id,
+                msg_id,
+                sticker_id,
+                cate_id,
+                sticker_type,
+            },
+            WireEvent::Reacted {
+                thread_id,
+                msg_id,
+                ts,
+                reaction,
+            } => GuiEvent::Reacted {
+                thread_id,
+                msg_id,
+                ts,
+                reaction,
+            },
+            WireEvent::StickerSearchResults { keyword, items } => {
+                GuiEvent::StickerSearchResults { keyword, items }
+            }
+            WireEvent::MessagePinResult {
+                thread_id,
+                msg_id,
+                pin,
+                topic_id,
+                error,
+            } => GuiEvent::MessagePinResult {
+                thread_id,
+                msg_id,
+                pin,
+                topic_id,
+                error,
+            },
+            WireEvent::FileDownloaded { result } => GuiEvent::FileDownloaded(result),
             WireEvent::VanishExpired {
                 thread_id,
                 expired_ids,
@@ -1629,6 +1718,76 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             backup_account: backup_scope.account_id.clone(),
             backup_generation: backup_scope.generation,
         },
+        WorkerCmd::React {
+            to_id,
+            is_group,
+            msg,
+            reaction,
+        } => WireCmd::React {
+            to_id: to_id.clone(),
+            is_group: *is_group,
+            msg: msg.clone(),
+            reaction: reaction.clone(),
+        },
+        WorkerCmd::DeleteForMe {
+            to_id,
+            is_group,
+            msg,
+        } => WireCmd::DeleteForMe {
+            to_id: to_id.clone(),
+            is_group: *is_group,
+            msg: msg.clone(),
+        },
+        WorkerCmd::RecallMessage {
+            to_id,
+            is_group,
+            msg,
+        } => WireCmd::RecallMessage {
+            to_id: to_id.clone(),
+            is_group: *is_group,
+            msg: msg.clone(),
+        },
+        WorkerCmd::SendSticker {
+            to_id,
+            sticker_id,
+            cate_id,
+            sticker_type,
+            is_group,
+        } => WireCmd::SendSticker {
+            to_id: to_id.clone(),
+            sticker_id: *sticker_id,
+            cate_id: *cate_id,
+            sticker_type: *sticker_type,
+            is_group: *is_group,
+        },
+        WorkerCmd::SearchStickers { keyword } => WireCmd::SearchStickers {
+            keyword: keyword.clone(),
+        },
+        WorkerCmd::PinMessage {
+            thread_id,
+            is_group,
+            msg,
+            pin,
+            topic_id,
+        } => WireCmd::PinMessage {
+            thread_id: thread_id.clone(),
+            is_group: *is_group,
+            msg: msg.clone(),
+            pin: *pin,
+            topic_id: topic_id.clone(),
+        },
+        WorkerCmd::DownloadFile {
+            url,
+            file_name,
+            download_dir,
+            backup_scope,
+        } => WireCmd::DownloadFile {
+            url: url.clone(),
+            file_name: file_name.clone(),
+            download_dir: download_dir.clone(),
+            backup_account: backup_scope.account_id.clone(),
+            backup_generation: backup_scope.generation,
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -1644,10 +1803,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::SyncHistory { .. }
         | WorkerCmd::SendQuote { .. }
         | WorkerCmd::FlushDrafts { .. }
-        | WorkerCmd::React { .. }
-        | WorkerCmd::DeleteForMe { .. }
-        | WorkerCmd::RecallMessage { .. }
-        | WorkerCmd::SendSticker { .. }
         | WorkerCmd::SendContactCard { .. }
         | WorkerCmd::PickAttachments { .. }
         | WorkerCmd::PrepareAttachments { .. }
@@ -1658,7 +1813,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::FetchZInstantCard { .. }
         | WorkerCmd::FetchStickerStore
         | WorkerCmd::FetchStickerPack { .. }
-        | WorkerCmd::SearchStickers { .. }
         | WorkerCmd::SuggestComposerStickers { .. }
         | WorkerCmd::ParseLinkPreview { .. }
         | WorkerCmd::TranslateMessage { .. }
@@ -1675,7 +1829,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::WipeLocalData
         | WorkerCmd::PinThread { .. }
         | WorkerCmd::RefreshBoardPins { .. }
-        | WorkerCmd::PinMessage { .. }
         | WorkerCmd::MarkThreadUnread { .. }
         | WorkerCmd::MuteThread { .. }
         | WorkerCmd::HideThread { .. }
@@ -1691,7 +1844,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::SyncPhoneMessages { .. }
         | WorkerCmd::ConfirmSyncMsg { .. }
         | WorkerCmd::ResendPhoneSyncRequest { .. }
-        | WorkerCmd::DownloadFile { .. }
         | WorkerCmd::LoadPrintPreview { .. }
         | WorkerCmd::LoadPhotoEditorSource { .. }
         | WorkerCmd::ExecuteImagePrint { .. }
@@ -1962,6 +2114,78 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             file_name,
             download_dir,
             cached_path,
+            backup_scope: std::sync::Arc::new(super::BackupMediaScope {
+                account_id: backup_account,
+                generation: backup_generation,
+                retired: std::sync::atomic::AtomicBool::new(false),
+            }),
+        },
+        WireCmd::React {
+            to_id,
+            is_group,
+            msg,
+            reaction,
+        } => WorkerCmd::React {
+            to_id,
+            is_group,
+            msg,
+            reaction,
+        },
+        WireCmd::DeleteForMe {
+            to_id,
+            is_group,
+            msg,
+        } => WorkerCmd::DeleteForMe {
+            to_id,
+            is_group,
+            msg,
+        },
+        WireCmd::RecallMessage {
+            to_id,
+            is_group,
+            msg,
+        } => WorkerCmd::RecallMessage {
+            to_id,
+            is_group,
+            msg,
+        },
+        WireCmd::SendSticker {
+            to_id,
+            sticker_id,
+            cate_id,
+            sticker_type,
+            is_group,
+        } => WorkerCmd::SendSticker {
+            to_id,
+            sticker_id,
+            cate_id,
+            sticker_type,
+            is_group,
+        },
+        WireCmd::SearchStickers { keyword } => WorkerCmd::SearchStickers { keyword },
+        WireCmd::PinMessage {
+            thread_id,
+            is_group,
+            msg,
+            pin,
+            topic_id,
+        } => WorkerCmd::PinMessage {
+            thread_id,
+            is_group,
+            msg,
+            pin,
+            topic_id,
+        },
+        WireCmd::DownloadFile {
+            url,
+            file_name,
+            download_dir,
+            backup_account,
+            backup_generation,
+        } => WorkerCmd::DownloadFile {
+            url,
+            file_name,
+            download_dir,
             backup_scope: std::sync::Arc::new(super::BackupMediaScope {
                 account_id: backup_account,
                 generation: backup_generation,

@@ -3941,6 +3941,25 @@ fn server_error_code(raw: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+/// Pin flag to show after a `MessagePinResult` settles.
+///
+/// On success the flag becomes the desired state, which is idempotent
+/// for the optimistic local flip and applies the change for a remote
+/// viewer that waited for the acknowledgement. On failure an
+/// optimistic flip (current already equals the desired state) rolls
+/// back, while a not-yet-applied remote flag stays untouched.
+fn pin_flag_after_result(current_is_pinned: bool, desired_pin: bool, failed: bool) -> bool {
+    if failed {
+        if current_is_pinned == desired_pin {
+            !desired_pin
+        } else {
+            current_is_pinned
+        }
+    } else {
+        desired_pin
+    }
+}
+
 /// Explain a recall failure already surfaced by the worker, in Vietnamese.
 ///
 /// Known codes follow `docs/standards/api-design-and-error-handling.md`
@@ -12078,7 +12097,7 @@ impl ZaloGuiApp {
                     if let Some(err) = error {
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                             if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
-                                m.is_pinned = !pin;
+                                m.is_pinned = pin_flag_after_result(m.is_pinned, pin, true);
                             }
                         }
                         self.persist_threads_async();
@@ -12089,10 +12108,13 @@ impl ZaloGuiApp {
                         };
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
-                    } else if !topic_id.is_empty() {
+                    } else {
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                             if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
-                                m.board_topic_id = topic_id;
+                                m.is_pinned = pin_flag_after_result(m.is_pinned, pin, false);
+                                if !topic_id.is_empty() {
+                                    m.board_topic_id = topic_id;
+                                }
                             }
                         }
                         self.persist_threads_async();
@@ -16823,6 +16845,16 @@ mod shortcut_registry_tests {
             recall_failure_text("lỗi không xác định"),
             "không thu hồi được tin nhắn này, vui lòng thử lại sau"
         );
+    }
+
+    #[test]
+    fn pin_flag_after_result_covers_optimistic_and_remote_paths() {
+        assert!(pin_flag_after_result(false, true, false));
+        assert!(!pin_flag_after_result(true, false, false));
+        assert!(!pin_flag_after_result(true, true, true));
+        assert!(pin_flag_after_result(false, false, true));
+        assert!(!pin_flag_after_result(false, true, true));
+        assert!(pin_flag_after_result(true, false, true));
     }
 
     #[test]
