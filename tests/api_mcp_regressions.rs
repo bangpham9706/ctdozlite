@@ -28,6 +28,12 @@ impl EnvVarGuard {
         std::env::remove_var(key);
         Self { key, previous }
     }
+
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -42,6 +48,14 @@ impl Drop for EnvVarGuard {
 #[tokio::test]
 async fn local_http_requires_an_api_token_before_listening() {
     let _env_guard = EnvVarGuard::unset("CTDOZLITE_API_TOKEN");
+    // Point the file fallback at an absent path so a real user token file on
+    // this machine cannot satisfy the server.
+    let absent = std::env::temp_dir().join(format!(
+        "ctdo-api-token-absent-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _file_guard = EnvVarGuard::set("CTDOZLITE_API_TOKEN_FILE", &absent.to_string_lossy());
     let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(1),

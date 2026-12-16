@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub type BoundThread = Option<String>;
 
 /// Runtime security and guardrail configuration for the MCP & local REST server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpConfig {
     /// When `true`, blocks all outbound writes, calls, file sends, and mutating actions.
     pub read_only: bool,
@@ -66,6 +66,31 @@ impl Default for McpConfig {
             app_lock_path: None,
             external_app_locked: None,
         }
+    }
+}
+
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpConfig")
+            .field("read_only", &self.read_only)
+            .field("allowed_threads", &self.allowed_threads)
+            .field("bound_thread", &self.bound_thread)
+            .field("download_dir", &self.download_dir)
+            .field("upload_roots", &self.upload_roots)
+            .field("max_download_bytes", &self.max_download_bytes)
+            .field("max_upload_bytes", &self.max_upload_bytes)
+            .field("api_token", &self.api_token.as_ref().map(|_| "<redacted>"))
+            .field("enable_background_sync", &self.enable_background_sync)
+            .field("single_request", &self.single_request)
+            .field(
+                "allow_empty_account_db_fallback",
+                &self.allow_empty_account_db_fallback,
+            )
+            .field("use_disk_thread_cache", &self.use_disk_thread_cache)
+            .field("autoreply_rules_path", &self.autoreply_rules_path)
+            .field("app_lock_path", &self.app_lock_path)
+            .field("external_app_locked", &self.external_app_locked)
+            .finish()
     }
 }
 
@@ -268,6 +293,83 @@ pub fn is_denied_sensitive_upload_path(canon: &Path) -> bool {
         .is_some_and(|ext| ext.starts_with("db"))
 }
 
+/// Environment variable holding the local API Bearer token directly.
+const API_TOKEN_ENV: &str = "CTDOZLITE_API_TOKEN";
+/// Environment variable holding an explicit path to the local API token file.
+const API_TOKEN_FILE_ENV: &str = "CTDOZLITE_API_TOKEN_FILE";
+/// Largest token file accepted: a token is one short opaque line.
+const MAX_TOKEN_FILE_BYTES: u64 = 4 * 1024;
+
+/// Resolve the token file path: an explicit `CTDOZLITE_API_TOKEN_FILE` wins,
+/// else `<config home>/ctdozlite/api_token`.
+///
+/// `config_home` follows the XDG rules through [`crate::background::config_home`],
+/// so a relative `XDG_CONFIG_HOME` is ignored and `~/.config` is used instead.
+fn api_token_file_path(explicit: Option<&str>, config_home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    config_home.map(|home| home.join("ctdozlite").join("api_token"))
+}
+
+/// Parse a token from the file's bytes: the first trimmed line, which must be
+/// non-empty and free of inner whitespace because the token is opaque.
+fn parse_token_contents(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() || line.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(line.to_string())
+}
+
+/// Read the token from `path`, refusing anything a private secret file must
+/// not be: not a regular file, larger than [`MAX_TOKEN_FILE_BYTES`], owned by
+/// another user, or readable/writable by group or others.
+///
+/// Metadata is taken from the opened handle, so the checks apply to the same
+/// file that is read. Missing, unreadable, or malformed files yield `None`
+/// silently; an insecure file also prints one warning without its contents.
+fn read_api_token_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_TOKEN_FILE_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `libc::geteuid()` is a pure, thread-safe POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid || metadata.mode() & 0o077 != 0 {
+            eprintln!(
+                "⚠️ Bỏ qua tệp token API {}: cần quyền 0600 và thuộc chủ sở hữu hiện tại",
+                path.display()
+            );
+            return None;
+        }
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return None;
+    }
+    parse_token_contents(&raw)
+}
+
+/// Resolve the local API token: a non-empty `CTDOZLITE_API_TOKEN` wins, else
+/// the token file at `file_path` when it is usable.
+fn resolve_api_token(env_token: Option<&str>, file_path: Option<&Path>) -> Option<String> {
+    if let Some(token) = env_token.map(str::trim).filter(|token| !token.is_empty()) {
+        return Some(token.to_string());
+    }
+    file_path.and_then(read_api_token_file)
+}
+
 impl McpConfig {
     /// Return `true` when background sync workers are explicitly disabled via CLI or env.
     pub fn background_sync_disabled(args: &[String]) -> bool {
@@ -317,6 +419,10 @@ impl McpConfig {
 
     /// Construct configuration from CLI flags and `CTDOZLITE_*` environment variables,
     /// failing closed when a security-relevant flag is provided with an empty value.
+    ///
+    /// The API token comes from `CTDOZLITE_API_TOKEN` when non-empty, else from the
+    /// private file named by `CTDOZLITE_API_TOKEN_FILE` or the default
+    /// `<config home>/ctdozlite/api_token`.
     ///
     /// # Errors
     /// Returns an error when a flag such as `--mcp-allow-threads`, `--mcp-upload-dir`,
@@ -380,10 +486,11 @@ impl McpConfig {
             cfg.bound_thread = Some(trimmed.to_string());
         }
 
-        cfg.api_token = std::env::var("CTDOZLITE_API_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let env_token = std::env::var(API_TOKEN_ENV).ok();
+        let file_env = std::env::var(API_TOKEN_FILE_ENV).ok();
+        let config_home = crate::background::config_home();
+        let token_file = api_token_file_path(file_env.as_deref(), config_home.as_deref());
+        cfg.api_token = resolve_api_token(env_token.as_deref(), token_file.as_deref());
 
         Ok(cfg)
     }
