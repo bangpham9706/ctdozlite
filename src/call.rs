@@ -6111,6 +6111,7 @@ impl CallBridge {
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
+                                                let cam_now = st.cam_enabled;
                                                 let leg_codecs = st.codecs.clone();
                                                 let effective_mic_on =
                                                     st.hold_gate.effective_mic_on();
@@ -6172,11 +6173,15 @@ impl CallBridge {
                                                         start_result.is_ok(),
                                                     ) {
                                                         MediaConnectDecision::Connect => {
-                                                            let m =
+                                                            let started_media =
                                                                 start_result.expect("checked ok");
-                                                            m.set_mic_muted(!effective_mic_on);
-                                                            m.set_cam_enabled(cam_on);
-                                                            leg.media = Some(m);
+                                                            started_media
+                                                                .set_mic_muted(!effective_mic_on);
+                                                            started_media.set_cam_enabled(cam_on);
+                                                            if !cam_now {
+                                                                started_media.set_cam_enabled(false);
+                                                            }
+                                                            leg.media = Some(started_media);
                                                             leg.is_connected = true;
                                                             Some((
                                                                 leg.call_id,

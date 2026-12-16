@@ -47,7 +47,134 @@ static CALL_DEVICE_REQUEST: Mutex<(u64, CallDeviceSelection)> = Mutex::new((
         gain: 100,
     },
 ));
-static SHARED_CAM_H264: Mutex<(u64, Vec<u8>, Vec<u8>)> = Mutex::new((0, Vec::new(), Vec::new()));
+/// Latest captured camera frames shared with the media loops that do not own
+/// capture, as `(seq, latest, latest_idr, generation)`.
+///
+/// `seq` increments on every publish and on every clear, so a reader can tell
+/// a fresh frame from one it already consumed. `generation` names the capture
+/// thread that published the frames; readers accept frames only from the
+/// generation that currently owns capture, so a frame from a previous call or
+/// from before a cam-off period is never sent as live video by another leg.
+/// Generation `0` is the empty sentinel no live capture owns.
+type SharedCamState = (u64, Vec<u8>, Vec<u8>, u64);
+
+static SHARED_CAM_H264: Mutex<SharedCamState> = Mutex::new((0, Vec::new(), Vec::new(), 0));
+
+/// Publish one captured access unit, tagging it with its capture generation.
+fn shared_cam_publish(state: &mut SharedCamState, generation: u64, au: Vec<u8>) {
+    state.0 = state.0.wrapping_add(1);
+    if au_has_idr(&au) {
+        state.2 = au.clone();
+    }
+    state.1 = au;
+    state.3 = generation;
+}
+
+/// Empty the shared slot and advance `seq` into a fresh epoch, so the emptied
+/// slot can never be mistaken for a frame by sequence comparison alone.
+fn shared_cam_clear(state: &mut SharedCamState) {
+    state.0 = state.0.wrapping_add(1);
+    state.1.clear();
+    state.2.clear();
+    state.3 = 0;
+}
+
+/// Clear the shared slot only while it still holds `generation` frames, so a
+/// retiring capture cannot wipe a newer call's first frames. Returns whether
+/// the slot was cleared.
+fn shared_cam_clear_if_generation(state: &mut SharedCamState, generation: u64) -> bool {
+    if generation != 0 && state.3 == generation {
+        shared_cam_clear(state);
+        true
+    } else {
+        false
+    }
+}
+
+/// The frame a reader of `expected_generation` may pull: the slot must hold a
+/// frame from exactly that generation that this reader has not consumed yet.
+/// An emptied slot yields nothing even when its `seq` moved, so a cleared
+/// (cam-off or previous-call) frame is never resurrected.
+fn shared_cam_pull(
+    state: &SharedCamState,
+    expected_generation: Option<u64>,
+    last_seq: u64,
+) -> Option<Vec<u8>> {
+    let generation = expected_generation?;
+    if generation == 0 || state.3 != generation || state.0 == last_seq || state.1.is_empty() {
+        return None;
+    }
+    Some(state.1.clone())
+}
+
+/// The shared IDR of `expected_generation`, if the slot currently holds one.
+fn shared_cam_current_idr(
+    state: &SharedCamState,
+    expected_generation: Option<u64>,
+) -> Option<Vec<u8>> {
+    let generation = expected_generation?;
+    if generation == 0 || state.3 != generation || state.2.is_empty() {
+        return None;
+    }
+    Some(state.2.clone())
+}
+
+/// Whether `candidate` is still the shared IDR of `expected_generation`.
+/// Adaptation re-enable re-pushes only a still-current IDR; a frame retained
+/// from a previous call or a cam-off period never matches.
+fn shared_cam_idr_is_current(
+    state: &SharedCamState,
+    expected_generation: Option<u64>,
+    candidate: &[u8],
+) -> bool {
+    !candidate.is_empty()
+        && shared_cam_current_idr(state, expected_generation).is_some_and(|idr| idr == candidate)
+}
+
+/// Publish `au` into the shared slot under the capture lease of `generation`,
+/// so a capture thread of a released generation cannot write after its lease
+/// retired (its frame would tag a stale generation into a slot a newer call
+/// already cleared). Returns whether the frame was published.
+fn publish_shared_cam(generation: u64, au: Vec<u8>) -> bool {
+    with_camera_capture_lease(generation, || {
+        if let Ok(mut sh) = SHARED_CAM_H264.lock() {
+            shared_cam_publish(&mut sh, generation, au);
+        }
+    })
+}
+
+/// Empty the shared slot; the next frame a reader can pull must be published
+/// by a live capture generation after this point.
+fn clear_shared_cam() {
+    if let Ok(mut sh) = SHARED_CAM_H264.lock() {
+        shared_cam_clear(&mut sh);
+    }
+}
+
+/// Empty the shared slot only while it still holds `generation` frames.
+fn clear_shared_cam_if_generation(generation: u64) {
+    if let Ok(mut sh) = SHARED_CAM_H264.lock() {
+        let _ = shared_cam_clear_if_generation(&mut sh, generation);
+    }
+}
+
+/// Current shared sequence, for a media loop to snapshot at start so frames
+/// published before it started are never pulled as its first live frame.
+fn shared_cam_seq_snapshot() -> u64 {
+    SHARED_CAM_H264.lock().map(|sh| sh.0).unwrap_or(0)
+}
+
+/// Generation currently allowed to capture, if any: the identity an extra
+/// leg (which owns no capture) validates shared frames against.
+fn current_camera_owner_generation() -> Option<u64> {
+    CAMERA_OWNERSHIP.lock().ok().and_then(|state| {
+        if state.releasing {
+            None
+        } else {
+            state.owner
+        }
+    })
+}
 static CACHED_NATIVE_CAMERAS: Mutex<Option<Vec<ctdozlite_native_video_capture::CameraDevice>>> =
     Mutex::new(None);
 static NATIVE_CAMERA_CAPTURE_OVERRIDE: Mutex<Option<bool>> = Mutex::new(None);
@@ -4352,7 +4479,9 @@ fn with_camera_capture_lease(generation: u64, write: impl FnOnce()) -> bool {
     }
 }
 
-/// Retires camera capture ownership when a capture thread exits, even on panic.
+/// Retires camera capture ownership when a capture thread exits, even on panic,
+/// and invalidates that capture's shared frames so no later leg can send the
+/// last frame of this capture as live video.
 struct CameraCaptureLease {
     generation: u64,
 }
@@ -4363,6 +4492,7 @@ impl Drop for CameraCaptureLease {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retire(self.generation);
+        clear_shared_cam_if_generation(self.generation);
     }
 }
 
@@ -4473,6 +4603,7 @@ fn spawn_camera_capture_thread(
             if !cam_enabled.load(Ordering::Relaxed) {
                 capture.take_and_reap();
                 child_stdout = None;
+                clear_shared_cam_if_generation(generation);
                 thread::sleep(Duration::from_millis(80));
                 continue;
             }
@@ -4670,13 +4801,7 @@ fn spawn_camera_capture_thread(
                             if !current_dev.is_empty() {
                                 last_good_dev = current_dev.clone();
                             }
-                            if let Ok(mut sh) = SHARED_CAM_H264.lock() {
-                                sh.0 = sh.0.wrapping_add(1);
-                                if au_has_idr(&clean) {
-                                    sh.2 = clean.clone();
-                                }
-                                sh.1 = clean.clone();
-                            }
+                            publish_shared_cam(generation, clean.clone());
                             let _ = prev_tx.try_send(clean.clone());
                             let _ = cam_au_tx.offer(clean);
                         }
@@ -4755,6 +4880,7 @@ fn spawn_native_camera_capture_thread(
 
         while !stop.load(Ordering::Relaxed) && camera_capture_allowed(generation) {
             if !cam_enabled.load(Ordering::Relaxed) {
+                clear_shared_cam_if_generation(generation);
                 stop_native_camera(&mut camera);
                 encoder = None;
                 encoder_bps = 260_000;
@@ -5111,13 +5237,7 @@ fn spawn_native_camera_capture_thread(
                     if is_idr {
                         needs_first_idr = false;
                     }
-                    if let Ok(mut sh) = SHARED_CAM_H264.lock() {
-                        sh.0 = sh.0.wrapping_add(1);
-                        if is_idr {
-                            sh.2 = au.clone();
-                        }
-                        sh.1 = au.clone();
-                    }
+                    publish_shared_cam(generation, au.clone());
                     let _ = prev_tx.try_send(au.clone());
                     let _ = cam_au_tx.offer(au);
                 }
@@ -6115,7 +6235,7 @@ fn run_media_loop(
     let mut outbound_cam_queue = OutboundVideoQueue::new(32);
     let mut sent_first_live_idr = false;
     let mut logged_first_cam_tx = false;
-    let mut last_shared_cam_seq: u64 = 0;
+    let mut last_shared_cam_seq: u64 = shared_cam_seq_snapshot();
     let mut primary_video_ssrc: u32 = 0;
     let mut last_primary_vid_rx: Option<(std::time::Instant, String)> = None;
     let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
@@ -6168,6 +6288,7 @@ fn run_media_loop(
             CameraLane::Mine(generation) => {
                 camera_handover_since = None;
                 if camera_guard.spawned != Some(generation) {
+                    clear_shared_cam();
                     let spawned = if native_camera_capture_enabled() {
                         spawn_native_camera_capture_thread(
                             stop.clone(),
@@ -6434,13 +6555,16 @@ fn run_media_loop(
                 }
                 if !owns_primary && outbound_cam_queue.is_empty() {
                     let mut shared_au: Option<Vec<u8>> = None;
+                    let expected_generation = current_camera_owner_generation();
                     if let Ok(sh) = SHARED_CAM_H264.lock() {
-                        if !sh.2.is_empty() {
-                            last_cam_idr = Some(sh.2.clone());
+                        if let Some(idr) = shared_cam_current_idr(&sh, expected_generation) {
+                            last_cam_idr = Some(idr);
                         }
-                        if sh.0 != last_shared_cam_seq && !sh.1.is_empty() {
+                        if let Some(au) =
+                            shared_cam_pull(&sh, expected_generation, last_shared_cam_seq)
+                        {
                             last_shared_cam_seq = sh.0;
-                            shared_au = Some(sh.1.clone());
+                            shared_au = Some(au);
                         }
                     }
                     if let Some(au) = shared_au {
@@ -7342,7 +7466,14 @@ fn run_media_loop(
                 if profile.video_tx && !applied_profile.video_tx {
                     want_keyframe.store(true, Ordering::Relaxed);
                     if let Some(idr) = last_cam_idr.clone() {
-                        outbound_cam_queue.push(idr);
+                        let expected_generation = current_camera_owner_generation();
+                        let still_current = SHARED_CAM_H264
+                            .lock()
+                            .map(|sh| shared_cam_idr_is_current(&sh, expected_generation, &idr))
+                            .unwrap_or(false);
+                        if still_current {
+                            outbound_cam_queue.push(idr);
+                        }
                     }
                 }
                 crate::voip_log::line(
@@ -9301,9 +9432,11 @@ mod ingress_routing_tests {
         pli_target_ssrc, push_peer_bridge_audio, push_rtcp_inbox, push_rtcp_inbox_for_slot,
         push_rtcp_inbox_for_slot_cell, relay_header_token, relay_token_decision,
         remote_video_texture_key, slot_generation_is_current, slot_owns_primary_resources,
-        video_report_block, video_report_target, with_camera_capture_lease, CamAuSender,
-        CameraCaptureProcess, CameraLane, CameraLoopGuard, CameraOwnership, CaptureKillOutcome,
-        RelayTokenAction, RemoteVideoKey, RxStats, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH,
+        shared_cam_clear, shared_cam_clear_if_generation, shared_cam_current_idr,
+        shared_cam_idr_is_current, shared_cam_publish, shared_cam_pull, video_report_block,
+        video_report_target, with_camera_capture_lease, CamAuSender, CameraCaptureProcess,
+        CameraLane, CameraLoopGuard, CameraOwnership, CaptureKillOutcome, RelayTokenAction,
+        RemoteVideoKey, RxStats, SharedCamState, CAMERA_OWNERSHIP, CAM_AU_QUEUE_DEPTH,
         FRAME_SAMPLES, PEER_AUDIO_BRIDGE, RTCP_INBOX,
     };
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -9979,5 +10112,117 @@ mod ingress_routing_tests {
             !with_camera_capture_lease(generation, || panic!("a stale decoder wrote")),
             "a retired generation no longer writes"
         );
+    }
+
+    const SHARED_IDR_AU: [u8; 4] = [0, 0, 1, 0x65];
+    const SHARED_DELTA_AU: [u8; 4] = [0, 0, 1, 0x41];
+
+    fn shared_state_with(generation: u64, au: &[u8]) -> SharedCamState {
+        let mut state: SharedCamState = (0, Vec::new(), Vec::new(), 0);
+        shared_cam_publish(&mut state, generation, au.to_vec());
+        state
+    }
+
+    #[test]
+    fn shared_cam_pull_accepts_fresh_frame_of_current_generation() {
+        let state = shared_state_with(7, &SHARED_IDR_AU);
+        assert_eq!(
+            shared_cam_pull(&state, Some(7), 0),
+            Some(SHARED_IDR_AU.to_vec())
+        );
+    }
+
+    #[test]
+    fn shared_cam_pull_rejects_previous_call_generation() {
+        let state = shared_state_with(7, &SHARED_IDR_AU);
+        assert_eq!(shared_cam_pull(&state, Some(8), 0), None);
+        assert_eq!(shared_cam_pull(&state, None, 0), None);
+        assert_eq!(shared_cam_pull(&state, Some(0), 0), None);
+    }
+
+    #[test]
+    fn shared_cam_pull_rejects_frame_consumed_before_loop_start_snapshot() {
+        let mut state = shared_state_with(7, &SHARED_IDR_AU);
+        let snapshot = state.0;
+        assert_eq!(shared_cam_pull(&state, Some(7), snapshot), None);
+        shared_cam_publish(&mut state, 7, SHARED_DELTA_AU.to_vec());
+        assert_eq!(
+            shared_cam_pull(&state, Some(7), snapshot),
+            Some(SHARED_DELTA_AU.to_vec())
+        );
+    }
+
+    #[test]
+    fn shared_cam_pull_rejects_cleared_slot_even_when_seq_moved() {
+        let mut state = shared_state_with(7, &SHARED_IDR_AU);
+        let consumed_seq = state.0;
+        shared_cam_clear(&mut state);
+        assert_ne!(state.0, consumed_seq);
+        assert_eq!(shared_cam_pull(&state, Some(7), consumed_seq), None);
+    }
+
+    #[test]
+    fn shared_cam_clear_resets_generation_and_bumps_seq() {
+        let mut state = shared_state_with(7, &SHARED_IDR_AU);
+        let seq_before = state.0;
+        assert!(!shared_cam_clear_if_generation(&mut state, 8));
+        assert_eq!(state.3, 7);
+        assert_eq!(state.0, seq_before);
+        assert!(shared_cam_clear_if_generation(&mut state, 7));
+        assert_eq!(state.0, seq_before.wrapping_add(1));
+        assert_eq!(state.3, 0);
+        assert!(state.1.is_empty() && state.2.is_empty());
+        assert!(!shared_cam_clear_if_generation(&mut state, 0));
+    }
+
+    #[test]
+    fn shared_cam_publish_keeps_idr_until_next_idr() {
+        let mut state = shared_state_with(7, &SHARED_IDR_AU);
+        shared_cam_publish(&mut state, 7, SHARED_DELTA_AU.to_vec());
+        assert_eq!(
+            shared_cam_current_idr(&state, Some(7)),
+            Some(SHARED_IDR_AU.to_vec())
+        );
+        assert_eq!(
+            shared_cam_pull(&state, Some(7), 0),
+            Some(SHARED_DELTA_AU.to_vec())
+        );
+        shared_cam_publish(&mut state, 7, [0, 0, 1, 0x65, 0xAA].to_vec());
+        assert_eq!(
+            shared_cam_current_idr(&state, Some(7)),
+            Some(vec![0, 0, 1, 0x65, 0xAA])
+        );
+    }
+
+    #[test]
+    fn shared_cam_current_idr_requires_current_generation() {
+        let state = shared_state_with(7, &SHARED_IDR_AU);
+        assert_eq!(
+            shared_cam_current_idr(&state, Some(7)),
+            Some(SHARED_IDR_AU.to_vec())
+        );
+        assert_eq!(shared_cam_current_idr(&state, Some(8)), None);
+        assert_eq!(shared_cam_current_idr(&state, None), None);
+        assert_eq!(shared_cam_current_idr(&state, Some(0)), None);
+    }
+
+    #[test]
+    fn shared_cam_idr_is_current_only_for_current_generation_bytes() {
+        let mut state = shared_state_with(7, &SHARED_IDR_AU);
+        assert!(shared_cam_idr_is_current(&state, Some(7), &SHARED_IDR_AU));
+        assert!(!shared_cam_idr_is_current(&state, Some(8), &SHARED_IDR_AU));
+        assert!(!shared_cam_idr_is_current(&state, None, &SHARED_IDR_AU));
+        assert!(!shared_cam_idr_is_current(&state, Some(0), &SHARED_IDR_AU));
+        assert!(!shared_cam_idr_is_current(&state, Some(7), &SHARED_DELTA_AU));
+        assert!(!shared_cam_idr_is_current(&state, Some(7), &[]));
+        shared_cam_clear(&mut state);
+        assert!(!shared_cam_idr_is_current(&state, Some(7), &SHARED_IDR_AU));
+        shared_cam_publish(&mut state, 8, [0, 0, 1, 0x65, 9].to_vec());
+        assert!(!shared_cam_idr_is_current(&state, Some(7), &SHARED_IDR_AU));
+        assert!(shared_cam_idr_is_current(
+            &state,
+            Some(8),
+            &[0, 0, 1, 0x65, 9]
+        ));
     }
 }
