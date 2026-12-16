@@ -13284,6 +13284,96 @@ pub async fn vote_poll(
     Ok(crate::poll::parse_options(&data).unwrap_or_default())
 }
 
+/// Create a poll in a group (`POST group_poll /api/poll/create`, cmd `12080`).
+/// The reply has the detail shape, so it parses with [`crate::poll::parse_poll_detail`].
+///
+/// # Errors
+/// Fails when logged out, on transport errors, or when the server rejects the create
+/// (code `161`: invalid group).
+pub async fn create_poll(
+    s: &Session,
+    thread_id: &str,
+    draft: &crate::poll::PollCreateDraft,
+) -> Result<crate::poll::PollDetail> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let params = s.encoded_params(&crate::poll::create_params(
+        &board_grid(thread_id),
+        draft,
+        &s.imei,
+    ))?;
+    let path = format!("/api/poll/create?{}", COMMON_PARAMS);
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::parse_poll_detail(&resp)
+}
+
+/// Share a poll to the group board (`POST group_poll /api/poll/share`, cmd `12085`).
+///
+/// # Errors
+/// Fails when logged out, on transport errors, or when the server rejects the share.
+pub async fn share_poll(s: &Session, poll_id: &str) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let params = s.encoded_params(&crate::poll::share_params(poll_id, &s.imei))?;
+    let path = format!("/api/poll/share?{}", COMMON_PARAMS);
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::poll_response_data(&resp)?;
+    Ok(())
+}
+
+/// Close a poll (`POST group_poll /api/poll/end`, cmd `12089`); the server allows the
+/// creator only.
+///
+/// # Errors
+/// Fails when logged out, on transport errors, or when the server rejects the close.
+pub async fn lock_poll(s: &Session, poll_id: &str) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let params = s.encoded_params(&crate::poll::end_params(poll_id, &s.imei))?;
+    let path = format!("/api/poll/end?{}", COMMON_PARAMS);
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::poll_response_data(&resp)?;
+    Ok(())
+}
+
+/// Add one option to a poll (`GET group_poll /api/poll/option/add`, cmd `12083`).
+///
+/// # Errors
+/// Fails when logged out, on transport errors, or when the server rejects the add
+/// (code `166`: poll closed or locked).
+pub async fn add_poll_option(
+    s: &Session,
+    poll_id: &str,
+    content: &str,
+    voted_option_ids: &[i64],
+) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let params = s.encoded_params(&crate::poll::add_option_params(
+        poll_id,
+        content,
+        voted_option_ids,
+    ))?;
+    let path = format!("/api/poll/option/add?{}&params={params}", COMMON_PARAMS);
+    let resp = s.get_endpoint("group_poll", &path).await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::poll_response_data(&resp)?;
+    Ok(())
+}
+
 /// Board topic type for a pinned chat message (`MSG_TOPIC` = 2 in Zalo's topic enum:
 /// `TEXT_TOPIC=0`, `LINK_TOPIC=1`, `MSG_TOPIC=2`, `POLL_TOPIC=3`, `REMINDER_TOPIC=4`).
 pub const MSG_TOPIC: i32 = 2;

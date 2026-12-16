@@ -1,8 +1,9 @@
 //! Group poll card: question, options with counts and voters, and voting.
 //!
 //! The card is drawn under the newest message of a poll in the conversation, as Zalo Web
-//! does (`re-notes/44_group_poll.md`). Network calls go through `WorkerCmd::FetchPoll` and
-//! `WorkerCmd::VotePoll`.
+//! does (`re-notes/44_group_poll.md`). Network calls go through `WorkerCmd::FetchPoll`,
+//! `WorkerCmd::VotePoll`, `WorkerCmd::CreatePoll`, `WorkerCmd::SharePoll`,
+//! `WorkerCmd::LockPoll` and `WorkerCmd::AddPollOption`.
 
 use super::*;
 use crate::poll::{PollDetail, VoteBlock};
@@ -16,6 +17,8 @@ pub(crate) struct PollCardState {
     /// Selection being edited; `None` shows the user's current votes.
     pub(crate) draft: Option<Vec<i64>>,
     pub(crate) voting: bool,
+    /// A share, close or add-option request is in flight for this poll.
+    pub(crate) lifecycle_busy: bool,
     /// Newest poll event timestamp the loaded detail reflects. A newer vote or create event
     /// in the conversation triggers a refetch, which keeps counts live.
     pub(crate) seen_event_ts: i64,
@@ -34,7 +37,7 @@ impl PollCardState {
     /// Whether the card needs a (re)fetch for a conversation whose newest event of this
     /// poll is at `latest_event_ts`.
     pub(crate) fn needs_fetch(&self, latest_event_ts: i64) -> bool {
-        if self.loading || self.voting {
+        if self.loading || self.voting || self.lifecycle_busy {
             return false;
         }
         if self.detail.is_none() && self.error.is_none() {
@@ -53,6 +56,9 @@ pub(crate) enum PollCardAction {
     Toggle(i64),
     Submit(Vec<i64>),
     CancelDraft,
+    Share,
+    Close,
+    AddOption(String),
 }
 
 impl ZaloGuiApp {
@@ -99,6 +105,39 @@ impl ZaloGuiApp {
                     });
                 }
                 PollCardAction::CancelDraft => st.draft = None,
+                PollCardAction::Share => {
+                    st.lifecycle_busy = true;
+                    send(WorkerCmd::SharePoll { poll_id });
+                }
+                PollCardAction::Close => {
+                    st.lifecycle_busy = true;
+                    send(WorkerCmd::LockPoll { poll_id });
+                }
+                PollCardAction::AddOption(content) => {
+                    let (duplicate, voted_option_ids) = match st.detail.as_ref() {
+                        Some(detail) => (
+                            detail
+                                .options
+                                .iter()
+                                .any(|o| o.content.trim().eq_ignore_ascii_case(content.trim())),
+                            detail.my_choices(&self.user_uin),
+                        ),
+                        None => (false, Vec::new()),
+                    };
+                    let known = st.detail.is_some();
+                    if duplicate {
+                        let toast = "Phương án này đã tồn tại".to_string();
+                        st.lifecycle_busy = false;
+                        self.show_toast(toast);
+                    } else if known {
+                        st.lifecycle_busy = true;
+                        send(WorkerCmd::AddPollOption {
+                            poll_id,
+                            content,
+                            voted_option_ids,
+                        });
+                    }
+                }
             }
         }
     }
@@ -429,5 +468,279 @@ fn render_poll_body(
                 .color(pal.text_muted),
         );
     }
+    if !d.closed && d.allow_add_new_option {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let key = Id::new(format!("poll_add_option_{}", d.poll_id));
+            let mut text: String = ui
+                .ctx()
+                .data(|data| data.get_temp::<String>(key).unwrap_or_default());
+            let edit = ui.add_enabled(
+                !st.lifecycle_busy,
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("Thêm phương án mới")
+                    .desired_width((inner_w - 92.0).max(80.0)),
+            );
+            let add_clicked = ui
+                .add_enabled(!st.lifecycle_busy, egui::Button::new("Thêm"))
+                .clicked();
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (add_clicked || entered) && action.is_none() {
+                let content = text.trim().to_string();
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(key, String::new()));
+                if !content.is_empty() {
+                    action = Some(PollCardAction::AddOption(content));
+                }
+            } else {
+                ui.ctx().data_mut(|data| data.insert_temp(key, text));
+            }
+        });
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!st.lifecycle_busy, egui::Button::new("Chia sẻ"))
+            .clicked()
+            && action.is_none()
+        {
+            action = Some(PollCardAction::Share);
+        }
+        let is_creator = !my_uid.is_empty() && d.creator == my_uid;
+        if is_creator && !d.closed {
+            let confirm_key = Id::new(format!("poll_close_confirm_{}", d.poll_id));
+            let confirming: bool = ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(confirm_key).unwrap_or_default());
+            let label = if confirming {
+                "Xác nhận đóng bình chọn"
+            } else {
+                "Đóng bình chọn"
+            };
+            if ui
+                .add_enabled(!st.lifecycle_busy, egui::Button::new(label))
+                .clicked()
+            {
+                if confirming {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(confirm_key, false));
+                    if action.is_none() {
+                        action = Some(PollCardAction::Close);
+                    }
+                } else {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(confirm_key, true));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(4));
+                }
+            }
+        }
+    });
     action
+}
+
+/// Draft held while the poll creation modal is open.
+pub(crate) struct PollCreateDraftState {
+    pub(crate) thread_id: String,
+    pub(crate) question: String,
+    pub(crate) options: Vec<String>,
+    pub(crate) allow_multi_choices: bool,
+    pub(crate) allow_add_new_option: bool,
+    pub(crate) is_anonymous: bool,
+    pub(crate) is_hide_vote_preview: bool,
+    /// Epoch-ms deadline text; empty means no deadline.
+    pub(crate) deadline_text: String,
+    pub(crate) sending: bool,
+    pub(crate) error: Option<String>,
+}
+
+impl PollCreateDraftState {
+    /// A blank draft for `thread_id` with two empty option rows.
+    pub(crate) fn new(thread_id: String) -> Self {
+        Self {
+            thread_id,
+            question: String::new(),
+            options: vec![String::new(), String::new()],
+            allow_multi_choices: true,
+            allow_add_new_option: true,
+            is_anonymous: false,
+            is_hide_vote_preview: false,
+            deadline_text: String::new(),
+            sending: false,
+            error: None,
+        }
+    }
+}
+
+impl ZaloGuiApp {
+    /// Poll creation modal, opened from the composer attach menu in group threads.
+    pub(super) fn render_poll_create_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if self.poll_create_draft.is_none() {
+            return;
+        }
+        let sending_now = self.poll_create_draft.as_ref().is_some_and(|d| d.sending);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !sending_now {
+            self.poll_create_draft = None;
+            return;
+        }
+        let mut open = true;
+        let mut remove_idx: Option<usize> = None;
+        let mut submit = false;
+        let screen = ctx.screen_rect();
+        let card_w = (screen.width() - 48.0).clamp(340.0, 480.0);
+        egui::Window::new("Tạo bình chọn")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(card_w, 0.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .rounding(Rounding::same(12.0))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                let Some(draft) = self.poll_create_draft.as_mut() else {
+                    return;
+                };
+                ui.set_enabled(!draft.sending);
+                ui.set_width((card_w - 36.0).max(200.0));
+                ui.label(
+                    RichText::new("Câu hỏi")
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.question)
+                        .hint_text("Nhập câu hỏi bình chọn")
+                        .desired_width((card_w - 36.0).max(200.0)),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Phương án")
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                let options_len = draft.options.len();
+                for (idx, opt) in draft.options.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(opt)
+                                .hint_text(format!("Phương án {}", idx + 1))
+                                .desired_width((card_w - 110.0).max(140.0)),
+                        );
+                        if options_len > 2 && ui.small_button("Xóa").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                }
+                if draft.options.len() < 30 && ui.button("Thêm phương án").clicked() {
+                    draft.options.push(String::new());
+                }
+                ui.add_space(8.0);
+                if draft.is_hide_vote_preview {
+                    draft.allow_add_new_option = false;
+                }
+                ui.checkbox(&mut draft.allow_multi_choices, "Cho chọn nhiều phương án");
+                ui.checkbox(
+                    &mut draft.allow_add_new_option,
+                    "Cho phép thêm phương án mới",
+                );
+                ui.checkbox(&mut draft.is_anonymous, "Bình chọn ẩn danh");
+                ui.checkbox(
+                    &mut draft.is_hide_vote_preview,
+                    "Ẩn kết quả đến khi bình chọn",
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Hạn kết thúc (ms epoch, để trống nếu không giới hạn)")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.deadline_text)
+                        .hint_text("Ví dụ: 1735689600000")
+                        .desired_width((card_w - 36.0).max(200.0)),
+                );
+                if let Some(err) = &draft.error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err.clone()).size(12.5).color(pal.danger_text));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if draft.sending {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Đang tạo bình chọn…")
+                                .size(12.5)
+                                .color(pal.text_secondary),
+                        );
+                    } else if ui.button("Tạo bình chọn").clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        if let Some(idx) = remove_idx {
+            if let Some(draft) = self.poll_create_draft.as_mut() {
+                if draft.options.len() > 2 && idx < draft.options.len() {
+                    draft.options.remove(idx);
+                }
+            }
+        }
+        if submit {
+            let outcome: Result<crate::poll::PollCreateDraft, String> = {
+                let Some(draft) = self.poll_create_draft.as_mut() else {
+                    return;
+                };
+                let deadline_text = draft.deadline_text.trim().to_string();
+                let expired_time = if deadline_text.is_empty() {
+                    Ok(0)
+                } else {
+                    deadline_text
+                        .parse::<i64>()
+                        .map_err(|_| "Hạn kết thúc không hợp lệ (nhập số ms epoch)".to_string())
+                };
+                expired_time.and_then(|expired_time| {
+                    let raw = crate::poll::PollCreateDraft {
+                        question: draft.question.clone(),
+                        options: draft.options.clone(),
+                        allow_multi_choices: draft.allow_multi_choices,
+                        allow_add_new_option: draft.allow_add_new_option,
+                        is_anonymous: draft.is_anonymous,
+                        is_hide_vote_preview: draft.is_hide_vote_preview,
+                        expired_time,
+                    };
+                    let now_ms = crate::login::unix_now().saturating_mul(1000);
+                    crate::poll::validate_poll_create(&raw, now_ms)
+                })
+            };
+            match outcome {
+                Ok(normalized) => {
+                    if let Some(draft) = self.poll_create_draft.as_mut() {
+                        draft.sending = true;
+                        draft.error = None;
+                        let thread_id = draft.thread_id.clone();
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::CreatePoll {
+                                thread_id,
+                                draft: normalized,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(draft) = self.poll_create_draft.as_mut() {
+                        draft.error = Some(e);
+                    }
+                }
+            }
+        }
+        if !open {
+            self.poll_create_draft = None;
+        }
+    }
 }

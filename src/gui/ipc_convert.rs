@@ -494,6 +494,10 @@ impl WireEvent {
             | GuiEvent::MessagePinResult { .. }
             | GuiEvent::PollDetailLoaded { .. }
             | GuiEvent::PollVoted { .. }
+            | GuiEvent::PollCreated { .. }
+            | GuiEvent::PollShared { .. }
+            | GuiEvent::PollLocked { .. }
+            | GuiEvent::PollOptionAdded { .. }
             | GuiEvent::BoardPinsUpdated { .. }
             | GuiEvent::FileDownloaded(_)
             | GuiEvent::MediaSaved { .. }
@@ -1249,6 +1253,10 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RefreshBoardPins { .. }
         | WorkerCmd::FetchPoll { .. }
         | WorkerCmd::VotePoll { .. }
+        | WorkerCmd::CreatePoll { .. }
+        | WorkerCmd::SharePoll { .. }
+        | WorkerCmd::LockPoll { .. }
+        | WorkerCmd::AddPollOption { .. }
         | WorkerCmd::PinMessage { .. }
         | WorkerCmd::MarkThreadUnread { .. }
         | WorkerCmd::MuteThread { .. }
