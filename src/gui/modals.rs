@@ -3615,7 +3615,7 @@ impl ZaloGuiApp {
                     // overwrite the SQLite policy and stop old messages from expiring (#1260).
                     vanish: {
                         let db = crate::store::db_path_for_account(&self.user_uin);
-                        crate::store::MessageStore::open(&db)
+                        crate::store::MessageStore::open_no_migrate(&db)
                             .ok()
                             .and_then(|st| st.load_thread_vanish(&prof.user_id))
                             .filter(|(d, _)| *d > 0)
@@ -10201,27 +10201,43 @@ impl ZaloGuiApp {
                 });
             });
         if let Some(mid) = unsave {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.unsave_message_item(&mid);
-            }
-            for t in self.threads.iter_mut() {
-                if let Some(m) = t.messages.iter_mut().find(|m| m.id == mid) {
-                    m.is_starred = false;
+            let tid_found = self
+                .threads
+                .iter()
+                .find(|t| t.messages.iter().any(|m| m.id == mid))
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+            match self.dispatch_message_starred(&tid_found, &mid, false) {
+                Ok(()) => {
+                    for t in self.threads.iter_mut() {
+                        if let Some(m) = t.messages.iter_mut().find(|m| m.id == mid) {
+                            m.is_starred = false;
+                        }
+                    }
+                    self.persist_threads_async();
+                    self.show_toast("Đã bỏ lưu tin nhắn");
+                }
+                Err(e) => {
+                    self.show_toast(e);
                 }
             }
-            self.persist_threads_async();
-            self.refresh_saved_items();
-            self.show_toast("Đã bỏ lưu tin nhắn");
         }
         if let Some((mid, tid, note, due_at)) = save_note {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_saved_note_due(&mid, &tid, &note, due_at);
-            }
             self.saved_note_drafts.remove(&mid);
             self.saved_due_drafts.remove(&mid);
-            self.refresh_saved_items();
+            self.saved_items_refresh_inflight = true;
+            let account = self.user_uin.clone();
+            let tx = self.event_tx.clone();
+            std::thread::spawn(move || {
+                let db = crate::store::db_path_for_account(&account);
+                let items = crate::store::MessageStore::open(&db)
+                    .map(|mut st| {
+                        let _ = st.set_saved_note_due(&mid, &tid, &note, due_at);
+                        st.list_saved_items()
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(GuiEvent::SavedItemsLoaded { account, items });
+            });
             self.show_toast("Đã lưu ghi chú");
         }
         if let Some((idx, mid)) = jump_to {

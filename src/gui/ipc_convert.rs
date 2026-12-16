@@ -476,6 +476,21 @@ impl WireEvent {
                 text: text.clone(),
                 reply_ref: reply_ref.clone(),
             },
+            GuiEvent::MessageStarred {
+                uin,
+                epoch,
+                thread_id,
+                msg_id,
+                starred,
+                error,
+            } => WireEvent::MessageStarred {
+                uin: uin.clone(),
+                epoch: *epoch,
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                starred: *starred,
+                error: error.clone(),
+            },
             GuiEvent::ThreadSearchResults {
                 thread_id,
                 query,
@@ -680,6 +695,12 @@ impl WireEvent {
             | GuiEvent::ThreadScriptsLoaded { .. }
             | GuiEvent::ThreadScriptSaved { .. }
             | GuiEvent::ThreadScriptRunResult { .. }
+            | GuiEvent::SavedItemsLoaded { .. }
+            | GuiEvent::DraftReminderCacheLoaded { .. }
+            | GuiEvent::GroupPrivacyLoaded { .. }
+            | GuiEvent::GroupPrivacySaved { .. }
+            | GuiEvent::GroupWatchUpdated { .. }
+            | GuiEvent::ReminderSaved { .. }
             | GuiEvent::SystemWakeDetected { .. }
             | GuiEvent::LockWatchdogTick
             | GuiEvent::SettingsPathPicked { .. }
@@ -1222,6 +1243,21 @@ impl WireEvent {
                 text,
                 reply_ref,
             },
+            WireEvent::MessageStarred {
+                uin,
+                epoch,
+                thread_id,
+                msg_id,
+                starred,
+                error,
+            } => GuiEvent::MessageStarred {
+                uin,
+                epoch,
+                thread_id,
+                msg_id,
+                starred,
+                error,
+            },
             WireEvent::ThreadSearchResults {
                 thread_id,
                 query,
@@ -1437,6 +1473,19 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             thread_id: thread_id.clone(),
             text: text.clone(),
             reply_ref: reply_ref.clone(),
+        },
+        WorkerCmd::SetMessageStarred {
+            uin,
+            epoch,
+            thread_id,
+            msg_id,
+            starred,
+        } => WireCmd::SetMessageStarred {
+            uin: uin.clone(),
+            epoch: *epoch,
+            thread_id: thread_id.clone(),
+            msg_id: msg_id.clone(),
+            starred: *starred,
         },
         WorkerCmd::CancelUploads => WireCmd::CancelUploads,
         WorkerCmd::SendSeen {
@@ -1792,6 +1841,19 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             thread_id,
             text,
             reply_ref,
+        },
+        WireCmd::SetMessageStarred {
+            uin,
+            epoch,
+            thread_id,
+            msg_id,
+            starred,
+        } => WorkerCmd::SetMessageStarred {
+            uin,
+            epoch,
+            thread_id,
+            msg_id,
+            starred,
         },
         WireCmd::CancelUploads => WorkerCmd::CancelUploads,
         WireCmd::SendSeen {

@@ -308,6 +308,20 @@ fn core_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
             url: url.clone(),
             result: Err(msg.to_string()),
         }),
+        WorkerCmd::SetMessageStarred {
+            uin,
+            epoch,
+            thread_id,
+            msg_id,
+            starred,
+        } => Some(GuiEvent::MessageStarred {
+            uin: uin.clone(),
+            epoch: *epoch,
+            thread_id: thread_id.clone(),
+            msg_id: msg_id.clone(),
+            starred: *starred,
+            error: Some(msg.to_string()),
+        }),
         _ => None,
     }
 }
