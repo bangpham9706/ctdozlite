@@ -1194,6 +1194,19 @@ impl CallCodecs {
     pub fn has_opus(&self) -> bool {
         self.audio_codec.to_ascii_lowercase().contains("opus")
     }
+
+    /// RTP timestamp clock rate declared by [`Self::audio_codec`] (`opus/<rate>/<channels>`).
+    ///
+    /// Any positive declared rate wins; a name without a rate falls back to
+    /// the 48000 Hz Opus RTP clock.
+    pub fn audio_clock_rate(&self) -> u32 {
+        self.audio_codec
+            .split('/')
+            .nth(1)
+            .and_then(|rate| rate.trim().parse::<u32>().ok())
+            .filter(|rate| *rate > 0)
+            .unwrap_or(48000)
+    }
 }
 
 /// Codec family of one signaling codec entry.
@@ -6288,6 +6301,23 @@ mod tests {
         let parsed = parse_peer_codecs(&Value::Null, &Value::Null);
         assert_eq!(parsed, CallCodecs::default());
         assert!(!parsed.negotiated);
+    }
+
+    #[test]
+    fn audio_clock_rate_parses_declared_rate_and_defaults_to_opus_clock() {
+        let mut codecs = CallCodecs::default();
+        for (name, expected) in [
+            ("opus/48000/2", 48000),
+            ("opus/16000/1", 16000),
+            ("opus/8000/1", 8000),
+            ("opus", 48000),
+            ("opus/0/1", 48000),
+            ("", 48000),
+        ] {
+            codecs.audio_codec = name.to_string();
+            assert_eq!(codecs.audio_clock_rate(), expected, "codec {name}");
+        }
+        assert_eq!(CallCodecs::default().audio_clock_rate(), 16000);
     }
 
     #[test]
