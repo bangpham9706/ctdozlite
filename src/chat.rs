@@ -3983,6 +3983,33 @@ pub async fn send_attachment(
     send_attachment_ext(s, to_id, is_group, file_path, caption, true).await
 }
 
+/// [`send_attachment`] preserving the request client ID for reconciliation
+/// with a later server echo, mirroring [`send_sticker_with_client_id`].
+///
+/// # Errors
+/// Same as [`send_attachment`].
+pub async fn send_attachment_with_client_id(
+    s: &Session,
+    to_id: &str,
+    is_group: bool,
+    file_path: &std::path::Path,
+    caption: &str,
+    client_id: u64,
+) -> Result<(Value, ChatMessage)> {
+    send_attachment_in_layout_with_client_id(
+        s,
+        to_id,
+        is_group,
+        file_path,
+        caption,
+        true,
+        None,
+        None,
+        Some(client_id),
+    )
+    .await
+}
+
 /// How one queued attachment is sent: the composer's per-item override or the
 /// extension-based default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4869,12 +4896,41 @@ pub async fn send_attachment_in_layout(
     layout: Option<&MediaGroupLayout>,
     monitor: Option<&UploadMonitor>,
 ) -> Result<(Value, ChatMessage)> {
+    send_attachment_in_layout_with_client_id(
+        s,
+        to_id,
+        is_group,
+        file_path,
+        caption,
+        is_original_hd,
+        layout,
+        monitor,
+        None,
+    )
+    .await
+}
+
+/// [`send_attachment_in_layout`] with an optional preserved client ID: when
+/// `client_id_override` is set it is used verbatim instead of minting a fresh
+/// ID inside [`send_attachment_item_with_client_id`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_attachment_in_layout_with_client_id(
+    s: &Session,
+    to_id: &str,
+    is_group: bool,
+    file_path: &std::path::Path,
+    caption: &str,
+    is_original_hd: bool,
+    layout: Option<&MediaGroupLayout>,
+    monitor: Option<&UploadMonitor>,
+    client_id_override: Option<u64>,
+) -> Result<(Value, ChatMessage)> {
     let item = SendAttachmentItem {
         id: 0,
         path: file_path.to_path_buf(),
         kind: SendKind::Auto,
     };
-    send_attachment_item(
+    send_attachment_item_with_client_id(
         s,
         to_id,
         is_group,
@@ -4883,6 +4939,7 @@ pub async fn send_attachment_in_layout(
         is_original_hd,
         layout,
         monitor.map(|m| m as &dyn UploadProgress),
+        client_id_override,
     )
     .await
 }
@@ -4916,6 +4973,36 @@ pub async fn send_attachment_item(
     is_original_hd: bool,
     layout: Option<&MediaGroupLayout>,
     progress: Option<&dyn UploadProgress>,
+) -> Result<(Value, ChatMessage)> {
+    send_attachment_item_with_client_id(
+        s,
+        to_id,
+        is_group,
+        item,
+        caption,
+        is_original_hd,
+        layout,
+        progress,
+        None,
+    )
+    .await
+}
+
+/// [`send_attachment_item`] with an optional preserved client ID: when
+/// `client_id_override` is set it replaces the freshly minted ID, so upload
+/// chunks, the send params and the returned message all carry the caller's
+/// ID and reconcile with the later server echo.
+#[allow(clippy::too_many_arguments)]
+async fn send_attachment_item_with_client_id(
+    s: &Session,
+    to_id: &str,
+    is_group: bool,
+    item: &SendAttachmentItem,
+    caption: &str,
+    is_original_hd: bool,
+    layout: Option<&MediaGroupLayout>,
+    progress: Option<&dyn UploadProgress>,
+    client_id_override: Option<u64>,
 ) -> Result<(Value, ChatMessage)> {
     let file_path = item.path.as_path();
     if s.login.is_none() {
@@ -4977,7 +5064,7 @@ pub async fn send_attachment_item(
     } else {
         to_id
     };
-    let client_id = next_client_message_id();
+    let client_id = client_id_override.unwrap_or_else(next_client_message_id);
     let chunk_size: usize = 1_048_576;
     let total_chunks = total_size.div_ceil(chunk_size as u64).max(1);
     let mut uploaded: u64 = 0;
@@ -8382,6 +8469,128 @@ pub fn forward_content_for_message(msg: &ChatMessage) -> String {
     }
 }
 
+/// Byte cap for re-downloading one photo to forward it as an attachment:
+/// twice the shared preview limit ([`crate::media_resources::PREVIEW_LIMIT`]),
+/// matching the full-resolution bound used for `hd_` image fetches.
+pub(crate) const FORWARD_PHOTO_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Image extension for a forwarded photo temp file, taken from the URL path
+/// when it names a known image type and defaulting to `jpg` otherwise, so
+/// the attachment sender classifies the temp file by its real image type.
+fn forward_photo_temp_extension(photo_url: &str) -> &'static str {
+    let path = photo_url
+        .split('?')
+        .next()
+        .unwrap_or(photo_url)
+        .to_ascii_lowercase();
+    if path.ends_with(".png") {
+        "png"
+    } else if path.ends_with(".webp") {
+        "webp"
+    } else if path.ends_with(".gif") {
+        "gif"
+    } else if path.ends_with(".bmp") {
+        "bmp"
+    } else {
+        "jpg"
+    }
+}
+
+/// Private temp path for one forwarded photo inside the app cache directory:
+/// an unpredictable CSPRNG component replaces the former predictable
+/// millisecond ID in the shared system temp directory.
+fn forward_photo_temp_path(
+    cache_dir: &std::path::Path,
+    random_hex: &str,
+    extension: &str,
+) -> std::path::PathBuf {
+    cache_dir.join(format!("zalo_fwd_{random_hex}.{extension}"))
+}
+
+/// 128 bits of OS CSPRNG entropy rendered as lowercase hex.
+fn forward_photo_random_hex() -> Result<String> {
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy)
+        .map_err(|e| anyhow::anyhow!("Không tạo được dữ liệu ngẫu nhiên: {e}"))?;
+    let mut hex = String::with_capacity(32);
+    for byte in entropy {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Write downloaded photo bytes to a fresh private file in `cache_dir` and
+/// return its committed path; the caller removes the file after the send.
+///
+/// The file is created through [`crate::media_resources::AtomicPrivateFile`],
+/// so the partial file is exclusive (`create_new`, mode `0600` on Unix) and
+/// is removed when uncommitted, while the committed file keeps those
+/// permissions until the caller deletes it on every exit path.
+///
+/// # Errors
+/// Returns an error when no fresh private file can be created or written.
+fn write_forward_photo_temp(
+    cache_dir: &std::path::Path,
+    photo_url: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    let extension = forward_photo_temp_extension(photo_url);
+    let mut last_error: Option<String> = None;
+    for _ in 0..8 {
+        let random_hex = forward_photo_random_hex()?;
+        let destination = forward_photo_temp_path(cache_dir, &random_hex, extension);
+        let mut file = match crate::media_resources::AtomicPrivateFile::create(
+            &destination,
+            &random_hex,
+        ) {
+            Ok(file) => file,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        file.write_all(bytes)
+            .map_err(|error| anyhow::anyhow!("Không ghi được ảnh chuyển tiếp: {error}"))?;
+        file.commit()
+            .map_err(|error| anyhow::anyhow!("Không ghi được ảnh chuyển tiếp: {error}"))?;
+        return Ok(destination);
+    }
+    Err(anyhow::anyhow!(
+        "Không tạo được tệp tạm chuyển tiếp: {}",
+        last_error.unwrap_or_else(|| "unknown".to_string())
+    ))
+}
+
+/// Download one photo to forward it through the session's redirect-validated
+/// image client (session cookie jar and proxy preserved, so authenticated
+/// CDN fetches keep working) and the shared bounded response reader, which
+/// requires a success status and enforces [`FORWARD_PHOTO_MAX_BYTES`].
+///
+/// # Errors
+/// Returns an error when the URL is unsafe, the client cannot be built, the
+/// transfer fails, the status is not successful, or the body is empty or
+/// over the cap.
+async fn fetch_forward_photo_bytes(s: &Session, photo_url: &str) -> Result<Vec<u8>> {
+    if !is_safe_external_image_url(photo_url) {
+        anyhow::bail!("Liên kết ảnh chuyển tiếp không an toàn");
+    }
+    let client = crate::session::build_validated_image_client(&s.jar, s.proxy_url.as_deref())
+        .map_err(|e| anyhow::anyhow!("Không tạo được client tải ảnh chuyển tiếp: {e}"))?;
+    let response = client
+        .get(photo_url)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Không tải được ảnh chuyển tiếp: {e}"))?;
+    let bytes = crate::media_resources::read_bounded_response(response, FORWARD_PHOTO_MAX_BYTES)
+        .await
+        .map_err(|e| anyhow::anyhow!("Không tải được ảnh chuyển tiếp: {e}"))?;
+    if bytes.is_empty() {
+        anyhow::bail!("Ảnh chuyển tiếp trống");
+    }
+    Ok(bytes)
+}
+
 /// Preserve the request client ID for reconciliation with a later server echo.
 pub async fn forward_message_with_client_id(
     s: &Session,
@@ -8476,33 +8685,38 @@ pub async fn forward_message_with_client_id(
         }
     }
 
-    // Forward photo if message contains a photo CDN URL
     if let Some(photo_url) = msg
         .link_url
         .as_deref()
-        .filter(|u| is_zalo_photo_cdn_url(u) && is_safe_external_image_url(u))
+        .filter(|u| is_zalo_photo_cdn_url(u))
     {
-        if let Ok(resp) = s.http.get(photo_url).send().await {
-            if let Ok(bytes) = resp.bytes().await {
-                if !bytes.is_empty() {
-                    let temp_path = std::env::temp_dir().join(format!("zalo_fwd_{now}.jpg"));
-                    if std::fs::write(&temp_path, &bytes).is_ok() {
-                        let caption = if clean_text == "[Hình ảnh]" {
-                            ""
-                        } else {
-                            clean_text
-                        };
-                        let res =
-                            send_attachment(s, target_id, target_is_group, &temp_path, caption)
-                                .await;
-                        let _ = std::fs::remove_file(&temp_path);
-                        if let Ok((resp_v, _)) = res {
-                            return Ok(resp_v);
-                        }
-                    }
-                }
-            }
-        }
+        let bytes = fetch_forward_photo_bytes(s, photo_url).await?;
+        let uin = s
+            .login
+            .as_ref()
+            .map(|login| login.uin.clone())
+            .unwrap_or_default();
+        let cache_dir = crate::storage_manager::cache_dir_for(&uin);
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| anyhow::anyhow!("Không tạo được thư mục tạm chuyển tiếp: {e}"))?;
+        let temp_path = write_forward_photo_temp(&cache_dir, photo_url, &bytes)?;
+        let caption = if clean_text == "[Hình ảnh]" {
+            ""
+        } else {
+            clean_text
+        };
+        let res = send_attachment_with_client_id(
+            s,
+            target_id,
+            target_is_group,
+            &temp_path,
+            caption,
+            now,
+        )
+        .await;
+        let _ = std::fs::remove_file(&temp_path);
+        let (resp_v, _) = res?;
+        return Ok(resp_v);
     }
 
     let forward_text = forward_content_for_message(msg);
@@ -8510,6 +8724,117 @@ pub async fn forward_message_with_client_id(
         send_group_message_with_client_id(s, target_id, &forward_text, now).await
     } else {
         send_message_with_client_id(s, target_id, &forward_text, now).await
+    }
+}
+
+#[cfg(test)]
+mod forward_photo_temp_tests {
+    use super::*;
+
+    #[test]
+    fn temp_path_stays_inside_cache_dir_with_unpredictable_component() {
+        let cache_dir = std::path::Path::new("/app-cache/media-cache-entry");
+        let random_hex = "0123456789abcdef0123456789abcdef";
+        let path = forward_photo_temp_path(cache_dir, random_hex, "jpg");
+        assert_eq!(path.parent(), Some(cache_dir));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("zalo_fwd_0123456789abcdef0123456789abcdef.jpg")
+        );
+        assert!(!path.starts_with(std::env::temp_dir()));
+        let other = forward_photo_temp_path(
+            cache_dir,
+            "fedcba9876543210fedcba9876543210",
+            "jpg",
+        );
+        assert_ne!(path, other);
+    }
+
+    #[test]
+    fn temp_extension_follows_url_path_and_defaults_to_jpg() {
+        assert_eq!(
+            forward_photo_temp_extension("https://cdn.example.invalid/a/b.PNG?w=1"),
+            "png"
+        );
+        assert_eq!(
+            forward_photo_temp_extension("https://cdn.example.invalid/a/b.webp"),
+            "webp"
+        );
+        assert_eq!(
+            forward_photo_temp_extension("https://cdn.example.invalid/a/b.gif"),
+            "gif"
+        );
+        assert_eq!(
+            forward_photo_temp_extension("https://cdn.example.invalid/a/b.bmp"),
+            "bmp"
+        );
+        assert_eq!(
+            forward_photo_temp_extension("https://cdn.example.invalid/a/b.jpeg"),
+            "jpg"
+        );
+        assert_eq!(
+            forward_photo_temp_extension("https://zdn.example.invalid/photo-stal/x"),
+            "jpg"
+        );
+    }
+
+    #[test]
+    fn random_hex_has_expected_shape_and_varies() {
+        let first = forward_photo_random_hex().expect("CSPRNG hex");
+        let second = forward_photo_random_hex().expect("CSPRNG hex");
+        for value in [&first, &second] {
+            assert_eq!(value.len(), 32);
+            assert!(value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn forward_photo_cap_is_twice_the_preview_limit() {
+        assert_eq!(
+            FORWARD_PHOTO_MAX_BYTES,
+            2 * crate::media_resources::PREVIEW_LIMIT
+        );
+    }
+
+    #[test]
+    fn write_forward_photo_temp_creates_private_committed_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_fwd_photo_test_{}",
+            forward_photo_random_hex().expect("CSPRNG hex")
+        ));
+        std::fs::create_dir_all(&dir).expect("create test cache dir");
+        let written = write_forward_photo_temp(
+            &dir,
+            "https://cdn.example.invalid/photo.png",
+            b"photo-bytes",
+        )
+        .expect("write private temp photo");
+        assert_eq!(written.parent(), Some(dir.as_path()));
+        assert_eq!(written.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(
+            std::fs::read(&written).expect("read temp photo"),
+            b"photo-bytes".to_vec()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&written)
+                .expect("temp photo metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let second = write_forward_photo_temp(
+            &dir,
+            "https://cdn.example.invalid/photo.png",
+            b"photo-bytes",
+        )
+        .expect("write second private temp photo");
+        assert_ne!(written, second);
+        let _ = std::fs::remove_file(&written);
+        let _ = std::fs::remove_file(&second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

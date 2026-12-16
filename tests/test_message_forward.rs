@@ -14,7 +14,8 @@ use std::thread;
 
 use zalo_rust::chat::{
     filter_forward_candidates, forward_content_for_message, forward_message_with_client_id,
-    send_link_message_with_client_id, ChatMessage, LinkMetadata, Thread,
+    send_attachment_with_client_id, send_link_message_with_client_id, ChatMessage, LinkMetadata,
+    Thread,
 };
 use zalo_rust::message_model::MessageKind;
 use zalo_rust::session::{LoginInfo, Session};
@@ -959,4 +960,259 @@ async fn test_contact_card_forward_dispatch_direct_group_and_fallback() {
     );
     assert!(fallback.get("msgType").is_none());
     assert!(fallback.get("msgInfo").is_none());
+}
+
+fn read_one_http_request(stream: &mut std::net::TcpStream) -> String {
+    let mut buf = vec![0u8; 16384];
+    let mut read_bytes = 0;
+    let mut header_end = None;
+    let mut expected_total = None;
+    loop {
+        let n = match stream.read(&mut buf[read_bytes..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        read_bytes += n;
+        if header_end.is_none() {
+            if let Some(pos) = buf[..read_bytes].windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos);
+                let header_str = String::from_utf8_lossy(&buf[..pos]);
+                let mut clen = 0usize;
+                for line in header_str.lines() {
+                    if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = val.trim().parse::<usize>().unwrap_or(0);
+                        break;
+                    }
+                }
+                expected_total = Some(pos + 4 + clen);
+            }
+        }
+        if let Some(total) = expected_total {
+            if read_bytes >= total {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf[..read_bytes]).to_string()
+}
+
+fn spawn_collecting_server(
+    listener: TcpListener,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> thread::JoinHandle<Vec<String>> {
+    listener.set_nonblocking(true).expect("nonblocking listener");
+    thread::spawn(move || {
+        let mut requests = Vec::new();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let request = read_one_http_request(&mut stream);
+                    let response = if request.starts_with("GET ") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 9\r\n\r\nnot found"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 52\r\n\r\n{\"error_code\":0,\"data\":{\"msgId\":\"collecting_msg\"}}"
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                    requests.push(request);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        requests
+    })
+}
+
+fn forward_photo_test_session(host: &str) -> Session {
+    let mut session = Session::new(false, false, false).unwrap();
+    session.login = Some(LoginInfo {
+        uin: "test_user_owner".into(),
+        display_name: "Test User".into(),
+        avatar: "".into(),
+        zpw_enk: "".into(),
+        zpw_sek: "1111222233334444".into(),
+        send2me_id: "".into(),
+        phone: "".into(),
+    });
+    session.imei = "test-imei-fwd-photo".into();
+    session.secret_key = Some(b"1111222233334444".to_vec());
+    session.domains.chat = host.to_string();
+    session.domains.group = host.to_string();
+    session.domains.file = host.to_string();
+    session
+}
+
+#[tokio::test]
+async fn test_photo_forward_unsafe_url_errors_without_fetch_or_downgrade() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind test listener");
+    let addr = listener.local_addr().expect("Failed to get local addr");
+    let host = format!("http://{}", addr);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_handle = spawn_collecting_server(listener, stop.clone());
+    let session = forward_photo_test_session(&host);
+
+    let msg = ChatMessage {
+        id: "orig_photo_unsafe".into(),
+        text: "[Hình ảnh]".into(),
+        link_url: Some(format!("http://127.0.0.1:{}/private.jpg", addr.port())),
+        kind: MessageKind::Photo,
+        ..Default::default()
+    };
+    let result =
+        forward_message_with_client_id(&session, "contact_user_1", false, &msg, 1700000000201)
+            .await;
+    assert!(
+        result.is_err(),
+        "unsafe photo URL must hard-fail instead of downgrading to text"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let requests = server_handle.join().expect("Mock server panicked");
+    assert!(
+        requests.is_empty(),
+        "unsafe photo forward must neither fetch nor send a text fallback, got: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_photo_forward_download_failure_errors_without_text_downgrade() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind test listener");
+    let addr = listener.local_addr().expect("Failed to get local addr");
+    let host = format!("http://{}", addr);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_handle = spawn_collecting_server(listener, stop.clone());
+    let mut session = forward_photo_test_session(&host);
+    session.proxy_url = Some(host.clone());
+
+    let msg = ChatMessage {
+        id: "orig_photo_download_fail".into(),
+        text: "[Hình ảnh]".into(),
+        link_url: Some("http://media.example.invalid/pic.jpg".into()),
+        kind: MessageKind::Photo,
+        ..Default::default()
+    };
+    let result =
+        forward_message_with_client_id(&session, "contact_user_1", false, &msg, 1700000000202)
+            .await;
+    assert!(
+        result.is_err(),
+        "failed photo download must hard-fail instead of downgrading to text"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let requests = server_handle.join().expect("Mock server panicked");
+    assert_eq!(
+        requests.len(),
+        1,
+        "expected exactly the proxied image fetch, got: {requests:?}"
+    );
+    assert!(
+        requests[0].starts_with("GET http://media.example.invalid/pic.jpg"),
+        "expected the image fetch through the session proxy, got: {}",
+        requests[0]
+    );
+    assert!(
+        !requests.iter().any(|r| r.contains("/api/message/sms")),
+        "photo download failure must not fall through to a text-URL forward"
+    );
+}
+
+#[tokio::test]
+async fn test_send_attachment_with_client_id_preserves_id_on_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind test listener");
+    let addr = listener.local_addr().expect("Failed to get local addr");
+    let host = format!("http://{}", addr);
+
+    let server_handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("Mock server accept failed");
+            requests.push(read_one_http_request(&mut stream));
+            let response = if requests.last().unwrap().contains("photo_original/upload") {
+                r#"{"error_code":0,"data":{"photoId":"12345","normalUrl":"https://cdn.example.invalid/n.jpg","hdUrl":"https://cdn.example.invalid/h.jpg","oriUrl":"https://cdn.example.invalid/o.jpg","thumbUrl":"https://cdn.example.invalid/t.jpg"}}"#
+            } else {
+                r#"{"error_code":0,"data":{"msgId":"fwd_photo_msg_1"}}"#
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+        }
+        requests
+    });
+
+    let session = forward_photo_test_session(&host);
+    let png_bytes: [u8; 69] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,
+        0x60, 0x60, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0xf6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let png_path = dir.path().join("fwd_photo.png");
+    std::fs::write(&png_path, png_bytes).expect("Failed to write test png");
+
+    let preserved = 1700000000203_u64;
+    let (resp, sent_msg) =
+        send_attachment_with_client_id(&session, "contact_user_9", false, &png_path, "chú thích", preserved)
+            .await
+            .expect("attachment send with preserved client id failed");
+    assert_eq!(resp.get("error_code").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(sent_msg.client_message_id, preserved.to_string());
+    assert_eq!(sent_msg.id, "fwd_photo_msg_1");
+
+    let requests = server_handle.join().expect("Mock server panicked");
+    assert_eq!(requests.len(), 2, "expected upload and send requests, got: {requests:?}");
+    assert!(
+        requests[0].contains("/api/message/photo_original/upload"),
+        "first request must be the chunk upload, got: {}",
+        requests[0]
+    );
+    assert!(
+        requests[1].contains("/api/message/photo_original/send"),
+        "second request must be the photo send, got: {}",
+        requests[1]
+    );
+
+    let key = session.session_key_bytes();
+    let decode_params = |encoded: &str| -> serde_json::Value {
+        let params_b64_vec = percent_decode(encoded);
+        let params_b64 = String::from_utf8(params_b64_vec).expect("valid utf-8");
+        let decrypted =
+            zalo_rust::crypto::decode_aes(key, &params_b64).expect("Failed to decode AES params");
+        serde_json::from_str(&decrypted).expect("Invalid decrypted JSON")
+    };
+
+    let upload_start = requests[0].find("params=").expect("upload params") + 7;
+    let upload_tail = &requests[0][upload_start..];
+    let upload_end = upload_tail.find('&').unwrap_or(upload_tail.len());
+    let upload_params = decode_params(&upload_tail[..upload_end]);
+    assert_eq!(
+        upload_params.get("clientId").and_then(|v| v.as_u64()),
+        Some(preserved),
+        "upload chunk params must carry the preserved client id"
+    );
+
+    let send_body = requests[1]
+        .split("\r\n\r\n")
+        .nth(1)
+        .expect("send request body");
+    assert!(send_body.starts_with("params="));
+    let send_params = decode_params(&send_body[7..]);
+    assert_eq!(
+        send_params.get("clientId").and_then(|v| v.as_u64()),
+        Some(preserved),
+        "photo send params must carry the preserved client id"
+    );
 }
