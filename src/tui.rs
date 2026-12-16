@@ -337,6 +337,10 @@ enum BgEvent {
     MessageSent {
         thread_id: String,
         text: String,
+        /// Server message id from the send response (empty when absent).
+        msg_id: String,
+        /// Wire `cliMsgId` the send used, matching the pending bubble.
+        client_message_id: String,
     },
     AttachmentSent {
         thread_id: String,
@@ -344,6 +348,10 @@ enum BgEvent {
     },
     StickerSent {
         thread_id: String,
+        /// Server message id from the send response (empty when absent).
+        msg_id: String,
+        /// Wire `cliMsgId` the send used, matching the pending bubble.
+        client_message_id: String,
     },
     ReactionDone {
         thread_id: String,
@@ -367,8 +375,15 @@ enum BgEvent {
         threads: usize,
     },
     WsFrameReceived,
-    SendFailed(String),
     ActionFailed(String),
+    /// A text/sticker/attachment send failed after its outbox row was staged;
+    /// the pending bubble flips to Failed and the row keeps the error.
+    SendAttemptFailed {
+        thread_id: String,
+        text: String,
+        client_message_id: Option<String>,
+        error: String,
+    },
 }
 
 /// Braille spinner frames (omp-style busy indicator).
@@ -500,9 +515,13 @@ impl<'a> TuiApp<'a> {
             }
         }
         let db_path = crate::store::db_path_for_account(&uin);
-        let store = crate::store::MessageStore::open(&db_path).ok();
-        if let Some(ref st) = store {
+        let mut store = crate::store::MessageStore::open(&db_path).ok();
+        if let Some(ref mut st) = store {
+            let _ = st.recover_pending_sends();
             let _ = st.hydrate_threads(&mut threads, 200);
+            for thread in &mut threads {
+                crate::chat::append_failed_send_bubbles(st, thread);
+            }
         }
 
         let (tx, rx) = channel();
@@ -922,12 +941,39 @@ impl<'a> TuiApp<'a> {
         self.rebuild_filter_prefer(selected_id);
     }
 
+    /// Cache the thread list, stripping optimistic Pending/Failed send
+    /// bubbles: the durable `pending_sends` row owns them (GUI persist
+    /// discipline), so the cache never resurrects a stuck bubble as history.
     fn save_threads_cache_prod(&self) {
         #[cfg(not(test))]
-        chat::save_threads_cache(&self.threads);
+        {
+            let snapshot: Vec<Thread> = self
+                .threads
+                .iter()
+                .map(|t| {
+                    let mut t = t.clone();
+                    t.messages
+                        .retain(|m| !chat::is_unacked_local_send(m));
+                    t
+                })
+                .collect();
+            chat::save_threads_cache(&snapshot);
+        }
     }
 
+    /// Persist a thread snapshot with optimistic Pending/Failed send bubbles
+    /// stripped: the outbox row is their only durable owner (same rule as the
+    /// GUI `persist_threads_async`).
     fn persist_snapshot(&mut self, threads: &[Thread]) {
+        let stripped: Vec<Thread> = threads
+            .iter()
+            .map(|t| {
+                let mut t = t.clone();
+                t.messages.retain(|m| !chat::is_unacked_local_send(m));
+                t
+            })
+            .collect();
+        let threads: &[Thread] = &stripped;
         if let Some(ref mut st) = self.store {
             let _ = crate::store::persist_threads(st, threads);
         } else {
@@ -956,14 +1002,6 @@ impl<'a> TuiApp<'a> {
         }
     }
 
-    fn persist_current_snapshot(&mut self) {
-        let Some(t) = self.threads.get(self.selected_thread) else {
-            return;
-        };
-        let snapshot = vec![t.clone()];
-        self.persist_snapshot(&snapshot);
-    }
-
     fn persist_thread_by_id(&mut self, thread_id: &str) {
         let Some(t) = self.threads.iter().find(|t| t.id == thread_id) else {
             return;
@@ -984,7 +1022,10 @@ impl<'a> TuiApp<'a> {
             if !crate::account_manager::is_safe_uin(&uin) {
                 return;
             }
-            let snapshot = self.threads.clone();
+            let mut snapshot = self.threads.clone();
+            for t in &mut snapshot {
+                t.messages.retain(|m| !chat::is_unacked_local_send(m));
+            }
             let data_scope =
                 crate::scheduler::ScheduledDispatchScope::capture_for_account(&uin);
             tokio::spawn(async move {
@@ -1179,25 +1220,112 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    /// Durable outbox database for this account, mirroring the GUI worker's
+    /// `outbox_db`: `None` skips persistence and the send still proceeds.
+    fn outbox_db(&self) -> Option<String> {
+        let uin = self
+            .session
+            .login
+            .as_ref()
+            .map(|l| l.uin.clone())
+            .unwrap_or_default();
+        crate::account_manager::is_safe_uin(&uin).then(|| crate::store::db_path_for_account(&uin))
+    }
+
+    /// Queue one outbox row and mark it in flight before the network attempt
+    /// (`queue_pending_send_sending` in one transaction, like the GUI worker).
+    async fn outbox_begin(db: Option<String>, row: crate::store::PendingSend) {
+        let Some(db) = db else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::store::MessageStore::open(&db)
+                .ok()
+                .map(|mut store| store.queue_pending_send_sending(&row))
+        })
+        .await;
+    }
+
+    /// Terminal outbox outcome: success removes the row, failure keeps it
+    /// with the error (`clear_pending_send` / `mark_pending_send_failed`).
+    async fn outbox_finish(db: Option<String>, cli_msg_id: &str, error: Option<&str>) {
+        let Some(db) = db else {
+            return;
+        };
+        let cli_msg_id = cli_msg_id.to_string();
+        let error = error.map(str::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::store::MessageStore::open(&db).ok().map(|mut store| match error {
+                Some(error) => store.mark_pending_send_failed(&cli_msg_id, &error),
+                None => store.clear_pending_send(&cli_msg_id),
+            })
+        })
+        .await;
+    }
+
+    /// Client id for one text/quote send: the bubble's carried id wins, then a
+    /// GUI reservation, then a fresh mint (`resolve_send_client_id` fallbacks).
+    fn carried_send_client_id(carried: &str, thread_id: &str, payload_key: &str) -> u64 {
+        match carried.trim().parse::<u64>().ok().filter(|id| *id != 0) {
+            Some(_) => chat::resolve_send_client_id(carried, thread_id, payload_key),
+            None => chat::take_send_client_id(thread_id, payload_key)
+                .unwrap_or_else(chat::next_client_message_id),
+        }
+    }
+
+    /// Mark the optimistic bubble of a failed send as Failed so it never reads
+    /// as delivered history; the stored cli id is adopted onto the bubble
+    /// (`out_<cli>`) exactly like the GUI's `mark_pending_bubble_failed`.
+    fn mark_send_failed(&mut self, thread_id: &str, text: &str, client_message_id: Option<&str>) {
+        let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return;
+        };
+        let Some(idx) = pending_bubble_index(t, text, client_message_id) else {
+            return;
+        };
+        let by_cli = client_message_id.filter(|cli| !cli.is_empty());
+        let Some(m) = t.messages.get_mut(idx) else {
+            return;
+        };
+        m.delivery = crate::message_model::DeliveryState::Failed;
+        if m.client_message_id.is_empty() {
+            if let Some(cli) = by_cli.filter(|cli| cli.bytes().all(|b| b.is_ascii_digit())) {
+                m.client_message_id = cli.to_string();
+                m.id = format!("out_{cli}");
+            }
+        }
+    }
+
+    /// Send one sticker through the durable outbox with a carried client id,
+    /// mirroring the GUI `SendSticker` worker handler: reserve, stage, send,
+    /// then clear the row on success or mark it failed on error.
     fn send_sticker(&mut self, item: StickerItem) {
         let Some(t) = self.threads.get(self.selected_thread) else {
             return;
         };
         let to_id = t.id.clone();
         let is_group = t.is_group;
+        let client_id = chat::take_send_client_id(
+            &to_id,
+            &chat::send_reservation_key_sticker(item.sticker_id, item.cate_id),
+        )
+        .unwrap_or_else(chat::next_client_message_id);
 
         let now = crate::ui::clock();
         let ts = unix_now_ms();
+        let (bubble_id, carried_cli) = optimistic_send_id(client_id);
         let msg = ChatMessage {
-            id: format!("local_{ts}"),
+            id: bubble_id,
+            client_message_id: carried_cli,
             sender: "Tôi".into(),
-            text: String::new(),
+            text: "[Nhãn dán]".into(),
             time: now.clone(),
             is_outgoing: true,
             ts,
             sticker_id: Some(item.sticker_id),
             sticker_cate_id: Some(item.cate_id),
             sticker_type: Some(item.sticker_type),
+            delivery: crate::message_model::DeliveryState::Pending,
             ..Default::default()
         };
         if let Some(t) = self.threads.get_mut(self.selected_thread) {
@@ -1207,34 +1335,64 @@ impl<'a> TuiApp<'a> {
         }
         self.selected_msg = None;
         self.follow_tail = true;
-        self.persist_current_snapshot();
         self.save_threads_cache_prod();
 
+        let row = crate::store::PendingSend {
+            thread_id: to_id.clone(),
+            kind: crate::store::PendingSendKind::Media,
+            attachment_ref: crate::chat::sticker_outbox_ref(
+                item.sticker_id,
+                item.cate_id,
+                item.sticker_type,
+            ),
+            cli_msg_id: client_id.to_string(),
+            is_group,
+            ..Default::default()
+        };
+        let db = self.outbox_db();
         let session = self.session_clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
-            match chat::send_sticker(
+            Self::outbox_begin(db.clone(), row).await;
+            let res = chat::send_sticker_with_client_id(
                 &session,
                 &to_id,
                 item.sticker_id,
                 item.cate_id,
                 item.sticker_type,
                 is_group,
+                client_id,
             )
-            .await
-            {
-                Ok(_) => {
-                    let _ = tx.send(BgEvent::StickerSent { thread_id: to_id });
+            .await;
+            match res {
+                Ok(resp) => {
+                    Self::outbox_finish(db.clone(), &client_id.to_string(), None).await;
+                    let msg_id = crate::chat::extract_msg_id(&resp);
+                    let _ = tx.send(BgEvent::StickerSent {
+                        thread_id: to_id,
+                        msg_id,
+                        client_message_id: client_id.to_string(),
+                    });
                 }
                 Err(e) => {
-                    logger::log_error("tui::send_sticker", &e.to_string());
-                    let _ = tx.send(BgEvent::ActionFailed(format!("Lỗi gửi nhãn dán: {e}")));
+                    let err_s = e.to_string();
+                    logger::log_error("tui::send_sticker", &err_s);
+                    Self::outbox_finish(db, &client_id.to_string(), Some(&err_s)).await;
+                    let _ = tx.send(BgEvent::SendAttemptFailed {
+                        thread_id: to_id,
+                        text: String::new(),
+                        client_message_id: Some(client_id.to_string()),
+                        error: err_s,
+                    });
                 }
             }
         });
         self.status = "Đã gửi nhãn dán".into();
     }
 
+    /// Send one attachment through the durable outbox with a carried client
+    /// id, mirroring the GUI attachment send: stage a `Media` row, send with
+    /// the client id, then clear or fail the row from the outcome.
     fn send_attachment(&mut self, path: PathBuf) {
         if !path.is_file() {
             self.status = format!("Không tìm thấy tệp: {}", path.display());
@@ -1249,19 +1407,48 @@ impl<'a> TuiApp<'a> {
         self.input_text.clear();
         self.status = format!("Đang gửi tệp {}...", path.display());
 
+        let client_id = chat::next_client_message_id();
+        let row = crate::store::PendingSend {
+            thread_id: to_id.clone(),
+            kind: crate::store::PendingSendKind::Media,
+            text: caption.clone(),
+            attachment_ref: path.to_string_lossy().to_string(),
+            cli_msg_id: client_id.to_string(),
+            is_group,
+            ..Default::default()
+        };
         let session = self.session_clone();
         let tx = self.bg_tx.clone();
+        let db = self.outbox_db();
         tokio::spawn(async move {
-            match chat::send_attachment(&session, &to_id, is_group, &path, &caption).await {
+            Self::outbox_begin(db.clone(), row).await;
+            match chat::send_attachment_with_client_id(
+                &session,
+                &to_id,
+                is_group,
+                &path,
+                &caption,
+                client_id,
+            )
+            .await
+            {
                 Ok((_resp, msg)) => {
+                    Self::outbox_finish(db.clone(), &client_id.to_string(), None).await;
                     let _ = tx.send(BgEvent::AttachmentSent {
                         thread_id: to_id,
                         msg,
                     });
                 }
                 Err(e) => {
-                    logger::log_error("tui::send_attachment", &e.to_string());
-                    let _ = tx.send(BgEvent::ActionFailed(format!("Lỗi gửi tệp: {e}")));
+                    let err_s = e.to_string();
+                    logger::log_error("tui::send_attachment", &err_s);
+                    Self::outbox_finish(db, &client_id.to_string(), Some(&err_s)).await;
+                    let _ = tx.send(BgEvent::SendAttemptFailed {
+                        thread_id: to_id,
+                        text: caption,
+                        client_message_id: Some(client_id.to_string()),
+                        error: err_s,
+                    });
                 }
             }
         });
@@ -1899,10 +2086,17 @@ impl<'a> TuiApp<'a> {
 
         self.input_text.clear();
         let reply = self.reply_target.take();
+        let client_id = Self::carried_send_client_id(
+            "",
+            &to_id,
+            &chat::send_reservation_key_text(&text),
+        );
         let now = crate::ui::clock();
         let ts = unix_now_ms();
+        let (bubble_id, carried_cli) = optimistic_send_id(client_id);
         let msg = ChatMessage {
-            id: format!("local_{ts}"),
+            id: bubble_id,
+            client_message_id: carried_cli,
             sender: "Tôi".into(),
             text: text.clone(),
             time: now.clone(),
@@ -1911,6 +2105,7 @@ impl<'a> TuiApp<'a> {
             reply_to_id: reply.as_ref().map(|m| m.id.clone()),
             reply_to_sender: reply.as_ref().map(|m| m.sender.clone()),
             reply_to_text: reply.as_ref().map(|m| m.text.clone()),
+            delivery: crate::message_model::DeliveryState::Pending,
             ..Default::default()
         };
         if let Some(t) = self.threads.get_mut(self.selected_thread) {
@@ -1920,37 +2115,59 @@ impl<'a> TuiApp<'a> {
         }
         self.selected_msg = None;
         self.follow_tail = true;
-        self.persist_current_snapshot();
         self.save_threads_cache_prod();
         self.bump_thread(&to_id);
 
+        let outbox_text = match &reply {
+            Some(q) => crate::chat::quote_outbox_key(q, &text),
+            None => text.clone(),
+        };
+        let row = crate::store::PendingSend {
+            thread_id: to_id.clone(),
+            kind: crate::store::PendingSendKind::Text,
+            text: outbox_text,
+            cli_msg_id: client_id.to_string(),
+            is_group,
+            ..Default::default()
+        };
         let session = self.session_clone();
         let tx = self.bg_tx.clone();
+        let db = self.outbox_db();
         tokio::spawn(async move {
+            Self::outbox_begin(db.clone(), row).await;
             let result = match (&reply, is_group) {
-                (Some(q), true) => chat::send_quote_message(&session, &to_id, &text, q, true)
+                (Some(q), _) => {
+                    chat::send_quote_message_with_client_id(&session, &to_id, &text, q, is_group, client_id)
+                        .await
+                        .map(|resp| crate::chat::extract_msg_id(&resp))
+                }
+                (None, true) => chat::send_group_message_with_client_id(&session, &to_id, &text, client_id)
                     .await
-                    .map(|_| ()),
-                (Some(q), false) => chat::send_quote_message(&session, &to_id, &text, q, false)
+                    .map(|resp| crate::chat::extract_msg_id(&resp)),
+                (None, false) => chat::send_message_with_client_id(&session, &to_id, &text, client_id)
                     .await
-                    .map(|_| ()),
-                (None, true) => chat::send_group_message(&session, &to_id, &text)
-                    .await
-                    .map(|_| ()),
-                (None, false) => chat::send_message(&session, &to_id, &text)
-                    .await
-                    .map(|_| ()),
+                    .map(|resp| crate::chat::extract_msg_id(&resp)),
             };
             match result {
-                Ok(()) => {
+                Ok(msg_id) => {
+                    Self::outbox_finish(db.clone(), &client_id.to_string(), None).await;
                     let _ = tx.send(BgEvent::MessageSent {
                         thread_id: to_id,
                         text,
+                        msg_id,
+                        client_message_id: client_id.to_string(),
                     });
                 }
                 Err(e) => {
-                    logger::log_error("tui::send_message", &e.to_string());
-                    let _ = tx.send(BgEvent::SendFailed(e.to_string()));
+                    let err_s = e.to_string();
+                    logger::log_error("tui::send_message", &err_s);
+                    Self::outbox_finish(db, &client_id.to_string(), Some(&err_s)).await;
+                    let _ = tx.send(BgEvent::SendAttemptFailed {
+                        thread_id: to_id,
+                        text,
+                        client_message_id: Some(client_id.to_string()),
+                        error: err_s,
+                    });
                 }
             }
         });
@@ -2036,7 +2253,7 @@ impl<'a> TuiApp<'a> {
         let Some(m) = t.messages.get(mi) else {
             return;
         };
-        if m.id.is_empty() || m.id.starts_with("local_") {
+        if m.id.is_empty() || m.id.starts_with("local_") || chat::is_unacked_local_send(m) {
             self.status = "Tin nhắn chưa đồng bộ, chưa thể xoá trên server".into();
             return;
         }
@@ -2898,10 +3115,33 @@ impl<'a> TuiApp<'a> {
                         self.status = "Không có tin nhắn mới từ nhóm".into();
                     }
                 }
-                BgEvent::MessageSent { thread_id, text } => {
+                BgEvent::MessageSent {
+                    thread_id,
+                    text,
+                    msg_id,
+                    client_message_id,
+                } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                        t.preview = text;
+                        t.preview = text.clone();
+                        chat::merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: if msg_id.is_empty() {
+                                    format!("out_{client_message_id}")
+                                } else {
+                                    msg_id
+                                },
+                                client_message_id,
+                                sender: "Tôi".into(),
+                                text,
+                                time: crate::ui::clock(),
+                                is_outgoing: true,
+                                ts: unix_now_ms(),
+                                ..Default::default()
+                            },
+                        );
                     }
+                    self.persist_thread_by_id(&thread_id);
                     self.bump_thread(&thread_id);
                     self.status = "Đã gửi tin nhắn".into();
                 }
@@ -2927,7 +3167,32 @@ impl<'a> TuiApp<'a> {
                         self.status = "Đã gửi tệp đính kèm".into();
                     }
                 }
-                BgEvent::StickerSent { thread_id } => {
+                BgEvent::StickerSent {
+                    thread_id,
+                    msg_id,
+                    client_message_id,
+                } => {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.preview = "[Nhãn dán]".into();
+                        chat::merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: if msg_id.is_empty() {
+                                    format!("out_{client_message_id}")
+                                } else {
+                                    msg_id
+                                },
+                                client_message_id,
+                                sender: "Tôi".into(),
+                                text: "[Nhãn dán]".into(),
+                                time: crate::ui::clock(),
+                                is_outgoing: true,
+                                ts: unix_now_ms(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    self.persist_thread_by_id(&thread_id);
                     self.bump_thread(&thread_id);
                     self.status = "Đã gửi nhãn dán".into();
                 }
@@ -3013,8 +3278,15 @@ impl<'a> TuiApp<'a> {
                         &info.release_title,
                     );
                 }
-                BgEvent::SendFailed(err) => {
-                    self.status = format!("Gửi tin nhắn thất bại: {err}");
+                BgEvent::SendAttemptFailed {
+                    thread_id,
+                    text,
+                    client_message_id,
+                    error,
+                } => {
+                    self.mark_send_failed(&thread_id, &text, client_message_id.as_deref());
+                    self.save_threads_cache_prod();
+                    self.status = format!("Gửi tin nhắn thất bại: {error}");
                 }
                 BgEvent::ActionFailed(err) => {
                     self.status = err;
@@ -4056,7 +4328,11 @@ fn build_chat_lines(
             }
         }
 
-        let body = format_tui_message_body(m);
+        let body = format!(
+            "{}{}",
+            format_tui_message_body(m),
+            delivery_marker(m.delivery)
+        );
 
         let avail = width.saturating_sub(prefix_len).max(10);
         let is_hit = find_hl.contains(&idx);
@@ -4231,6 +4507,44 @@ fn day_label(day: i64) -> String {
 
 fn unix_now_ms() -> i64 {
     crate::login::unix_now() * 1000
+}
+
+/// Outgoing delivery marker shown after the body, mirroring the GUI bubble
+/// status line: an unacknowledged send reads as in flight or failed, never as
+/// a plain sent-looking message.
+pub fn delivery_marker(delivery: crate::message_model::DeliveryState) -> &'static str {
+    match delivery {
+        crate::message_model::DeliveryState::Pending => " · Đang gửi…",
+        crate::message_model::DeliveryState::Failed => " · Lỗi gửi",
+        _ => "",
+    }
+}
+
+/// Bubble identity for an optimistic send: `out_<cli>` plus the carried
+/// client id, matching the GUI pending bubble so an ack or server echo merges
+/// by client key instead of duplicating the bubble.
+pub fn optimistic_send_id(client_id: u64) -> (String, String) {
+    (format!("out_{client_id}"), client_id.to_string())
+}
+
+/// Index of the bubble a failure report marks: by client id when present,
+/// else the oldest Pending bubble with the same payload (empty text means a
+/// sticker send), mirroring the GUI's `mark_pending_bubble_failed`.
+pub fn pending_bubble_index(
+    thread: &Thread,
+    text: &str,
+    client_message_id: Option<&str>,
+) -> Option<usize> {
+    let by_cli = client_message_id.filter(|cli| !cli.is_empty());
+    thread.messages.iter().position(|m| {
+        m.is_outgoing
+            && m.delivery == crate::message_model::DeliveryState::Pending
+            && match by_cli {
+                Some(cli) => m.client_message_id == cli,
+                None if text.trim().is_empty() => m.sticker_id.is_some(),
+                None => m.text == text,
+            }
+    })
 }
 
 fn open_external_url(url: &str) {
