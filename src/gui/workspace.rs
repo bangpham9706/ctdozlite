@@ -10543,6 +10543,52 @@ impl ZaloGuiApp {
                                                 self.show_toast("Đang gửi lại danh thiếp…");
                                             }
                                         }
+                                        Some(RetrySendKind::Gif) => {
+                                            let href = m
+                                                .link_url
+                                                .clone()
+                                                .unwrap_or_default();
+                                            if href.trim().is_empty() {
+                                                self.show_toast(
+                                                    "Không gửi lại được GIF này vì dữ liệu gốc không còn trong bộ nhớ.",
+                                                );
+                                            } else {
+                                                let [gw, gh] = m.media_size.unwrap_or([0, 0]);
+                                                let gif = crate::chat::GifItem {
+                                                    thumb: m
+                                                        .link_thumb
+                                                        .clone()
+                                                        .filter(|u| !u.trim().is_empty())
+                                                        .unwrap_or_else(|| href.clone()),
+                                                    href,
+                                                    width: gw,
+                                                    height: gh,
+                                                    ..Default::default()
+                                                };
+                                                let id = client_id.unwrap_or_else(|| {
+                                                    let id = crate::chat::next_client_message_id();
+                                                    self.set_bubble_client_id(&thread_id, idx, id);
+                                                    id
+                                                });
+                                                crate::chat::reserve_send_client_id(
+                                                    &thread_id,
+                                                    &crate::chat::send_reservation_key_gif(
+                                                        &gif.id, &gif.href,
+                                                    ),
+                                                    id,
+                                                );
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::SendGif {
+                                                        to_id: thread_id.clone(),
+                                                        gif,
+                                                        is_group,
+                                                        client_message_id: id.to_string(),
+                                                    });
+                                                }
+                                                self.mark_bubble_pending(&thread_id, idx);
+                                                self.show_toast("Đang gửi lại GIF…");
+                                            }
+                                        }
                                         Some(RetrySendKind::Quote) => {
                                             if self.remote {
                                                 self.show_toast(REMOTE_UNSUPPORTED_MSG);

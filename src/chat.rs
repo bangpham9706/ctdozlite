@@ -3422,6 +3422,15 @@ pub(crate) fn send_reservation_key_sticker(sticker_id: u64, cate_id: u64) -> Str
 pub(crate) fn send_reservation_key_contact(contact_uid: &str) -> String {
     format!("contact:{}", contact_uid.trim())
 }
+/// Reservation key for a GIF send, matching by Giphy id when present and by
+/// the original media URL otherwise (forwarded GIFs carry no Giphy id here).
+pub(crate) fn send_reservation_key_gif(gif_id: &str, href: &str) -> String {
+    if gif_id.trim().is_empty() {
+        format!("gif:{href}")
+    } else {
+        format!("gif:{gif_id}")
+    }
+}
 
 /// Reserve `id` for the next matching send, so its wire `cliMsgId` equals the
 /// optimistic bubble's id and a late acknowledgement dedupes onto that bubble.
@@ -6497,6 +6506,242 @@ pub struct StickerItem {
     pub label: String,
 }
 
+/// One GIF entry from the Zalo sticker host's Giphy proxy (`/api/message/giphy/*`).
+///
+/// `thumb` is the `normal.url` rendition used as the send payload's thumb and
+/// the picker preview fallback; `href` is the `original.url` rendition sent as
+/// the message media URL. `id` is the Giphy id (empty for a forwarded GIF,
+/// whose `ChatMessage` carries no Giphy id); `preview_url` and `hd_url` are
+/// the optional `preview.url` / `hd.url` renditions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GifItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub thumb: String,
+    #[serde(default)]
+    pub href: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hd_url: Option<String>,
+}
+
+/// Build the exact JSON payload for a GIF send (`POST /api/message/gif` for
+/// 1-1, `POST /api/group/gif` for groups; params travel in the query string).
+///
+/// Pure so the wire shape is unit-testable without a session. `clientId` is
+/// the decimal string form per the captured official payload; keep this the
+/// single place to switch it to a number if a later manual dump proves
+/// numeric. The `contentId` key is omitted entirely when the GIF has no id.
+pub fn build_gif_send_params(
+    target_id: &str,
+    is_group: bool,
+    gif: &GifItem,
+    client_id: u64,
+) -> Value {
+    let mut fields = vec![
+        ("thumb", json!(gif.thumb)),
+        ("width", json!(gif.width)),
+        ("height", json!(gif.height)),
+        ("msg", json!("")),
+        ("type", json!(0)),
+        ("href", json!(gif.href)),
+    ];
+    if !gif.id.trim().is_empty() {
+        fields.push(("contentId", json!(gif.id)));
+    }
+    fields.push(("src", json!(1)));
+    fields.push(("ttl", json!(0)));
+    if is_group {
+        let clean_grid = target_id
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G');
+        fields.push(("grid", json!(clean_grid)));
+        fields.push(("visibility", json!(0)));
+    } else {
+        fields.push(("toid", json!(target_id)));
+    }
+    fields.push(("clientId", json!(client_id.to_string())));
+    obj(&fields)
+}
+
+/// Send a GIF picked from the Giphy tray: params in the URL query, empty body.
+///
+/// Mirrors [`send_sticker_with_client_id`] transport, decryption and
+/// `error_code` handling, adapted to the GIF endpoints: 1-1 goes to the file
+/// host (`/api/message/gif`), groups to the group host (`/api/group/gif`).
+pub(crate) async fn send_gif_with_client_id(
+    s: &Session,
+    to_id: &str,
+    gif: &GifItem,
+    is_group: bool,
+    now: u64,
+) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_gif_send_params(to_id, is_group, gif, now);
+    let params = s.encoded_params(&body)?;
+    let url = if is_group {
+        format!(
+            "{}/api/group/gif?{}&params={params}",
+            s.domains.group.trim_end_matches('/'),
+            COMMON_PARAMS
+        )
+    } else {
+        let file_host = if s.domains.file.is_empty() {
+            "https://tt-files-wpa.zaloapp.com"
+        } else {
+            s.domains.file.trim_end_matches('/')
+        };
+        format!("{file_host}/api/message/gif?{}&params={params}", COMMON_PARAMS)
+    };
+    let resp = s.post_form(&url, String::new()).await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(crate::session::SessionError::new(code, msg).into());
+        }
+    }
+    Ok(resp)
+}
+
+/// Parse a Giphy search/trending response into GIF items.
+///
+/// Accepts every proven envelope nesting after decryption: `data_list`,
+/// `data.data_list` and `data.data.data_list` (plus a bare top-level array).
+/// Items lacking an id or a `normal.url` are dropped; a missing
+/// `original.url` falls back to the normal rendition.
+pub fn parse_gif_list(resp: &Value) -> Vec<GifItem> {
+    let arr = resp
+        .get("data_list")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            resp.get("data")
+                .and_then(|d| d.get("data_list"))
+                .and_then(Value::as_array)
+        })
+        .or_else(|| {
+            resp.get("data")
+                .and_then(|d| d.get("data"))
+                .and_then(|d| d.get("data_list"))
+                .and_then(Value::as_array)
+        })
+        .or_else(|| resp.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let rendition_url = |item: &Value, key: &str| -> Option<String> {
+        item.get(key)
+            .and_then(|r| r.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    for item in &arr {
+        let id = match item.get("id") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let Some(normal_url) = rendition_url(item, "normal") else {
+            continue;
+        };
+        let original = item.get("original");
+        let href = rendition_url(item, "original").unwrap_or_else(|| normal_url.clone());
+        let dimension = |key: &str| -> u32 {
+            original
+                .and_then(|o| o.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32
+        };
+        items.push(GifItem {
+            id,
+            thumb: normal_url,
+            href,
+            width: dimension("width"),
+            height: dimension("height"),
+            preview_url: rendition_url(item, "preview"),
+            hd_url: rendition_url(item, "hd"),
+        });
+    }
+    items
+}
+
+/// Sticker host for the Giphy proxy endpoints, with the same fallback the
+/// sticker catalog/search paths use when the service map has no entry.
+fn gif_sticker_host(s: &Session) -> String {
+    if s.domains.sticker.is_empty() {
+        "https://tt-sticker-wpa.chat.zalo.me".to_string()
+    } else {
+        s.domains.sticker.trim_end_matches('/').to_string()
+    }
+}
+
+/// Page size for Giphy search/trending requests, matching the sticker
+/// picker's grid page.
+const GIF_PAGE_LIMIT: u32 = 24;
+
+/// Search GIFs by keyword through the Zalo sticker host's Giphy proxy
+/// (`GET /api/message/giphy/search`), params encoded in the query string.
+pub async fn search_gifs_keyword(
+    s: &Session,
+    keyword: &str,
+    offset: u32,
+) -> Result<Vec<GifItem>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let params = s.encoded_params(&json!({
+        "keyword": keyword,
+        "offset": offset,
+        "limit": GIF_PAGE_LIMIT,
+    }))?;
+    let url = format!(
+        "{}/api/message/giphy/search?{}&params={params}",
+        gif_sticker_host(s),
+        COMMON_PARAMS
+    );
+    let resp = s.get(&url).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    Ok(parse_gif_list(&dec))
+}
+
+/// Fetch one trending GIF page through the Zalo sticker host's Giphy proxy
+/// (`GET /api/message/giphy/trending`), params encoded in the query string.
+pub async fn fetch_gif_trending(s: &Session, offset: u32) -> Result<Vec<GifItem>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let params = s.encoded_params(&json!({
+        "offset": offset,
+        "limit": GIF_PAGE_LIMIT,
+        "imei": s.imei,
+    }))?;
+    let url = format!(
+        "{}/api/message/giphy/trending?{}&params={params}",
+        gif_sticker_host(s),
+        COMMON_PARAMS
+    );
+    let resp = s.get(&url).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    Ok(parse_gif_list(&dec))
+}
+
 /// Fetch the complete Zalo Sticker Store catalog (`getStickerCatsV2` -> `getAllCate` in `compact-app-pc.js:14288962`).
 ///
 /// Returns ~390 official Zalo sticker packs sorted by newest/featured first and caches them to
@@ -8173,6 +8418,27 @@ pub async fn forward_message_with_client_id(
         }
     }
 
+    if msg.kind == crate::message_model::MessageKind::Gif {
+        if let Some(href) = msg
+            .link_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+        {
+            let [width, height] = msg.media_size.unwrap_or([0, 0]);
+            let gif = GifItem {
+                thumb: msg
+                    .link_thumb
+                    .clone()
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or_else(|| href.to_string()),
+                href: href.to_string(),
+                width,
+                height,
+                ..Default::default()
+            };
+            return send_gif_with_client_id(s, target_id, &gif, target_is_group, now).await;
+        }
+    }
     // Clean text if message was previously marked as recalled
     let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
         stripped
@@ -10297,7 +10563,7 @@ fn normalize_msg_type(it: &Value) -> String {
             Some(3) => "chat.voice".into(),
             Some(4) | Some(5) | Some(13) => "chat.sticker".into(),
             Some(6) => "chat.contact".into(),
-            Some(7) => "chat.gif".into(),
+            Some(7) | Some(23) => "chat.gif".into(),
             Some(15) | Some(21) => "chat.list.action".into(),
             Some(17) | Some(24) => "chat.location".into(),
             Some(18) => "chat.video".into(),
@@ -10391,6 +10657,59 @@ fn extract_sticker_info(v: &Value) -> Option<(u64, u64, u32)> {
                 }
             }
             None
+        }
+        _ => None,
+    }
+}
+
+/// Extract `(link_url, link_thumb, media_size)` from a GIF message content
+/// object: `link_url` is `oriUrl` falling back to `normalUrl`, `link_thumb`
+/// is `thumbUrl` falling back to `normalUrl` then `oriUrl`, and the size
+/// comes from the `params` JSON (string or object) `width`/`height` fields.
+fn extract_gif_info(v: &Value) -> Option<(Option<String>, Option<String>, Option<[u32; 2]>)> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    return extract_gif_info(&parsed);
+                }
+            }
+            None
+        }
+        Value::Object(o) => {
+            let pick = |key: &str| -> Option<String> {
+                o.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string)
+            };
+            let ori_url = pick("oriUrl");
+            let normal_url = pick("normalUrl");
+            let link_url = ori_url.clone().or_else(|| normal_url.clone());
+            let link_thumb = pick("thumbUrl")
+                .or_else(|| normal_url.clone())
+                .or_else(|| ori_url.clone());
+            let pick_dim = |source: &Value, key: &str| -> Option<u32> {
+                source.get(key).and_then(|v| match v {
+                    Value::Number(n) => n.as_u64().map(|n| n as u32),
+                    Value::String(s) => s.trim().parse::<u32>().ok(),
+                    _ => None,
+                })
+            };
+            let params = o.get("params").and_then(parse_embedded_json);
+            let size = params
+                .as_ref()
+                .and_then(|p| match (pick_dim(p, "width"), pick_dim(p, "height")) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some([w, h]),
+                    _ => None,
+                })
+                .or_else(|| match (pick_dim(v, "width"), pick_dim(v, "height")) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some([w, h]),
+                    _ => None,
+                });
+            Some((link_url, link_thumb, size))
         }
         _ => None,
     }
@@ -11797,9 +12116,30 @@ pub(crate) fn parse_chat_message_for_account(
                 .unwrap_or((None, None, None, None, None))
         };
 
+    /// GIF messages (`chat.gif`, numeric `7`/`23`): the media URLs and size
+    /// come from `extract_gif_info`, never the photo/link classification.
+    let is_gif_msg = matches!(msg_type.as_str(), "chat.gif" | "gif" | "7" | "23");
+    let mut gif_media_size: Option<[u32; 2]> = None;
+    if is_gif_msg {
+        sticker_meta = None;
+        if let Some((gif_url, gif_thumb, gif_size)) =
+            raw_content_val.and_then(extract_gif_info)
+        {
+            link_url = gif_url;
+            link_thumb = gif_thumb;
+            gif_media_size = gif_size;
+        }
+        link_title = None;
+        link_desc = None;
+        link_src = None;
+    }
+
     let mut content = raw_content_val
         .and_then(extract_content_text)
         .unwrap_or_default();
+    if is_gif_msg {
+        content = "[GIF]".to_string();
+    }
 
     // Voice & Video ưu tiên trước file: params voice/video có fileSize khiến extract_link_info
     // gán nhầm "Tập tin Zalo" (tin thoại/video hiện thành [Tập tin] token).
@@ -11809,6 +12149,7 @@ pub(crate) fn parse_chat_message_for_account(
     }
     let is_video_msg = !is_voice_msg
         && !is_contact_msg
+        && !is_gif_msg
         && !is_location_type
         && (matches!(
             msg_type.as_str(),
@@ -11831,7 +12172,7 @@ pub(crate) fn parse_chat_message_for_account(
     }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
     let wire_location =
-        if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+        if !is_voice_msg && !is_gif_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
             crate::location::extract_location_from_wire(raw_content_val, it, &msg_type)
         } else {
             None
@@ -11932,7 +12273,9 @@ pub(crate) fn parse_chat_message_for_account(
         }
     }
 
-    if is_video_msg && sticker_meta.is_none() {
+    if is_gif_msg {
+        content = "[GIF]".to_string();
+    } else if is_video_msg && sticker_meta.is_none() {
         link_src = Some("Video Zalo".to_string());
         if link_thumb.is_none() {
             link_thumb = link_url.clone();
@@ -12020,7 +12363,7 @@ pub(crate) fn parse_chat_message_for_account(
                 .unwrap_or_else(|| "[Tin nhắn OA]".to_string());
         }
     }
-    if sticker_meta.is_none() {
+    if sticker_meta.is_none() && !is_gif_msg {
         let parse_ami = |s: &str| -> Option<(u64, u64, u32)> {
             let pos = s.find("ami_fat_cat_")?;
             let num_str = s.get(pos + 12..pos + 14)?;
@@ -12332,6 +12675,8 @@ pub(crate) fn parse_chat_message_for_account(
 
     let msg_kind = if is_poll_event {
         crate::message_model::MessageKind::System
+    } else if is_gif_msg {
+        crate::message_model::MessageKind::Gif
     } else if sticker_meta.is_some() {
         crate::message_model::MessageKind::Sticker
     } else if is_voice_msg {
@@ -12409,7 +12754,10 @@ pub(crate) fn parse_chat_message_for_account(
         } else {
             None
         },
-        media_size: if is_photo_msg {
+        media_size: if is_gif_msg {
+            gif_media_size
+                .or_else(|| raw_content_val.and_then(photo_size_from_content))
+        } else if is_photo_msg {
             raw_content_val.and_then(photo_size_from_content)
         } else if is_video_msg {
             raw_content_val.and_then(video_size_from_content)
@@ -18142,5 +18490,219 @@ mod sender_fetch_safety_tests {
             2 * crate::media_resources::HTML_LIMIT
         );
         assert_eq!(LINK_PREVIEW_MAX_BYTES, 256 * 1024);
+    }
+}
+mod gif_tests {
+    use super::*;
+
+    fn sample_gif() -> GifItem {
+        GifItem {
+            id: "abc123".to_string(),
+            thumb: "https://media.giphy.com/media/abc123/giphy-downsized.gif".to_string(),
+            href: "https://media.giphy.com/media/abc123/giphy.gif".to_string(),
+            width: 480,
+            height: 270,
+            preview_url: Some(
+                "https://media.giphy.com/media/abc123/giphy-preview.gif".to_string(),
+            ),
+            hd_url: None,
+        }
+    }
+
+    fn gif_wire(msg_type: Value) -> Value {
+        json!({
+            "msgId": "9001",
+            "cliMsgId": "1700000000000001",
+            "msgType": msg_type,
+            "uidFrom": "2002",
+            "dName": "Người gửi",
+            "ts": 1700000000000_i64,
+            "content": {
+                "oriUrl": "https://media.giphy.com/media/abc123/giphy.gif",
+                "normalUrl": "https://media.giphy.com/media/abc123/giphy-downsized.gif",
+                "thumbUrl": "https://media.giphy.com/media/abc123/giphy-preview.gif",
+                "params": "{\"width\":480,\"height\":270}"
+            }
+        })
+    }
+
+    fn assert_gif_parsed(msg_type: Value) {
+        let parsed = parse_chat_message_for_account(&gif_wire(msg_type), Some("1001"))
+            .expect("gif wire message parses");
+        assert_eq!(parsed.kind, crate::message_model::MessageKind::Gif);
+        assert_eq!(
+            parsed.link_url.as_deref(),
+            Some("https://media.giphy.com/media/abc123/giphy.gif")
+        );
+        assert_eq!(
+            parsed.link_thumb.as_deref(),
+            Some("https://media.giphy.com/media/abc123/giphy-preview.gif")
+        );
+        assert_eq!(parsed.media_size, Some([480, 270]));
+        assert_eq!(parsed.text, "[GIF]");
+        assert_eq!(parsed.sticker_id, None);
+    }
+
+    #[test]
+    fn gif_receive_numeric_7() {
+        assert_gif_parsed(json!(7));
+    }
+
+    #[test]
+    fn gif_receive_archive_23() {
+        assert_gif_parsed(json!(23));
+    }
+
+    #[test]
+    fn gif_receive_named_type() {
+        assert_gif_parsed(json!("chat.gif"));
+    }
+
+    #[test]
+    fn photo_receive_unchanged() {
+        let wire = json!({
+            "msgId": "9002",
+            "msgType": 2,
+            "uidFrom": "2002",
+            "ts": 1700000000000_i64,
+            "content": {
+                "href": "https://img.zadn.vn/photo.jpg",
+                "thumbUrl": "https://img.zadn.vn/photo_thumb.jpg",
+                "params": "{\"width\":800,\"height\":600}"
+            }
+        });
+        let parsed = parse_chat_message_for_account(&wire, Some("1001")).expect("photo parses");
+        assert_eq!(parsed.kind, crate::message_model::MessageKind::Photo);
+        assert_eq!(parsed.media_size, Some([800, 600]));
+        assert_ne!(parsed.text, "[GIF]");
+    }
+
+    #[test]
+    fn sticker_receive_unchanged() {
+        let wire = json!({
+            "msgId": "9003",
+            "msgType": 5,
+            "uidFrom": "2002",
+            "ts": 1700000000000_i64,
+            "content": {"stickerId": 42, "cateId": 7, "type": 7}
+        });
+        let parsed =
+            parse_chat_message_for_account(&wire, Some("1001")).expect("sticker parses");
+        assert_eq!(parsed.kind, crate::message_model::MessageKind::Sticker);
+        assert_eq!(parsed.sticker_id, Some(42));
+    }
+
+    #[test]
+    fn gif_send_params_1_to_1_exact() {
+        let gif = sample_gif();
+        let body = build_gif_send_params("2002", false, &gif, 1700000000000001);
+        assert_eq!(
+            body,
+            json!({
+                "thumb": gif.thumb,
+                "width": 480,
+                "height": 270,
+                "msg": "",
+                "type": 0,
+                "href": gif.href,
+                "contentId": "abc123",
+                "src": 1,
+                "ttl": 0,
+                "toid": "2002",
+                "clientId": "1700000000000001",
+            })
+        );
+        assert!(body.get("visibility").is_none());
+        assert!(body.get("grid").is_none());
+        assert!(body.get("imei").is_none());
+        assert!(body.get("zsource").is_none());
+    }
+
+    #[test]
+    fn gif_send_params_group_exact() {
+        let gif = sample_gif();
+        let body = build_gif_send_params("group_123", true, &gif, 42);
+        assert_eq!(
+            body,
+            json!({
+                "thumb": gif.thumb,
+                "width": 480,
+                "height": 270,
+                "msg": "",
+                "type": 0,
+                "href": gif.href,
+                "contentId": "abc123",
+                "src": 1,
+                "ttl": 0,
+                "grid": "123",
+                "visibility": 0,
+                "clientId": "42",
+            })
+        );
+        assert!(body.get("toid").is_none());
+    }
+
+    #[test]
+    fn gif_send_params_empty_id_omits_content_id() {
+        let mut gif = sample_gif();
+        gif.id = String::new();
+        let body = build_gif_send_params("2002", false, &gif, 7);
+        assert!(body.get("contentId").is_none());
+        assert_eq!(body.get("clientId"), Some(&json!("7")));
+    }
+
+    #[test]
+    fn gif_list_parses_all_envelope_nestings() {
+        let item = json!({
+            "id": "abc123",
+            "normal": {"url": "https://media.giphy.com/n.gif"},
+            "original": {"url": "https://media.giphy.com/o.gif", "width": 480, "height": 270},
+            "hd": {"url": "https://media.giphy.com/hd.gif"},
+            "preview": {"url": "https://media.giphy.com/p.gif"}
+        });
+        for envelope in [
+            json!({"data_list": [item.clone()]}),
+            json!({"data": {"data_list": [item.clone()]}}),
+            json!({"data": {"data": {"data_list": [item.clone()]}}}),
+        ] {
+            let items = parse_gif_list(&envelope);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, "abc123");
+            assert_eq!(items[0].thumb, "https://media.giphy.com/n.gif");
+            assert_eq!(items[0].href, "https://media.giphy.com/o.gif");
+            assert_eq!((items[0].width, items[0].height), (480, 270));
+            assert_eq!(
+                items[0].preview_url.as_deref(),
+                Some("https://media.giphy.com/p.gif")
+            );
+            assert_eq!(
+                items[0].hd_url.as_deref(),
+                Some("https://media.giphy.com/hd.gif")
+            );
+        }
+    }
+
+    #[test]
+    fn gif_list_drops_items_missing_id_or_normal_url() {
+        let envelope = json!({"data_list": [
+            {"normal": {"url": "https://media.giphy.com/n.gif"}},
+            {"id": "no-normal", "original": {"url": "https://media.giphy.com/o.gif"}},
+            {"id": "", "normal": {"url": "https://media.giphy.com/n.gif"}},
+            {"id": "ok", "normal": {"url": "https://media.giphy.com/n.gif"}}
+        ]});
+        let items = parse_gif_list(&envelope);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "ok");
+        assert_eq!(items[0].href, items[0].thumb);
+    }
+
+    #[test]
+    fn giphy_media_url_is_safe_external_image() {
+        assert!(is_safe_external_image_url(
+            "https://media.giphy.com/media/abc123/giphy.gif"
+        ));
+        assert!(is_safe_external_image_url(
+            "https://media2.giphy.com/media/abc123/giphy-downsized.gif"
+        ));
     }
 }

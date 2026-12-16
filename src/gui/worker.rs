@@ -944,6 +944,24 @@ pub enum WorkerCmd {
         contact_name: String,
         is_group: bool,
     },
+    /// Send one tray GIF (`src=1` panel picks). `client_message_id` carries
+    /// the optimistic bubble's id verbatim when non-empty (also across IPC);
+    /// empty keeps the worker's reservation-or-mint fallback.
+    SendGif {
+        to_id: String,
+        gif: crate::chat::GifItem,
+        is_group: bool,
+        client_message_id: String,
+    },
+    /// Search GIFs by keyword through the sticker host's Giphy proxy.
+    SearchGifs {
+        keyword: String,
+        offset: u32,
+    },
+    /// Fetch one trending GIF page through the sticker host's Giphy proxy.
+    FetchGifTrending {
+        offset: u32,
+    },
     /// Open a native picker and queue the chosen files in the composer.
     PickAttachments {
         mode: super::attachments::PickMode,
@@ -1534,6 +1552,25 @@ fn emit_forward_sent_events(
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+        });
+    } else if msg.kind == crate::message_model::MessageKind::Gif {
+        let [width, height] = msg.media_size.unwrap_or([0, 0]);
+        let gif = crate::chat::GifItem {
+            thumb: msg
+                .link_thumb
+                .clone()
+                .unwrap_or_else(|| msg.link_url.clone().unwrap_or_default()),
+            href: msg.link_url.clone().unwrap_or_default(),
+            width,
+            height,
+            ..Default::default()
+        };
+        let _ = gui_tx.send(GuiEvent::GifSent {
+            client_message_id: client_id.to_string(),
+            thread_id: target_id.to_string(),
+            msg_id,
+            gif_id: gif.id.clone(),
+            gif,
         });
     } else if msg.link_url.is_some() {
         let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
@@ -2889,6 +2926,10 @@ fn sticker_outbox_ref(sticker_id: u64, cate_id: u64, sticker_type: u32) -> Strin
 /// Media reference stored for a contact-card outbox row.
 fn contact_card_outbox_ref(contact_uid: &str) -> String {
     format!("contact:{}", contact_uid.trim())
+}
+/// Media reference stored for a GIF outbox row (diagnostic, like stickers).
+fn gif_outbox_ref(gif: &crate::chat::GifItem) -> String {
+    crate::chat::send_reservation_key_gif(&gif.id, &gif.href)
 }
 
 /// Client id reserved for a voice outbox row.
@@ -8887,6 +8928,102 @@ pub(super) fn spawn_session_worker(
                                 }
                             });
                         }
+                        WorkerCmd::SendGif {
+                            to_id,
+                            gif,
+                            is_group,
+                            client_message_id,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                let db = outbox_db(&uin);
+                                let key = crate::chat::send_reservation_key_gif(&gif.id, &gif.href);
+                                let client_id = crate::chat::resolve_send_client_id(
+                                    &client_message_id,
+                                    &to_id,
+                                    &key,
+                                );
+                                let row = crate::store::PendingSend {
+                                    thread_id: to_id.clone(),
+                                    kind: crate::store::PendingSendKind::Media,
+                                    attachment_ref: gif_outbox_ref(&gif),
+                                    cli_msg_id: client_id.to_string(),
+                                    is_group,
+                                    ..Default::default()
+                                };
+                                outbox_begin(db.as_ref(), row).await;
+                                let res = crate::chat::send_gif_with_client_id(
+                                    &s, &to_id, &gif, is_group, client_id,
+                                )
+                                .await;
+                                match res {
+                                    Ok(resp) => {
+                                        outbox_finish(db.as_ref(), &client_id.to_string(), None)
+                                            .await;
+                                        let msg_id = extract_msg_id(&resp);
+                                        let _ = gui_tx_clone.send(GuiEvent::GifSent {
+                                            client_message_id: client_id.to_string(),
+                                            thread_id: to_id,
+                                            msg_id,
+                                            gif_id: gif.id.clone(),
+                                            gif,
+                                        });
+                                        ctx_clone.request_repaint();
+                                    }
+                                    Err(e) => {
+                                        let err_s = e.to_string();
+                                        crate::logger::log_error("gui::send_gif", &err_s);
+                                        outbox_finish(
+                                            db.as_ref(),
+                                            &client_id.to_string(),
+                                            Some(&err_s),
+                                        )
+                                        .await;
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            thread_id: to_id,
+                                            text: String::new(),
+                                            error: err_s.clone(),
+                                            client_message_id: Some(client_id.to_string()),
+                                        });
+                                        if crate::session::SessionStatus::from_error(&e)
+                                            == crate::session::SessionStatus::Expired
+                                        {
+                                            if !QR_LOGIN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                                                && session_matches_active(&s)
+                                            {
+                                                let had_login = {
+                                                    let mut sl = session_clone.lock().await;
+                                                    if sl.login.is_none() {
+                                                        false
+                                                    } else {
+                                                        sl.mark_expired();
+                                                        let _ = sl.save_to_file("session.json");
+                                                        sl.logout();
+                                                        true
+                                                    }
+                                                };
+                                                if had_login
+                                                    && !QR_LOGIN_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst)
+                                                {
+                                                    let _ = gui_tx_clone.send(GuiEvent::SessionExpired(
+                                                        "Không thể gửi GIF vì phiên zpw_sek đã hết hạn"
+                                                            .into(),
+                                                    ));
+                                                    if let Some(tx) = WORKER_TX.get() {
+                                                        let _ = tx.send(WorkerCmd::RequestQr);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ctx_clone.request_repaint();
+                                    }
+                                }
+                            });
+                        }
                         WorkerCmd::FetchZInstantCard {
                             msg_id,
                             url,
@@ -9464,6 +9601,53 @@ pub(super) fn spawn_session_worker(
                                         ctx_clone.request_repaint();
                                     }
                                 }
+                            });
+                        }
+                        WorkerCmd::SearchGifs { keyword, offset } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let items = match crate::chat::search_gifs_keyword(&s, &keyword, offset).await {
+                                    Ok(items) => items,
+                                    Err(e) => {
+                                        crate::logger::log_error(
+                                            "gui::search_gifs",
+                                            &e.to_string(),
+                                        );
+                                        Vec::new()
+                                    }
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::GifSearchResults {
+                                    keyword,
+                                    offset,
+                                    items,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::FetchGifTrending { offset } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let items = match crate::chat::fetch_gif_trending(&s, offset).await {
+                                    Ok(items) => items,
+                                    Err(e) => {
+                                        crate::logger::log_error(
+                                            "gui::fetch_gif_trending",
+                                            &e.to_string(),
+                                        );
+                                        Vec::new()
+                                    }
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::GifTrendingLoaded {
+                                    offset,
+                                    items,
+                                });
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::SuggestComposerStickers { keyword } => {

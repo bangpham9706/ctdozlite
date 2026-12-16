@@ -72,6 +72,16 @@ fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
     crate::chat::merge_sent_message(thread, message);
 }
 
+/// Stable identity for one GIF across pages and recents: the Giphy id when
+/// present, otherwise the original media URL (forwarded GIFs carry no id).
+pub(crate) fn gif_identity_key(gif: &crate::chat::GifItem) -> String {
+    if gif.id.trim().is_empty() {
+        gif.href.clone()
+    } else {
+        gif.id.clone()
+    }
+}
+
 /// Merge the incoming thread's mute state into an existing thread after a thread merge.
 fn merge_thread_muted_state(
     existing: &mut Thread,
@@ -1031,6 +1041,24 @@ pub enum GuiEvent {
         thread_id: String,
         msg_id: String,
         contact_uid: String,
+    },
+    /// A GIF send was accepted; `gif` reconstructs the bubble when no
+    /// optimistic pending bubble carries the media fields.
+    GifSent {
+        client_message_id: String,
+        thread_id: String,
+        msg_id: String,
+        gif_id: String,
+        gif: crate::chat::GifItem,
+    },
+    GifSearchResults {
+        keyword: String,
+        offset: u32,
+        items: Vec<crate::chat::GifItem>,
+    },
+    GifTrendingLoaded {
+        offset: u32,
+        items: Vec<crate::chat::GifItem>,
     },
     AttachmentSent {
         thread_id: String,
@@ -3101,6 +3129,18 @@ pub(crate) fn chat_banner_payload(
     }
 }
 
+/// One locally ranked GIF recent: the tray item plus its usage point.
+///
+/// Persisted in [`AppSettings`] (serde-defaulted, so older settings files
+/// decode with an empty list). Ranking mirrors the official client: every
+/// existing point is halved, a reused GIF gains 100, a new one enters at 100.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GifRecentEntry {
+    pub(crate) gif: crate::chat::GifItem,
+    #[serde(default)]
+    pub(crate) point: u32,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
@@ -3175,6 +3215,9 @@ pub(crate) struct AppSettings {
     suggest_stickers_while_typing: bool,
     suggest_mentions: bool,
     enable_gif_search: bool,
+    /// Locally ranked GIF recents for the picker (see [`GifRecentEntry`]).
+    #[serde(default)]
+    pub(crate) gif_recents: Vec<GifRecentEntry>,
     enable_sticker_keyword_search: bool,
     /// Play videos in the in-app ffmpeg player instead of the OS player.
     #[serde(default = "settings_default_true")]
@@ -3309,6 +3352,7 @@ impl Default for AppSettings {
             suggest_stickers_while_typing: true,
             suggest_mentions: true,
             enable_gif_search: true,
+            gif_recents: Vec::new(),
             enable_sticker_keyword_search: true,
             in_app_video_player: true,
             selected_mic_device: String::new(),
@@ -4303,6 +4347,16 @@ pub struct ZaloGuiApp {
     sticker_search_loading: bool,
     last_sticker_search_dispatched: String,
     last_sticker_search_edit_at: std::time::Instant,
+    gif_search_query: String,
+    gif_search_results: Vec<crate::chat::GifItem>,
+    gif_search_loading: bool,
+    gif_search_offset: u32,
+    last_gif_search_dispatched: String,
+    last_gif_search_edit_at: std::time::Instant,
+    gif_trending: Vec<crate::chat::GifItem>,
+    gif_trending_loading: bool,
+    gif_trending_offset: u32,
+    gif_trending_attempted: bool,
     sticker_suggest_keywords: HashSet<String>,
     composer_sticker_cache: HashMap<String, Vec<crate::chat::StickerItem>>,
     composer_sticker_loading: HashSet<String>,
@@ -5048,6 +5102,16 @@ impl ZaloGuiApp {
             sticker_search_loading: false,
             last_sticker_search_dispatched: String::new(),
             last_sticker_search_edit_at: std::time::Instant::now(),
+            gif_search_query: String::new(),
+            gif_search_results: Vec::new(),
+            gif_search_loading: false,
+            gif_search_offset: 0,
+            last_gif_search_dispatched: String::new(),
+            last_gif_search_edit_at: std::time::Instant::now(),
+            gif_trending: Vec::new(),
+            gif_trending_loading: false,
+            gif_trending_offset: 0,
+            gif_trending_attempted: false,
             sticker_suggest_keywords: HashSet::new(),
             composer_sticker_cache: HashMap::new(),
             composer_sticker_loading: HashSet::new(),
@@ -9738,6 +9802,98 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                     self.status_msg = format!("Đã gửi danh thiếp lúc {}", crate::ui::clock());
+                }
+                GuiEvent::GifSent {
+                    client_message_id,
+                    thread_id,
+                    msg_id,
+                    gif_id: _,
+                    gif,
+                } => {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.preview = "[GIF]".into();
+                        let now = crate::ui::clock();
+                        t.time = now.clone();
+                        let final_id = if msg_id.is_empty() {
+                            format!("out_{client_message_id}")
+                        } else {
+                            msg_id
+                        };
+                        let (width, height) = (gif.width, gif.height);
+                        merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: final_id,
+                                client_message_id,
+                                kind: crate::message_model::MessageKind::Gif,
+                                sender: "Tôi".into(),
+                                text: "[GIF]".into(),
+                                time: now,
+                                is_outgoing: true,
+                                ts: (crate::login::unix_now() * 1000) as i64,
+                                delivery: crate::message_model::DeliveryState::ServerAccepted,
+                                link_url: Some(gif.href.clone()),
+                                link_thumb: Some(if gif.thumb.is_empty() {
+                                    gif.href.clone()
+                                } else {
+                                    gif.thumb.clone()
+                                }),
+                                media_size: (width > 0 && height > 0).then_some([width, height]),
+                                ..Default::default()
+                            },
+                        );
+                        self.persist_threads_async();
+                    }
+                    self.status_msg = format!("Đã gửi GIF lúc {}", crate::ui::clock());
+                }
+                GuiEvent::GifSearchResults {
+                    keyword,
+                    offset,
+                    items,
+                } => {
+                    self.gif_search_loading = false;
+                    let count = items.len();
+                    if offset == 0 {
+                        self.gif_search_results = items;
+                        self.gif_search_offset = count as u32;
+                    } else {
+                        for item in items {
+                            let key = gif_identity_key(&item);
+                            if !self
+                                .gif_search_results
+                                .iter()
+                                .any(|existing| gif_identity_key(existing) == key)
+                            {
+                                self.gif_search_results.push(item);
+                            }
+                        }
+                        self.gif_search_offset = offset + count as u32;
+                    }
+                    self.status_msg =
+                        format!("Tìm thấy {count} GIF cho từ khóa \"{keyword}\"");
+                }
+                GuiEvent::GifTrendingLoaded { offset, items } => {
+                    self.gif_trending_loading = false;
+                    let count = items.len();
+                    if offset == 0 {
+                        self.gif_trending = items;
+                        self.gif_trending_offset = count as u32;
+                    } else {
+                        for item in items {
+                            let key = gif_identity_key(&item);
+                            if !self
+                                .gif_trending
+                                .iter()
+                                .any(|existing| gif_identity_key(existing) == key)
+                            {
+                                self.gif_trending.push(item);
+                            }
+                        }
+                        self.gif_trending_offset = offset + count as u32;
+                    }
+                    if count == 0 && offset == 0 {
+                        self.status_msg = "Chưa tải được GIF thịnh hành".into();
+                    }
                 }
                 GuiEvent::AttachmentSent { thread_id, msg } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {

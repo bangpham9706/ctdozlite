@@ -201,6 +201,8 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchStickerStore
             | WorkerCmd::FetchStickerPack { .. }
             | WorkerCmd::SearchStickers { .. }
+            | WorkerCmd::SearchGifs { .. }
+            | WorkerCmd::FetchGifTrending { .. }
             | WorkerCmd::SearchMessages { .. }
             | WorkerCmd::SuggestComposerStickers { .. }
             | WorkerCmd::FetchVideoThumbnail { .. }
