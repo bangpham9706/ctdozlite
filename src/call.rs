@@ -3347,6 +3347,49 @@ pub const SCREEN_SHARE_STATUS_START: i64 = 1;
 /// See [`SCREEN_SHARE_STATUS_START`] for the evidence caveat.
 pub const SCREEN_SHARE_STATUS_STOP: i64 = 0;
 
+/// Availability gate for outbound screen-share media.
+///
+/// `false` while no desktop capture exists: the deep-RE verdict left the
+/// share payload type, SSRC, ports and status transitions unproven pending
+/// a live capture, so starting a share would signal `12064`/`12044` and
+/// turn the camera off while sending no desktop frames — the peer would
+/// see the camera vanish and the local user would believe the screen is
+/// shared. Flip to `true` only together with a capture implementation
+/// backed by live-capture evidence; the engine start path (signalling plus
+/// camera off/restore) then re-enables unchanged. Inbound peer-share
+/// parsing and state are unaffected either way.
+pub const SCREEN_SHARE_MEDIA_AVAILABLE: bool = false;
+
+/// User-facing refusal shown when an outbound share start is gated off.
+///
+/// Shared by the engine toast and the call dock tooltip so both surfaces
+/// word the unavailable state identically.
+pub const SCREEN_SHARE_UNAVAILABLE_TEXT: &str = "Chia sẻ màn hình chưa khả dụng";
+
+/// Whether an outbound screen-share command may proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenShareOutboundDecision {
+    /// Run the command (signalling, camera transition, state update).
+    Proceed,
+    /// Refuse a start while no capture media exists; stops always proceed.
+    RefuseUnavailable,
+}
+
+/// Decide an outbound screen-share command against the media gate.
+///
+/// A start (`sharing`) requires [`SCREEN_SHARE_MEDIA_AVAILABLE`]; a stop
+/// always proceeds so stale self-share state can always be cleared.
+fn screen_share_outbound_decision(
+    sharing: bool,
+    media_available: bool,
+) -> ScreenShareOutboundDecision {
+    if sharing && !media_available {
+        ScreenShareOutboundDecision::RefuseUnavailable
+    } else {
+        ScreenShareOutboundDecision::Proceed
+    }
+}
+
 /// Build the exact one-to-one screen-share payload (`12064`).
 pub fn build_share_screen_12064_body(n: &Value) -> Value {
     json!({
@@ -5438,6 +5481,17 @@ impl CallBridge {
                             if sharing && st.screen_sharing && !st.screen_sharing_self {
                                 continue;
                             }
+                            if screen_share_outbound_decision(
+                                sharing,
+                                SCREEN_SHARE_MEDIA_AVAILABLE,
+                            ) == ScreenShareOutboundDecision::RefuseUnavailable
+                            {
+                                let _ = gui_tx.send(GuiEvent::Toast(
+                                    SCREEN_SHARE_UNAVAILABLE_TEXT.to_string(),
+                                ));
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
                             let (new_cam, new_before) = apply_self_screen_share_transition(
                                 st.cam_enabled,
                                 st.cam_before_screen_share,
@@ -7290,7 +7344,10 @@ impl CallBridge {
     /// Start or stop local screen-share signalling (`12064`/`12044`).
     ///
     /// Only signalling and camera state move here; desktop capture and the
-    /// share media path stay gated on native capture evidence.
+    /// share media path stay gated on native capture evidence. While
+    /// [`SCREEN_SHARE_MEDIA_AVAILABLE`] is `false` the engine refuses a
+    /// start (no signalling, camera untouched) and surfaces
+    /// [`SCREEN_SHARE_UNAVAILABLE_TEXT`]; stops always proceed.
     ///
     /// Returns `true` when the command was queued to the call engine.
     pub fn set_screen_share(&self, sharing: bool, is_on_mic: bool) -> bool {
@@ -7863,6 +7920,28 @@ mod tests {
     fn share_screen_status_constants_are_isolated_assumed_values() {
         assert_eq!(SCREEN_SHARE_STATUS_START, 1);
         assert_eq!(SCREEN_SHARE_STATUS_STOP, 0);
+    }
+
+    #[test]
+    fn screen_share_outbound_decision_gates_start_until_media_available() {
+        assert!(!SCREEN_SHARE_MEDIA_AVAILABLE);
+        assert_eq!(
+            screen_share_outbound_decision(true, SCREEN_SHARE_MEDIA_AVAILABLE),
+            ScreenShareOutboundDecision::RefuseUnavailable
+        );
+        assert_eq!(
+            screen_share_outbound_decision(true, true),
+            ScreenShareOutboundDecision::Proceed
+        );
+        assert_eq!(
+            screen_share_outbound_decision(false, SCREEN_SHARE_MEDIA_AVAILABLE),
+            ScreenShareOutboundDecision::Proceed
+        );
+        assert_eq!(
+            screen_share_outbound_decision(false, true),
+            ScreenShareOutboundDecision::Proceed
+        );
+        assert!(SCREEN_SHARE_UNAVAILABLE_TEXT.contains("chưa khả dụng"));
     }
 
     #[test]

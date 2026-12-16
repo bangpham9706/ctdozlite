@@ -844,20 +844,31 @@ enum ScreenShareButtonState {
     Enabled,
     /// Another participant is sharing; starting is disabled.
     DisabledOtherSharer,
+    /// No desktop-capture media exists yet; starting is disabled.
+    DisabledUnavailable,
 }
 
 /// Decide the share button from call kind, peer offer, and current sharer.
+///
+/// Starting also requires capture media ([`crate::call::SCREEN_SHARE_MEDIA_AVAILABLE`]);
+/// while it is unavailable the button renders disabled instead of sending a
+/// start that would signal a share with no frames. Stopping a self-share
+/// stays enabled regardless so stale state can always be cleared.
 fn screen_share_button_state(
     is_video: bool,
     show_share_screen_btn: bool,
     screen_sharing: bool,
     screen_sharing_self: bool,
+    media_available: bool,
 ) -> ScreenShareButtonState {
     if !is_video || !show_share_screen_btn {
         return ScreenShareButtonState::Hidden;
     }
     if screen_sharing && !screen_sharing_self {
         return ScreenShareButtonState::DisabledOtherSharer;
+    }
+    if !screen_sharing_self && !media_available {
+        return ScreenShareButtonState::DisabledUnavailable;
     }
     ScreenShareButtonState::Enabled
 }
@@ -11405,6 +11416,7 @@ impl ZaloGuiApp {
                                 call.show_share_screen_btn,
                                 call.screen_sharing,
                                 call.screen_sharing_self,
+                                crate::call::SCREEN_SHARE_MEDIA_AVAILABLE,
                             );
                             let n_active_btns = 3
                                 + usize::from(is_multi_dock)
@@ -11709,6 +11721,10 @@ impl ZaloGuiApp {
                                     "Dừng chia sẻ màn hình".to_string()
                                 } else if share_enabled {
                                     "Chia sẻ màn hình".to_string()
+                                } else if share_btn_state
+                                    == ScreenShareButtonState::DisabledUnavailable
+                                {
+                                    crate::call::SCREEN_SHARE_UNAVAILABLE_TEXT.to_string()
                                 } else {
                                     SCREEN_SHARE_OTHER_SHARER_TEXT.to_string()
                                 };
@@ -11758,6 +11774,10 @@ impl ZaloGuiApp {
                                     "Dừng chia sẻ"
                                 } else if share_enabled {
                                     "Chia sẻ"
+                                } else if share_btn_state
+                                    == ScreenShareButtonState::DisabledUnavailable
+                                {
+                                    "Chưa khả dụng"
                                 } else {
                                     "Đang chia sẻ"
                                 };
@@ -22375,15 +22395,15 @@ mod call_bar_layout_tests {
     #[test]
     fn share_button_hidden_on_voice_and_when_peer_hides_it() {
         assert_eq!(
-            screen_share_button_state(false, true, false, false),
+            screen_share_button_state(false, true, false, false, true),
             ScreenShareButtonState::Hidden
         );
         assert_eq!(
-            screen_share_button_state(true, false, false, false),
+            screen_share_button_state(true, false, false, false, true),
             ScreenShareButtonState::Hidden
         );
         assert_eq!(
-            screen_share_button_state(true, true, false, false),
+            screen_share_button_state(true, true, false, false, true),
             ScreenShareButtonState::Enabled
         );
     }
@@ -22391,14 +22411,37 @@ mod call_bar_layout_tests {
     #[test]
     fn share_button_disabled_while_another_participant_shares() {
         assert_eq!(
-            screen_share_button_state(true, true, true, false),
+            screen_share_button_state(true, true, true, false, true),
             ScreenShareButtonState::DisabledOtherSharer
         );
         assert_eq!(
-            screen_share_button_state(true, true, true, true),
+            screen_share_button_state(true, true, true, true, true),
             ScreenShareButtonState::Enabled
         );
         assert!(SCREEN_SHARE_OTHER_SHARER_TEXT.contains("một người"));
+    }
+
+    #[test]
+    fn share_button_disabled_until_media_available_but_stop_stays_enabled() {
+        assert_eq!(
+            screen_share_button_state(true, true, false, false, false),
+            ScreenShareButtonState::DisabledUnavailable
+        );
+        assert_eq!(
+            screen_share_button_state(
+                true,
+                true,
+                false,
+                false,
+                crate::call::SCREEN_SHARE_MEDIA_AVAILABLE,
+            ),
+            ScreenShareButtonState::DisabledUnavailable
+        );
+        assert_eq!(
+            screen_share_button_state(true, true, true, true, false),
+            ScreenShareButtonState::Enabled
+        );
+        assert!(crate::call::SCREEN_SHARE_UNAVAILABLE_TEXT.contains("chưa khả dụng"));
     }
 
     #[test]
