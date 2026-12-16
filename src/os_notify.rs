@@ -60,6 +60,11 @@ fn resolve_linux_desktop_entry() -> String {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
+            // Only regular files (symlinks followed): a FIFO named *.desktop
+            // would block the notifier in read_to_string before its first banner.
+            if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -81,7 +86,7 @@ fn resolve_linux_desktop_entry() -> String {
 /// A desktop file may also carry `[Desktop Action …]` groups, each with its own
 /// `Exec=` (such as "new window"); taking the first `Exec=` in the file would
 /// attribute the app to an action's command. Only the main group identifies the
-/// application.
+/// application. Whitespace around the `=` is ignored, as the format specifies.
 ///
 /// Public so it is covered from `tests/os_notify_desktop_entry.rs`.
 #[cfg(target_os = "linux")]
@@ -93,10 +98,14 @@ pub fn desktop_entry_exec(text: &str) -> Option<&str> {
             in_main = line == "[Desktop Entry]";
             continue;
         }
-        if in_main {
-            if let Some(exec) = line.strip_prefix("Exec=") {
-                return Some(exec);
-            }
+        if !in_main {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "Exec" {
+            return Some(value.trim_start());
         }
     }
     None
@@ -182,15 +191,38 @@ fn split_exec_args(exec: &str) -> Vec<String> {
     args
 }
 
+/// The argument that names the launched program in a parsed `Exec` line.
+///
+/// Only the command position identifies the application: a target passed as a
+/// file argument (`xdg-open /opt/ctdozlite.AppImage`) must not attribute the
+/// banner to the file opener. A leading `env` is transparent, together with its
+/// `VAR=value` assignments (AppImage integration launches
+/// `env DESKTOPINTEGRATION=1 /path/appimage`).
+#[cfg(target_os = "linux")]
+fn exec_command(args: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    if args
+        .first()
+        .is_some_and(|arg| arg == "env" || arg.ends_with("/env"))
+    {
+        idx = 1;
+        while args.get(idx).is_some_and(|arg| arg.contains('=')) {
+            idx += 1;
+        }
+    }
+    args.get(idx).map(String::as_str)
+}
+
 /// Whether a desktop `Exec=` line launches this AppImage or executable.
 ///
 /// The raw value is escape-decoded first (desktop files encode spaces as `\s`),
-/// then split into arguments. Compares whole parsed arguments, never substrings:
-/// one desktop file's path can be a prefix of another's (`…/ctdozlite.appimage`
-/// vs `…/ctdozlite.appimage_1_0`), and a target mentioned inside a quoted shell
-/// command (`sh -c "echo …/ctdozlite.appimage"`) must not match either. Quoting
-/// is respected, so an executable path with spaces still matches. Public so it
-/// is covered from `tests/os_notify_desktop_entry.rs`.
+/// then split into arguments. Only the command position is compared, never any
+/// argument and never a substring: one desktop file's path can be a prefix of
+/// another's (`…/ctdozlite.appimage` vs `…/ctdozlite.appimage_1_0`), and a
+/// target passed to another program (`xdg-open …/ctdozlite.appimage`, or
+/// `sh -c "echo …/ctdozlite.appimage"`) must not match. Quoting is respected,
+/// so an executable path with spaces still matches. Public so it is covered
+/// from `tests/os_notify_desktop_entry.rs`.
 #[cfg(target_os = "linux")]
 pub fn exec_matches(exec: &str, appimage: Option<&str>, exe: Option<&str>) -> bool {
     let targets: Vec<&str> = [appimage, exe]
@@ -201,21 +233,24 @@ pub fn exec_matches(exec: &str, appimage: Option<&str>, exe: Option<&str>) -> bo
     if targets.is_empty() {
         return false;
     }
-    split_exec_args(&decode_desktop_exec(exec))
-        .iter()
-        .any(|arg| targets.contains(&arg.as_str()))
+    let args = split_exec_args(&decode_desktop_exec(exec));
+    exec_command(&args).is_some_and(|arg| targets.contains(&arg))
 }
 
 /// Application directories to search, the user's own first.
 #[cfg(target_os = "linux")]
 fn desktop_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-    if let Some(home) = home {
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .filter(|d| !d.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(&home).join(".local/share"));
+    // `XDG_DATA_HOME` stands on its own: `HOME` only supplies the default.
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".local/share"))
+        });
+    if let Some(data_home) = data_home {
         dirs.push(data_home.join("applications"));
     }
     // An empty XDG_DATA_DIRS means "unset", not "no system directories".
@@ -269,6 +304,8 @@ struct Banner {
     title: String,
     body: String,
     icon: String,
+    /// Update banners keep their meaning (but not their details) when masked.
+    update: bool,
 }
 
 /// How many banners may wait for the notifier thread.
@@ -313,20 +350,38 @@ fn lock_state() -> (bool, bool) {
     (state & LOCKED_BIT != 0, state & HIDE_BIT != 0)
 }
 
-/// Banner text that may be shown now: masks queued chat content while locked.
+/// Whether queued banner text must currently be masked.
+#[cfg(target_os = "linux")]
+fn lock_hides_content() -> bool {
+    let (app_locked, hide_content) = lock_state();
+    app_locked && hide_content
+}
+
+/// Banner text that may be shown now: masks queued content while locked.
 ///
 /// Mirrors the live-send masking the GUI applies before [`notify`], so a banner
-/// already queued when the app locked is masked too. A queued banner has no
-/// unread count, so the masked body is the generic one.
+/// already queued when the app locked is masked too. An update banner stays
+/// recognizable as an update instead of turning into a new-message notice. A
+/// queued chat banner has no unread count, so its masked body is the generic one.
 ///
 /// Public so it is covered from `tests/os_notify_desktop_entry.rs`.
 pub fn queued_banner_text(
+    update: bool,
     app_locked: bool,
     hide_content: bool,
     title: &str,
     body: &str,
 ) -> (String, String) {
-    crate::app_lock::mask_notification_content(app_locked, hide_content, title, body, 0)
+    if !(app_locked && hide_content) {
+        return (title.to_owned(), body.to_owned());
+    }
+    if update {
+        return (
+            "ctdozlite".to_owned(),
+            "Bản cập nhật mới đã sẵn sàng".to_owned(),
+        );
+    }
+    crate::app_lock::mask_notification_content(true, true, title, body, 0)
 }
 
 /// Banners are sent from this process over D-Bus, not through `notify-send`.
@@ -400,12 +455,18 @@ fn stop_and_join(timeout: std::time::Duration) {
     };
     drop(tx);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = handle.join();
-        // Best-effort: the waiter may have timed out already.
-        let _ = done_tx.send(());
-    });
-    let _ = done_rx.recv_timeout(timeout);
+    let joiner = std::thread::Builder::new()
+        .name("os-notify-join".to_owned())
+        .spawn(move || {
+            let _ = handle.join();
+            // Best-effort: the waiter may have timed out already.
+            let _ = done_tx.send(());
+        });
+    // A refused thread leaves the notifier detached but does not abort the
+    // shutdown path (`on_exit` still has backups to cancel and settings to save).
+    if joiner.is_ok() {
+        let _ = done_rx.recv_timeout(timeout);
+    }
 }
 
 /// Stop the notifier and wait (bounded) for it; called when the GUI exits.
@@ -439,10 +500,10 @@ fn connect() -> Option<zbus::blocking::Connection> {
 ///
 /// `method_timeout` above only bounds calls issued once the connection exists;
 /// zbus 5.19's blocking builder exposes no timeout for the socket connect and
-/// authentication inside `build()` (`Address` only parses the address), so a
-/// stuck bus socket can block it forever. The notifier therefore runs the
-/// attempt on a helper thread and gives up after this deadline, letting the
-/// banner take the `notify-send` fallback.
+/// authentication inside `build()` (`Address` only parses the address), and the
+/// handshake future cannot be cancelled from outside once `block_on` drives it.
+/// The notifier therefore runs the attempt on a helper thread and gives up
+/// after this deadline, letting the banner take the `notify-send` fallback.
 #[cfg(target_os = "linux")]
 const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -454,10 +515,26 @@ const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 static CONNECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Connection produced by a helper thread after the notifier stopped waiting.
+///
+/// The blocked handshake cannot be cancelled, but its result need not be
+/// wasted: when the waiter is gone the helper parks the connection here and
+/// the next banner reuses it.
+#[cfg(target_os = "linux")]
+static LATE_CONNECTION: std::sync::Mutex<Option<zbus::blocking::Connection>> =
+    std::sync::Mutex::new(None);
+
 /// [`connect`] with a deadline, so a stuck socket cannot stall the notifier.
 #[cfg(target_os = "linux")]
 fn connect_bounded() -> Option<zbus::blocking::Connection> {
     use std::sync::atomic::Ordering;
+    if let Some(conn) = LATE_CONNECTION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        return Some(conn);
+    }
     if CONNECT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return None;
     }
@@ -467,8 +544,12 @@ fn connect_bounded() -> Option<zbus::blocking::Connection> {
         .spawn(move || {
             let conn = connect();
             CONNECT_IN_FLIGHT.store(false, Ordering::Release);
-            // Best-effort: the waiter may have hit the deadline already.
-            let _ = tx.send(conn);
+            if let Err(std::sync::mpsc::SendError(Some(conn))) = tx.send(conn) {
+                // The notifier gave up; keep the connection for the next banner.
+                *LATE_CONNECTION
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(conn);
+            }
         });
     if spawned.is_err() {
         CONNECT_IN_FLIGHT.store(false, Ordering::Release);
@@ -500,20 +581,27 @@ fn fallback_notify_send(banner: &Banner) {
 }
 
 /// Mask a queued banner according to the lock state at dequeue time.
+///
+/// Returns the banner to send and whether its text was masked.
 #[cfg(target_os = "linux")]
-fn mask_queued_banner(banner: Banner) -> Banner {
+fn mask_queued_banner(banner: Banner) -> (Banner, bool) {
     let (app_locked, hide_content) = lock_state();
+    let masked = app_locked && hide_content;
     let (title, body) = queued_banner_text(
+        banner.update,
         app_locked,
         hide_content,
         &banner.title,
         &banner.body,
     );
-    Banner {
-        title,
-        body,
-        icon: banner.icon,
-    }
+    (
+        Banner {
+            title,
+            body,
+            ..banner
+        },
+        masked,
+    )
 }
 
 /// Owns the session-bus connection, so the busy part never runs on the UI thread.
@@ -529,44 +617,59 @@ fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
         }
         // Mask after the (possibly slow) connect: a lock transition while this
         // thread waited must still hide the banner it is about to send.
-        let banner = mask_queued_banner(banner);
+        let (banner, masked) = mask_queued_banner(banner);
         let Some(open) = conn.as_ref() else {
             fallback_notify_send(&banner);
             continue;
         };
-        if let Err(err) = send_banner(open, &banner) {
-            // A `MethodError` is a definitive reply from a live daemon, so the
-            // connection stays. Any other error means the transport is suspect:
-            // drop it and reconnect on the next banner. The banner is not
-            // retried, because a lost reply may already have delivered it and a
-            // resend would post a duplicate.
-            if !matches!(err, zbus::Error::MethodError(..)) {
-                conn = None;
+        match send_banner(open, &banner, 0) {
+            Ok(id) => {
+                // A lock published while the call was in flight cannot retract
+                // what was submitted, but the bubble is replaced in place with
+                // the masked text instead of staying clear.
+                if !masked && lock_hides_content() {
+                    let (masked_banner, _) = mask_queued_banner(banner);
+                    let _ = send_banner(open, &masked_banner, id);
+                }
+            }
+            Err(err) => {
+                // A `MethodError` is a definitive reply from a live daemon, so the
+                // connection stays. Any other error means the transport is suspect:
+                // drop it and reconnect on the next banner. The banner is not
+                // retried, because a lost reply may already have delivered it and a
+                // resend would post a duplicate.
+                if !matches!(err, zbus::Error::MethodError(..)) {
+                    conn = None;
+                }
             }
         }
     }
 }
 
 /// `org.freedesktop.Notifications.Notify`, carrying the desktop-entry hint.
+///
+/// `replaces_id` is the id of a banner to update in place (0 posts a new one);
+/// the returned id is the daemon's handle for that notification.
 #[cfg(target_os = "linux")]
 fn send_banner(
     conn: &zbus::blocking::Connection,
     banner: &Banner,
-) -> zbus::Result<()> {
+    replaces_id: u32,
+) -> zbus::Result<u32> {
     use std::collections::HashMap;
     use zbus::zvariant::{Str, Value};
 
     let entry = Value::Str(Str::from(desktop_entry()));
     let mut hints: HashMap<&str, &Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", &entry);
-    conn.call_method(
+    let reply = conn.call_method(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
         Some("org.freedesktop.Notifications"),
         "Notify",
         &(
             "ctdozlite",
-            0u32,
+            replaces_id,
             banner.icon.as_str(),
             banner.title.as_str(),
             banner.body.as_str(),
@@ -575,10 +678,10 @@ fn send_banner(
             -1i32,
         ),
     )?;
-    Ok(())
+    Ok(reply.body().deserialize::<u32>()?)
 }
 
-fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) {
+fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>, update: bool) {
     let title = compact_text(title, 80);
     let body = compact_text(body, 240);
     if title.is_empty() && body.is_empty() {
@@ -587,7 +690,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "macos")]
     {
-        let _ = linux_icon;
+        let _ = (linux_icon, update);
         let script = match mac_sound {
             Some(sound) => format!(
                 "display notification \"{}\" with title \"{}\" sound name \"{sound}\"",
@@ -615,12 +718,13 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
             title: title.clone(),
             body: body.clone(),
             icon: linux_icon.to_owned(),
+            update,
         });
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (linux_icon, mac_sound);
+        let _ = (linux_icon, mac_sound, update);
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Pass notification text as data (environment), never as PowerShell code:
@@ -657,7 +761,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (title, body, linux_icon, mac_sound);
+        let _ = (title, body, linux_icon, mac_sound, update);
     }
 }
 
@@ -725,12 +829,12 @@ pub fn notify_with_icon(title: &str, body: &str, icon: Option<&str>) {
         Some(path) => path,
         None => linux_fallback_icon(),
     };
-    dispatch(title, body, linux_icon, None);
+    dispatch(title, body, linux_icon, None, false);
 }
 
 /// Post the updater banner, preserving its historical `Glass` sound on macOS.
 pub fn notify_update(title: &str, body: &str) {
-    dispatch(title, body, "software-update-available", Some("Glass"));
+    dispatch(title, body, "software-update-available", Some("Glass"), true);
 }
 
 /// Post one updater banner that must outlive a one-shot (CLI) process.
@@ -738,7 +842,10 @@ pub fn notify_update(title: &str, body: &str) {
 /// GNOME removes a notification when its sender leaves the bus, so the
 /// app-owned path cannot serve `--check-update`, which exits at once. A plain
 /// `notify-send` child keeps the banner readable; grouping is irrelevant for a
-/// single banner when no GUI is running.
+/// single banner when no GUI is running. No `-a ctdozlite` is passed: GNOME
+/// resolves that name to the installed desktop file and tears the shared app
+/// source down when this short-lived child disconnects, while the CLI still
+/// prints the update details.
 #[cfg(target_os = "linux")]
 pub fn notify_update_detached(title: &str, body: &str) {
     let title = compact_text(title, 80);
@@ -747,8 +854,6 @@ pub fn notify_update_detached(title: &str, body: &str) {
         return;
     }
     let _ = std::process::Command::new("notify-send")
-        .arg("-a")
-        .arg("ctdozlite")
         .arg("-i")
         .arg("software-update-available")
         .arg("--")

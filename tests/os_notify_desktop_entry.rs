@@ -93,6 +93,34 @@ fn exec_is_read_only_from_the_desktop_entry_group() {
     assert_eq!(desktop_entry_exec(entry_without_exec), None);
 }
 
+/// A target passed to another program is not the launched command.
+#[test]
+fn exec_line_ignores_the_appimage_as_a_file_argument() {
+    let opener = "/usr/bin/xdg-open /opt/ctdozlite.AppImage";
+    assert!(!exec_matches(opener, Some("/opt/ctdozlite.AppImage"), None));
+    // A leading `env` is transparent, including its assignments.
+    let wrapped = "env DESKTOPINTEGRATION=1 /opt/ctdozlite.AppImage --gui";
+    assert!(exec_matches(wrapped, Some("/opt/ctdozlite.AppImage"), None));
+    let plain_env = "env /opt/ctdozlite.AppImage --gui";
+    assert!(exec_matches(plain_env, Some("/opt/ctdozlite.AppImage"), None));
+    let absolute_env = "/usr/bin/env DESKTOPINTEGRATION=1 /opt/ctdozlite.AppImage";
+    assert!(exec_matches(
+        absolute_env,
+        Some("/opt/ctdozlite.AppImage"),
+        None
+    ));
+}
+
+/// Whitespace around the key/value delimiter is ignored by the format.
+#[test]
+fn exec_entry_accepts_whitespace_around_the_equals_sign() {
+    let text = "[Desktop Entry]\nExec = \"/opt/My App.AppImage\" --gui\n";
+    assert_eq!(
+        desktop_entry_exec(text),
+        Some("\"/opt/My App.AppImage\" --gui")
+    );
+}
+
 /// Desktop escapes apply before Exec quoting, so an escaped space inside
 /// quotes stays one argument.
 #[test]
@@ -109,20 +137,41 @@ fn desktop_escapes_decode_before_arguments_are_split() {
         Some("/opt/my app/ctdozlite"),
         None
     ));
+    // A `$` in the path is escaped twice: once for the string value, once for
+    // Exec quoting.
+    assert!(exec_matches(
+        "\"/home/user/Apps\\\\$work/ctdozlite.AppImage\" --gui",
+        Some("/home/user/Apps$work/ctdozlite.AppImage"),
+        None
+    ));
 }
 
 /// A queued banner keeps its text only when the app is unlocked or hiding is off.
 #[test]
 fn queued_banner_text_is_masked_only_while_locked_and_hiding() {
     assert_eq!(
-        queued_banner_text(false, true, "Alice", "secret"),
+        queued_banner_text(false, false, true, "Alice", "secret"),
         ("Alice".to_string(), "secret".to_string())
     );
     assert_eq!(
-        queued_banner_text(true, false, "Alice", "secret"),
+        queued_banner_text(false, true, false, "Alice", "secret"),
         ("Alice".to_string(), "secret".to_string())
     );
-    let (title, body) = queued_banner_text(true, true, "Alice", "secret");
+    let (title, body) = queued_banner_text(false, true, true, "Alice", "secret");
     assert_eq!(title, "ctdozlite");
     assert_eq!(body, "Bạn có tin nhắn mới");
+}
+
+/// An update banner stays recognizable as an update when masked.
+#[test]
+fn queued_update_banner_keeps_its_meaning_when_masked() {
+    let (title, body) = queued_banner_text(
+        true,
+        true,
+        true,
+        "ctdozlite — Có bản cập nhật mới v1.2.3",
+        "Chi tiết bản phát hành",
+    );
+    assert_eq!(title, "ctdozlite");
+    assert_eq!(body, "Bản cập nhật mới đã sẵn sàng");
 }

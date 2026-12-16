@@ -2994,7 +2994,9 @@ impl<'a> TuiApp<'a> {
                         "🚀 Có bản cập nhật mới v{} trên GitHub (hiện tại: v{}) — chạy --check-update hoặc mở GUI để cập nhật",
                         info.latest_version, info.current_version
                     );
-                    crate::updater::notify_os_new_update(
+                    // No GUI-owned notifier outlives a TUI exit, so use the
+                    // detached path here.
+                    crate::updater::notify_os_new_update_detached(
                         &info.latest_version,
                         &info.current_version,
                         &info.release_title,
