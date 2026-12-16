@@ -1640,6 +1640,61 @@ pub enum GuiEvent {
         text: String,
         reply_ref: String,
     },
+    /// Saved-items reload finished off the UI thread; `account` must match
+    /// the active UIN or the payload is dropped as stale.
+    SavedItemsLoaded {
+        account: String,
+        items: Vec<crate::store::SavedItem>,
+    },
+    /// Draft-thread and reminder caches reloaded off the UI thread.
+    DraftReminderCacheLoaded {
+        account: String,
+        draft_threads: Vec<String>,
+        reminders: Vec<crate::store::ReminderItem>,
+        /// `(thread_id, text, reply_ref)` for every thread with a stored draft.
+        drafts: Vec<(String, String, String)>,
+    },
+    /// Group-workspace LLM privacy flag loaded off the UI thread.
+    GroupPrivacyLoaded {
+        thread_id: String,
+        uin: String,
+        allowed: bool,
+    },
+    /// Group-workspace LLM privacy flag write finished off the UI thread.
+    GroupPrivacySaved {
+        thread_id: String,
+        uin: String,
+        allowed: bool,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Group watch keyword list changed off the UI thread.
+    GroupWatchUpdated {
+        uin: String,
+        thread_id: String,
+        keywords: Vec<String>,
+        ok: bool,
+        added_kw: Option<String>,
+    },
+    /// Reminder save finished off the UI thread.
+    ReminderSaved {
+        account: String,
+        thread_id: String,
+        msg_id: String,
+        due_at: i64,
+        now_sec: i64,
+        error: Option<String>,
+    },
+    /// Star toggle persisted by the worker (standalone or daemon); the GUI
+    /// rolls its optimistic flag back when `error` is set.
+    MessageStarred {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+        msg_id: String,
+        starred: bool,
+        error: Option<String>,
+    },
     /// Script per-thread chạy xong → toast output (worker tick / on_message / chạy thử).
     /// Toast from a background task. An empty `thread_id` marks a task-level
     /// completion (saved-account deletion): its files are gone by then, so the
@@ -1686,6 +1741,125 @@ pub enum GuiEvent {
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
     ForgotLockSignedOut,
+}
+
+/// Where a star toggle write is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StarDispatch {
+    /// Send `WorkerCmd::SetMessageStarred` to the session worker or daemon.
+    Worker,
+    /// No worker channel in standalone mode: write on a spawned local thread.
+    LocalFallback,
+    /// Remote mode without a worker channel: refuse before any local write.
+    Reject,
+}
+
+/// Decide the star-toggle route from the mode flags alone.
+pub(crate) fn star_dispatch(remote: bool, worker_available: bool) -> StarDispatch {
+    if worker_available {
+        StarDispatch::Worker
+    } else if remote {
+        StarDispatch::Reject
+    } else {
+        StarDispatch::LocalFallback
+    }
+}
+
+/// Roll an optimistic star flag back after a failed worker write.
+///
+/// A newer toggle that already moved the flag away from `starred` wins, so
+/// a late failure for an older toggle never clobbers it. Returns `true`
+/// when the flag was rolled back.
+pub(crate) fn reconcile_star_flag(
+    threads: &mut [Thread],
+    thread_id: &str,
+    msg_id: &str,
+    starred: bool,
+    failed: bool,
+) -> bool {
+    if !failed {
+        return false;
+    }
+    let Some(thread) = threads.iter_mut().find(|t| t.id == thread_id) else {
+        return false;
+    };
+    let Some(message) = thread.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return false;
+    };
+    if message.is_starred == starred {
+        message.is_starred = !starred;
+        true
+    } else {
+        false
+    }
+}
+
+/// Route one star toggle to the worker that owns the account store.
+///
+/// Standalone and remote both go through `WORKER_TX` (the session worker or
+/// the daemon IPC bridge), so the daemon learns the flag instead of a
+/// GUI-process-only SQLite write. The spawned local fallback only runs
+/// standalone when no worker is installed yet. A free function (not a
+/// method) so callers holding a mutable message borrow can still dispatch.
+///
+/// # Errors
+/// Returns the user-facing message when remote mode has no worker channel,
+/// so the caller rolls its optimistic flag back before any local write.
+pub(crate) fn dispatch_message_starred(
+    remote: bool,
+    uin: &str,
+    epoch: u64,
+    event_tx: &Sender<GuiEvent>,
+    thread_id: &str,
+    msg_id: &str,
+    starred: bool,
+) -> Result<(), String> {
+    match star_dispatch(remote, WORKER_TX.get().is_some()) {
+        StarDispatch::Worker => {
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SetMessageStarred {
+                    uin: uin.to_string(),
+                    epoch,
+                    thread_id: thread_id.to_string(),
+                    msg_id: msg_id.to_string(),
+                    starred,
+                });
+            }
+            Ok(())
+        }
+        StarDispatch::LocalFallback => {
+            let uin = uin.to_string();
+            let tx = event_tx.clone();
+            let tid = thread_id.to_string();
+            let mid = msg_id.to_string();
+            std::thread::spawn(move || {
+                let error = match crate::store::MessageStore::open(
+                    &crate::store::db_path_for_account(&uin),
+                ) {
+                    Ok(mut st) => st
+                        .set_message_starred(
+                            &mid,
+                            &tid,
+                            starred,
+                            crate::login::unix_now() as i64,
+                        )
+                        .err()
+                        .map(|e| e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                let _ = tx.send(GuiEvent::MessageStarred {
+                    uin,
+                    epoch,
+                    thread_id: tid,
+                    msg_id: mid,
+                    starred,
+                    error,
+                });
+            });
+            Ok(())
+        }
+        StarDispatch::Reject => Err("Chế độ từ xa chưa hỗ trợ lưu tin nhắn".to_string()),
+    }
 }
 
 /// Terminal state of one download-manager transfer, mirrored to every coalesced row.
@@ -4536,6 +4710,10 @@ pub struct ZaloGuiApp {
     group_note_load_error: HashMap<String, String>,
     /// Nhóm đang tính stats async (tránh spawn trùng mỗi frame).
     group_stats_loading: HashSet<String>,
+    /// Cached LLM-media privacy flag per group, loaded off the UI thread.
+    group_privacy_cache: HashMap<String, bool>,
+    /// Groups whose privacy flag load is in flight.
+    group_privacy_loading: HashSet<String>,
     /// Toast tóm tắt nhóm chờ hiển thị sau khi vẽ xong workspace (tránh borrow ui).
     group_summary_pending: Option<String>,
     /// Nhảy tới tin khớp chờ thực hiện sau khi vẽ xong workspace.
@@ -4666,6 +4844,10 @@ pub struct ZaloGuiApp {
     /// Hộp "Đã lưu" toàn cục (WaveA2): modal + cache + draft ghi chú/hạn.
     pub(crate) saved_modal_open: bool,
     pub(crate) saved_items: Vec<crate::store::SavedItem>,
+    /// True while a background saved-items reload is in flight.
+    saved_items_refresh_inflight: bool,
+    /// True while a background draft/reminder cache reload is in flight.
+    draft_reminder_refresh_inflight: bool,
     pub(crate) saved_note_drafts: std::collections::HashMap<String, String>,
     pub(crate) saved_due_drafts: std::collections::HashMap<String, String>,
     /// Nháp composer theo hội thoại (WaveA1): thread_id → text. Persist SQLite bảng `drafts`.
@@ -5268,6 +5450,8 @@ impl ZaloGuiApp {
             group_note_loading: HashSet::new(),
             group_note_load_error: HashMap::new(),
             group_stats_loading: HashSet::new(),
+            group_privacy_cache: HashMap::new(),
+            group_privacy_loading: HashSet::new(),
             group_summary_pending: None,
             group_jump_pending: None,
             script_tab: 0,
@@ -5365,6 +5549,8 @@ impl ZaloGuiApp {
             phone_sync_last_report: None,
             saved_modal_open: false,
             saved_items: Vec::new(),
+            saved_items_refresh_inflight: false,
+            draft_reminder_refresh_inflight: false,
             saved_note_drafts: std::collections::HashMap::new(),
             saved_due_drafts: std::collections::HashMap::new(),
             draft_map: HashMap::new(),
@@ -6739,25 +6925,60 @@ impl ZaloGuiApp {
         self.scheduled_items =
             crate::scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
     }
-    /// Tải lại hộp Đã lưu từ DB acc hiện tại (WaveA2).
+    /// Reload the saved box off the UI thread; the result lands via
+    /// [`GuiEvent::SavedItemsLoaded`] and is dropped when the account changed.
     pub(super) fn refresh_saved_items(&mut self) {
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        self.saved_items = crate::store::MessageStore::open(&db)
-            .map(|st| st.list_saved_items())
-            .unwrap_or_default();
+        if self.saved_items_refresh_inflight {
+            return;
+        }
+        self.saved_items_refresh_inflight = true;
+        let account = self.user_uin.clone();
+        let db = crate::store::db_path_for_account(&account);
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let items = crate::store::MessageStore::open(&db)
+                .map(|st| st.list_saved_items())
+                .unwrap_or_default();
+            let _ = tx.send(GuiEvent::SavedItemsLoaded { account, items });
+        });
     }
 
-    /// Toast các tin đã lưu tới hạn (WaveA2). Gọi mỗi lần mở hộp Đã lưu / tick 2s.
-    /// `due_at` nối scheduler: dùng format_schedule_time + toast, không gửi tin.
+    /// Toast due saved items; the SQLite read runs off the UI thread and
+    /// each due item arrives as its own [`GuiEvent::Toast`].
     pub(super) fn toast_due_saved(&mut self) {
         let now = chrono::Local::now().timestamp();
         let db = crate::store::db_path_for_account(&self.user_uin);
-        let due = crate::store::MessageStore::open(&db)
-            .map(|st| st.due_saved_items(now))
-            .unwrap_or_default();
-        for s in due {
-            self.show_toast(format!("⏰ Đã lưu tới hạn ({}): {}", crate::scheduler::format_schedule_time(s.due_at), s.text.chars().take(60).collect::<String>()));
-        }
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let due = crate::store::MessageStore::open(&db)
+                .map(|st| st.due_saved_items(now))
+                .unwrap_or_default();
+            for s in due {
+                let _ = tx.send(GuiEvent::Toast(format!("⏰ Đã lưu tới hạn ({}): {}", crate::scheduler::format_schedule_time(s.due_at), s.text.chars().take(60).collect::<String>())));
+            }
+        });
+    }
+
+    /// Route one star toggle through [`dispatch_message_starred`].
+    ///
+    /// # Errors
+    /// Returns the user-facing message when remote mode has no worker
+    /// channel, so the caller rolls its optimistic flag back.
+    pub(super) fn dispatch_message_starred(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        starred: bool,
+    ) -> Result<(), String> {
+        dispatch_message_starred(
+            self.remote,
+            &self.user_uin,
+            self.active_account_epoch,
+            &self.event_tx,
+            thread_id,
+            msg_id,
+            starred,
+        )
     }
     /// Lưu nháp composer hiện tại của thread cũ vào RAM + SQLite (WaveA1).
     /// Gọi trước mọi đổi thread. Text rỗng + không reply → xoá row.
@@ -7217,29 +7438,36 @@ impl ZaloGuiApp {
 
     /// Tải lại badge nháp + list reminder từ DB acc hiện tại (WaveA1).
     pub(super) fn refresh_draft_reminder_cache(&mut self) {
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        if let Ok(store) = crate::store::MessageStore::open(&db) {
-            self.draft_threads = store.list_draft_threads().into_iter().collect();
-            self.reminder_items = store.list_reminders();
-        } else {
-            self.draft_threads.clear();
-            self.reminder_items.clear();
+        if self.draft_reminder_refresh_inflight {
+            return;
         }
-        // Nạp nháp RAM từ DB cho các thread chưa có (mở app lại vẫn giữ nháp).
-        if let Ok(store) = crate::store::MessageStore::open(&db) {
-            for tid in self.draft_threads.clone() {
-                if !self.draft_map.contains_key(&tid) {
-                    if let Some(d) = store.get_draft(&tid) {
-                        if !d.text.is_empty() {
-                            self.draft_map.insert(tid.clone(), d.text);
-                        }
-                        if !d.reply_ref.is_empty() {
-                            self.draft_reply_map.insert(tid, d.reply_ref);
-                        }
-                    }
+        self.draft_reminder_refresh_inflight = true;
+        let account = self.user_uin.clone();
+        let db = crate::store::db_path_for_account(&account);
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let (draft_threads, reminders, drafts) = match crate::store::MessageStore::open(&db) {
+                Ok(store) => {
+                    let tids = store.list_draft_threads();
+                    let drafts = tids
+                        .iter()
+                        .filter_map(|tid| {
+                            store
+                                .get_draft(tid)
+                                .map(|d| (tid.clone(), d.text, d.reply_ref))
+                        })
+                        .collect();
+                    (tids, store.list_reminders(), drafts)
                 }
-            }
-        }
+                Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+            };
+            let _ = tx.send(GuiEvent::DraftReminderCacheLoaded {
+                account,
+                draft_threads,
+                reminders,
+                drafts,
+            });
+        });
     }
 
     /// Nhảy tới tin của reminder (đổi thread giữ nháp + QuoteJump highlight) (WaveA1).
@@ -7434,9 +7662,11 @@ impl ZaloGuiApp {
     }
 
 
-    /// Lưu ngay mọi ghi chú nhóm đang treo debounce (không chờ đủ ~1s).
-    /// Gọi khi đổi nhóm / nhận merge / đóng drawer, để không mất chữ đã gõ.
-    /// Chạy đồng bộ trên UI thread: 1 UPDATE SQLite nhỏ, rẻ như autosave.
+    /// Flush every debounced group note now, on a spawned thread per note.
+    ///
+    /// Called on group switch, merge, or drawer close so typed text is not
+    /// lost; completion lands via [`GuiEvent::GroupNoteSaved`], which clears
+    /// the pending mark on success and keeps it for retry on failure.
     fn flush_group_note_pending(&mut self) {
         if self.group_note_edited_at.is_empty() {
             return;
@@ -7444,15 +7674,32 @@ impl ZaloGuiApp {
         let ids: Vec<String> = self.group_note_edited_at.keys().cloned().collect();
         for tid in ids {
             let draft = self.group_note_drafts.get(&tid).cloned().unwrap_or_default();
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                if st.set_group_note(&tid, &draft, chrono::Local::now().timestamp()).is_ok() {
-                    let saved_at =
-                        crate::clock::message_time(chrono::Local::now().timestamp_millis());
-                    self.group_note_saved_label.insert(tid.clone(), format!("Đã lưu {saved_at}"));
-                    self.group_note_edited_at.remove(&tid);
+            let uin = self.user_uin.clone();
+            let tx = self.event_tx.clone();
+            std::thread::spawn(move || {
+                let db = crate::store::db_path_for_account(&uin);
+                let result = crate::store::MessageStore::open(&db).and_then(|mut st| {
+                    st.set_group_note(&tid, &draft, chrono::Local::now().timestamp())
+                });
+                match result {
+                    Ok(()) => {
+                        let saved_at =
+                            crate::clock::message_time(chrono::Local::now().timestamp_millis());
+                        let _ = tx.send(GuiEvent::GroupNoteSaved {
+                            thread_id: tid,
+                            saved_at_label: format!("Đã lưu {saved_at}"),
+                            error: None,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(GuiEvent::GroupNoteSaved {
+                            thread_id: tid,
+                            saved_at_label: String::new(),
+                            error: Some(e.to_string()),
+                        });
+                    }
                 }
-            }
+            });
         }
     }
 
@@ -9707,27 +9954,27 @@ impl ZaloGuiApp {
                         // Script hooks: cheap DB gate then run on the RAM snapshot; remote mode skips them (the daemon runs scripts, D11).
                         if !self.remote && !script_msg_pending.is_empty() {
                             let db = crate::store::db_path_for_account(&self.user_uin);
-                            let gated: Vec<(String, Vec<ChatMessage>)> =
-                                crate::store::MessageStore::open(&db)
-                                    .map(|s| {
-                                        script_msg_pending
-                                            .into_iter()
-                                            .filter(|(tid, _)| s.thread_has_message_scripts(tid))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                            if !gated.is_empty() {
-                                let snapshot = self.threads.clone();
-                                let tx = self.event_tx.clone();
-                                let uin = self.user_uin.clone();
-                                std::thread::spawn(move || {
-                                    for (tid, fresh) in &gated {
-                                        Self::run_message_scripts(
-                                            &db, &uin, tid, &snapshot, fresh, &tx,
-                                        );
-                                    }
-                                });
-                            }
+                            let snapshot = self.threads.clone();
+                            let tx = self.event_tx.clone();
+                            let uin = self.user_uin.clone();
+                            std::thread::spawn(move || {
+                                let gated: Vec<(String, Vec<ChatMessage>)> =
+                                    crate::store::MessageStore::open(&db)
+                                        .map(|s| {
+                                            script_msg_pending
+                                                .into_iter()
+                                                .filter(|(tid, _)| {
+                                                    s.thread_has_message_scripts(tid)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                for (tid, fresh) in &gated {
+                                    Self::run_message_scripts(
+                                        &db, &uin, tid, &snapshot, fresh, &tx,
+                                    );
+                                }
+                            });
                         }
                         // A pin/unpin from another device arrives only as an event, so re-read the board.
                         self.maybe_refresh_board_pins(ctx.input(|i| i.time));
@@ -10564,10 +10811,16 @@ impl ZaloGuiApp {
                     }
                     // Lưu bản cũ vào bảng message_edits (không block UI khi lỗi).
                     {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.save_message_edit(&old_msg_id, &thread_id, &old_text, new_ts);
-                        }
+                        let uin = self.user_uin.clone();
+                        let old_msg_id = old_msg_id.clone();
+                        let thread_id = thread_id.clone();
+                        let old_text = old_text.clone();
+                        std::thread::spawn(move || {
+                            let db = crate::store::db_path_for_account(&uin);
+                            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                                let _ = st.save_message_edit(&old_msg_id, &thread_id, &old_text, new_ts);
+                            }
+                        });
                     }
                     self.status_msg = format!("Đã sửa tin nhắn lúc {}", crate::ui::clock());
                 }
@@ -11624,6 +11877,127 @@ impl ZaloGuiApp {
                     self.draft_autosave.observed_reply = reply_ref.clone();
                     self.draft_autosave.saved_text = text;
                     self.draft_autosave.saved_reply = reply_ref;
+                }
+                GuiEvent::SavedItemsLoaded { account, items } => {
+                    self.saved_items_refresh_inflight = false;
+                    if account != self.user_uin {
+                        self.refresh_saved_items();
+                        continue;
+                    }
+                    self.saved_items = items;
+                }
+                GuiEvent::DraftReminderCacheLoaded {
+                    account,
+                    draft_threads,
+                    reminders,
+                    drafts,
+                } => {
+                    self.draft_reminder_refresh_inflight = false;
+                    if account != self.user_uin {
+                        self.refresh_draft_reminder_cache();
+                        continue;
+                    }
+                    self.draft_threads = draft_threads.into_iter().collect();
+                    self.reminder_items = reminders;
+                    for (tid, text, reply_ref) in drafts {
+                        if self.draft_map.contains_key(&tid) {
+                            continue;
+                        }
+                        if !text.is_empty() {
+                            self.draft_map.insert(tid.clone(), text);
+                        }
+                        if !reply_ref.is_empty() {
+                            self.draft_reply_map.insert(tid, reply_ref);
+                        }
+                    }
+                }
+                GuiEvent::GroupPrivacyLoaded { thread_id, uin, allowed } => {
+                    self.group_privacy_loading.remove(&thread_id);
+                    if uin != self.user_uin {
+                        continue;
+                    }
+                    self.group_privacy_cache.insert(thread_id, allowed);
+                }
+                GuiEvent::GroupPrivacySaved { thread_id, uin, allowed, ok, error } => {
+                    if uin != self.user_uin {
+                        continue;
+                    }
+                    if ok {
+                        self.group_privacy_cache.insert(thread_id, allowed);
+                    } else {
+                        self.group_privacy_cache.insert(thread_id, !allowed);
+                        if let Some(msg) = error {
+                            self.show_toast(msg);
+                        }
+                        self.show_toast("Không đổi được quyền — giữ nguyên");
+                    }
+                }
+                GuiEvent::GroupWatchUpdated { uin, thread_id, keywords, ok, added_kw } => {
+                    if uin != self.user_uin {
+                        continue;
+                    }
+                    if ok {
+                        self.group_watch_cache.insert(thread_id.clone(), keywords);
+                        if let Some(kw) = &added_kw {
+                            if self.group_watch_inputs.get(&thread_id) == Some(kw) {
+                                self.group_watch_inputs.insert(thread_id, String::new());
+                            }
+                        }
+                    } else if added_kw.is_some() {
+                        self.show_toast("Từ khóa đã có hoặc lưu thất bại");
+                    }
+                }
+                GuiEvent::ReminderSaved { account, thread_id, msg_id, due_at, now_sec, error } => {
+                    if account != self.user_uin {
+                        continue;
+                    }
+                    match error {
+                        None => {
+                            let is_current_pick = self
+                                .remind_pick_msg
+                                .as_ref()
+                                .is_some_and(|(tid, mid, _)| tid == &thread_id && mid == &msg_id);
+                            if is_current_pick {
+                                self.remind_pick_msg = None;
+                                self.remind_custom_open = false;
+                                self.remind_custom_input.clear();
+                            }
+                            self.refresh_draft_reminder_cache();
+                            self.show_toast(format!(
+                                "⏰ Sẽ nhắc lại lúc {}",
+                                crate::scheduler::format_reminder_time(due_at, now_sec)
+                            ));
+                        }
+                        Some(e) => {
+                            self.show_toast(format!("⚠️ {e}"));
+                        }
+                    }
+                }
+                GuiEvent::MessageStarred { uin, epoch, thread_id, msg_id, starred, error } => {
+                    if uin != self.user_uin || epoch != self.active_account_epoch {
+                        continue;
+                    }
+                    let failed = error.is_some();
+                    let rolled_back = reconcile_star_flag(
+                        &mut self.threads,
+                        &thread_id,
+                        &msg_id,
+                        starred,
+                        failed,
+                    );
+                    if failed && rolled_back {
+                        self.persist_threads_async();
+                    }
+                    match error {
+                        None => {
+                            self.saved_items_refresh_inflight = false;
+                            self.refresh_saved_items();
+                        }
+                        Some(e) => {
+                            let label = if starred { "lưu" } else { "bỏ lưu" };
+                            self.show_toast(format!("⚠️ Không {label} được tin nhắn: {e}"));
+                        }
+                    }
                 }
                 GuiEvent::SyncFinished {
                     added,
@@ -17360,5 +17734,59 @@ mod call_lifecycle_tests {
         }
         assert_eq!(decode_camera_readiness(0), None);
         assert_eq!(decode_camera_readiness(9), None);
+    }
+}
+
+#[cfg(test)]
+mod star_dispatch_tests {
+    use super::*;
+
+    fn thread_with_starred(msg_id: &str, starred: bool) -> Vec<Thread> {
+        let mut message = ChatMessage::default();
+        message.id = msg_id.to_string();
+        message.is_starred = starred;
+        vec![Thread {
+            id: "t1".to_string(),
+            messages: vec![message],
+            ..Thread::default()
+        }]
+    }
+
+    #[test]
+    fn star_dispatch_prefers_the_worker_in_both_modes() {
+        assert_eq!(star_dispatch(false, true), StarDispatch::Worker);
+        assert_eq!(star_dispatch(true, true), StarDispatch::Worker);
+    }
+
+    #[test]
+    fn star_dispatch_rejects_remote_without_a_worker() {
+        assert_eq!(star_dispatch(true, false), StarDispatch::Reject);
+    }
+
+    #[test]
+    fn star_dispatch_falls_back_locally_only_standalone() {
+        assert_eq!(star_dispatch(false, false), StarDispatch::LocalFallback);
+    }
+
+    #[test]
+    fn star_reconcile_rolls_back_a_failed_optimistic_toggle() {
+        let mut threads = thread_with_starred("m1", true);
+        assert!(reconcile_star_flag(&mut threads, "t1", "m1", true, true));
+        assert!(!threads[0].messages[0].is_starred);
+    }
+
+    #[test]
+    fn star_reconcile_keeps_a_newer_toggle_on_failure() {
+        let mut threads = thread_with_starred("m1", false);
+        assert!(!reconcile_star_flag(&mut threads, "t1", "m1", true, true));
+        assert!(!threads[0].messages[0].is_starred);
+    }
+
+    #[test]
+    fn star_reconcile_leaves_success_untouched() {
+        let mut threads = thread_with_starred("m1", true);
+        assert!(!reconcile_star_flag(&mut threads, "t1", "m1", true, false));
+        assert!(threads[0].messages[0].is_starred);
+        assert!(!reconcile_star_flag(&mut threads, "missing", "m1", true, true));
     }
 }

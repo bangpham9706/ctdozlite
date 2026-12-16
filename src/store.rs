@@ -3371,6 +3371,57 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Set or clear one message's starred state in both representations.
+    ///
+    /// The `saved_items` row backs the saved box, while the `is_starred` key
+    /// inside the message `raw_json` backs the per-message flag rehydrated
+    /// from SQLite, so updating only one lets the other resurrect the state.
+    ///
+    /// # Errors
+    /// Returns the database error when either write fails.
+    pub fn set_message_starred(
+        &mut self,
+        msg_id: &str,
+        thread_id: &str,
+        starred: bool,
+        created_at: i64,
+    ) -> Result<()> {
+        if msg_id.is_empty() {
+            return Ok(());
+        }
+        if starred {
+            self.save_message_item(msg_id, thread_id, created_at)?;
+        } else {
+            self.unsave_message_item(msg_id)?;
+        }
+        let raw: Option<String> = match self.conn.query_row(
+            "SELECT COALESCE(raw_json, '') FROM messages WHERE msg_id = ?1 AND (?2 = '' OR thread_id = ?2)",
+            params![msg_id, thread_id],
+            |r| r.get(0),
+        ) {
+            Ok(value) => Some(value),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(raw) = raw {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Object(Default::default()));
+            if let serde_json::Value::Object(map) = &mut value {
+                if starred {
+                    map.insert("is_starred".into(), serde_json::json!(true));
+                } else {
+                    map.remove("is_starred");
+                }
+                let updated = value.to_string();
+                self.conn.execute(
+                    "UPDATE messages SET raw_json = ?1 WHERE msg_id = ?2 AND (?3 = '' OR thread_id = ?3)",
+                    params![updated, msg_id, thread_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Bỏ lưu tin. Trả `true` nếu đã xoá.
     pub fn unsave_message_item(&mut self, msg_id: &str) -> Result<bool> {
         if msg_id.is_empty() { return Ok(false); }
@@ -8110,6 +8161,45 @@ mod tests {
                 probe.client_message_id
             );
         }
+    }
+
+    /// Starring writes both the saved row and the raw_json flag; unstarring clears both.
+    #[test]
+    fn set_message_starred_updates_saved_row_and_raw_flag() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (msg_id, thread_id, text, raw_json) VALUES ('m1', 't1', 'hi', '{\"keep\":1}')",
+                [],
+            )
+            .unwrap();
+        store.set_message_starred("m1", "t1", true, 100).unwrap();
+        assert!(store.is_message_saved("m1"));
+        assert_eq!(store.list_saved_items().len(), 1);
+        let raw: String = store
+            .conn
+            .query_row("SELECT raw_json FROM messages WHERE msg_id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value.get("is_starred"), Some(&serde_json::json!(true)));
+        assert_eq!(value.get("keep"), Some(&serde_json::json!(1)));
+        store.set_message_starred("m1", "t1", false, 100).unwrap();
+        assert!(!store.is_message_saved("m1"));
+        assert!(store.list_saved_items().is_empty());
+        let raw: String = store
+            .conn
+            .query_row("SELECT raw_json FROM messages WHERE msg_id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(value.get("is_starred").is_none());
+        assert_eq!(value.get("keep"), Some(&serde_json::json!(1)));
+        store.set_message_starred("", "t1", true, 100).unwrap();
+        assert!(store.list_saved_items().is_empty());
     }
 
     #[test]

@@ -761,6 +761,15 @@ impl Default for DraftFlushAck {
     }
 }
 
+/// One item on the FIFO star-writer channel.
+struct StarWrite {
+    uin: String,
+    epoch: u64,
+    thread_id: String,
+    msg_id: String,
+    starred: bool,
+}
+
 /// One item on the FIFO draft-writer channel.
 enum DraftWrite {
     /// Persist (or delete, when blank) one draft row.
@@ -1138,6 +1147,17 @@ pub enum WorkerCmd {
     LoadDraft {
         uin: String,
         thread_id: String,
+    },
+    /// Persist one message's starred state to its account store off the UI
+    /// thread; answered by [`GuiEvent::MessageStarred`] so the GUI can roll
+    /// its optimistic flag back on failure. `uin`/`epoch` name the account
+    /// the toggle was made under, echoed back for stale-result rejection.
+    SetMessageStarred {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+        msg_id: String,
+        starred: bool,
     },
     /// Ask the FIFO draft writer to drain every write queued before this
     /// command, then signal `ack`. Bounded-wait exit flush only; in remote
@@ -4766,6 +4786,48 @@ pub(super) fn spawn_session_worker(
                             }
                         }
                     });
+                let (star_tx, star_rx) = std::sync::mpsc::channel::<StarWrite>();
+                let star_gui_tx = gui_tx.clone();
+                let star_ctx = egui_ctx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("star-writer".into())
+                    .spawn(move || {
+                        while let Ok(item) = star_rx.recv() {
+                            let StarWrite {
+                                uin,
+                                epoch,
+                                thread_id,
+                                msg_id,
+                                starred,
+                            } = item;
+                            let error = if crate::account_manager::is_safe_uin(&uin) {
+                                let db = crate::store::db_path_for_account(&uin);
+                                match crate::store::MessageStore::open(&db) {
+                                    Ok(mut store) => store
+                                        .set_message_starred(
+                                            &msg_id,
+                                            &thread_id,
+                                            starred,
+                                            crate::login::unix_now() as i64,
+                                        )
+                                        .err()
+                                        .map(|e| e.to_string()),
+                                    Err(e) => Some(e.to_string()),
+                                }
+                            } else {
+                                Some("Tài khoản không hợp lệ".to_string())
+                            };
+                            let _ = star_gui_tx.send(GuiEvent::MessageStarred {
+                                uin,
+                                epoch,
+                                thread_id,
+                                msg_id,
+                                starred,
+                                error,
+                            });
+                            star_ctx.request_repaint();
+                        }
+                    });
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         WorkerCmd::PickDesktopBackup { operation } => {
@@ -5093,6 +5155,21 @@ pub(super) fn spawn_session_worker(
                                     reply_ref,
                                 });
                                 ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::SetMessageStarred {
+                            uin,
+                            epoch,
+                            thread_id,
+                            msg_id,
+                            starred,
+                        } => {
+                            let _ = star_tx.send(StarWrite {
+                                uin,
+                                epoch,
+                                thread_id,
+                                msg_id,
+                                starred,
                             });
                         }
                         WorkerCmd::Logout => {

@@ -5902,43 +5902,96 @@ impl ZaloGuiApp {
                                                 .color(pal.text_primary)
                                                 .strong(),
                                         );
-                                        // Privacy toggle: write DB first and flip the UI only on success — showing ON
-                                        // after a failed write would leave the LLM reading images/files.
-                                        let dbp = crate::store::db_path_for_account(&self.user_uin);
-                                        let stored = crate::store::MessageStore::open(&dbp)
-                                            .map(|st| crate::thread_script::privacy_allowed(&st, &ws_id))
-                                            .unwrap_or(false);
-                                        let mut cur = stored;
+                                        let stored = self.group_privacy_cache.get(&ws_id).copied();
+                                        if stored.is_none()
+                                            && !self.group_privacy_loading.contains(&ws_id)
+                                        {
+                                            self.group_privacy_loading.insert(ws_id.clone());
+                                            let uin = self.user_uin.clone();
+                                            let tid = ws_id.clone();
+                                            let tx = self.event_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let db =
+                                                    crate::store::db_path_for_account(&uin);
+                                                let allowed = crate::store::MessageStore::open(&db)
+                                                    .map(|st| {
+                                                        crate::thread_script::privacy_allowed(
+                                                            &st, &tid,
+                                                        )
+                                                    })
+                                                    .unwrap_or(false);
+                                                let _ = tx.send(
+                                                    crate::gui::GuiEvent::GroupPrivacyLoaded {
+                                                        thread_id: tid,
+                                                        uin,
+                                                        allowed,
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        let mut cur = stored.unwrap_or(false);
                                         let tog = ui.checkbox(
                                             &mut cur,
                                             RichText::new("LLM đọc ảnh/file").size(10.5),
                                         );
                                         if tog.changed() {
-                                            // Revert the checkbox if the write fails (`cur` flipped, DB still `stored`).
-                                            let mut ok = false;
-                                            if let Ok(mut st) = crate::store::MessageStore::open(&dbp) {
-                                                let val = if cur { "true" } else { "false" };
-                                                match st.thread_kv_set(&ws_id, crate::thread_script::PRIVACY_KEY, val) {
-                                                    Ok(()) => {
-                                                        let _ = st.push_script_log(
-                                                            &ws_id,
-                                                            "privacy",
-                                                            "info",
-                                                            &format!("GUI set llm_read_attachments={cur}"),
-                                                        );
-                                                        ok = true;
-                                                    }
-                                                    Err(e) => {
-                                                        self.show_toast(format!("Lỗi lưu quyền riêng tư: {e}"));
-                                                    }
-                                                }
-                                            } else {
-                                                self.show_toast("Lỗi mở DB — quyền giữ nguyên");
-                                            }
-                                            if !ok {
-                                                // Ép frame sau đọc lại từ DB (stored), không giữ giá trị lật lỗi.
-                                                self.show_toast("Không đổi được quyền — giữ nguyên");
-                                            }
+                                            self.group_privacy_cache
+                                                .insert(ws_id.clone(), cur);
+                                            let uin = self.user_uin.clone();
+                                            let tid = ws_id.clone();
+                                            let allowed = cur;
+                                            let tx = self.event_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let db =
+                                                    crate::store::db_path_for_account(&uin);
+                                                let (ok, error) =
+                                                    match crate::store::MessageStore::open(&db) {
+                                                        Ok(mut st) => {
+                                                            let val = if allowed {
+                                                                "true"
+                                                            } else {
+                                                                "false"
+                                                            };
+                                                            match st.thread_kv_set(
+                                                                &tid,
+                                                                crate::thread_script::PRIVACY_KEY,
+                                                                val,
+                                                            ) {
+                                                                Ok(()) => {
+                                                                    let _ = st.push_script_log(
+                                                                        &tid,
+                                                                        "privacy",
+                                                                        "info",
+                                                                        &format!("GUI set llm_read_attachments={allowed}"),
+                                                                    );
+                                                                    (true, None)
+                                                                }
+                                                                Err(e) => (
+                                                                    false,
+                                                                    Some(format!(
+                                                                        "Lỗi lưu quyền riêng tư: {e}"
+                                                                    )),
+                                                                ),
+                                                            }
+                                                        }
+                                                        Err(_) => (
+                                                            false,
+                                                            Some(
+                                                                "Lỗi mở DB — quyền giữ nguyên"
+                                                                    .to_string(),
+                                                            ),
+                                                        ),
+                                                    };
+                                                let _ = tx.send(
+                                                    crate::gui::GuiEvent::GroupPrivacySaved {
+                                                        thread_id: tid,
+                                                        uin,
+                                                        allowed,
+                                                        ok,
+                                                        error,
+                                                    },
+                                                );
+                                            });
                                         }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -6188,32 +6241,37 @@ impl ZaloGuiApp {
                                         if add_clicked || enter_pressed {
                                             let kw = watch_input.trim().to_string();
                                             if !kw.is_empty() {
-                                                let db =
-                                                    crate::store::db_path_for_account(&self.user_uin);
-                                                let added = crate::store::MessageStore::open(&db)
-                                                    .map(|mut s| {
-                                                        s.add_group_watch(&ws_id, &kw)
-                                                    })
-                                                    .unwrap_or(Ok(false));
-                                                match added {
-                                                    Ok(true) => {
-                                                        let list =
-                                                            crate::store::MessageStore::open(&db)
-                                                                .map(|s| {
-                                                                    s.list_group_watch(&ws_id)
-                                                                })
-                                                                .unwrap_or_default();
-                                                        self.group_watch_cache
-                                                            .insert(ws_id.clone(), list);
-                                                        watch_input.clear();
-                                                        iresp.request_focus();
-                                                    }
-                                                    _ => {
-                                                        self.show_toast(
-                                                            "Từ khóa đã có hoặc lưu thất bại",
-                                                        );
-                                                    }
-                                                }
+                                                let uin = self.user_uin.clone();
+                                                let tid = ws_id.clone();
+                                                let tx = self.event_tx.clone();
+                                                let kw_bg = kw.clone();
+                                                std::thread::spawn(move || {
+                                                    let db =
+                                                        crate::store::db_path_for_account(&uin);
+                                                    let opened =
+                                                        crate::store::MessageStore::open(&db);
+                                                    let (ok, keywords) = match opened {
+                                                        Ok(mut s) => {
+                                                            let added = s
+                                                                .add_group_watch(&tid, &kw_bg)
+                                                                .unwrap_or(false);
+                                                            (
+                                                                added,
+                                                                s.list_group_watch(&tid),
+                                                            )
+                                                        }
+                                                        Err(_) => (false, Vec::new()),
+                                                    };
+                                                    let _ = tx.send(
+                                                        crate::gui::GuiEvent::GroupWatchUpdated {
+                                                            uin,
+                                                            thread_id: tid,
+                                                            keywords,
+                                                            ok,
+                                                            added_kw: Some(kw_bg),
+                                                        },
+                                                    );
+                                                });
                                             }
                                         }
                                     });
@@ -6255,16 +6313,31 @@ impl ZaloGuiApp {
                                         });
                                     }
                                     if let Some(kw) = removed_kw {
-                                        let db = crate::store::db_path_for_account(&self.user_uin);
-                                        if let Ok(mut s) =
-                                            crate::store::MessageStore::open(&db)
-                                        {
-                                            let _ = s.remove_group_watch(&ws_id, &kw);
-                                            self.group_watch_cache.insert(
-                                                ws_id.clone(),
-                                                s.list_group_watch(&ws_id),
+                                        let uin = self.user_uin.clone();
+                                        let tid = ws_id.clone();
+                                        let tx = self.event_tx.clone();
+                                        std::thread::spawn(move || {
+                                            let db =
+                                                crate::store::db_path_for_account(&uin);
+                                            let (ok, keywords) =
+                                                match crate::store::MessageStore::open(&db) {
+                                                    Ok(mut s) => {
+                                                        let _ =
+                                                            s.remove_group_watch(&tid, &kw);
+                                                        (true, s.list_group_watch(&tid))
+                                                    }
+                                                    Err(_) => (false, Vec::new()),
+                                                };
+                                            let _ = tx.send(
+                                                crate::gui::GuiEvent::GroupWatchUpdated {
+                                                    uin,
+                                                    thread_id: tid,
+                                                    keywords,
+                                                    ok,
+                                                    added_kw: None,
+                                                },
                                             );
-                                        }
+                                        });
                                     }
                                     if !kws.is_empty() {
                                         ui.add_space(4.0);
@@ -10348,17 +10421,19 @@ impl ZaloGuiApp {
                                             } else {
                                                 "Đã bỏ lưu tin nhắn".into()
                                             };
-                                            // Đồng bộ 2 chiều star = saved (WaveA2).
-                                            let db = crate::store::db_path_for_account(&self.user_uin);
-                                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                                            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                                                if starred2 {
-                                                    let _ = st.save_message_item(&mid2, &tid2, now);
-                                                } else {
-                                                    let _ = st.unsave_message_item(&mid2);
-                                                }
+                                            if let Err(e) = crate::gui::dispatch_message_starred(
+                                                self.remote,
+                                                &self.user_uin,
+                                                self.active_account_epoch,
+                                                &self.event_tx,
+                                                &tid2,
+                                                &mid2,
+                                                starred2,
+                                            ) {
+                                                real.is_starred = !starred2;
+                                                self.status_msg = e.clone();
+                                                self.show_toast(e);
                                             }
-                                            self.refresh_saved_items();
                                         }
                                     }
                                     // Remote pin goes through the group-board API; the local flag is optimistic until `MessagePinResult`.
@@ -15067,31 +15142,36 @@ impl ZaloGuiApp {
         self.refresh_draft_reminder_cache();
     }
 
-    /// Lưu 1 reminder vào SQLite (gọi từ picker/modal). Trả `Ok(())` hoặc message lỗi.
+    /// Save one reminder off the UI thread; called from the picker/modal.
+    /// Returns `Err` only when no message is picked; the database result
+    /// lands via `GuiEvent::ReminderSaved`, which clears the pick and toasts.
     pub(super) fn save_reminder_at(&mut self, due_at: i64) -> Result<(), String> {
         let (thread_id, msg_id, preview) = match self.remind_pick_msg.clone() {
             Some(v) => v,
             None => return Err("Chưa chọn tin nhắn để nhắc".into()),
         };
         let now_sec = crate::login::unix_now() as i64;
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        match crate::store::MessageStore::open(&db) {
-            Ok(mut st) => match st.add_reminder(&thread_id, &msg_id, due_at, &preview, now_sec) {
-                Ok(_) => {
-                    self.remind_pick_msg = None;
-                    self.remind_custom_open = false;
-                    self.remind_custom_input.clear();
-                    self.refresh_draft_reminder_cache();
-                    self.show_toast(format!(
-                        "⏰ Sẽ nhắc lại lúc {}",
-                        crate::scheduler::format_reminder_time(due_at, now_sec)
-                    ));
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            },
-            Err(e) => Err(e.to_string()),
-        }
+        let account = self.user_uin.clone();
+        let db = crate::store::db_path_for_account(&account);
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let error = match crate::store::MessageStore::open(&db) {
+                Ok(mut st) => st
+                    .add_reminder(&thread_id, &msg_id, due_at, &preview, now_sec)
+                    .err()
+                    .map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = tx.send(crate::gui::GuiEvent::ReminderSaved {
+                account,
+                thread_id,
+                msg_id,
+                due_at,
+                now_sec,
+                error,
+            });
+        });
+        Ok(())
     }
 
     /// Render picker nhanh + modal quản lý reminder. Gọi cuối `render_chat_workspace`.
@@ -15319,11 +15399,15 @@ impl ZaloGuiApp {
                 self.jump_to_reminder(&tid, &mid, now);
             }
             if let Some(id) = del {
-                let db = crate::store::db_path_for_account(&self.user_uin);
-                if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                    let _ = st.delete_reminder(id);
-                }
-                self.refresh_draft_reminder_cache();
+                let uin = self.user_uin.clone();
+                let tx = self.event_tx.clone();
+                std::thread::spawn(move || {
+                    let db = crate::store::db_path_for_account(&uin);
+                    if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                        let _ = st.delete_reminder(id);
+                    }
+                    let _ = tx.send(crate::gui::GuiEvent::ReminderListUpdated);
+                });
             }
             if close {
                 self.reminder_modal_open = false;

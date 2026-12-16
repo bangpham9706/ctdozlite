@@ -455,6 +455,16 @@ pub enum WireCmd {
         text: String,
         reply_ref: String,
     },
+    /// Persist one message's starred state daemon-side; answered by
+    /// [`WireEvent::MessageStarred`]. `uin`/`epoch` echo the toggle's
+    /// account identity so the viewer can drop a stale completion.
+    SetMessageStarred {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+        msg_id: String,
+        starred: bool,
+    },
     Logout,
     StartCall {
         partner_id: String,
@@ -909,6 +919,20 @@ impl std::fmt::Debug for WireCmd {
                 .debug_struct("LoadDraft")
                 .field("uin", uin)
                 .field("thread_id", thread_id)
+                .finish(),
+            WireCmd::SetMessageStarred {
+                uin,
+                epoch,
+                thread_id,
+                msg_id,
+                starred,
+            } => f
+                .debug_struct("SetMessageStarred")
+                .field("uin", uin)
+                .field("epoch", epoch)
+                .field("thread_id", thread_id)
+                .field("msg_id", msg_id)
+                .field("starred", starred)
                 .finish(),
             WireCmd::SaveDraft { thread_id, .. } => f
                 .debug_struct("SaveDraft")
@@ -1500,6 +1524,16 @@ pub enum WireEvent {
         text: String,
         reply_ref: String,
     },
+    /// Outcome of persisting one message's starred state daemon-side;
+    /// terminal answer to [`WireCmd::SetMessageStarred`].
+    MessageStarred {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+        msg_id: String,
+        starred: bool,
+        error: Option<String>,
+    },
     /// Terminal result of one in-chat thread search.
     ThreadSearchResults {
         thread_id: String,
@@ -1784,6 +1818,7 @@ impl WireEvent {
             WireEvent::HistoryThreadsLoaded {
                 account_uin, epoch, ..
             } => Some((account_uin.clone(), *epoch)),
+            WireEvent::MessageStarred { uin, epoch, .. } => Some((uin.clone(), *epoch)),
             // Epoch-less by design (a new variant must review this list).
             WireEvent::LocalHistoryLoaded { .. }
             | WireEvent::LoginSuccess { .. }
@@ -3155,6 +3190,23 @@ mod tests {
                     if uin == "123" && thread_id == "t1" && text == "nháp" && reply_ref == "m9"
             ),
             "SaveDraft survives the worker/wire roundtrip"
+        );
+
+        let star_cmd = WorkerCmd::SetMessageStarred {
+            uin: "123".to_string(),
+            epoch: 3,
+            thread_id: "t1".to_string(),
+            msg_id: "m9".to_string(),
+            starred: true,
+        };
+        let star_wire = worker_cmd_to_wire(&star_cmd).expect("SetMessageStarred is allowlisted");
+        assert!(
+            matches!(
+                wire_cmd_to_worker(star_wire),
+                Some(WorkerCmd::SetMessageStarred { ref uin, epoch: 3, ref thread_id, ref msg_id, starred: true })
+                    if uin == "123" && thread_id == "t1" && msg_id == "m9"
+            ),
+            "SetMessageStarred survives the worker/wire roundtrip"
         );
 
         // In-chat search survives the worker/wire roundtrip both ways.
@@ -4725,6 +4777,14 @@ mod tests {
                 text: "nháp".to_string(),
                 reply_ref: "m9".to_string(),
             },
+            WireEvent::MessageStarred {
+                uin: "123".to_string(),
+                epoch: 3,
+                thread_id: "t1".to_string(),
+                msg_id: "m9".to_string(),
+                starred: true,
+                error: None,
+            },
             WireEvent::ThreadSearchResults {
                 thread_id: "t1".to_string(),
                 query: "chào".to_string(),
@@ -4935,6 +4995,13 @@ mod tests {
                 thread_id: "t1".to_string(),
                 text: "nháp".to_string(),
                 reply_ref: "m9".to_string(),
+            },
+            WireCmd::SetMessageStarred {
+                uin: "123".to_string(),
+                epoch: 3,
+                thread_id: "t1".to_string(),
+                msg_id: "m9".to_string(),
+                starred: true,
             },
             WireCmd::Logout,
             WireCmd::StartCall {
@@ -5166,7 +5233,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 70, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 71, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -5175,7 +5242,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 51, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 52, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
