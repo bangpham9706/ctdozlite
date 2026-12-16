@@ -74,7 +74,7 @@ pub fn poll_ref_from_content(content: &Value) -> Option<PollRef> {
 }
 
 /// One answer of a poll.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PollOption {
     pub id: i64,
     pub content: String,
@@ -86,7 +86,7 @@ pub struct PollOption {
 }
 
 /// A poll as `/api/poll/detail` returns it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PollDetail {
     pub poll_id: String,
     pub question: String,
@@ -218,7 +218,7 @@ pub fn vote_params(poll_id: &str, option_ids: &[i64], imei: &str) -> Value {
 }
 
 /// Draft of a new poll, before params are built.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PollCreateDraft {
     pub question: String,
     pub options: Vec<String>,

@@ -8226,6 +8226,8 @@ impl ZaloGuiApp {
         self.reset_qr_loading("Đang xin mã QR mới…");
         self.status_msg = "Đã đăng xuất".into();
         self.clear_workspace_caches();
+        self.polls.clear();
+        self.poll_create_draft = None;
         self.saved_items.clear();
         self.scheduled_items.clear();
         self.clear_pending_texture_uploads();
@@ -8423,6 +8425,11 @@ impl ZaloGuiApp {
                                 self.draft_map.clear();
                                 self.draft_reply_map.clear();
                                 self.draft_threads.clear();
+                                self.polls.clear();
+                                self.poll_create_draft = None;
+                                self.contact_card_picker_open = false;
+                                self.contact_card_picker_search.clear();
+                                self.contact_card_picker_selected.clear();
                                 self.reminder_items.clear();
                                 self.reminder_due_pending.clear();
                                 self.remind_pick_msg = None;

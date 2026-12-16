@@ -159,8 +159,8 @@ impl ReaderGui {
 /// `FetchBackupImage`, `FetchZInstantCard`, `FetchStickerStore`,
 /// `FetchStickerPack`, `SearchStickers`, `SuggestComposerStickers`,
 /// `FetchVideoThumbnail`, `RefreshBoardPins`, `ReadNotificationAuthorization`,
-/// `CheckForUpdates { silent: true }`, and (fix wave r2) `FetchPoll`
-/// (auto-fetched per poll-card render), `CheckFriendStatus` (auto-sent once
+/// `CheckForUpdates { silent: true }`, and (fix wave r2)
+/// `CheckFriendStatus` (auto-sent once
 /// per thread header render) and `FetchGroupMembers` (auto-sent per group
 /// header render when the members map misses). `SearchMessages` is ambient
 /// too: it is dispatched automatically (debounced) while the user types, and
@@ -180,6 +180,9 @@ impl ReaderGui {
 /// `drop_cmd_msg_connected`). `SearchThreadMessages` (in-chat search fired
 /// per search round), `LoadDraft` (ambient per thread open) and
 /// `FlushDrafts` (exit-only drain ack, never forwarded) are silent likewise.
+/// Poll commands are deliberately not silent: each sets a busy flag whose
+/// only clear is its terminal event, so a dropped poll command synthesizes
+/// that failure event instead (see [`poll_failure_event`]).
 fn is_silent(cmd: &WorkerCmd) -> bool {
     if let WorkerCmd::CheckForUpdates { silent } = cmd {
         return *silent;
@@ -208,7 +211,6 @@ fn is_silent(cmd: &WorkerCmd) -> bool {
             | WorkerCmd::FetchVideoThumbnail { .. }
             | WorkerCmd::RefreshBoardPins { .. }
             | WorkerCmd::ReadNotificationAuthorization { .. }
-            | WorkerCmd::FetchPoll { .. }
             | WorkerCmd::CheckFriendStatus { .. }
             | WorkerCmd::FetchGroupMembers { .. }
             | WorkerCmd::SendSeen { .. }
@@ -235,6 +237,45 @@ fn drop_cmd_msg(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str) {
 /// gallery page with no answer event.
 fn drop_cmd_msg_connected(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str) {
     drop_cmd_msg_inner(gui_tx, cmd, msg, true);
+}
+
+/// Terminal failure event synthesized for a poll command that cannot reach
+/// the daemon, mirroring the `CopyImageToClipboard` precedent above.
+///
+/// Every poll command sets a busy flag (`loading`, `voting`, `lifecycle_busy`
+/// or the create draft's `sending`) before it is sent, and each flag is
+/// cleared only by its terminal `GuiEvent`, so a drop must answer with that
+/// event or the card wedges forever. `PollCreated`'s failure arm clears
+/// `draft.sending`; the other arms clear their poll-state flag.
+fn poll_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    let err = || msg.to_string();
+    match cmd {
+        WorkerCmd::FetchPoll { poll_id } => Some(GuiEvent::PollDetailLoaded {
+            poll_id: poll_id.clone(),
+            result: Err(err()),
+        }),
+        WorkerCmd::VotePoll { poll_id, .. } => Some(GuiEvent::PollVoted {
+            poll_id: poll_id.clone(),
+            result: Err(err()),
+        }),
+        WorkerCmd::CreatePoll { thread_id, .. } => Some(GuiEvent::PollCreated {
+            thread_id: thread_id.clone(),
+            result: Err(err()),
+        }),
+        WorkerCmd::SharePoll { poll_id } => Some(GuiEvent::PollShared {
+            poll_id: poll_id.clone(),
+            result: Err(err()),
+        }),
+        WorkerCmd::LockPoll { poll_id } => Some(GuiEvent::PollLocked {
+            poll_id: poll_id.clone(),
+            result: Err(err()),
+        }),
+        WorkerCmd::AddPollOption { poll_id, .. } => Some(GuiEvent::PollOptionAdded {
+            poll_id: poll_id.clone(),
+            result: Err(err()),
+        }),
+        _ => None,
+    }
 }
 
 fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unmapped: bool) {
@@ -283,6 +324,10 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
             request_id: *request_id,
             result: Err(super::CopyImageError::Unavailable),
         });
+        return;
+    }
+    if let Some(event) = poll_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
         return;
     }
     let force_loud =
@@ -880,5 +925,93 @@ fn reader_loop(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every poll command must synthesize the terminal failure event that
+    /// clears its busy flag, and no poll command may be silent.
+    #[test]
+    fn poll_drops_synthesize_failure_events() {
+        let draft = crate::poll::PollCreateDraft {
+            question: "Ăn gì?".to_string(),
+            options: vec!["Phở".to_string()],
+            allow_multi_choices: false,
+            allow_add_new_option: true,
+            is_anonymous: false,
+            is_hide_vote_preview: false,
+            expired_time: 0,
+        };
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::FetchPoll {
+                    poll_id: "p1".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollDetailLoaded { poll_id, result: Err(e) } if poll_id == "p1" && e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::VotePoll {
+                    poll_id: "p1".to_string(),
+                    option_ids: vec![11],
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollVoted { poll_id, result: Err(e) } if poll_id == "p1" && e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::CreatePoll {
+                    thread_id: "g1".to_string(),
+                    draft,
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollCreated { thread_id, result: Err(e) } if thread_id == "g1" && e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::SharePoll {
+                    poll_id: "p1".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollShared { poll_id, result: Err(e) } if poll_id == "p1" && e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::LockPoll {
+                    poll_id: "p1".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollLocked { poll_id, result: Err(e) } if poll_id == "p1" && e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::AddPollOption {
+                    poll_id: "p1".to_string(),
+                    content: "Bún".to_string(),
+                    voted_option_ids: vec![],
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::PollOptionAdded { poll_id, result: Err(e) } if poll_id == "p1" && e == "mất kết nối")
+                },
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "poll commands must not be silent");
+            let event = poll_failure_event(cmd, "mất kết nối").expect("poll drop synthesizes");
+            assert!(check(&event), "synthesized event must match the command");
+        }
+        assert!(poll_failure_event(
+            &WorkerCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            "mất kết nối",
+        )
+        .is_none());
     }
 }

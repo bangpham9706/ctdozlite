@@ -470,6 +470,30 @@ impl WireEvent {
                 truncated: *truncated,
                 error: error.clone(),
             },
+            GuiEvent::PollDetailLoaded { poll_id, result } => WireEvent::PollDetailLoaded {
+                poll_id: poll_id.clone(),
+                result: result.clone(),
+            },
+            GuiEvent::PollVoted { poll_id, result } => WireEvent::PollVoted {
+                poll_id: poll_id.clone(),
+                result: result.clone(),
+            },
+            GuiEvent::PollCreated { thread_id, result } => WireEvent::PollCreated {
+                thread_id: thread_id.clone(),
+                result: result.clone(),
+            },
+            GuiEvent::PollShared { poll_id, result } => WireEvent::PollShared {
+                poll_id: poll_id.clone(),
+                result: result.clone(),
+            },
+            GuiEvent::PollLocked { poll_id, result } => WireEvent::PollLocked {
+                poll_id: poll_id.clone(),
+                result: result.clone(),
+            },
+            GuiEvent::PollOptionAdded { poll_id, result } => WireEvent::PollOptionAdded {
+                poll_id: poll_id.clone(),
+                result: result.clone(),
+            },
             GuiEvent::ProxyUpdated(Ok(url)) => WireEvent::ProxyUpdated {
                 proxy_url: url.clone().map(RedactedProxyUrl),
                 error: None,
@@ -536,12 +560,6 @@ impl WireEvent {
             | GuiEvent::PhoneSyncProgress { .. }
             | GuiEvent::PhoneSyncFinished { .. }
             | GuiEvent::MessagePinResult { .. }
-            | GuiEvent::PollDetailLoaded { .. }
-            | GuiEvent::PollVoted { .. }
-            | GuiEvent::PollCreated { .. }
-            | GuiEvent::PollShared { .. }
-            | GuiEvent::PollLocked { .. }
-            | GuiEvent::PollOptionAdded { .. }
             | GuiEvent::BoardPinsUpdated { .. }
             | GuiEvent::FileDownloaded(_)
             | GuiEvent::MediaSaved { .. }
@@ -1122,6 +1140,18 @@ impl WireEvent {
                 truncated,
                 error,
             },
+            WireEvent::PollDetailLoaded { poll_id, result } => {
+                GuiEvent::PollDetailLoaded { poll_id, result }
+            }
+            WireEvent::PollVoted { poll_id, result } => GuiEvent::PollVoted { poll_id, result },
+            WireEvent::PollCreated { thread_id, result } => {
+                GuiEvent::PollCreated { thread_id, result }
+            }
+            WireEvent::PollShared { poll_id, result } => GuiEvent::PollShared { poll_id, result },
+            WireEvent::PollLocked { poll_id, result } => GuiEvent::PollLocked { poll_id, result },
+            WireEvent::PollOptionAdded { poll_id, result } => {
+                GuiEvent::PollOptionAdded { poll_id, result }
+            }
             WireEvent::ProxyUpdated { proxy_url, error } => match error {
                 Some(error) => GuiEvent::ProxyUpdated(Err(error)),
                 None => GuiEvent::ProxyUpdated(Ok(proxy_url.map(|url| url.0))),
@@ -1321,6 +1351,35 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             request_id: *request_id,
             url: url.clone(),
         },
+        WorkerCmd::FetchPoll { poll_id } => WireCmd::FetchPoll {
+            poll_id: poll_id.clone(),
+        },
+        WorkerCmd::VotePoll {
+            poll_id,
+            option_ids,
+        } => WireCmd::VotePoll {
+            poll_id: poll_id.clone(),
+            option_ids: option_ids.clone(),
+        },
+        WorkerCmd::CreatePoll { thread_id, draft } => WireCmd::CreatePoll {
+            thread_id: thread_id.clone(),
+            draft: draft.clone(),
+        },
+        WorkerCmd::SharePoll { poll_id } => WireCmd::SharePoll {
+            poll_id: poll_id.clone(),
+        },
+        WorkerCmd::LockPoll { poll_id } => WireCmd::LockPoll {
+            poll_id: poll_id.clone(),
+        },
+        WorkerCmd::AddPollOption {
+            poll_id,
+            content,
+            voted_option_ids,
+        } => WireCmd::AddPollOption {
+            poll_id: poll_id.clone(),
+            content: content.clone(),
+            voted_option_ids: voted_option_ids.clone(),
+        },
         WorkerCmd::SetProxy { proxy_url } => WireCmd::SetProxy {
             proxy_url: proxy_url.clone(),
         },
@@ -1377,12 +1436,6 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::WipeLocalData
         | WorkerCmd::PinThread { .. }
         | WorkerCmd::RefreshBoardPins { .. }
-        | WorkerCmd::FetchPoll { .. }
-        | WorkerCmd::VotePoll { .. }
-        | WorkerCmd::CreatePoll { .. }
-        | WorkerCmd::SharePoll { .. }
-        | WorkerCmd::LockPoll { .. }
-        | WorkerCmd::AddPollOption { .. }
         | WorkerCmd::PinMessage { .. }
         | WorkerCmd::MarkThreadUnread { .. }
         | WorkerCmd::MuteThread { .. }
@@ -1586,6 +1639,26 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
         WireCmd::CopyImageToClipboard { request_id, url } => {
             WorkerCmd::CopyImageToClipboard { request_id, url }
         }
+        WireCmd::FetchPoll { poll_id } => WorkerCmd::FetchPoll { poll_id },
+        WireCmd::VotePoll {
+            poll_id,
+            option_ids,
+        } => WorkerCmd::VotePoll {
+            poll_id,
+            option_ids,
+        },
+        WireCmd::CreatePoll { thread_id, draft } => WorkerCmd::CreatePoll { thread_id, draft },
+        WireCmd::SharePoll { poll_id } => WorkerCmd::SharePoll { poll_id },
+        WireCmd::LockPoll { poll_id } => WorkerCmd::LockPoll { poll_id },
+        WireCmd::AddPollOption {
+            poll_id,
+            content,
+            voted_option_ids,
+        } => WorkerCmd::AddPollOption {
+            poll_id,
+            content,
+            voted_option_ids,
+        },
         WireCmd::SetProxy { proxy_url } => WorkerCmd::SetProxy { proxy_url },
         WireCmd::SyncDaemonPrefs { .. } => return None,
     })
