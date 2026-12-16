@@ -661,6 +661,69 @@ pub enum WireCmd {
         #[serde(default)]
         backup_generation: u64,
     },
+    /// React to one message; answered by [`WireEvent::Reacted`] on success
+    /// or a `StatusUpdate` failure event from the worker.
+    React {
+        to_id: String,
+        is_group: bool,
+        msg: ChatMessage,
+        reaction: String,
+    },
+    /// Delete one message for the local account only; answered by
+    /// [`WireEvent::MessageDeleted`] on success or a `StatusUpdate`
+    /// failure event from the worker.
+    DeleteForMe {
+        to_id: String,
+        is_group: bool,
+        msg: ChatMessage,
+    },
+    /// Recall one message for everyone; answered by
+    /// [`WireEvent::MessageRecalled`] on success or a `StatusUpdate`
+    /// failure event from the worker.
+    RecallMessage {
+        to_id: String,
+        is_group: bool,
+        msg: ChatMessage,
+    },
+    /// Send one sticker; answered by [`WireEvent::StickerSent`] on
+    /// success or [`WireEvent::SendFailed`] on failure.
+    SendSticker {
+        to_id: String,
+        sticker_id: u64,
+        cate_id: u64,
+        sticker_type: u32,
+        is_group: bool,
+    },
+    /// Search stickers by keyword; answered by
+    /// [`WireEvent::StickerSearchResults`].
+    SearchStickers {
+        keyword: String,
+    },
+    /// Pin or unpin one message on the group board; answered by
+    /// [`WireEvent::MessagePinResult`].
+    PinMessage {
+        thread_id: String,
+        is_group: bool,
+        msg: ChatMessage,
+        pin: bool,
+        topic_id: String,
+    },
+    /// Download one file into a directory; answered by
+    /// [`WireEvent::FileDownloaded`] plus download progress and finish
+    /// events from the daemon-side download registry.
+    ///
+    /// `backup_account`/`backup_generation` rebuild the daemon-side
+    /// backup-media scope like [`WireCmd::SaveMedia`]; both are
+    /// serde-defaulted so older frames still decode.
+    DownloadFile {
+        url: String,
+        file_name: String,
+        download_dir: String,
+        #[serde(default)]
+        backup_account: String,
+        #[serde(default)]
+        backup_generation: u64,
+    },
 }
 
 impl WireCmd {
@@ -1058,6 +1121,71 @@ impl std::fmt::Debug for WireCmd {
                 .field("file_name", file_name)
                 .field("cached_path_present", &cached_path.is_some())
                 .finish_non_exhaustive(),
+            WireCmd::React {
+                to_id,
+                is_group,
+                msg,
+                ..
+            } => f
+                .debug_struct("React")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .field("msg_id", &msg.id)
+                .finish_non_exhaustive(),
+            WireCmd::DeleteForMe {
+                to_id,
+                is_group,
+                msg,
+            } => f
+                .debug_struct("DeleteForMe")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .field("msg_id", &msg.id)
+                .finish(),
+            WireCmd::RecallMessage {
+                to_id,
+                is_group,
+                msg,
+            } => f
+                .debug_struct("RecallMessage")
+                .field("to_id", to_id)
+                .field("is_group", is_group)
+                .field("msg_id", &msg.id)
+                .finish(),
+            WireCmd::SendSticker {
+                to_id,
+                sticker_id,
+                cate_id,
+                sticker_type,
+                is_group,
+            } => f
+                .debug_struct("SendSticker")
+                .field("to_id", to_id)
+                .field("sticker_id", sticker_id)
+                .field("cate_id", cate_id)
+                .field("sticker_type", sticker_type)
+                .field("is_group", is_group)
+                .finish(),
+            WireCmd::SearchStickers { .. } => write!(f, "SearchStickers{{..}}"),
+            WireCmd::PinMessage {
+                thread_id,
+                is_group,
+                msg,
+                pin,
+                topic_id,
+            } => f
+                .debug_struct("PinMessage")
+                .field("thread_id", thread_id)
+                .field("is_group", is_group)
+                .field("msg_id", &msg.id)
+                .field("pin", pin)
+                .field("topic_id", topic_id)
+                .finish(),
+            WireCmd::DownloadFile { file_name, .. } => f
+                .debug_struct("DownloadFile")
+                .field("url", &"..")
+                .field("file_name", file_name)
+                .finish_non_exhaustive(),
             WireCmd::SetCallScreenShare { .. } => write!(f, "SetCallScreenShare{{..}}"),
         }
     }
@@ -1157,6 +1285,11 @@ pub enum WireEvent {
         threads: Vec<Thread>,
         account_uin: String,
         epoch: u64,
+        /// True when a user "load older" click asked for this page, so the
+        /// viewer grows its window upward. Serde-defaulted to `false` so
+        /// frames written before the field existed still decode.
+        #[serde(default)]
+        user_initiated: bool,
         /// Oldest timestamp (ms) the viewer may keep below the delivered window;
         /// `None` keeps everything. Serde-defaulted so older frames still decode.
         #[serde(default)]
@@ -1477,6 +1610,43 @@ pub enum WireEvent {
         has_more: bool,
         error: Option<String>,
     },
+    /// A sticker send was accepted by the server.
+    StickerSent {
+        client_message_id: String,
+        thread_id: String,
+        msg_id: String,
+        sticker_id: u64,
+        cate_id: u64,
+        sticker_type: u32,
+    },
+    /// A reaction was accepted by the server; counts still arrive only
+    /// through the reaction echo, never from this acknowledgement.
+    Reacted {
+        thread_id: String,
+        msg_id: String,
+        ts: i64,
+        reaction: String,
+    },
+    /// Sticker keyword search results; an empty `items` also answers a
+    /// failed search, clearing the viewer's search loading flag.
+    StickerSearchResults {
+        keyword: String,
+        items: Vec<crate::chat::StickerItem>,
+    },
+    /// Result of pinning or unpinning one message on the group board;
+    /// `error` is `Some` when the server rejected the change.
+    MessagePinResult {
+        thread_id: String,
+        msg_id: String,
+        pin: bool,
+        topic_id: String,
+        error: Option<String>,
+    },
+    /// Terminal result of [`WireCmd::DownloadFile`]; `result` is
+    /// `(file_name, full_path)` on success.
+    FileDownloaded {
+        result: Result<(String, String), String>,
+    },
 }
 
 /// Raw RGBA bytes and dimensions of one QR code image on the wire.
@@ -1674,6 +1844,11 @@ impl WireEvent {
             | WireEvent::MapImageReady { .. }
             | WireEvent::MapImageFailed { .. }
             | WireEvent::MediaPageLoaded { .. }
+            | WireEvent::StickerSent { .. }
+            | WireEvent::Reacted { .. }
+            | WireEvent::StickerSearchResults { .. }
+            | WireEvent::MessagePinResult { .. }
+            | WireEvent::FileDownloaded { .. }
             | WireEvent::ProxyUpdated { .. } => None,
         }
     }
@@ -2829,12 +3004,15 @@ mod tests {
             "non-M1 events stay in-process"
         );
 
-        for window_edge_ts in [Some(1_700_000_000_000), None] {
+        for (user_initiated, window_edge_ts) in [
+            (true, Some(1_700_000_000_000)),
+            (false, None),
+        ] {
             let gui_event = GuiEvent::HistoryThreadsLoaded {
                 threads: vec![Thread::default()],
                 account_uin: "123".to_string(),
                 epoch: 4,
-                user_initiated: false,
+                user_initiated,
                 window_edge_ts,
             };
             let wire =
@@ -2844,15 +3022,31 @@ mod tests {
                     threads,
                     account_uin,
                     epoch,
-                    user_initiated: _,
+                    user_initiated: back_initiated,
                     window_edge_ts: back,
                 } => {
                     assert_eq!(threads.len(), 1);
                     assert_eq!(account_uin, "123");
                     assert_eq!(epoch, 4);
+                    assert_eq!(
+                        back_initiated, user_initiated,
+                        "user_initiated survives both ways"
+                    );
                     assert_eq!(back, window_edge_ts, "window edge survives both ways");
                 }
                 _ => panic!("expected HistoryThreadsLoaded back"),
+            }
+            let owned_wire = WireEvent::from_gui_event_owned(gui_event)
+                .expect("HistoryThreadsLoaded owned maps to wire");
+            match owned_wire {
+                WireEvent::HistoryThreadsLoaded {
+                    user_initiated: owned_initiated,
+                    ..
+                } => assert_eq!(
+                    owned_initiated, user_initiated,
+                    "owned conversion preserves user_initiated"
+                ),
+                _ => panic!("expected HistoryThreadsLoaded owned wire"),
             }
         }
 
@@ -3709,6 +3903,212 @@ mod tests {
     }
 
     #[test]
+    fn remote_action_wire_conversions_preserve_every_field() {
+        let msg = ChatMessage {
+            id: "m1".to_string(),
+            text: "chào".to_string(),
+            ts: 100,
+            ..Default::default()
+        };
+        let react_wire = worker_cmd_to_wire(&WorkerCmd::React {
+            to_id: "t1".to_string(),
+            is_group: false,
+            msg: msg.clone(),
+            reaction: "❤".to_string(),
+        })
+        .expect("React maps to wire");
+        assert!(
+            !format!("{react_wire:?}").contains("chào"),
+            "React Debug must redact the message payload"
+        );
+        match wire_cmd_to_worker(react_wire) {
+            Some(WorkerCmd::React {
+                to_id,
+                is_group,
+                msg: back_msg,
+                reaction,
+            }) => {
+                assert_eq!(to_id, "t1");
+                assert!(!is_group);
+                assert_eq!(back_msg.id, msg.id);
+                assert_eq!(back_msg.text, msg.text);
+                assert_eq!(reaction, "❤");
+            }
+            _ => panic!("expected React worker"),
+        }
+
+        for make in [
+            WorkerCmd::DeleteForMe {
+                to_id: "t1".to_string(),
+                is_group: true,
+                msg: msg.clone(),
+            },
+            WorkerCmd::RecallMessage {
+                to_id: "t1".to_string(),
+                is_group: true,
+                msg: msg.clone(),
+            },
+        ] {
+            let wire = worker_cmd_to_wire(&make).expect("Delete/Recall maps to wire");
+            let back = wire_cmd_to_worker(wire).expect("Delete/Recall converts to worker");
+            let (to_id, is_group, back_msg) = match &back {
+                WorkerCmd::DeleteForMe {
+                    to_id,
+                    is_group,
+                    msg,
+                } => (to_id.clone(), *is_group, msg.clone()),
+                WorkerCmd::RecallMessage {
+                    to_id,
+                    is_group,
+                    msg,
+                } => (to_id.clone(), *is_group, msg.clone()),
+                _ => panic!("expected DeleteForMe/RecallMessage worker"),
+            };
+            assert_eq!(to_id, "t1");
+            assert!(is_group);
+            assert_eq!(back_msg.id, msg.id);
+            assert_eq!(back_msg.ts, 100);
+        }
+
+        let sticker_wire = worker_cmd_to_wire(&WorkerCmd::SendSticker {
+            to_id: "t1".to_string(),
+            sticker_id: 21,
+            cate_id: 4,
+            sticker_type: 7,
+            is_group: false,
+        })
+        .expect("SendSticker maps to wire");
+        match wire_cmd_to_worker(sticker_wire) {
+            Some(WorkerCmd::SendSticker {
+                to_id,
+                sticker_id,
+                cate_id,
+                sticker_type,
+                is_group,
+            }) => {
+                assert_eq!(to_id, "t1");
+                assert_eq!(sticker_id, 21);
+                assert_eq!(cate_id, 4);
+                assert_eq!(sticker_type, 7);
+                assert!(!is_group);
+            }
+            _ => panic!("expected SendSticker worker"),
+        }
+
+        let search_wire = worker_cmd_to_wire(&WorkerCmd::SearchStickers {
+            keyword: "mèo bí mật".to_string(),
+        })
+        .expect("SearchStickers maps to wire");
+        assert!(
+            !format!("{search_wire:?}").contains("mèo bí mật"),
+            "SearchStickers Debug must redact the keyword"
+        );
+        match wire_cmd_to_worker(search_wire) {
+            Some(WorkerCmd::SearchStickers { keyword }) => {
+                assert_eq!(keyword, "mèo bí mật");
+            }
+            _ => panic!("expected SearchStickers worker"),
+        }
+
+        let pin_wire = worker_cmd_to_wire(&WorkerCmd::PinMessage {
+            thread_id: "g1".to_string(),
+            is_group: true,
+            msg: msg.clone(),
+            pin: true,
+            topic_id: "topic9".to_string(),
+        })
+        .expect("PinMessage maps to wire");
+        match wire_cmd_to_worker(pin_wire) {
+            Some(WorkerCmd::PinMessage {
+                thread_id,
+                is_group,
+                msg: back_msg,
+                pin,
+                topic_id,
+            }) => {
+                assert_eq!(thread_id, "g1");
+                assert!(is_group);
+                assert_eq!(back_msg.id, msg.id);
+                assert!(pin);
+                assert_eq!(topic_id, "topic9");
+            }
+            _ => panic!("expected PinMessage worker"),
+        }
+
+        let download_worker = WorkerCmd::DownloadFile {
+            url: "https://example.invalid/doc.pdf".to_string(),
+            file_name: "doc.pdf".to_string(),
+            download_dir: "/home/user/Downloads".to_string(),
+            backup_scope: crate::gui::BackupMediaScope::from_wire("123".to_string(), 3),
+        };
+        let download_wire =
+            worker_cmd_to_wire(&download_worker).expect("DownloadFile maps to wire");
+        match wire_cmd_to_worker(download_wire) {
+            Some(WorkerCmd::DownloadFile {
+                url,
+                file_name,
+                download_dir,
+                backup_scope,
+            }) => {
+                assert_eq!(url, "https://example.invalid/doc.pdf");
+                assert_eq!(file_name, "doc.pdf");
+                assert_eq!(download_dir, "/home/user/Downloads");
+                assert_eq!(backup_scope.wire_account_id(), "123");
+                assert_eq!(backup_scope.wire_generation(), 3);
+            }
+            _ => panic!("expected DownloadFile worker"),
+        }
+
+        let gui_cases: Vec<GuiEvent> = vec![
+            GuiEvent::StickerSent {
+                client_message_id: "c3".to_string(),
+                thread_id: "t1".to_string(),
+                msg_id: "m5".to_string(),
+                sticker_id: 21,
+                cate_id: 4,
+                sticker_type: 7,
+            },
+            GuiEvent::Reacted {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                ts: 100,
+                reaction: "❤".to_string(),
+            },
+            GuiEvent::StickerSearchResults {
+                keyword: "mèo".to_string(),
+                items: vec![crate::chat::StickerItem {
+                    sticker_id: 21,
+                    cate_id: 4,
+                    sticker_type: 7,
+                    label: "Mèo".to_string(),
+                }],
+            },
+            GuiEvent::MessagePinResult {
+                thread_id: "g1".to_string(),
+                msg_id: "m1".to_string(),
+                pin: true,
+                topic_id: "topic9".to_string(),
+                error: Some("lỗi".to_string()),
+            },
+            GuiEvent::FileDownloaded(Err("hết chỗ".to_string())),
+        ];
+        for gui in gui_cases {
+            let wire = WireEvent::from_gui_event(&gui).expect("remote action event maps to wire");
+            assert_eq!(wire.account_epoch(), None, "remote action events are epoch-less");
+            let expected =
+                serde_json::to_value(&wire).expect("original wire serializes");
+            let back = wire.into_gui_event();
+            let back_wire =
+                WireEvent::from_gui_event(&back).expect("converted gui maps back to wire");
+            assert_eq!(
+                serde_json::to_value(&back_wire).expect("back wire serializes"),
+                expected,
+                "remote action event survives every conversion direction"
+            );
+        }
+    }
+
+    #[test]
     fn poll_wire_conversions_preserve_every_field() {
         let draft = crate::poll::PollCreateDraft {
             question: "Ăn gì?".to_string(),
@@ -4097,6 +4497,7 @@ mod tests {
                 threads: vec![sample_thread("t2")],
                 account_uin: "123".to_string(),
                 epoch: 4,
+                user_initiated: true,
                 window_edge_ts: Some(1_700_000_000_000),
             },
             WireEvent::LocalHistoryLoaded {
@@ -4430,6 +4831,42 @@ mod tests {
                 has_more: true,
                 error: None,
             },
+            WireEvent::StickerSent {
+                client_message_id: "c3".to_string(),
+                thread_id: "t1".to_string(),
+                msg_id: "m5".to_string(),
+                sticker_id: 21,
+                cate_id: 4,
+                sticker_type: 7,
+            },
+            WireEvent::Reacted {
+                thread_id: "t1".to_string(),
+                msg_id: "m1".to_string(),
+                ts: 100,
+                reaction: "❤".to_string(),
+            },
+            WireEvent::StickerSearchResults {
+                keyword: "mèo".to_string(),
+                items: vec![crate::chat::StickerItem {
+                    sticker_id: 21,
+                    cate_id: 4,
+                    sticker_type: 7,
+                    label: "Mèo".to_string(),
+                }],
+            },
+            WireEvent::MessagePinResult {
+                thread_id: "g1".to_string(),
+                msg_id: "m1".to_string(),
+                pin: true,
+                topic_id: "topic9".to_string(),
+                error: None,
+            },
+            WireEvent::FileDownloaded {
+                result: Ok((
+                    "doc.pdf".to_string(),
+                    "/home/user/Downloads/doc.pdf".to_string(),
+                )),
+            },
         ]
     }
 
@@ -4633,6 +5070,62 @@ mod tests {
                 before: Some((1_700_000_000_000, "m9".to_string())),
                 limit: 24,
             },
+            WireCmd::React {
+                to_id: "t1".to_string(),
+                is_group: false,
+                msg: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "chào".to_string(),
+                    ..Default::default()
+                },
+                reaction: "❤".to_string(),
+            },
+            WireCmd::DeleteForMe {
+                to_id: "t1".to_string(),
+                is_group: false,
+                msg: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "chào".to_string(),
+                    ..Default::default()
+                },
+            },
+            WireCmd::RecallMessage {
+                to_id: "t1".to_string(),
+                is_group: false,
+                msg: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "chào".to_string(),
+                    ..Default::default()
+                },
+            },
+            WireCmd::SendSticker {
+                to_id: "t1".to_string(),
+                sticker_id: 21,
+                cate_id: 4,
+                sticker_type: 7,
+                is_group: false,
+            },
+            WireCmd::SearchStickers {
+                keyword: "mèo".to_string(),
+            },
+            WireCmd::PinMessage {
+                thread_id: "g1".to_string(),
+                is_group: true,
+                msg: ChatMessage {
+                    id: "m1".to_string(),
+                    text: "chào".to_string(),
+                    ..Default::default()
+                },
+                pin: true,
+                topic_id: "topic9".to_string(),
+            },
+            WireCmd::DownloadFile {
+                url: "https://example.invalid/doc.pdf".to_string(),
+                file_name: "doc.pdf".to_string(),
+                download_dir: "/home/user/Downloads".to_string(),
+                backup_account: "123".to_string(),
+                backup_generation: 3,
+            },
         ]
     }
 
@@ -4673,7 +5166,7 @@ mod tests {
     #[test]
     fn every_wire_event_variant_roundtrips() {
         let events = all_wire_events();
-        assert_eq!(events.len(), 65, "WireEvent variant count changed; extend this test");
+        assert_eq!(events.len(), 70, "WireEvent variant count changed; extend this test");
         for wire in events {
             assert_server_roundtrip(ServerMsg::Event(Box::new(wire)));
         }
@@ -4682,7 +5175,7 @@ mod tests {
     #[test]
     fn every_wire_cmd_variant_roundtrips() {
         let cmds = all_wire_cmds();
-        assert_eq!(cmds.len(), 44, "WireCmd variant count changed; extend this test");
+        assert_eq!(cmds.len(), 51, "WireCmd variant count changed; extend this test");
         for wire in cmds {
             assert_client_roundtrip(ClientMsg::Cmd(wire));
         }
@@ -4795,6 +5288,7 @@ mod tests {
                 threads: vec![],
                 account_uin: "123".to_string(),
                 epoch: 4,
+                user_initiated: true,
                 window_edge_ts: None,
             }
             .account_epoch(),
@@ -5047,7 +5541,7 @@ mod tests {
             threads: vec![sample_thread("t2")],
             account_uin: "123".to_string(),
             epoch: 4,
-            user_initiated: false,
+            user_initiated: true,
             window_edge_ts: Some(1_700_000_000_000),
         });
         assert_parity(|| GuiEvent::LocalHistoryLoaded {

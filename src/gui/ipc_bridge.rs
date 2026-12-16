@@ -1302,6 +1302,7 @@ fn chunk_wire_event_with_budget(wire: WireEvent, budget: usize) -> Vec<WireEvent
             threads,
             account_uin,
             epoch,
+            user_initiated,
             window_edge_ts,
         } => split_threads(threads, budget)
             .into_iter()
@@ -1309,6 +1310,7 @@ fn chunk_wire_event_with_budget(wire: WireEvent, budget: usize) -> Vec<WireEvent
                 threads,
                 account_uin: account_uin.clone(),
                 epoch,
+                user_initiated,
                 window_edge_ts,
             })
             .collect(),
@@ -2260,6 +2262,7 @@ mod tests {
                 .collect(),
             account_uin: "123".to_string(),
             epoch: 4,
+            user_initiated: true,
             window_edge_ts: Some(1_700_000_000_000),
         };
         let chunks = chunk_wire_event_with_budget(hist, 2048);
@@ -2269,9 +2272,14 @@ mod tests {
             match chunk {
                 WireEvent::HistoryThreadsLoaded {
                     threads,
+                    user_initiated,
                     window_edge_ts,
                     ..
                 } => {
+                    assert!(
+                        *user_initiated,
+                        "every chunk must carry user_initiated"
+                    );
                     assert_eq!(
                         *window_edge_ts,
                         Some(1_700_000_000_000),

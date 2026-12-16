@@ -5842,12 +5842,14 @@ impl ZaloGuiApp {
                                             "Chưa có mã bảng tin của tin nhắn này — không bỏ ghim được.",
                                         );
                                     } else if let Some(tx) = WORKER_TX.get() {
-                                        if let Some(real) = self
-                                            .threads
-                                            .get_mut(self.selected_thread_index)
-                                            .and_then(|t| t.messages.iter_mut().find(|m| m.id == msg.id))
-                                        {
-                                            real.is_pinned = false;
+                                        if !self.remote {
+                                            if let Some(real) = self
+                                                .threads
+                                                .get_mut(self.selected_thread_index)
+                                                .and_then(|t| t.messages.iter_mut().find(|m| m.id == msg.id))
+                                            {
+                                                real.is_pinned = false;
+                                            }
                                         }
                                         let _ = tx.send(WorkerCmd::PinMessage {
                                             thread_id: d_id.clone(),
@@ -5856,7 +5858,9 @@ impl ZaloGuiApp {
                                             pin: false,
                                             topic_id,
                                         });
-                                        self.persist_threads_async();
+                                        if !self.remote {
+                                            self.persist_threads_async();
+                                        }
                                     }
                                 }
                             }
@@ -8947,7 +8951,9 @@ impl ZaloGuiApp {
                             .get_mut(self.selected_thread_index)
                             .and_then(|t| t.messages.get_mut(uidx))
                         {
-                            real.is_pinned = false;
+                            if !self.remote {
+                                real.is_pinned = false;
+                            }
                             unpin_cmd = Some((real.clone(), real.board_topic_id.clone()));
                         }
                         if let (Some((msg, topic_id)), Some(tx)) = (unpin_cmd, WORKER_TX.get()) {
@@ -8959,8 +8965,12 @@ impl ZaloGuiApp {
                                 topic_id,
                             });
                         }
-                        self.persist_threads_async();
-                        self.show_toast("Đã bỏ ghim tin nhắn");
+                        if self.remote {
+                            self.show_toast("Đang bỏ ghim tin nhắn…");
+                        } else {
+                            self.persist_threads_async();
+                            self.show_toast("Đã bỏ ghim tin nhắn");
+                        }
                     }
 
                     // 1c-0. GitHub Release Update Available Notification Banner
@@ -10297,7 +10307,7 @@ impl ZaloGuiApp {
                                     self.status_msg = if crate::chat::is_clear_reaction(r) {
                                         "Đang bỏ thả cảm xúc…".into()
                                     } else {
-                                        format!("Đã gửi cảm xúc {r}")
+                                        format!("Đang gửi cảm xúc {r}…")
                                     };
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::React {
@@ -10317,10 +10327,14 @@ impl ZaloGuiApp {
                                         .and_then(|t| t.messages.get_mut(idx))
                                     {
                                         if action == BubbleAction::TogglePin {
-                                            real.is_pinned = !real.is_pinned;
-                                            pin_now = real.is_pinned;
+                                            if self.remote {
+                                                pin_now = !real.is_pinned;
+                                            } else {
+                                                real.is_pinned = !real.is_pinned;
+                                                pin_now = real.is_pinned;
+                                            }
                                             topic_id = real.board_topic_id.clone();
-                                            self.status_msg = if real.is_pinned {
+                                            self.status_msg = if pin_now {
                                                 "Đang ghim tin nhắn lên bảng tin nhóm…".into()
                                             } else {
                                                 "Đang bỏ ghim tin nhắn…".into()
@@ -10359,7 +10373,9 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     }
-                                    self.persist_threads_async();
+                                    if !self.remote || action != BubbleAction::TogglePin {
+                                        self.persist_threads_async();
+                                    }
                                 }
                                 BubbleAction::EditMessage => {
                                     // Mở editor với text cũ; giữ draft trước đó trong `em.draft`.
@@ -10494,9 +10510,7 @@ impl ZaloGuiApp {
                                             let sid = m.sticker_id.unwrap_or(0);
                                             let cate = m.sticker_cate_id.unwrap_or(0);
                                             let sty = m.sticker_type.unwrap_or(7);
-                                            if self.remote {
-                                                self.show_toast(REMOTE_UNSUPPORTED_MSG);
-                                            } else if sid == 0 {
+                                            if sid == 0 {
                                                 self.show_toast(
                                                     "Không gửi lại được nhãn dán này vì dữ liệu gốc không còn trong bộ nhớ.",
                                                 );
@@ -12664,8 +12678,9 @@ impl ZaloGuiApp {
                                         || !self.pending_attachments.is_empty();
 
                                     if let Some(chosen) = send_selected_sticker {
-                                        if self.remote {
-                                            self.show_toast(REMOTE_UNSUPPORTED_MSG);
+                                        if self.remote
+                                            && !super::ipc_client::is_connected()
+                                        {
                                             response.request_focus();
                                             return;
                                         }

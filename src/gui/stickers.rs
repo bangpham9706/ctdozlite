@@ -2516,18 +2516,20 @@ impl ZaloGuiApp {
             self.composer_focus_pending = true;
         }
         if let Some(chosen) = send_item {
-            self.input_message.clear();
-            self.dismissed_sticker_suggest_for.clear();
-            self.composer_sticker_selected = None;
-            self.composer_focus_pending = true;
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SendSticker {
-                    to_id: thread_id.to_string(),
-                    sticker_id: chosen.sticker_id,
-                    cate_id: chosen.cate_id,
-                    sticker_type: chosen.sticker_type,
-                    is_group,
-                });
+            if !(self.remote && !super::ipc_client::is_connected()) {
+                self.input_message.clear();
+                self.dismissed_sticker_suggest_for.clear();
+                self.composer_sticker_selected = None;
+                self.composer_focus_pending = true;
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::SendSticker {
+                        to_id: thread_id.to_string(),
+                        sticker_id: chosen.sticker_id,
+                        cate_id: chosen.cate_id,
+                        sticker_type: chosen.sticker_type,
+                        is_group,
+                    });
+                }
             }
         }
     }
