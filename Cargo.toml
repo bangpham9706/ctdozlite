@@ -71,6 +71,10 @@ raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Desktop notifications are sent from this process over D-Bus (see src/os_notify.rs);
+# a spawned `notify-send` dies immediately and GNOME then drops its notifications.
+# Same feature set as `ksni` (no default `async-io` executor) plus the blocking API.
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Drives the vendored IME translation in tests/ime_commit_integration.rs.

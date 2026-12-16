@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Sửa lỗi
+
+- **Thông báo trên Linux gom đúng một nhóm theo ứng dụng** (`src/os_notify.rs`, `src/updater.rs`, `src/main.rs`): trước đây mỗi thông báo mở một tiến trình `notify-send` riêng nên GNOME coi mỗi thông báo là một nhóm và không hiển thị biểu tượng ứng dụng. Ứng dụng nay tự gửi `org.freedesktop.Notifications.Notify` qua D-Bus, nên thông báo chat lẫn thông báo cập nhật đều nằm chung một thẻ `ctdozlite` kèm biểu tượng và avatar đã cache. Khi không kết nối được phiên D-Bus, `notify-send` vẫn được dùng làm phương án dự phòng.
+
 ## [0.1.9-beta.3] - 2026-12-18
 
 > **Bản thử nghiệm (Pre-release / Beta 3):** Bổ sung sao chép ảnh bitmap/PNG ra clipboard (`#306`), lưới album ảnh + lưu tất cả + chống giật `ImageViewer` (`#280`), hiện avatar cache trên thông báo desktop Linux (`#313`), chuyển đổi ngôn ngữ Tiếng Việt / English bền vững (`#261`), sửa căn lề thẻ OA (`#309`), sửa hiển thị tên người gửi nhóm, chẩn đoán OpenGL/Win32 SEH (`#314`), hardening đồng bộ và sửa mở lại cửa sổ từ system tray Linux (`#316`). Bản này **không tự động nhắc cập nhật** cho người dùng kênh ổn định (`0.1.8`).

@@ -1299,6 +1299,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "windows-sys 0.61.2",
+ "zbus",
  "zeroize",
  "zip",
  "zstd",
