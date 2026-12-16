@@ -1045,6 +1045,9 @@ pub enum WorkerCmd {
         is_on_mic: bool,
         is_on_cam: bool,
     },
+    HoldCall {
+        hold: bool,
+    },
     /// Switch mic/camera/speaker devices and mic gain during a call (`""` = system default).
     SetCallDevices {
         mic: String,
@@ -9785,6 +9788,10 @@ pub(super) fn spawn_session_worker(
                             is_on_cam,
                         } => {
                             call_bridge.set_media_state(is_on_mic, is_on_cam);
+                            egui_ctx.request_repaint();
+                        }
+                        WorkerCmd::HoldCall { hold } => {
+                            call_bridge.set_hold(hold);
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::SetCallDevices {

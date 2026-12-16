@@ -1139,6 +1139,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             is_on_mic: *is_on_mic,
             is_on_cam: *is_on_cam,
         },
+        WorkerCmd::HoldCall { hold } => WireCmd::HoldCall { hold: *hold },
         WorkerCmd::SetCallDevices {
             mic,
             camera,
@@ -1378,6 +1379,7 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             is_on_mic,
             is_on_cam,
         },
+        WireCmd::HoldCall { hold } => WorkerCmd::HoldCall { hold },
         WireCmd::SetCallDevices {
             mic,
             camera,

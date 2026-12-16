@@ -1889,6 +1889,10 @@ struct ActiveCallOverlay {
     state_label: String,
     started_at: std::time::Instant,
     mic_muted: bool,
+    /// Outbound hold is in effect for this direct call (optimistic UI state).
+    on_hold: bool,
+    /// Microphone mute state captured when hold started, restored on resume.
+    mic_muted_before_hold: bool,
     cam_enabled: bool,
     is_incoming_ringing: bool,
     /// Engine reached an in-call state; the ring watchdog no longer applies.
@@ -1931,6 +1935,8 @@ impl ActiveCallOverlay {
             state_label,
             started_at: std::time::Instant::now(),
             mic_muted: false,
+            on_hold: false,
+            mic_muted_before_hold: false,
             cam_enabled,
             is_incoming_ringing,
             connected: false,
