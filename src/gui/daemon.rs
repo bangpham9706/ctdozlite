@@ -442,7 +442,14 @@ fn launch_gui(thread: Option<String>) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     match command.spawn() {
-        Ok(_) => true,
+        Ok(mut child) => {
+            // The GUI may exit long before the daemon: reap it on a detached
+            // thread so it never lingers as a zombie under the daemon.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
         Err(err) => {
             crate::logger::log_error("gui::daemon::launch_gui", &err.to_string());
             false

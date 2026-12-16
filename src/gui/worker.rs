@@ -24,6 +24,80 @@ fn mark_roster_dirty() {
     ROSTER_DIRTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Coalesces interrupt-driven message polls: at most one poll runs at a time,
+/// and any request that arrives mid-poll runs exactly once more afterwards
+/// instead of being dropped.
+#[derive(Debug, Default)]
+pub(crate) struct PollGate {
+    in_flight: bool,
+    pending: bool,
+}
+
+impl PollGate {
+    /// Ask to run a poll. Returns true when the caller should start one now;
+    /// false when a poll is already running (the request is remembered).
+    pub(crate) fn begin(&mut self) -> bool {
+        if self.in_flight {
+            self.pending = true;
+            false
+        } else {
+            self.in_flight = true;
+            true
+        }
+    }
+
+    /// A poll ended. Returns true when a request arrived meanwhile and one
+    /// more poll should start.
+    pub(crate) fn finish(&mut self) -> bool {
+        self.in_flight = false;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Serializes [`PollGate`] across the poll task and the interrupt sources.
+static POLL_GATE: std::sync::Mutex<PollGate> = std::sync::Mutex::new(PollGate {
+    in_flight: false,
+    pending: false,
+});
+
+/// Tick interval of the message timer is 1.2 s; while the WebSocket is
+/// connected it carries the interrupts, so a poll every 25 ticks (30 s) is a
+/// safety net for a silently dead socket, not the sync path.
+const WS_SAFETY_POLL_TICKS: u32 = 25;
+
+/// Ask for a message poll now, coalesced with a poll already running: the
+/// request is kept and runs once more when the current poll finishes.
+fn request_message_poll() {
+    let known_entry = KNOWN_THREADS.lock().map(|k| k.clone()).ok();
+    let Some((account_uin, epoch, known_threads)) = known_entry else {
+        return;
+    };
+    if !crate::account_manager::is_safe_uin(&account_uin)
+        || account_uin != crate::account_manager::active_uin()
+        || epoch != crate::account_manager::account_epoch()
+    {
+        return;
+    }
+    if let Some(tx) = WORKER_TX.get() {
+        let _ = tx.send(WorkerCmd::PollMessages {
+            account_uin,
+            epoch,
+            known_threads,
+        });
+    }
+}
+
+/// Release the gate after one poll and chain the coalesced follow-up request.
+fn finish_message_poll() {
+    let follow_up = POLL_GATE
+        .lock()
+        .map(|mut gate| gate.finish())
+        .unwrap_or(false);
+    if follow_up {
+        request_message_poll();
+    }
+}
+
 /// Terminal payload of one in-chat thread search (`WorkerCmd::SearchThreadMessages`).
 ///
 /// The worker delivers it as [`GuiEvent::ThreadSearchResults`]; the GUI event
@@ -3427,6 +3501,7 @@ pub(super) fn spawn_session_worker(
                     let mut tick = tokio::time::interval(Duration::from_millis(1200));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     let mut was_connected = false;
+                    let mut connected_ticks: u32 = 0;
                     let mut roster_ticks: u32 = 0;
                     loop {
                         tick.tick().await;
@@ -3467,9 +3542,16 @@ pub(super) fn spawn_session_worker(
                                 }
                             }
                             was_connected = true;
-                            continue;
+                            connected_ticks = connected_ticks.wrapping_add(1);
+                            // While the WebSocket is up, pushes trigger an immediate
+                            // coalesced poll; the timer stays only as a safety net.
+                            if connected_ticks % WS_SAFETY_POLL_TICKS != 0 {
+                                continue;
+                            }
+                        } else {
+                            was_connected = false;
+                            connected_ticks = 0;
                         }
-                        was_connected = false;
                         let known_entry = KNOWN_THREADS.lock().map(|k| k.clone()).ok();
                         if let Some((account_uin, epoch, known_threads)) = known_entry {
                             if crate::account_manager::is_safe_uin(&account_uin)
@@ -4128,6 +4210,10 @@ pub(super) fn spawn_session_worker(
                                                 });
                                             }
                                             if ev.is_chat_ish() {
+                                                // A chat push is the interrupt: fetch the full
+                                                // messages now (coalesced) instead of waiting
+                                                // for the next timer tick.
+                                                request_message_poll();
                                                 let mut ws_threads = Vec::new();
                                                 let mut ws_seen: std::collections::HashSet<String> =
                                                     std::collections::HashSet::new();
@@ -6394,9 +6480,11 @@ pub(super) fn spawn_session_worker(
                             epoch: poll_epoch,
                             known_threads,
                         } => {
-                            static IS_POLLING: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if IS_POLLING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let start_poll = match POLL_GATE.lock() {
+                                Ok(mut gate) => gate.begin(),
+                                Err(poisoned) => poisoned.into_inner().begin(),
+                            };
+                            if !start_poll {
                                 continue;
                             }
 
@@ -6502,7 +6590,7 @@ pub(super) fn spawn_session_worker(
                                                     != poll_epoch
                                                 || !poll_scope.is_current_data()
                                             {
-                                                IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                                finish_message_poll();
                                                 return;
                                             }
                                             if crate::session::SessionStatus::from_error(&e)
@@ -6511,7 +6599,7 @@ pub(super) fn spawn_session_worker(
                                                 if QR_LOGIN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
                                                     || !session_matches_active(&s)
                                                 {
-                                                    IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                                    finish_message_poll();
                                                     return;
                                                 }
                                                 let should_request_qr = {
@@ -6554,7 +6642,7 @@ pub(super) fn spawn_session_worker(
                                                 &s, &account_uin, poll_epoch,
                                             ) || !poll_scope.is_current_data()
                                             {
-                                                IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                                finish_message_poll();
                                                 return;
                                             }
                                             temp_threads.retain(|t| !t.messages.is_empty());
@@ -6629,7 +6717,7 @@ pub(super) fn spawn_session_worker(
                                                     )
                                                     .await;
                                                     if !poll_scope.is_current_data() {
-                                                        IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                                        finish_message_poll();
                                                         return;
                                                     }
                                                     if session_matches_activation(
@@ -6678,7 +6766,7 @@ pub(super) fn spawn_session_worker(
                                         }
                                     }
                                 }
-                                IS_POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                                finish_message_poll();
                             });
                         }
                         WorkerCmd::SyncHistory { threads } => {
@@ -16350,5 +16438,36 @@ mod saved_session_tests {
             expired_saved_session_message("69213371244506407", "  "),
             "Phiên đã lưu của tài khoản 69213371244506407 đã hết hạn, cần đăng nhập lại bằng QR"
         );
+    }
+}
+
+#[cfg(test)]
+mod poll_gate_tests {
+    use super::PollGate;
+
+    #[test]
+    fn idle_request_starts_immediately() {
+        let mut gate = PollGate::default();
+        assert!(gate.begin());
+        assert!(!gate.finish());
+    }
+
+    #[test]
+    fn mid_poll_requests_coalesce_into_exactly_one_follow_up() {
+        let mut gate = PollGate::default();
+        assert!(gate.begin());
+        assert!(!gate.begin());
+        assert!(!gate.begin());
+        assert!(gate.finish(), "one follow-up for any number of requests");
+        assert!(gate.begin(), "the follow-up runs");
+        assert!(!gate.finish(), "no request during the follow-up");
+    }
+
+    #[test]
+    fn requests_after_finish_start_a_fresh_poll() {
+        let mut gate = PollGate::default();
+        assert!(gate.begin());
+        assert!(!gate.finish());
+        assert!(gate.begin());
     }
 }
