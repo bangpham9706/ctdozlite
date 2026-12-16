@@ -197,6 +197,10 @@ pub struct ChatMessage {
     pub link_src: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<crate::location::LocationData>,
+    /// Shared contact UID carried by a contact card (`chat.contact`), so a
+    /// received card can be forwarded as a native card instead of plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_uid: Option<String>,
     /// Rich card payload for OA (`chat.list.action`), ZInstant/MiniApp (`chat.webcontent`), ECard, or banner notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oa_card: Option<OaRichCard>,
@@ -379,8 +383,14 @@ impl ChatMessage {
         if gained_media_duration {
             self.media_duration_ms = incoming.media_duration_ms;
         }
+        let gained_contact_uid =
+            self.contact_uid.is_none() && incoming.contact_uid.is_some();
+        if gained_contact_uid {
+            self.contact_uid = incoming.contact_uid.clone();
+        }
         self.delivery = self.delivery.merge(incoming.delivery);
-        gained_media_group
+        gained_contact_uid
+            || gained_media_group
             || notice_text_changed
             || gained_oa_card
             || gained_media_size
@@ -1844,6 +1854,115 @@ mod send_state_tests {
     }
 
     #[test]
+    fn contact_forward_params_direct_shape_is_exact() {
+        let params = build_native_contact_forward_params(
+            "200002",
+            false,
+            1_700_000_000_001,
+            "imei-test",
+            "300003",
+        );
+        assert_eq!(
+            params,
+            json!({
+                "toId": "200002",
+                "imei": "imei-test",
+                "msgType": 6,
+                "clientId": "1700000000001",
+                "msgInfo": "{\"contactUid\":\"300003\"}",
+            })
+        );
+        let obj = params.as_object().expect("params object");
+        assert!(!obj.contains_key("ttl"));
+        assert!(!obj.contains_key("zsource"));
+        assert!(!obj.contains_key("grid"));
+        assert!(!obj.contains_key("visibility"));
+    }
+
+    #[test]
+    fn contact_forward_params_group_shape_is_exact() {
+        let params = build_native_contact_forward_params(
+            "100",
+            true,
+            1_700_000_000_002,
+            "imei-test",
+            "300003",
+        );
+        assert_eq!(
+            params,
+            json!({
+                "grid": "100",
+                "visibility": 0,
+                "msgType": 6,
+                "clientId": "1700000000002",
+                "msgInfo": "{\"contactUid\":\"300003\"}",
+            })
+        );
+        let obj = params.as_object().expect("params object");
+        assert!(!obj.contains_key("imei"));
+        assert!(!obj.contains_key("toId"));
+        assert!(!obj.contains_key("ttl"));
+        assert!(!obj.contains_key("zsource"));
+        let msg_info = obj
+            .get("msgInfo")
+            .and_then(Value::as_str)
+            .expect("msgInfo string");
+        assert_eq!(msg_info, "{\"contactUid\":\"300003\"}");
+        assert!(!msg_info.contains("title"));
+        assert!(!msg_info.contains("thumb"));
+        assert!(!msg_info.contains("phone"));
+        assert!(!msg_info.contains("qrCodeUrl"));
+    }
+
+    #[test]
+    fn legacy_contact_echo_parses_kind_text_and_uid() {
+        let echo = json!({
+            "msgId": "9001",
+            "cliMsgId": "1700000000100",
+            "msgType": 6,
+            "uidFrom": "200002",
+            "dName": "Bob",
+            "ts": 1_733_200_000_000_i64,
+            "content": {
+                "action": "recommened.user",
+                "params": "300003",
+                "title": "Nguyễn Văn An",
+                "description": "",
+                "thumb": "",
+                "href": ""
+            }
+        });
+        let parsed = parse_chat_message(&echo).expect("contact echo parses");
+        assert_eq!(parsed.kind, crate::message_model::MessageKind::Contact);
+        assert_eq!(parsed.contact_uid.as_deref(), Some("300003"));
+        assert_eq!(parsed.text, "[Danh thiếp] Nguyễn Văn An");
+    }
+
+    #[test]
+    fn legacy_vip_contact_echo_parses_json_params_uid() {
+        let echo = json!({
+            "msgId": "9002",
+            "cliMsgId": "1700000000101",
+            "msgType": "chat.contact",
+            "uidFrom": "200002",
+            "dName": "Bob",
+            "ts": 1_733_200_000_001_i64,
+            "content": {
+                "action": "recommended.vip",
+                "params": "{\"contactUid\":\"300004\"}",
+                "title": "Trần Thị Bình",
+                "description": "",
+                "thumb": "",
+                "href": ""
+            }
+        });
+        let parsed = parse_chat_message(&echo).expect("vip contact echo parses");
+        assert_eq!(parsed.kind, crate::message_model::MessageKind::Contact);
+        assert_eq!(parsed.contact_uid.as_deref(), Some("300004"));
+        assert_eq!(parsed.text, "[Danh thiếp] Trần Thị Bình");
+    }
+
+    #[test]
     fn resolve_send_client_id_honors_carried_id_and_falls_back() {
         let carried = 987_654_321_111u64;
         assert_eq!(
@@ -3299,6 +3418,11 @@ pub(crate) fn send_reservation_key_sticker(sticker_id: u64, cate_id: u64) -> Str
     format!("sticker:{cate_id}:{sticker_id}")
 }
 
+/// Reservation key for a contact-card send.
+pub(crate) fn send_reservation_key_contact(contact_uid: &str) -> String {
+    format!("contact:{}", contact_uid.trim())
+}
+
 /// Reserve `id` for the next matching send, so its wire `cliMsgId` equals the
 /// optimistic bubble's id and a late acknowledgement dedupes onto that bubble.
 ///
@@ -4356,6 +4480,34 @@ pub(crate) fn build_native_video_forward_params(
     params.insert("msgType".into(), json!(5));
     params.insert("msgInfo".into(), json!(msg_info.to_string()));
     params.insert("imei".into(), json!(imei));
+    Value::Object(params)
+}
+
+/// Forward-core parameters for a native contact card (`msgType` 6): the server
+/// derives the card echo from `contactUid` alone, so no `ttl`/`zsource` and no
+/// title/thumb/href ride along. The 1-1 shape carries `imei`; the group shape
+/// carries `grid` + `visibility` instead.
+pub(crate) fn build_native_contact_forward_params(
+    clean_target: &str,
+    is_group: bool,
+    client_id: u64,
+    imei: &str,
+    contact_uid: &str,
+) -> Value {
+    let msg_info = json!({
+        "contactUid": contact_uid.trim(),
+    });
+    let mut params = serde_json::Map::new();
+    if is_group {
+        params.insert("grid".into(), json!(clean_target));
+        params.insert("visibility".into(), json!(0));
+    } else {
+        params.insert("toId".into(), json!(clean_target));
+        params.insert("imei".into(), json!(imei));
+    }
+    params.insert("msgType".into(), json!(6));
+    params.insert("clientId".into(), json!(client_id.to_string()));
+    params.insert("msgInfo".into(), json!(msg_info.to_string()));
     Value::Object(params)
 }
 
@@ -6268,6 +6420,67 @@ pub(crate) async fn send_sticker_with_client_id(
     Ok(resp)
 }
 
+/// Send a native contact card through the forward core (`msgType` 6), preserving
+/// the request client ID for reconciliation with a later server echo.
+///
+/// # Errors
+/// Fails when logged out, when `contact_uid` is empty, on transport errors, or
+/// when the server rejects the forward with a non-zero `error_code`.
+pub(crate) async fn send_contact_card_with_client_id(
+    s: &Session,
+    to_id: &str,
+    contact_uid: &str,
+    is_group: bool,
+    now: u64,
+) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let contact_uid = contact_uid.trim();
+    if contact_uid.is_empty() {
+        anyhow::bail!("Thiếu mã người dùng của danh thiếp");
+    }
+    let file_host = if s.domains.file.is_empty() {
+        "https://tt-files-wpa.zaloapp.com"
+    } else {
+        s.domains.file.trim_end_matches('/')
+    };
+    let clean_target = if is_group {
+        to_id
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G')
+    } else {
+        to_id
+    };
+    let fwd_ep = if is_group {
+        "/api/group/forward"
+    } else {
+        "/api/message/forward"
+    };
+    let fwd_params = build_native_contact_forward_params(
+        clean_target,
+        is_group,
+        now,
+        &s.imei,
+        contact_uid,
+    );
+    let enc = s.encoded_params(&fwd_params)?;
+    let fwd_url = format!("{file_host}{fwd_ep}?{}", COMMON_PARAMS);
+    let resp = s.post_form(&fwd_url, format!("params={enc}")).await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(crate::session::SessionError::new(code, msg).into());
+        }
+    }
+    Ok(resp)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StickerPackInfo {
     pub id: u64,
@@ -7948,6 +8161,18 @@ pub async fn forward_message_with_client_id(
             .await;
         }
     }
+    if msg.kind == crate::message_model::MessageKind::Contact {
+        if let Some(uid) = msg
+            .contact_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return send_contact_card_with_client_id(s, target_id, uid, target_is_group, now)
+                .await;
+        }
+    }
+
     // Clean text if message was previously marked as recalled
     let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
         stripped
@@ -10086,6 +10311,44 @@ fn normalize_msg_type(it: &Value) -> String {
     }
 }
 
+/// Shared contact UID from a contact-card attach payload: a direct
+/// `contactUid`/`contact_uid` field, or the `params` field (a plain UID string
+/// on `recommened.user`/`recommened.vip` echoes, or a JSON object carrying one).
+fn extract_contact_uid(content: Option<&Value>) -> Option<String> {
+    fn pick_uid(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|k| match obj.get(*k) {
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        })
+    }
+    let obj = content.and_then(Value::as_object)?;
+    if let Some(uid) = pick_uid(obj, &["contactUid", "contact_uid"]) {
+        return Some(uid);
+    }
+    match obj.get("params") {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if t.starts_with('{') {
+                serde_json::from_str::<Value>(t)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .and_then(|o| pick_uid(&o, &["contactUid", "contact_uid", "uid", "id"]))
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(Value::Object(o)) => pick_uid(o, &["contactUid", "contact_uid", "uid", "id"]),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn extract_sticker_info(v: &Value) -> Option<(u64, u64, u32)> {
     match v {
         Value::String(s) => {
@@ -11507,6 +11770,23 @@ pub(crate) fn parse_chat_message_for_account(
     {
         sticker_meta = extract_sticker_info(it);
     }
+    let contact_action = raw_content_val
+        .and_then(|v| v.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_contact_action = matches!(
+        contact_action.as_str(),
+        "recommened.user" | "recommened.vip" | "recommended.user" | "recommended.vip"
+    );
+    let is_contact_type = matches!(msg_type.as_str(), "chat.contact" | "contact" | "6");
+    let contact_uid = if is_contact_action || is_contact_type {
+        extract_contact_uid(raw_content_val)
+    } else {
+        None
+    };
+    let is_contact_msg = is_contact_action
+        || (is_contact_type && contact_uid.is_some() && !contact_action.contains("call"));
     let is_location_type = crate::location::is_location_msg_type(&msg_type);
     let (mut link_url, mut link_title, mut link_desc, mut link_thumb, mut link_src) =
         if is_location_type {
@@ -11528,6 +11808,7 @@ pub(crate) fn parse_chat_message_for_account(
         link_src = Some("Thoại Zalo".to_string());
     }
     let is_video_msg = !is_voice_msg
+        && !is_contact_msg
         && !is_location_type
         && (matches!(
             msg_type.as_str(),
@@ -11584,6 +11865,7 @@ pub(crate) fn parse_chat_message_for_account(
     }
     let oa_card = if !is_voice_msg
         && !is_video_msg
+        && !is_contact_msg
         && !is_undo_type
         && !is_location_msg
         && sticker_meta.is_none()
@@ -11594,6 +11876,7 @@ pub(crate) fn parse_chat_message_for_account(
     };
     let is_link_card_msg = !is_voice_msg
         && !is_video_msg
+        && !is_contact_msg
         && !is_location_msg
         && oa_card.is_none()
         && (matches!(
@@ -11610,6 +11893,7 @@ pub(crate) fn parse_chat_message_for_account(
             )));
 
     let is_photo_msg = !is_video_msg
+        && !is_contact_msg
         && !is_location_msg
         && !is_link_card_msg
         && oa_card.is_none()
@@ -11620,6 +11904,7 @@ pub(crate) fn parse_chat_message_for_account(
     let is_explicit_photo_type = matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11");
     let is_file_msg = !is_voice_msg
         && !is_video_msg
+        && !is_contact_msg
         && !is_location_msg
         && !is_explicit_photo_type
         && oa_card.is_none()
@@ -11630,6 +11915,22 @@ pub(crate) fn parse_chat_message_for_account(
             || link_url
                 .as_deref()
                 .is_some_and(|u| u.to_ascii_lowercase().contains("/renewmedia")));
+
+    if is_contact_msg && !content.starts_with("[Danh thiếp]") {
+        let name = raw_content_val
+            .and_then(|v| v.get("title"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                raw_content_val
+                    .and_then(|v| v.get("description"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(name) = name {
+            content = format!("[Danh thiếp] {name}");
+        }
+    }
 
     if is_video_msg && sticker_meta.is_none() {
         link_src = Some("Video Zalo".to_string());
@@ -12041,6 +12342,8 @@ pub(crate) fn parse_chat_message_for_account(
         crate::message_model::MessageKind::File
     } else if is_location_msg {
         crate::message_model::MessageKind::Location
+    } else if is_contact_msg {
+        crate::message_model::MessageKind::Contact
     } else if msg_type == "chat.list.action"
         || oa_card
             .as_ref()
@@ -12099,6 +12402,7 @@ pub(crate) fn parse_chat_message_for_account(
         link_thumb,
         link_src,
         location,
+        contact_uid,
         oa_card,
         media_group: if is_photo_msg {
             raw_content_val.and_then(MediaGroupLayout::from_content)

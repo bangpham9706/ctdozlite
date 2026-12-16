@@ -447,6 +447,7 @@ impl WireEvent {
             | GuiEvent::QrScanned { .. }
             | GuiEvent::QrFailed(_)
             | GuiEvent::StickerSent { .. }
+            | GuiEvent::ContactCardSent { .. }
             | GuiEvent::AttachmentsPrepared(_)
             | GuiEvent::StickerImageReady { .. }
             | GuiEvent::StickerImageFailed { .. }
@@ -1221,6 +1222,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RecallMessage { .. }
         | WorkerCmd::EditMessageCommit { .. }
         | WorkerCmd::SendSticker { .. }
+        | WorkerCmd::SendContactCard { .. }
         | WorkerCmd::PickAttachments { .. }
         | WorkerCmd::PrepareAttachments { .. }
         | WorkerCmd::SendAttachments { .. }
