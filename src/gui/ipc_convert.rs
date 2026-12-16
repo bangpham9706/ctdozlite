@@ -788,6 +788,15 @@ impl WireEvent {
                 proxy_url: None,
                 error: Some(error.clone()),
             },
+            GuiEvent::SocialProfileLoaded(result) => WireEvent::SocialProfileLoaded {
+                result: result.clone(),
+            },
+            GuiEvent::SocialAvatarsLoaded(result) => WireEvent::SocialAvatarsLoaded {
+                result: result.clone(),
+            },
+            GuiEvent::SocialTimelineLoaded(result) => WireEvent::SocialTimelineLoaded {
+                result: result.clone(),
+            },
             // In-process events (outside the M1 subset), enumerated so a
             // new `GuiEvent` variant forces a protocol review.
             GuiEvent::NotificationAuthorization { .. }
@@ -812,9 +821,6 @@ impl WireEvent {
             | GuiEvent::UpdateDownloadStatus { .. }
             | GuiEvent::UpdateDownloadProgress { .. }
             | GuiEvent::UpdateAppliedAndRestarting(_)
-            | GuiEvent::SocialProfileLoaded(_)
-            | GuiEvent::SocialAvatarsLoaded(_)
-            | GuiEvent::SocialTimelineLoaded(_)
             | GuiEvent::PinnedSnapshotSynced { .. }
             | GuiEvent::ThreadFlagReconciled { .. }
             | GuiEvent::ThreadFlagDropped { .. }
@@ -1008,6 +1014,9 @@ impl WireEvent {
             GuiEvent::MessageSearchResults { generation, hits } => {
                 WireEvent::MessageSearchResults { generation, hits }
             }
+            GuiEvent::SocialProfileLoaded(result) => WireEvent::SocialProfileLoaded { result },
+            GuiEvent::SocialAvatarsLoaded(result) => WireEvent::SocialAvatarsLoaded { result },
+            GuiEvent::SocialTimelineLoaded(result) => WireEvent::SocialTimelineLoaded { result },
             other => return Self::from_gui_event(&other),
         })
     }
@@ -1665,6 +1674,9 @@ impl WireEvent {
                 Some(error) => GuiEvent::ProxyUpdated(Err(error)),
                 None => GuiEvent::ProxyUpdated(Ok(proxy_url.map(|url| url.0))),
             },
+            WireEvent::SocialProfileLoaded { result } => GuiEvent::SocialProfileLoaded(result),
+            WireEvent::SocialAvatarsLoaded { result } => GuiEvent::SocialAvatarsLoaded(result),
+            WireEvent::SocialTimelineLoaded { result } => GuiEvent::SocialTimelineLoaded(result),
         }
     }
 }
@@ -2150,6 +2162,20 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
             group_id: group_id.clone(),
             silent: *silent,
         },
+        WorkerCmd::FetchSocialProfile { target_uid } => WireCmd::FetchSocialProfile {
+            target_uid: target_uid.clone(),
+        },
+        WorkerCmd::FetchMySocialAvatars { page, count } => WireCmd::FetchMySocialAvatars {
+            page: *page,
+            count: *count,
+        },
+        WorkerCmd::FetchTimelineFeed {
+            friend_uids,
+            shared_media_by_uid,
+        } => WireCmd::FetchTimelineFeed {
+            friend_uids: friend_uids.clone(),
+            shared_media_by_uid: shared_media_by_uid.clone(),
+        },
         // In-process commands (outside the M1 allowlist), enumerated so a
         // new `WorkerCmd` variant forces a protocol review.
         WorkerCmd::PickDesktopBackup { .. }
@@ -2188,10 +2214,7 @@ pub fn worker_cmd_to_wire(cmd: &WorkerCmd) -> Option<WireCmd> {
         | WorkerCmd::RefreshBoardPins { .. }
         | WorkerCmd::MarkThreadUnread { .. }
         | WorkerCmd::HideThread { .. }
-        | WorkerCmd::FetchSocialProfile { .. }
         | WorkerCmd::FetchGroupMembers { .. }
-        | WorkerCmd::FetchMySocialAvatars { .. }
-        | WorkerCmd::FetchTimelineFeed { .. }
         | WorkerCmd::SyncPhoneMessages { .. }
         | WorkerCmd::ConfirmSyncMsg { .. }
         | WorkerCmd::ResendPhoneSyncRequest { .. }
@@ -2654,6 +2677,19 @@ pub fn wire_cmd_to_worker(cmd: WireCmd) -> Option<WorkerCmd> {
             activation_gen,
             group_id,
             silent,
+        },
+        WireCmd::FetchSocialProfile { target_uid } => {
+            WorkerCmd::FetchSocialProfile { target_uid }
+        }
+        WireCmd::FetchMySocialAvatars { page, count } => {
+            WorkerCmd::FetchMySocialAvatars { page, count }
+        }
+        WireCmd::FetchTimelineFeed {
+            friend_uids,
+            shared_media_by_uid,
+        } => WorkerCmd::FetchTimelineFeed {
+            friend_uids,
+            shared_media_by_uid,
         },
         WireCmd::SyncDaemonPrefs { .. } => return None,
     })

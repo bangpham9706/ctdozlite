@@ -561,6 +561,29 @@ fn pending_fetch_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
     }
 }
 
+/// Terminal failure event synthesized for a social-feed fetch that cannot
+/// reach the daemon, mirroring the poll precedent above.
+///
+/// Each feed command pins a loading flag before it is sent
+/// (`feed_loading_profile`, `feed_loading_avatars`, `feed_loading_timeline`)
+/// whose only clear is its terminal event, so a drop must answer with that
+/// event or the feed spinner wedges for the whole session. The error arms
+/// keep the viewer's error text visible instead of silently emptying it.
+fn feed_failure_event(cmd: &WorkerCmd, msg: &str) -> Option<GuiEvent> {
+    match cmd {
+        WorkerCmd::FetchSocialProfile { .. } => {
+            Some(GuiEvent::SocialProfileLoaded(Err(msg.to_string())))
+        }
+        WorkerCmd::FetchMySocialAvatars { .. } => {
+            Some(GuiEvent::SocialAvatarsLoaded(Err(msg.to_string())))
+        }
+        WorkerCmd::FetchTimelineFeed { .. } => {
+            Some(GuiEvent::SocialTimelineLoaded(Err(msg.to_string())))
+        }
+        _ => None,
+    }
+}
+
 /// Carried client id preserved on a synthesized `SendFailed`, if any.
 ///
 /// An empty carried id stays `None`: the GUI handler then matches the
@@ -700,6 +723,10 @@ fn drop_cmd_msg_inner(gui_tx: &GuiTx, cmd: &WorkerCmd, msg: &str, connected_unma
         return;
     }
     if let Some(event) = pending_fetch_failure_event(cmd, msg) {
+        let _ = gui_tx.send(event);
+        return;
+    }
+    if let Some(event) = feed_failure_event(cmd, msg) {
         let _ = gui_tx.send(event);
         return;
     }
@@ -1803,6 +1830,51 @@ mod tests {
             assert!(check(&event), "synthesized event must match the command");
         }
         assert!(pending_fetch_failure_event(
+            &WorkerCmd::SendSeen {
+                thread_id: "t1".to_string(),
+                last_msg_id: "m1".to_string(),
+                is_group: false,
+            },
+            "mất kết nối",
+        )
+        .is_none());
+    }
+
+    /// Every feed fetch must synthesize the terminal event that clears its
+    /// loading flag, and no feed fetch may be silent.
+    #[test]
+    fn feed_drops_synthesize_failure_events() {
+        let cases: Vec<(WorkerCmd, fn(&GuiEvent) -> bool)> = vec![
+            (
+                WorkerCmd::FetchSocialProfile {
+                    target_uid: "u1".to_string(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SocialProfileLoaded(Err(e)) if e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::FetchMySocialAvatars { page: 2, count: 20 },
+                |ev| {
+                    matches!(ev, GuiEvent::SocialAvatarsLoaded(Err(e)) if e == "mất kết nối")
+                },
+            ),
+            (
+                WorkerCmd::FetchTimelineFeed {
+                    friend_uids: vec!["u1".to_string()],
+                    shared_media_by_uid: std::collections::HashMap::new(),
+                },
+                |ev| {
+                    matches!(ev, GuiEvent::SocialTimelineLoaded(Err(e)) if e == "mất kết nối")
+                },
+            ),
+        ];
+        for (cmd, check) in &cases {
+            assert!(!is_silent(cmd), "feed fetches must not be silent");
+            let event = feed_failure_event(cmd, "mất kết nối").expect("feed drop synthesizes");
+            assert!(check(&event), "synthesized event must match the command");
+        }
+        assert!(feed_failure_event(
             &WorkerCmd::SendSeen {
                 thread_id: "t1".to_string(),
                 last_msg_id: "m1".to_string(),
