@@ -35,9 +35,9 @@ const FALLBACK_ID: &str = "ctdozlite";
 /// Called at the start of the notifier thread, right before its first banner:
 /// scanning the application directories there keeps the startup thread and the
 /// event loop free, and the search still hits the user's own application
-/// directory first.
+/// directory first. Best-effort: only the first call resolves; later calls keep
+/// the cached id.
 pub fn prewarm() {
-    // Best-effort: only the first call resolves; later calls keep the cached id.
     #[cfg(target_os = "linux")]
     let _ = DESKTOP_ENTRY.set(resolve_linux_desktop_entry());
 }
@@ -45,6 +45,9 @@ pub fn prewarm() {
 /// AppImage tools install the desktop file under a version-suffixed name
 /// (`ctdozlite.appimage_0_1_8-beta.desktop`), so a hard-coded id does not
 /// resolve; match the `Exec` line against the running AppImage instead.
+///
+/// Only regular files (symlinks followed) are read: a FIFO named `*.desktop`
+/// would block the notifier in `read_to_string` before its first banner.
 #[cfg(target_os = "linux")]
 fn resolve_linux_desktop_entry() -> String {
     let appimage = std::env::var("APPIMAGE").ok();
@@ -60,8 +63,6 @@ fn resolve_linux_desktop_entry() -> String {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            // Only regular files (symlinks followed): a FIFO named *.desktop
-            // would block the notifier in read_to_string before its first banner.
             if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
                 continue;
             }
@@ -238,10 +239,12 @@ pub fn exec_matches(exec: &str, appimage: Option<&str>, exe: Option<&str>) -> bo
 }
 
 /// Application directories to search, the user's own first.
+///
+/// `XDG_DATA_HOME` stands on its own: `HOME` only supplies the default. An
+/// empty `XDG_DATA_DIRS` means "unset", not "no system directories".
 #[cfg(target_os = "linux")]
 fn desktop_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
-    // `XDG_DATA_HOME` stands on its own: `HOME` only supplies the default.
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|d| !d.is_empty())
         .map(std::path::PathBuf::from)
@@ -253,7 +256,6 @@ fn desktop_dirs() -> Vec<std::path::PathBuf> {
     if let Some(data_home) = data_home {
         dirs.push(data_home.join("applications"));
     }
-    // An empty XDG_DATA_DIRS means "unset", not "no system directories".
     let data_dirs =
         std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
     let data_dirs = if data_dirs.is_empty() {
@@ -332,6 +334,9 @@ const LOCKED_BIT: u8 = 1;
 const HIDE_BIT: u8 = 2;
 
 /// Publish the current lock state to the notifier.
+///
+/// Called every frame so queued-banner masking stays in step with the lock
+/// state and the hide-content setting (unlock, settings toggle, startup lock).
 pub fn set_app_lock_state(app_locked: bool, hide_content: bool) {
     #[cfg(target_os = "linux")]
     {
@@ -411,6 +416,12 @@ struct Notifier {
 }
 
 /// Queue a banner, spawning the notifier thread on first use.
+///
+/// The sender is published only once the worker owns the receiver: a failed
+/// spawn leaves the slot empty so the next banner retries instead of writing
+/// into a channel no thread reads. Never blocks the UI thread: a full queue
+/// means the notifier is stuck (connect deadline or a wedged daemon), so the
+/// newest banner is dropped via `try_send`.
 #[cfg(target_os = "linux")]
 fn enqueue(banner: Banner) {
     let mut slot = BANNERS
@@ -421,9 +432,6 @@ fn enqueue(banner: Banner) {
     }
     if slot.is_none() {
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_CAP);
-        // Publish the sender only once the worker owns the receiver: a failed
-        // spawn must leave the slot empty so the next banner retries, instead of
-        // writing into a channel no thread will ever read.
         match std::thread::Builder::new()
             .name("os-notify".to_owned())
             .spawn(move || notifier_loop(rx))
@@ -433,8 +441,6 @@ fn enqueue(banner: Banner) {
         }
     }
     if let Some(notifier) = slot.as_ref() {
-        // Never block the UI thread: a full queue means the notifier is stuck
-        // (connect deadline or a wedged daemon), so the newest banner is dropped.
         let _ = notifier.tx.try_send(banner);
     }
 }
@@ -443,7 +449,9 @@ fn enqueue(banner: Banner) {
 ///
 /// Closing the last sender lets the loop drain what is queued, then end. The
 /// wait is bounded because the notifier may sit inside a D-Bus call to a wedged
-/// daemon; a detached joiner reports completion so the caller never hangs.
+/// daemon; a detached joiner reports completion so the caller never hangs. A
+/// refused joiner thread leaves the notifier detached without aborting shutdown
+/// (`on_exit` still has backups to cancel and settings to save).
 #[cfg(target_os = "linux")]
 fn stop_and_join(timeout: std::time::Duration) {
     let taken = BANNERS
@@ -459,17 +467,17 @@ fn stop_and_join(timeout: std::time::Duration) {
         .name("os-notify-join".to_owned())
         .spawn(move || {
             let _ = handle.join();
-            // Best-effort: the waiter may have timed out already.
             let _ = done_tx.send(());
         });
-    // A refused thread leaves the notifier detached but does not abort the
-    // shutdown path (`on_exit` still has backups to cancel and settings to save).
     if joiner.is_ok() {
         let _ = done_rx.recv_timeout(timeout);
     }
 }
 
 /// Stop the notifier and wait (bounded) for it; called when the GUI exits.
+///
+/// The notifier owns a D-Bus connection and a thread, and GUI exit is its
+/// owner's termination point.
 pub fn shutdown() {
     #[cfg(target_os = "linux")]
     {
@@ -545,7 +553,6 @@ fn connect_bounded() -> Option<zbus::blocking::Connection> {
             let conn = connect();
             CONNECT_IN_FLIGHT.store(false, Ordering::Release);
             if let Err(std::sync::mpsc::SendError(Some(conn))) = tx.send(conn) {
-                // The notifier gave up; keep the connection for the next banner.
                 *LATE_CONNECTION
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(conn);
@@ -555,8 +562,6 @@ fn connect_bounded() -> Option<zbus::blocking::Connection> {
         CONNECT_IN_FLIGHT.store(false, Ordering::Release);
         return None;
     }
-    // `Err` is the deadline; a disconnected channel (helper panic) is also
-    // treated as no connection.
     rx.recv_timeout(CONNECT_DEADLINE).ok().flatten()
 }
 
@@ -605,18 +610,21 @@ fn mask_queued_banner(banner: Banner) -> (Banner, bool) {
 }
 
 /// Owns the session-bus connection, so the busy part never runs on the UI thread.
+///
+/// Resolves the desktop id on this thread before the first banner so the
+/// startup thread never scans the application directories. Masks each banner
+/// after any (possibly slow) connect so a lock transition while waiting still
+/// hides its text. A `MethodError` keeps the connection; any other error drops
+/// it and reconnects on the next banner without retrying, because a lost reply
+/// may already have delivered it and a resend would post a duplicate.
 #[cfg(target_os = "linux")]
 fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
-    // Resolve the desktop id here, on the notifier thread, before the first
-    // banner: the startup thread must not scan the application directories.
     prewarm();
     let mut conn: Option<zbus::blocking::Connection> = None;
     while let Ok(banner) = rx.recv() {
         if conn.is_none() {
             conn = connect_bounded();
         }
-        // Mask after the (possibly slow) connect: a lock transition while this
-        // thread waited must still hide the banner it is about to send.
         let (banner, masked) = mask_queued_banner(banner);
         let Some(open) = conn.as_ref() else {
             fallback_notify_send(&banner);
@@ -624,20 +632,12 @@ fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
         };
         match send_banner(open, &banner, 0) {
             Ok(id) => {
-                // A lock published while the call was in flight cannot retract
-                // what was submitted, but the bubble is replaced in place with
-                // the masked text instead of staying clear.
                 if !masked && lock_hides_content() {
                     let (masked_banner, _) = mask_queued_banner(banner);
                     let _ = send_banner(open, &masked_banner, id);
                 }
             }
             Err(err) => {
-                // A `MethodError` is a definitive reply from a live daemon, so the
-                // connection stays. Any other error means the transport is suspect:
-                // drop it and reconnect on the next banner. The banner is not
-                // retried, because a lost reply may already have delivered it and a
-                // resend would post a duplicate.
                 if !matches!(err, zbus::Error::MethodError(..)) {
                     conn = None;
                 }
@@ -649,7 +649,9 @@ fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
 /// `org.freedesktop.Notifications.Notify`, carrying the desktop-entry hint.
 ///
 /// `replaces_id` is the id of a banner to update in place (0 posts a new one);
-/// the returned id is the daemon's handle for that notification.
+/// the returned id is the daemon's handle for that notification. When a lock is
+/// published while a call is in flight, the bubble is replaced in place with
+/// the masked text instead of staying clear.
 #[cfg(target_os = "linux")]
 fn send_banner(
     conn: &zbus::blocking::Connection,
@@ -662,6 +664,14 @@ fn send_banner(
     let entry = Value::Str(Str::from(desktop_entry()));
     let mut hints: HashMap<&str, &Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", &entry);
+    // `notify-send -i` used to carry the avatar as the large image; the
+    // D-Bus hint is what GNOME renders there (the `app_icon` argument is
+    // used for theme icons, and can also hold a path). Give the hint only
+    // for absolute paths: a theme name must stay in `app_icon` to resolve.
+    let icon = Value::Str(Str::from(banner.icon.as_str()));
+    if std::path::Path::new(&banner.icon).is_absolute() {
+        hints.insert("image-path", &icon);
+    }
     let reply = conn.call_method(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
@@ -678,7 +688,7 @@ fn send_banner(
             -1i32,
         ),
     )?;
-    Ok(reply.body().deserialize::<u32>()?)
+    reply.body().deserialize::<u32>()
 }
 
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>, update: bool) {
@@ -833,6 +843,9 @@ pub fn notify_with_icon(title: &str, body: &str, icon: Option<&str>) {
 }
 
 /// Post the updater banner, preserving its historical `Glass` sound on macOS.
+///
+/// Shares the chat banner path so GNOME groups it under the app and keeps it
+/// while the app runs.
 pub fn notify_update(title: &str, body: &str) {
     dispatch(title, body, "software-update-available", Some("Glass"), true);
 }
