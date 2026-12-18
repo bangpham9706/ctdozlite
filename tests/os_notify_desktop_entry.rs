@@ -7,7 +7,8 @@
 #![cfg(target_os = "linux")]
 
 use zalo_rust::os_notify::{
-    decode_desktop_exec, desktop_entry, desktop_entry_exec, exec_matches, queued_banner_text,
+    decode_desktop_exec, desktop_entry, desktop_entry_exec, desktop_entry_id, exec_matches,
+    queued_banner_icon, queued_banner_text, resolve_linux_desktop_entry_in,
 };
 
 const APPIMAGE_EXEC: &str =
@@ -174,4 +175,72 @@ fn queued_update_banner_keeps_its_meaning_when_masked() {
     );
     assert_eq!(title, "ctdozlite");
     assert_eq!(body, "Bản cập nhật mới đã sẵn sàng");
+}
+
+/// Masked chat banners drop the sender avatar; update and unmasked banners keep it.
+#[test]
+fn queued_banner_icon_masks_chat_avatar_but_keeps_update_icon() {
+    assert_eq!(
+        queued_banner_icon(false, true, true, "/cache/alice.png", "ctdozlite"),
+        "ctdozlite"
+    );
+    assert_eq!(
+        queued_banner_icon(true, true, true, "software-update-available", "ctdozlite"),
+        "software-update-available"
+    );
+    assert_eq!(
+        queued_banner_icon(false, false, true, "/cache/alice.png", "ctdozlite"),
+        "/cache/alice.png"
+    );
+    assert_eq!(
+        queued_banner_icon(false, true, false, "/cache/alice.png", "ctdozlite"),
+        "/cache/alice.png"
+    );
+}
+
+/// Top-level ids stay unchanged while nested launchers gain a hyphenated prefix.
+#[test]
+fn desktop_entry_id_matches_relative_path() {
+    let apps = std::path::Path::new("/home/user/.local/share/applications");
+    assert_eq!(
+        desktop_entry_id(apps, &apps.join("ctdozlite.appimage_0_1_8-beta.desktop")),
+        Some("ctdozlite.appimage_0_1_8-beta".to_string())
+    );
+    assert_eq!(
+        desktop_entry_id(apps, &apps.join("vendor").join("client.desktop")),
+        Some("vendor-client".to_string())
+    );
+    assert_eq!(
+        desktop_entry_id(apps, &apps.join("vendor").join("deep").join("app.desktop")),
+        Some("vendor-deep-app".to_string())
+    );
+}
+
+/// A desktop file below a vendor directory is still found and gets its nested id.
+#[test]
+fn nested_desktop_launcher_is_resolved_with_hyphenated_id() {
+    let root = std::env::temp_dir().join(format!(
+        "ctdozlite_nested_desktop_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let apps = root.join("applications");
+    let vendor = apps.join("vendor");
+    std::fs::create_dir_all(&vendor).expect("vendor dir");
+    std::fs::write(
+        vendor.join("client.desktop"),
+        "[Desktop Entry]\nExec=/opt/ctdozlite.AppImage --gui\n",
+    )
+    .expect("desktop file");
+
+    let id = resolve_linux_desktop_entry_in(
+        std::slice::from_ref(&apps),
+        Some("/opt/ctdozlite.AppImage"),
+        None,
+    );
+    assert_eq!(id, "vendor-client");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

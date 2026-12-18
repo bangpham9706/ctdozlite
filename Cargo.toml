@@ -77,8 +77,9 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11-dl = "2.21"
 # Desktop notifications are sent from this process over D-Bus (see src/os_notify.rs);
 # a spawned `notify-send` dies immediately and GNOME then drops its notifications.
-# Same feature set as `ksni` (no default `async-io` executor) plus the blocking API.
-zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+# Same runtime feature as `ksni` (no default `async-io` executor) plus Tokio for
+# bounded D-Bus connect and call timeouts.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Drives the vendored IME translation in tests/ime_commit_integration.rs.

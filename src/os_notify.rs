@@ -54,32 +54,80 @@ fn resolve_linux_desktop_entry() -> String {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    for dir in desktop_dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Some(exec) = desktop_entry_exec(&text) else {
-                continue;
-            };
-            if exec_matches(exec, appimage.as_deref(), exe.as_deref()) {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    return stem.to_owned();
-                }
-            }
+    resolve_linux_desktop_entry_in(&desktop_dirs(), appimage.as_deref(), exe.as_deref())
+}
+
+/// Resolve the desktop id from explicit application directories and targets.
+///
+/// Walks nested launchers below each `applications` directory and derives the
+/// id from the relative path with `/` replaced by `-`, leaving top-level ids
+/// unchanged. Public so it is covered from `tests/os_notify_desktop_entry.rs`.
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_desktop_entry_in(
+    dirs: &[std::path::PathBuf],
+    appimage: Option<&str>,
+    exe: Option<&str>,
+) -> String {
+    for dir in dirs {
+        if let Some(id) = scan_desktop_dir(dir, dir, appimage, exe) {
+            return id;
         }
     }
     FALLBACK_ID.to_owned()
+}
+
+/// Desktop-file id for a path below an `applications` directory.
+///
+/// Public so it is covered from `tests/os_notify_desktop_entry.rs`.
+#[cfg(target_os = "linux")]
+pub fn desktop_entry_id(applications_dir: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(applications_dir).ok()?;
+    let stem = relative.with_extension("");
+    let id = stem.to_string_lossy();
+    if id.is_empty() {
+        return None;
+    }
+    Some(id.replace(std::path::MAIN_SEPARATOR, "-"))
+}
+
+#[cfg(target_os = "linux")]
+fn scan_desktop_dir(
+    root: &Path,
+    dir: &Path,
+    appimage: Option<&str>,
+    exe: Option<&str>,
+) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if let Some(id) = scan_desktop_dir(root, &path, appimage, exe) {
+                return Some(id);
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(exec) = desktop_entry_exec(&text) else {
+            continue;
+        };
+        if exec_matches(exec, appimage, exe) {
+            if let Some(id) = desktop_entry_id(root, &path) {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 /// The `Exec=` value of the `[Desktop Entry]` group, if any.
@@ -389,6 +437,25 @@ pub fn queued_banner_text(
     crate::app_lock::mask_notification_content(true, true, title, body, 0)
 }
 
+/// Banner icon that may be shown now: masked chat banners use the generic app
+/// icon while update banners keep their update icon and unmasked banners keep
+/// their sender avatar.
+///
+/// Public so it is covered from `tests/os_notify_desktop_entry.rs`.
+pub fn queued_banner_icon(
+    update: bool,
+    app_locked: bool,
+    hide_content: bool,
+    icon: &str,
+    fallback: &str,
+) -> String {
+    if app_locked && hide_content && !update {
+        fallback.to_owned()
+    } else {
+        icon.to_owned()
+    }
+}
+
 /// Banners are sent from this process over D-Bus, not through `notify-send`.
 ///
 /// GNOME keys a notification source on the application, then destroys that
@@ -411,7 +478,7 @@ static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// `try_send`s on a bounded channel, so it never blocks the UI thread.
 #[cfg(target_os = "linux")]
 struct Notifier {
-    tx: std::sync::mpsc::SyncSender<Banner>,
+    tx: tokio::sync::mpsc::Sender<Banner>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -431,7 +498,7 @@ fn enqueue(banner: Banner) {
         return;
     }
     if slot.is_none() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_CAP);
+        let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_CAP);
         match std::thread::Builder::new()
             .name("os-notify".to_owned())
             .spawn(move || notifier_loop(rx))
@@ -486,94 +553,45 @@ pub fn shutdown() {
     }
 }
 
-/// Open the session bus with a method timeout.
+/// Open the session bus with method and connect deadlines.
 ///
-/// Without a deadline a wedged notification daemon would block the notifier
-/// thread forever, and every later banner would pile up unsent behind it. The
-/// timeout turns that into a failed call so the loop keeps draining; a reply from
-/// a live daemon is unaffected.
+/// The outer timeout covers the socket connect and authentication handshake,
+/// and dropping the future on expiry cancels the attempt without leaving a
+/// helper thread behind. `method_timeout` bounds reply waits, while the call
+/// timeout in [`send_banner`] bounds the send as well.
 #[cfg(target_os = "linux")]
-fn connect() -> Option<zbus::blocking::Connection> {
-    zbus::blocking::connection::Builder::session()
-        .ok()
-        .and_then(|builder| {
-            builder
-                .method_timeout(std::time::Duration::from_secs(5))
-                .build()
-                .ok()
-        })
+async fn connect() -> Option<zbus::Connection> {
+    let builder = zbus::connection::Builder::session().ok()?;
+    let builder = builder.method_timeout(DBUS_CALL_DEADLINE);
+    match tokio::time::timeout(CONNECT_DEADLINE, builder.build()).await {
+        Ok(Ok(conn)) => Some(conn),
+        _ => None,
+    }
 }
 
 /// Deadline for one D-Bus connect attempt.
 ///
-/// `method_timeout` above only bounds calls issued once the connection exists;
-/// zbus 5.19's blocking builder exposes no timeout for the socket connect and
-/// authentication inside `build()` (`Address` only parses the address), and the
-/// handshake future cannot be cancelled from outside once `block_on` drives it.
-/// The notifier therefore runs the attempt on a helper thread and gives up
-/// after this deadline, letting the banner take the `notify-send` fallback.
+/// A stalled socket or authentication handshake is cancelled on expiry so the
+/// banner can take the `notify-send` fallback.
 #[cfg(target_os = "linux")]
 const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether a helper-thread connect attempt is still running.
-///
-/// At most one attempt may be in flight: a connect that ignores the deadline
-/// would otherwise leak one thread per queued banner.
+/// Deadline for one D-Bus method call, covering both send and reply wait.
 #[cfg(target_os = "linux")]
-static CONNECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Connection produced by a helper thread after the notifier stopped waiting.
-///
-/// The blocked handshake cannot be cancelled, but its result need not be
-/// wasted: when the waiter is gone the helper parks the connection here and
-/// the next banner reuses it.
-#[cfg(target_os = "linux")]
-static LATE_CONNECTION: std::sync::Mutex<Option<zbus::blocking::Connection>> =
-    std::sync::Mutex::new(None);
-
-/// [`connect`] with a deadline, so a stuck socket cannot stall the notifier.
-#[cfg(target_os = "linux")]
-fn connect_bounded() -> Option<zbus::blocking::Connection> {
-    use std::sync::atomic::Ordering;
-    if let Some(conn) = LATE_CONNECTION
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        return Some(conn);
-    }
-    if CONNECT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("os-notify-connect".to_owned())
-        .spawn(move || {
-            let conn = connect();
-            CONNECT_IN_FLIGHT.store(false, Ordering::Release);
-            if let Err(std::sync::mpsc::SendError(Some(conn))) = tx.send(conn) {
-                *LATE_CONNECTION
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(conn);
-            }
-        });
-    if spawned.is_err() {
-        CONNECT_IN_FLIGHT.store(false, Ordering::Release);
-        return None;
-    }
-    rx.recv_timeout(CONNECT_DEADLINE).ok().flatten()
-}
+const DBUS_CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Best-effort `notify-send` fallback for when no D-Bus connection is available.
 ///
 /// It uses the same session bus, so it only helps when the connect failed for a
-/// reason other than a missing bus; the banner then shows ungrouped.
+/// reason other than a missing bus; the banner then shows ungrouped. No
+/// `-a ctdozlite` is passed, matching [`notify_update_detached`]: GNOME resolves
+/// that name to the installed desktop file and tears the shared app source down
+/// when this short-lived child exits, while the in-process D-Bus sender is the
+/// grouping path. The spawned child is reaped on a helper thread so the
+/// notifier never accumulates zombies.
 #[cfg(target_os = "linux")]
 fn fallback_notify_send(banner: &Banner) {
-    let _ = std::process::Command::new("notify-send")
-        .arg("-a")
-        .arg("ctdozlite")
+    let Ok(mut child) = std::process::Command::new("notify-send")
         .arg("-i")
         .arg(&banner.icon)
         .arg("--")
@@ -582,7 +600,15 @@ fn fallback_notify_send(banner: &Banner) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("os-notify-reap".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 /// Mask a queued banner according to the lock state at dequeue time.
@@ -599,11 +625,19 @@ fn mask_queued_banner(banner: Banner) -> (Banner, bool) {
         &banner.title,
         &banner.body,
     );
+    let icon = queued_banner_icon(
+        banner.update,
+        app_locked,
+        hide_content,
+        &banner.icon,
+        linux_fallback_icon(),
+    );
     (
         Banner {
             title,
             body,
-            ..banner
+            icon,
+            update: banner.update,
         },
         masked,
     )
@@ -618,32 +652,54 @@ fn mask_queued_banner(banner: Banner) -> (Banner, bool) {
 /// it and reconnects on the next banner without retrying, because a lost reply
 /// may already have delivered it and a resend would post a duplicate.
 #[cfg(target_os = "linux")]
-fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
+fn notifier_loop(mut rx: tokio::sync::mpsc::Receiver<Banner>) {
     prewarm();
-    let mut conn: Option<zbus::blocking::Connection> = None;
-    while let Ok(banner) = rx.recv() {
-        if conn.is_none() {
-            conn = connect_bounded();
-        }
-        let (banner, masked) = mask_queued_banner(banner);
-        let Some(open) = conn.as_ref() else {
-            fallback_notify_send(&banner);
-            continue;
-        };
-        match send_banner(open, &banner, 0) {
-            Ok(id) => {
-                if !masked && lock_hides_content() {
-                    let (masked_banner, _) = mask_queued_banner(banner);
-                    let _ = send_banner(open, &masked_banner, id);
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    runtime.block_on(async move {
+        let mut conn: Option<zbus::Connection> = None;
+        while let Some(banner) = rx.recv().await {
+            if conn.is_none() {
+                conn = connect().await;
+            }
+            let (banner, masked) = mask_queued_banner(banner);
+            let Some(open) = conn.as_ref() else {
+                fallback_notify_send(&banner);
+                continue;
+            };
+            let mut drop_connection = false;
+            match send_banner(open, &banner, 0).await {
+                Ok(id) => {
+                    if !masked && lock_hides_content() {
+                        let (masked_banner, _) = mask_queued_banner(banner);
+                        if let Err(err) = send_banner(open, &masked_banner, id).await {
+                            if let Err(close_err) = close_banner(open, id).await {
+                                crate::logger::log_error(
+                                    "os_notify::close_notification",
+                                    &close_err.to_string(),
+                                );
+                            }
+                            if !matches!(err, zbus::Error::MethodError(..)) {
+                                drop_connection = true;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !matches!(err, zbus::Error::MethodError(..)) {
+                        drop_connection = true;
+                    }
                 }
             }
-            Err(err) => {
-                if !matches!(err, zbus::Error::MethodError(..)) {
-                    conn = None;
-                }
+            if drop_connection {
+                conn = None;
             }
         }
-    }
+    });
 }
 
 /// `org.freedesktop.Notifications.Notify`, carrying the desktop-entry hint.
@@ -651,10 +707,11 @@ fn notifier_loop(rx: std::sync::mpsc::Receiver<Banner>) {
 /// `replaces_id` is the id of a banner to update in place (0 posts a new one);
 /// the returned id is the daemon's handle for that notification. When a lock is
 /// published while a call is in flight, the bubble is replaced in place with
-/// the masked text instead of staying clear.
+/// the masked text instead of staying clear. The timeout bounds the whole call,
+/// including sending the message, not only the reply wait.
 #[cfg(target_os = "linux")]
-fn send_banner(
-    conn: &zbus::blocking::Connection,
+async fn send_banner(
+    conn: &zbus::Connection,
     banner: &Banner,
     replaces_id: u32,
 ) -> zbus::Result<u32> {
@@ -672,23 +729,56 @@ fn send_banner(
     if std::path::Path::new(&banner.icon).is_absolute() {
         hints.insert("image-path", &icon);
     }
-    let reply = conn.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "ctdozlite",
-            replaces_id,
-            banner.icon.as_str(),
-            banner.title.as_str(),
-            banner.body.as_str(),
-            Vec::<&str>::new(),
-            hints,
-            -1i32,
+    let reply = tokio::time::timeout(
+        DBUS_CALL_DEADLINE,
+        conn.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "ctdozlite",
+                replaces_id,
+                banner.icon.as_str(),
+                banner.title.as_str(),
+                banner.body.as_str(),
+                Vec::<&str>::new(),
+                hints,
+                -1i32,
+            ),
         ),
-    )?;
+    )
+    .await
+    .map_err(|_| {
+        zbus::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "D-Bus Notify timed out",
+        ))
+    })??;
     reply.body().deserialize::<u32>()
+}
+
+/// Close a notification previously posted under `id`.
+#[cfg(target_os = "linux")]
+async fn close_banner(conn: &zbus::Connection, id: u32) -> zbus::Result<()> {
+    tokio::time::timeout(
+        DBUS_CALL_DEADLINE,
+        conn.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &(id,),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        zbus::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "D-Bus CloseNotification timed out",
+        ))
+    })??;
+    Ok(())
 }
 
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>, update: bool) {
