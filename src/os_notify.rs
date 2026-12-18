@@ -486,29 +486,51 @@ struct Notifier {
 ///
 /// The sender is published only once the worker owns the receiver: a failed
 /// spawn leaves the slot empty so the next banner retries instead of writing
-/// into a channel no thread reads. Never blocks the UI thread: a full queue
-/// means the notifier is stuck (connect deadline or a wedged daemon), so the
-/// newest banner is dropped via `try_send`.
+/// into a channel no thread reads. A worker that exits during startup (for
+/// example when the Tokio runtime cannot be built) closes the channel; the
+/// stale sender is then dropped and a later attempt replaces it. Never blocks
+/// the UI thread: a full queue means the notifier is stuck (connect deadline or
+/// a wedged daemon), so the newest banner is dropped via `try_send`.
 #[cfg(target_os = "linux")]
 fn enqueue(banner: Banner) {
+    use tokio::sync::mpsc::error::TrySendError;
+
     let mut slot = BANNERS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if STOP.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if slot.is_none() {
-        let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_CAP);
-        match std::thread::Builder::new()
-            .name("os-notify".to_owned())
-            .spawn(move || notifier_loop(rx))
+    let mut banner = banner;
+    // A worker may close the channel between the check and `try_send`, so retry
+    // once with a fresh worker before dropping the banner.
+    for _ in 0..2 {
+        if slot
+            .as_ref()
+            .is_some_and(|notifier| notifier.tx.is_closed())
         {
-            Ok(handle) => *slot = Some(Notifier { tx, handle }),
-            Err(_) => return,
+            *slot = None;
         }
-    }
-    if let Some(notifier) = slot.as_ref() {
-        let _ = notifier.tx.try_send(banner);
+        if slot.is_none() {
+            let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_CAP);
+            match std::thread::Builder::new()
+                .name("os-notify".to_owned())
+                .spawn(move || notifier_loop(rx))
+            {
+                Ok(handle) => *slot = Some(Notifier { tx, handle }),
+                Err(_) => return,
+            }
+        }
+        let Some(notifier) = slot.as_ref() else {
+            return;
+        };
+        match notifier.tx.try_send(banner) {
+            Ok(()) | Err(TrySendError::Full(_)) => return,
+            Err(TrySendError::Closed(returned)) => {
+                *slot = None;
+                banner = returned;
+            }
+        }
     }
 }
 
@@ -588,10 +610,11 @@ const DBUS_CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5
 /// that name to the installed desktop file and tears the shared app source down
 /// when this short-lived child exits, while the in-process D-Bus sender is the
 /// grouping path. The spawned child is reaped on a helper thread so the
-/// notifier never accumulates zombies.
+/// notifier never accumulates zombies; if that thread cannot start, the child
+/// stays owned here and is reaped on the notifier worker instead.
 #[cfg(target_os = "linux")]
 fn fallback_notify_send(banner: &Banner) {
-    let Ok(mut child) = std::process::Command::new("notify-send")
+    let Ok(child) = std::process::Command::new("notify-send")
         .arg("-i")
         .arg(&banner.icon)
         .arg("--")
@@ -604,11 +627,28 @@ fn fallback_notify_send(banner: &Banner) {
     else {
         return;
     };
-    let _ = std::thread::Builder::new()
+    let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let reap_child = std::sync::Arc::clone(&child);
+    let reaper = std::thread::Builder::new()
         .name("os-notify-reap".to_owned())
         .spawn(move || {
-            let _ = child.wait();
+            let child = reap_child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(mut child) = child {
+                let _ = child.wait();
+            }
         });
+    if reaper.is_err() {
+        let child = child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Mask a queued banner according to the lock state at dequeue time.
