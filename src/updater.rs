@@ -856,8 +856,6 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
 
     #[cfg(target_os = "linux")]
     {
-        // Same path as chat banners, so GNOME groups it under the app and keeps
-        // it while the app runs.
         crate::os_notify::notify_update(&title, &body);
     }
 
@@ -899,7 +897,9 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
 ///
 /// GNOME removes a notification once its sender leaves the bus, so the
 /// app-owned path cannot serve a one-shot run; Linux uses a persistent
-/// `notify-send` banner instead. Other platforms already persist.
+/// `notify-send` banner instead. Other platforms already persist. TUI
+/// `--check-update` uses this because no GUI-owned notifier outlives the TUI
+/// exit.
 pub fn notify_os_new_update_detached(
     latest_version: &str,
     current_version: &str,
