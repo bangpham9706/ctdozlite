@@ -353,6 +353,8 @@ def check_r5_data_hygiene() -> list[Violation]:
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if res.returncode == 0:
@@ -622,6 +624,8 @@ def check_r13_eframe_linux_window_features(manifest: pathlib.Path = ROOT / "Carg
             ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path", str(manifest)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except FileNotFoundError:
