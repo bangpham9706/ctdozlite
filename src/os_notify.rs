@@ -502,8 +502,6 @@ fn enqueue(banner: Banner) {
         return;
     }
     let mut banner = banner;
-    // A worker may close the channel between the check and `try_send`, so retry
-    // once with a fresh worker before dropping the banner.
     for _ in 0..2 {
         if slot
             .as_ref()
@@ -977,7 +975,13 @@ pub fn notify_with_icon(title: &str, body: &str, icon: Option<&str>) {
 /// Shares the chat banner path so GNOME groups it under the app and keeps it
 /// while the app runs.
 pub fn notify_update(title: &str, body: &str) {
-    dispatch(title, body, "software-update-available", Some("Glass"), true);
+    dispatch(
+        title,
+        body,
+        "software-update-available",
+        Some("Glass"),
+        true,
+    );
 }
 
 /// Post one updater banner that must outlive a one-shot (CLI) process.

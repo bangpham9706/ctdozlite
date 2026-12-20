@@ -42,7 +42,11 @@ fn exec_line_ignores_a_prefix_path_when_it_is_not_a_whole_argument() {
     let exec = "/opt/apps/victim.appimage.long --flag";
     assert!(!exec_matches(exec, Some("/opt/apps/victim.appimage"), None));
     assert!(!exec_matches(exec, None, Some("/opt/apps/victim")));
-    assert!(exec_matches(exec, Some("/opt/apps/victim.appimage.long"), None));
+    assert!(exec_matches(
+        exec,
+        Some("/opt/apps/victim.appimage.long"),
+        None
+    ));
 }
 
 #[test]
@@ -60,7 +64,11 @@ fn exec_line_matches_when_a_quoted_path_contains_spaces() {
         Some("/home/my apps/ctdozlite.appimage"),
         None
     ));
-    assert!(!exec_matches(exec, Some("/home/my apps/other.appimage"), None));
+    assert!(!exec_matches(
+        exec,
+        Some("/home/my apps/other.appimage"),
+        None
+    ));
 }
 
 /// A target named inside a quoted shell command is not the launched program.
@@ -103,7 +111,11 @@ fn exec_line_ignores_the_appimage_as_a_file_argument() {
     let wrapped = "env DESKTOPINTEGRATION=1 /opt/ctdozlite.AppImage --gui";
     assert!(exec_matches(wrapped, Some("/opt/ctdozlite.AppImage"), None));
     let plain_env = "env /opt/ctdozlite.AppImage --gui";
-    assert!(exec_matches(plain_env, Some("/opt/ctdozlite.AppImage"), None));
+    assert!(exec_matches(
+        plain_env,
+        Some("/opt/ctdozlite.AppImage"),
+        None
+    ));
     let absolute_env = "/usr/bin/env DESKTOPINTEGRATION=1 /opt/ctdozlite.AppImage";
     assert!(exec_matches(
         absolute_env,
